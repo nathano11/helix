@@ -37,6 +37,9 @@ the complexity. Rejected = measured or reasoned away.
    from the sieve flags, per-window replay isolating one factor.
 9. **Lehman's method**: deterministic O(n^(1/3)) arm engaging at 20-48
    bits; measured 2 study wins at ~1.7k evals where the wheel needs 10^5+.
+11. **Williams p+1 stage 2**: the exact mirror of the p-1 continuation - V_{M(k+2)} = V_{Mk} V_{2M} - V_{M(k-2)} second-order walk over odd k, batched gcds with window replay; the measured study now credits pplus1 with 2 wins (up from 0). Verified on p+1 = primorial19 * 1048601 where all eight parameters miss in stage 1.
+12. **learn command**: one step re-measures constants and strategy contributions and refreshes both reports - the always-learning loop as a single command.
+
 10. **ECM stage 2**: difference-chain continuation over primes in
     (B1, B2] with budget-driven B2 up to 2^22, batched gcds with
     per-window replay, and a stage-1 bit-level backtrack that recovers a

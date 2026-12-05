@@ -575,13 +575,30 @@ def _pminus1_split(n: int, budget: _Budget) -> int | None:
                 return step_divisor
     return None
 
-def _pplus1_split(n: int, budget: _Budget) -> int | None:
-    """Williams p+1 stage 1 via Chebyshev composition of Lucas V sequences.
+def _v_chain(k: int, x: int, nz) -> int:
+    """V_k(x) mod n for the Q=1 Lucas V sequence through the pair walk:
+    V_2j = V_j^2 - 2, V_2j+1 = V_j V_{j+1} - x, V_2j+2 = V_{j+1}^2 - 2."""
+    if k == 0:
+        return 2 % nz
+    low, high = 2 % nz, x % nz  # (V_j, V_{j+1}) at j = 0
+    for bit in bin(k)[2:]:
+        doubled = (low * low - 2) % nz
+        next_odd = (low * high - x) % nz
+        if bit == "1":
+            low, high = next_odd, (high * high - 2) % nz
+        else:
+            low, high = doubled, next_odd
+    return low
 
-    Finds p when p+1 is B1-smooth for at least one tried parameter. One
-    bounded step per prime power; the chain per power is at most
-    log2(B1) modular products. No probable-prime result is treated as a
-    prime certificate; failure falls back to the exact wheel.
+
+def _pplus1_split(n: int, budget: _Budget) -> int | None:
+    """Williams p+1 stages 1 and 2 via Lucas V sequences.
+
+    Finds p when p+1 is B1-smooth, or B1-smooth times one prime in
+    (B1, B2], for at least one tried parameter. One bounded step per
+    prime power and per stage-2 walk position; the chain per power is at
+    most log2(B1) modular products. No probable-prime result is treated
+    as a prime certificate; failure falls back to the exact wheel.
     """
     b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // _PP1_B1_DIVISOR))
     flags = bytearray(b'\x01') * (b1 + 1)
@@ -606,6 +623,7 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
             return gate
         if gate == n:
             continue
+        broken = False
         for prime in range(2, b1 + 1):
             if not flags[prime]:
                 continue
@@ -613,9 +631,9 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
             exponent = prime
             while exponent * prime <= b1:
                 exponent *= prime
-            # U_e(value) through the (U_k, U_{k-1}) pair chain:
-            #   double: (U_2k, U_2k-1) = (U_k^2-2, U_k U_{k-1} - value)
-            #   add:    (U_2k+1, U_2k)  = (value U_2k - U_2k-1, U_2k)
+            # V_e(value) through the (V_k, V_{k-1}) pair chain:
+            #   double: (V_2k, V_2k-1) = (V_k^2-2, V_k V_{k-1} - value)
+            #   add:    (V_2k+1, V_2k)  = (value V_2k - V_2k-1, V_2k)
             high, low = value, 2 if not _GMPY else _gmpy.mpz(2)
             # Start from the second-highest bit: the chain begins at k=1.
             bit = exponent.bit_length() - 2
@@ -635,7 +653,71 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
             if 1 < divisor < n:
                 return divisor
             if divisor == n:
+                broken = True
                 break
+        if broken:
+            continue
+        # Stage 2 continuation - the exact mirror of the p-1 arm: V_{M*k}
+        # for odd k in (B1, B2] through the second-order identity
+        # V_{M(k+2)} = V_{Mk} * V_{2M} - V_{M(k-2)} (Q = 1), accumulating
+        # only at primes. Batched gcds with a per-window replay isolate
+        # one factor; the remaining budget drives B2.
+        remaining2 = budget.maximum - budget.evaluations
+        b2 = min(1 << 22, max(2048, remaining2 // 8))
+        if b2 > b1:
+            flags2 = bytearray(b'\x01') * (b2 + 1)
+            flags2[0:2] = b'\x00\x00'
+            for divisor_candidate in range(2, math.isqrt(b2) + 1):
+                budget.tick()
+                if flags2[divisor_candidate]:
+                    start = divisor_candidate * divisor_candidate
+                    flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
+            q0 = b1 + 1 if b1 % 2 == 0 else b1 + 2
+            budget.tick()
+            current = _v_chain(q0, value, nz)      # V_{M*q0} = V_{q0}(V_M)
+            budget.tick()
+            previous = _v_chain(q0 - 2, value, nz)
+            two_step = (value * value - 2) % nz    # V_{2M}
+            product = 1
+            since_check = 0
+            seen = []
+            k = q0
+            while k <= b2:
+                budget.tick()
+                if flags2[k]:
+                    product = product * (current - 2) % nz
+                    seen.append(current)
+                    since_check += 1
+                    if since_check == _PMINUS1_BATCH:
+                        divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+                        if 1 < divisor < n:
+                            return divisor
+                        if divisor == n:
+                            for saved in seen:
+                                budget.tick()
+                                step_divisor = int(_gmpy.gcd(saved - 2, nz)) if _GMPY else math.gcd(saved - 2, n)
+                                if 1 < step_divisor < n:
+                                    return step_divisor
+                            broken = True
+                            break
+                        since_check = 0
+                        seen.clear()
+                if broken:
+                    break
+                k += 2
+                if k <= b2:
+                    next_value = (current * two_step - previous) % nz
+                    previous, current = current, next_value
+            if not broken:
+                divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+                if 1 < divisor < n:
+                    return divisor
+                if divisor == n:
+                    for saved in seen:
+                        budget.tick()
+                        step_divisor = int(_gmpy.gcd(saved - 2, nz)) if _GMPY else math.gcd(saved - 2, n)
+                        if 1 < step_divisor < n:
+                            return step_divisor
     return None
 
 

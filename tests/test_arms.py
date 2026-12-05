@@ -256,6 +256,25 @@ class TestArms(unittest.TestCase):
         self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
         self.assertTrue(verify_receipt(receipt))
 
+    def test_pplus1_stage2_catches_single_large_prime_successor(self):
+        # p+1 = primorial19 * 1048601 with 1048601 in (B1, B2] just above
+        # B1 = 1M: every parameter's stage-1 gcd is 1 (verified at test
+        # calibration), so only the stage-2 V-walk can split; r+1 keeps a
+        # large prime, making the mirror continuation genuinely required.
+        p, r = 10171104633689, 33554581
+        n = p * r
+        from qwen_learning.arms import _Budget, _pplus1_split
+        import time as _time
+        budget = _Budget(16_000_000, _time.perf_counter() + 300)
+        self.assertIn(_pplus1_split(n, budget), (p, r))
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="pplus1", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, r])})
+        self.assertTrue(verify_receipt(receipt))
+
     def test_ecm_splits_known_midrange_semiprimes(self):
         # Hardcoded winners calibrated once against this exact frozen
         # implementation (fixed Suyama sigmas, B1 from a 4M budget): the

@@ -58,6 +58,11 @@ def main():
     contribution.add_argument("--seed", type=int, default=0)
     contribution.add_argument("--max-evaluations", type=int, default=4_000_000)
     contribution.add_argument("--timeout-ms", type=int, default=60_000)
+    learn = sub.add_parser("learn",
+                           help="Re-measure constants and strategy contributions, refresh both reports")
+    learn.add_argument("--cases", type=int, default=28)
+    learn.add_argument("--max-evaluations", type=int, default=4_000_000)
+    learn.add_argument("--timeout-ms", type=int, default=60_000)
     campaign = sub.add_parser("campaign",
                               help="Advance a sealed resumable classical attack chunk by chunk")
     campaign.add_argument("n", type=int)
@@ -220,6 +225,26 @@ def main():
         output(run_study(cases=args.cases, seed=args.seed,
                          max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
                          output=args.output))
+        return
+    if args.command == "learn":
+        from .constants_study import run_constants_study
+        from .contribution import run_study
+        state_path = Path(args.state)
+        state_path.mkdir(parents=True, exist_ok=True)
+        constants = run_constants_study(output=str(state_path / "constants.json"))
+        contribution = run_study(cases=args.cases, seed=0,
+                                 max_evaluations=args.max_evaluations,
+                                 timeout_ms=args.timeout_ms,
+                                 output=str(state_path / "contribution.json"))
+        top = sorted(((value["wins"], name) for name, value in
+                      contribution["contribution"].items()), reverse=True)
+        output({"constants": {name: {"default": entry["default"],
+                                     "measured_best": entry["measured_best"]}
+                              for name, entry in constants["constants"].items()},
+                "contribution": {"cases": contribution["study"]["cases"],
+                                  "elapsed_ms": contribution["study"]["elapsed_ms"],
+                                  "top_wins": top[:6]},
+                "next": "organism --priors <state>/contribution.json and factor --all --router <state>/contribution.json consume this report"})
         return
     if args.command == "campaign":
         import time

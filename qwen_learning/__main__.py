@@ -248,6 +248,7 @@ def main():
         from .combo import (fresh_combo, load_combo, merge_order, observe_bucket,
                             save_combo, update_weights)
         from .constants_study import run_constants_study
+        from .chains import evolve_chains, save_chains
         from .contribution import bucket_key, detect_features, run_study
         from .organism import OrganismRunner, _load_episode_priors
         from .strategy_router import learn_router
@@ -267,6 +268,22 @@ def main():
             combo_state["layers"]["study"][bucket] = order
         job = json.loads(args.file.read_text(encoding="utf-8"))
         bucket = bucket_key(detect_features(job["problem"]["n"]))
+        # L5: evolve the best chain for this bucket (which methods, in
+        # what order, with what budget split) and store its first stage
+        # as the chain layer's prediction.
+        evolved = evolve_chains(job, generations=2, population=6, seed=0,
+                                max_evaluations=args.max_evaluations,
+                                timeout_ms=args.timeout_ms)
+        chain_selection = None
+        chains_table = {"buckets": {}}
+        if evolved["champion"] is not None:
+            best_chain = evolved["champion"]["chain"]
+            chain_selection = {"strategy": best_chain[0][0]}
+            combo_state["layers"]["chain"][bucket] = [best_chain[0][0]]
+            chains_table["buckets"][bucket] = {
+                "chain": best_chain, "evaluations": evolved["champion"]["evaluations"],
+                "generations": evolved["generations"]}
+            save_chains(str(state_path / "chains.json"), chains_table)
         runner = OrganismRunner(state_path / "combo-organism",
                                 gene_memory=StrategyGeneMemory(state_path / "learner"))
         episodes = []
@@ -275,7 +292,8 @@ def main():
             merged_priors = {}
             for prior_bucket in table:
                 merged_priors[prior_bucket] = merge_order(
-                    table, episode_priors, {}, prior_bucket, combo_state["weights"])
+                    table, episode_priors, {}, prior_bucket, combo_state["weights"],
+                    chain_selection=chain_selection)
             report = runner.run(job, generations=args.generations, branching=2,
                                 max_nodes=args.max_nodes, seed=episode_no,
                                 timeout_ms=4 * args.timeout_ms, workers=1,

@@ -27,15 +27,16 @@ from pathlib import Path
 from . import arms
 from .contribution import bucket_key, detect_features
 
-VERSION = "combo-v1"
-LAYERS = ("study", "episode", "gene")
-DEFAULT_WEIGHTS = {"study": 1.0, "episode": 1.0, "gene": 1.0}
+VERSION = "combo-v2"
+LEGACY_VERSION = "combo-v1"
+LAYERS = ("study", "episode", "gene", "chain")
+DEFAULT_WEIGHTS = {"study": 1.0, "episode": 1.0, "gene": 1.0, "chain": 1.0}
 HIT_DECAY = 0.9
 MIN_WEIGHT = 0.1
 
 
 def merge_order(study_table: dict, episode_priors: dict, gene_selection: dict,
-                bucket: str, weights: dict) -> list[str]:
+                bucket: str, weights: dict, chain_selection: dict | None = None) -> list[str]:
     """One deterministic strategy ordering for a bucket from the three
     weighted layers. Ties fall to the registry order; unknown buckets get
     the registry. Pure function: no receipts, no state."""
@@ -52,6 +53,11 @@ def merge_order(study_table: dict, episode_priors: dict, gene_selection: dict,
         candidate = gene_selection.get("strategy")
         if isinstance(candidate, str) and candidate in registry:
             gene_name = candidate
+    chain_name = None
+    if isinstance(chain_selection, dict):
+        candidate = chain_selection.get("strategy")
+        if isinstance(candidate, str) and candidate in registry:
+            chain_name = candidate
     w = {name: float(weights.get(name, 1.0)) for name in LAYERS}
     study_pos = {name: (study_order.index(name) if name in study_order
                         else len(study_order)) for name in registry}
@@ -62,6 +68,7 @@ def merge_order(study_table: dict, episode_priors: dict, gene_selection: dict,
         return (w["study"] * study_pos[name]
                 - w["episode"] * episode_counts.get(name, 0) / max_wins
                 - w["gene"] * (1.0 if name == gene_name else 0.0)
+                - w["chain"] * (1.0 if name == chain_name else 0.0)
                 + 1e-9 * registry.index(name))
     return sorted(registry, key=score)
 
@@ -120,11 +127,20 @@ def save_combo(path: str, combo: dict) -> None:
 
 def load_combo(path: str) -> dict:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    if (type(payload) is not dict or payload.get("version") != VERSION
+    version = payload.get("version")
+    if (type(payload) is not dict
+            or version not in (VERSION, LEGACY_VERSION)
             or type(payload.get("weights")) is not dict
             or type(payload.get("hits")) is not dict
             or type(payload.get("layers")) is not dict):
         raise ValueError("combo policy file failed validation")
+    if version == LEGACY_VERSION:
+        # migrate: the chain layer joins with neutral weight and no hits
+        payload["version"] = VERSION
+        for name in LAYERS:
+            payload["weights"].setdefault(name, 1.0)
+            payload["hits"].setdefault(name, 0)
+            payload["layers"].setdefault(name, {})
     return payload
 
 

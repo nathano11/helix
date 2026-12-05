@@ -1098,6 +1098,122 @@ def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool 
     return None
 
 
+def _jacobi(a: int, n: int) -> int:
+    """Exact Jacobi symbol (a | n) for odd positive n."""
+    a %= n
+    result = 1
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if n % 8 in (3, 5):
+                result = -result
+        a, n = n, a
+        if a % 4 == 3 and n % 4 == 3:
+            result = -result
+        a %= n
+    return result if n == 1 else 0
+
+
+def _lucas_uv(k: int, P: int, Q: int, n: int, budget: _Budget) -> tuple[int, int]:
+    """(U_k, V_k) mod n for the Lucas sequence with parameters (P, Q) via
+    the double-and-add chain: U_2k = U_k V_k, V_2k = V_k^2 - 2 Q^k, and
+    U_2k+1 = (P U_2k + V_2k)/2, V_2k+1 = (P V_2k + D U_2k)/2 with
+    D = P^2 - 4Q; Q^k is tracked alongside. One bounded step per bit."""
+    discriminant = (P * P - 4 * Q) % n
+    half = pow(2, -1, n)
+    u, v, q = 0, 2 % n, 1  # U_0 = 0, V_0 = 2, Q^0 = 1
+    for bit in bin(k)[2:]:
+        budget.tick()
+        old_q = q
+        q = q * q % n
+        u, v = u * v % n, (v * v - 2 * old_q) % n  # V_2k needs Q^k, not Q^2k
+        if bit == "1":
+            q = q * Q % n
+            u, v = (P * u + v) * half % n, (P * v + discriminant * u) * half % n
+    return u, v
+
+
+def _morrison_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """Exact Morrison n+1 certificate - the mirror of Pocklington: with
+    n+1 = F * R fully factored through trial_limit and F**2 > n, a Lucas
+    witness with Jacobi(P**2 - 4 | n) = -1, U_{n+1} == 0 (mod n) and
+    gcd(U_{(n+1)/r}, n) == 1 per prime r | F proves primality exactly.
+    None when out of reach; every division, chain bit, and power is one
+    bounded step. This is the pplus1 arm's own mathematics reused as a
+    prover."""
+    if trial_limit < 2:
+        return None
+    remaining = value + 1
+    factor_parts: dict[int, int] = {}
+    flags = bytearray(b'\x01') * (trial_limit + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(trial_limit) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:trial_limit + 1:divisor] = b'\x00' * ((trial_limit - start) // divisor + 1)
+    for divisor in range(2, trial_limit + 1):
+        if not flags[divisor]:
+            continue
+        if divisor * divisor > remaining:
+            break
+        if remaining % divisor == 0:
+            count = 0
+            while remaining % divisor == 0:
+                budget.tick()
+                remaining //= divisor
+                count += 1
+            factor_parts[divisor] = count
+        if remaining == 1:
+            break
+    if remaining > 1 and remaining < _DETERMINISTIC_MR_BOUND:
+        budget.tick()
+        if _is_prime_deterministic(remaining, budget) is True:
+            factor_parts[remaining] = 1
+            remaining = 1
+    if remaining != 1:
+        return None
+    factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
+    if factored * factored <= value:
+        return None
+    # Witness search over (P, Q): Q must satisfy Jacobi(Q | n) = -1, because
+    # U_{(n+1)/2}^2 * D == 2Q(1 - Q^{(n-1)/2}) (mod n) for a prime n, so
+    # Q = 1 (and, for n == 1 mod 4, Q = -1 too) would force U_{(n+1)/2} == 0
+    # and make the r = 2 condition impossible. D = P^2 - 4Q must satisfy
+    # Jacobi(D | n) = -1, and U_{n+1} == 0 with gcd(U_{(n+1)/r}, n) == 1 for
+    # every prime r | F completes the exact certificate.
+    for q_parameter in (-1, 2, 3, 5, 7, 11, -2, -3, 13):
+        if q_parameter % value == 0:
+            continue
+        budget.tick()
+        if _jacobi(q_parameter, value) != -1:
+            continue
+        for parameter in range(1, 512):
+            discriminant = parameter * parameter - 4 * q_parameter
+            if discriminant % value == 0:
+                continue
+            budget.tick()
+            if _jacobi(discriminant, value) != -1:
+                continue
+            u_plus, _v_plus = _lucas_uv(value + 1, parameter, q_parameter, value, budget)
+            if u_plus % value != 0:
+                continue
+            certified = True
+            for divisor in factor_parts:
+                budget.tick()
+                u_quotient, _v_quotient = _lucas_uv((value + 1) // divisor, parameter,
+                                                   q_parameter, value, budget)
+                common = math.gcd(u_quotient, value)
+                if 1 < common < value:
+                    return False  # the witness exposes a factor of a composite
+                if common != 1:
+                    certified = False
+                    break
+            if certified:
+                return True
+    return None
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
@@ -1147,6 +1263,11 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
             continue
         trial_limit = min(1 << 20, max(1024, (budget.maximum - budget.evaluations) // 16))
         verdict = _pocklington_certify(prime, budget, trial_limit)
+        if verdict is not None:
+            if not verdict:
+                return False, "composite factor"
+            continue
+        verdict = _morrison_certify(prime, budget, trial_limit)
         if verdict is not None:
             if not verdict:
                 return False, "composite factor"

@@ -403,6 +403,38 @@ class TestArms(unittest.TestCase):
         self.assertTrue(_pocklington_certify(p, budget, 1 << 20))
         self.assertIn(_pocklington_certify(p * 3, budget, 1 << 20), (False, None))
 
+    def test_morrison_certifies_smooth_plusone_prime(self):
+        # The mirror window: p+1 = primorial43 * 1427 factors fully inside
+        # the trial budget, so Morrison's Lucas certificate proves the
+        # 65-bit prime exactly (with a (Q|n) = -1 witness - Q = +-1 would
+        # force U_{(p+1)/2} == 0 and can never certify).
+        import time as _time
+        from qwen_learning.arms import _Budget, _morrison_certify
+        budget = _Budget(16_000_000, _time.perf_counter() + 60)
+        p = 18669100420293132809  # 65-bit; p+1 = primorial43 * 1427
+        self.assertEqual(p.bit_length(), 65)
+        self.assertTrue(_morrison_certify(p, budget, 1 << 20))
+        self.assertIn(_morrison_certify(p * 3, budget, 1 << 20), (False, None))
+        self.assertIn(_morrison_certify(p * 7, budget, 1 << 20), (False, None))
+
+    def test_jacobi_and_lucas_chain_match_definition(self):
+        import time as _time
+        from qwen_learning.arms import _Budget, _jacobi, _lucas_uv
+        budget = _Budget(1_000_000, _time.perf_counter() + 60)
+        self.assertEqual(_jacobi(2, 7), 1)
+        self.assertEqual(_jacobi(2, 3), -1)
+        self.assertEqual(_jacobi(3, 5), -1)
+        self.assertEqual(_jacobi(0, 5), 0)
+        self.assertEqual(_jacobi(5, 5), 0)
+        for modulus in (97, 101, 65537):
+            for Q in (-1, 2, 3):
+                for P in (1, 4, 15, 33):
+                    u0, u1 = 0, 1
+                    for k in range(2, 24):
+                        u0, u1 = u1, (P * u1 - Q * u0) % modulus
+                        chain = _lucas_uv(k, P, Q, modulus, budget)[0]
+                        self.assertEqual(chain, u1, (k, P, Q, modulus))
+
     def test_ecm_backtrack_recovers_split_when_both_factors_hit_together(self):
         # sigma-6 Suyama curve, B1 = 2**10: both factors of 66931 * 69119
         # are hit by the same prime power, so the per-power gcd equals n;

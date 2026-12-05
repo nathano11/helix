@@ -14,10 +14,13 @@ against the harness contract: bounded, offline, independently verified.
    budget_exhausted for an entire campaign - now returns a VERIFIED
    receipt with both 61-bit factors in 2.4 s. Zero probabilistic tests
    involved: it is a theorem, exactly the contract's spirit.
-2. **Pocklington certificates** for factors at/above 2**64 whose n-1
-   factors within the checker budget - the closed loop: pminus1/pplus1
-   find factors BECAUSE n-1 is smooth, and Pocklington then certifies
-   them BECAUSE n-1 is smooth. Verified on a 65-bit prime.
+2. **Pocklington (n-1) AND Morrison (n+1 Lucas) certificates** for
+   factors at/above 2**64 whose n-1 or n+1 factors within the checker
+   budget - the closed loop, doubled: pminus1 and pplus1 each find factors
+   BECAUSE n-1 or n+1 is smooth, and their own mathematics (Lucas V/U
+   chains) now certifies those factors back. Verified on 65-bit primes on
+   both sides, with the (Q|n) = -1 witness space that avoids the
+   U_{(p+1)/2} == 0 degeneracy.
 
 ## The next tier (real, bounded, prioritized)
 

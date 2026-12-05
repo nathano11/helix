@@ -50,13 +50,16 @@ the complexity. Rejected = measured or reasoned away.
   derivative-gcd shortcut. Beyond ~16 digits the 24000x1000 grid yields
   too few smooth relations and the pipeline abstains honestly (None),
   never a fabricated factor.
-- Checker certification ceiling, as of the theorem wave: every factor
+- Checker certification ceiling, as of the theorem waves: every factor
   below 2**64 certifies through proven-deterministic strong Miller-Rabin
   (Sorenson-Webster bases - a theorem, not a probable-prime heuristic);
-  factors at/above 2**64 certify through exact Pocklington certificates
-  when n-1 factors inside the budget, else exhaustive trial. The v5
-  122-bit example now returns a VERIFIED receipt in ~2.4 s. The next
-  frontier is ECPP (exact certification at any size) - see IDEAS_BEYOND.
+  factors at/above 2**64 certify through exact Pocklington (n-1) and
+  Morrison (n+1 Lucas, with the (Q|n) = -1 witness space that avoids the
+  U_{(p+1)/2} == 0 degeneracy) certificates when n-1 or n+1 factors inside
+  the budget, else exhaustive trial. The v5 122-bit example now returns a
+  VERIFIED receipt in ~2.4 s. The next frontier is the BLS75 hybrid
+  (n-1 AND n+1 partial factorizations combined), then ECPP (exact
+  certification at any size) - see IDEAS_BEYOND.
 
 ## Parked (plausible, not yet worth the complexity)
 

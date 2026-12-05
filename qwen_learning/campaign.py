@@ -130,7 +130,15 @@ def validate_state(state: dict) -> bool:
             and state["phase"] in ("rho", "done"))
 
 
+_SIEVE_FLAG_CACHE: dict[int, bytearray] = {}
+
+
 def _sieve_flags(limit: int, op: dict) -> bytearray:
+    """Sieve flags through limit; memoized per limit because a campaign
+    process re-sieves the same bound on every chunk."""
+    cached = _SIEVE_FLAG_CACHE.get(limit)
+    if cached is not None:
+        return cached
     flags = bytearray(b'\x01') * (limit + 1)
     flags[0:2] = b'\x00\x00'
     for divisor in range(2, math.isqrt(limit) + 1):
@@ -138,6 +146,8 @@ def _sieve_flags(limit: int, op: dict) -> bytearray:
         if flags[divisor]:
             start = divisor * divisor
             flags[start:limit + 1:divisor] = b'\x00' * ((limit - start) // divisor + 1)
+    if limit <= 1 << 27:
+        _SIEVE_FLAG_CACHE[limit] = flags
     return flags
 
 

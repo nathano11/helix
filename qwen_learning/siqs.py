@@ -139,6 +139,8 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                     while v % p == 0:
                         e[i] += 1
                         v //= p
+                    if v == 1:
+                        break  # fully factored: stop testing primes
                 if v == 1:
                     if tick is not None:
                         tick()

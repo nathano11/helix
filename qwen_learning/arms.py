@@ -535,9 +535,15 @@ def _pminus1_split(n: int, budget: _Budget) -> int | None:
     previous = b1
     since_check = 0
     seen: list[int] = []
-    for prime in range(b1 + 1, b2 + 1):
-        if not flags2[prime]:
-            continue
+    # The composite scan over the flags is the wall-time hot spot at
+    # B2 = 2**27; numpy (when present) scans the bytearray in C and the
+    # modular walk below stays exact Python, identical step for step.
+    try:
+        import numpy as _np
+        _primes_scan = (b1 + 1 + _np.nonzero(flags2[b1 + 1:])[0]).tolist()
+    except ImportError:
+        _primes_scan = [prime for prime in range(b1 + 1, b2 + 1) if flags2[prime]]
+    for prime in _primes_scan:
         budget.tick()
         gap = prime - previous
         if gap not in table:

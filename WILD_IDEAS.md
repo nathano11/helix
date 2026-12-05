@@ -90,6 +90,27 @@ the complexity. Rejected = measured or reasoned away.
 - CFRAC: superseded by MPQS/SIQS; the tree's dixon.py is reference-only.
 - Probable-prime shortcuts, anywhere, ever: rejected by the contract.
 
+## Constants: found, swept, and locked (the phi experiment)
+
+Every hand-tuned constant in the non-vendor arms was hoisted to module
+level and swept by `qwen_learning/constants_study.py` over deterministic
+corpora, with Fibonacci (golden-ratio-aligned) candidates entered on equal
+footing with powers of two. Measured 2026-12-05:
+
+- rho batch: 64 beats 128 by 5.2% fewer evaluations; adopted 64.
+- p-1 B1 divisor: 8 beats 4 by 26% fewer evaluations; adopted 8.
+- Fermat probe cap: 64 optimal; Fibonacci 89/144 lose ~2-20% - kept 64.
+- p-1 stage-2 gcd window: measured-insensitive on the corpus; kept 256.
+- ECM curve cap: no margin; kept 8.
+
+The golden-ratio hypothesis did not survive measurement on this machine:
+phi-derived candidates were tested and lost. The fractal structure that
+DID win is the loop itself - constants feed the arms, the contribution
+study measures the arms, the router and priors consume the measurements,
+and the constants study closes the cycle at the lowest level. Vendor
+(frozen, hash-pinned) constants stay frozen by contract and are listed in
+the vendor audit.
+
 ## The loop
 
 `contribution` re-measures everything after any arm changes (it is the

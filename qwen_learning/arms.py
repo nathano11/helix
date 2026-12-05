@@ -62,6 +62,19 @@ MAX_OBJECTIVE_WORK = 1_000_000
 CHECKER_MAX_EVALUATIONS = 16_000_000
 # Sieve allocation cap: the prime table is never larger than this many flags.
 _SIEVE_LIMIT_CAP = 16_777_216
+# Tuning constants swept by qwen_learning/constants_study.py; defaults are
+# the measured winners at last study. Fibonacci values are legitimate
+# candidates (golden-ratio hypothesis tested, never asserted).
+_FERMAT_PROBES = 64
+_RHO_BATCH = 64
+_PMINUS1_B1_DIVISOR = 8
+_PMINUS1_B1_CAP = 1_048_576
+_PMINUS1_B2_CAP = 1 << 27
+_PMINUS1_BATCH = 256
+_PP1_B1_DIVISOR = 8
+_ECM_B1_DIVISOR = 8
+_ECM_MAX_CURVES = 8
+_ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND)
 _VERIFIER_PRIMES: tuple[int, ...] | None = None
@@ -306,11 +319,11 @@ def _trial_factors(remaining: int, strategy: str, budget: _Budget) -> list[int]:
 
 
 def _fermat_split(n: int, budget: _Budget) -> int | None:
-    """At most 64 exact difference-of-squares probes, then abstain."""
+    """At most _FERMAT_PROBES exact difference-of-squares probes, then abstain."""
     a = math.isqrt(n)
     if a * a < n:
         a += 1
-    for _ in range(64):
+    for _ in range(_FERMAT_PROBES):
         budget.tick()
         delta = a * a - n
         if _GMPY:
@@ -380,7 +393,7 @@ def _rho_split(n: int, budget: _Budget) -> int | None:
     for constant, initial in ((1, 2), (3, 2), (5, 3)):
         y = _gmpy.mpz(initial) if _GMPY else initial
         cz = _gmpy.mpz(constant) if _GMPY else constant
-        batch = 128
+        batch = _RHO_BATCH
         divisor = 1
         radius = 1
         product = _gmpy.mpz(1) if _GMPY else 1
@@ -463,7 +476,7 @@ def _pminus1_split(n: int, budget: _Budget) -> int | None:
     result is treated as a prime certificate; failure falls back to the
     exact wheel.
     """
-    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 4))
+    b1 = min(_PMINUS1_B1_CAP, max(1024, (budget.maximum - budget.evaluations) // _PMINUS1_B1_DIVISOR))
     flags = bytearray(b'\x01') * (b1 + 1)
     flags[0:2] = b'\x00\x00'
     for divisor in range(2, math.isqrt(b1) + 1):
@@ -492,9 +505,9 @@ def _pminus1_split(n: int, budget: _Budget) -> int | None:
     # step per prime plus one per newly seen gap; batched gcds isolate a
     # factor, and a gcd of n is replayed prime-by-prime to split it.
     remaining = budget.maximum - budget.evaluations
-    b2 = min(1 << 27, max(2048, remaining // 8))
+    b2 = min(_PMINUS1_B2_CAP, max(2048, remaining // 8))
     if remaining >= 8_000_000:
-        b2 = 1 << 27
+        b2 = _PMINUS1_B2_CAP
     if b2 <= b1:
         return None
     while b2 > b1 + 1:
@@ -531,7 +544,7 @@ def _pminus1_split(n: int, budget: _Budget) -> int | None:
         previous = prime
         seen.append(current)
         since_check += 1
-        if since_check == 256:
+        if since_check == _PMINUS1_BATCH:
             divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
             if 1 < divisor < n:
                 return divisor
@@ -567,7 +580,7 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
     log2(B1) modular products. No probable-prime result is treated as a
     prime certificate; failure falls back to the exact wheel.
     """
-    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 8))
+    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // _PP1_B1_DIVISOR))
     flags = bytearray(b'\x01') * (b1 + 1)
     flags[0:2] = b'\x00\x00'
     for divisor in range(2, math.isqrt(b1) + 1):
@@ -774,7 +787,7 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
     """
     if n.bit_length() < 80:
         return None
-    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 8))
+    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // _ECM_B1_DIVISOR))
     flags = bytearray(b'\x01') * (b1 + 1)
     flags[0:2] = b'\x00\x00'
     for divisor in range(2, math.isqrt(b1) + 1):
@@ -784,11 +797,11 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
             flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
     prime_count = sum(flags)
     remaining = budget.maximum - budget.evaluations
-    curves = max(1, min(8, remaining // max(1, 8 * prime_count)))
+    curves = max(1, min(_ECM_MAX_CURVES, remaining // max(1, _ECM_MAX_CURVES * prime_count)))
     # Stage 2 bound: each curve walks (B2 - B1)/2 chain steps, so B2 is
     # sized so the whole curve batch fits the remaining budget.
-    step_cap = max(2048, remaining // max(1, 8 * curves))
-    b2 = min(1 << 22, b1 + 2 * step_cap)
+    step_cap = max(2048, remaining // max(1, _ECM_MAX_CURVES * curves))
+    b2 = min(_ECM_B2_CAP, b1 + 2 * step_cap)
     flags2 = None
     if b2 > b1:
         flags2 = bytearray(b'\x01') * (b2 + 1)

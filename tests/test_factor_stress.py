@@ -41,7 +41,7 @@ from qwen_learning import arms
 SEED = 20261204
 EXPECTED_STRATEGIES = ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
                        "compact_gcd", "compact_uniform", "compact_weighted", "residue_wheel",
-                       "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs")
+                       "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman")
 _OBSERVATIONS: list[dict] = []
 _CASE_RECORDS: list[dict] = []
 

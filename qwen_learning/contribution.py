@@ -27,7 +27,7 @@ VERSION = "contribution-v1"
 STUDY_STRATEGIES = ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
                     "compact_gcd", "compact_uniform", "compact_weighted",
                     "residue_wheel", "pminus1", "pplus1", "ecm", "mpqs",
-                    "squfof", "siqs")
+                    "squfof", "siqs", "lehman")
 
 
 try:

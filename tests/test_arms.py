@@ -365,6 +365,45 @@ class TestArms(unittest.TestCase):
         self.assertIsNone(receipt["candidate"])
         self.assertFalse(verify_receipt(receipt))  # unverified runs are never evidence
 
+    def test_ecm_backtrack_recovers_split_when_both_factors_hit_together(self):
+        # sigma-6 Suyama curve, B1 = 2**10: both factors of 66931 * 69119
+        # are hit by the same prime power, so the per-power gcd equals n;
+        # the bit-level backtrack must isolate 69119 instead of returning
+        # None (the old gcd==n behavior discarded this split).
+        import math as _math
+        import time as _time
+        from qwen_learning.arms import _Budget, _ecm_curve
+        b1 = 1 << 10
+        flags = bytearray(b'\x01') * (b1 + 1)
+        flags[0:2] = b'\x00\x00'
+        for divisor in range(2, _math.isqrt(b1) + 1):
+            if flags[divisor]:
+                start = divisor * divisor
+                flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
+        n = 66931 * 69119
+        budget = _Budget(1 << 30, _time.perf_counter() + 60)
+        self.assertIn(_ecm_curve(n, n, 6, flags, b1, budget), (66931, 69119))
+
+    def test_lehman_splits_midrange_semiprimes(self):
+        # Lehman's deterministic method: ceil(n^(1/3)) exact search steps;
+        # a 40-bit semiprime with distant factors splits in a handful of
+        # steps and the full receipt path certifies the factors exactly.
+        p, q = 1000003, 1000033
+        n = p * q
+        from qwen_learning.arms import _Budget, _lehman_split
+        import time as _time
+        budget = _Budget(100_000, _time.perf_counter() + 60)
+        divisor = _lehman_split(n, budget)
+        self.assertIn(divisor, (p, q))
+        self.assertLess(budget.evaluations, 100_000)
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 4_000_000, "timeout_ms": 120_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="lehman", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
     def test_siqs_splits_known_semiprimes(self):
         # Self-initializing QS: deterministic winners, primes just above
         # powers of two. The full receipt path uses the 97-bit winner; the

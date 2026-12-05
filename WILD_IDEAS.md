@@ -35,12 +35,30 @@ the complexity. Rejected = measured or reasoned away.
    organism process pool with shared receipt keys and serial fallback.
 8. **p-1 stage 2 with B2 up to 2^27**: budget-driven, streamed straight
    from the sieve flags, per-window replay isolating one factor.
+9. **Lehman's method**: deterministic O(n^(1/3)) arm engaging at 20-48
+   bits; measured 2 study wins at ~1.7k evals where the wheel needs 10^5+.
+10. **ECM stage 2**: difference-chain continuation over primes in
+    (B1, B2] with budget-driven B2 up to 2^22, batched gcds with
+    per-window replay, and a stage-1 bit-level backtrack that recovers a
+    split when one prime power hits both factors at once (verified on
+    66931 * 69119, which the old gcd==n skip discarded).
+
+## Measured ceilings (honest scaling records)
+
+- GNFS scaffold end to end: 12-digit semiprime in 2.6 s, 15-digit
+  semiprime (m = 50000) in 1.2 s, 16-digit case splits via the
+  derivative-gcd shortcut. Beyond ~16 digits the 24000x1000 grid yields
+  too few smooth relations and the pipeline abstains honestly (None),
+  never a fabricated factor.
+- Checker certification ceiling: factors up to ~57 bits certify inside
+  the 16M evaluation cap; larger found factors are reported as honest
+  budget_exhausted (verified against the v5 122-bit example).
 
 ## Parked (plausible, not yet worth the complexity)
 
-- ECM stage 2 (continued fractions / baby-step giant-step): the real prize
-  for the 80-160-bit band; no reference implementation exists anywhere in
-  the reimann tree, so this is a literature port, not a port.
+- ECM stage 2 baby-step/giant-step (sublinear in B2): the difference-chain
+  continuation is in; the baby/giant version would widen B2 at the same
+  cost but needs careful table management.
 - Single-large-prime variation for MPQS/SIQS: real speedup, multi-day job.
 - GNFS special-q lattice sieving + block Lanczos: the scaffold's next
   frontier; needs the linear-algebra stage first.
@@ -50,6 +68,11 @@ the complexity. Rejected = measured or reasoned away.
 - Batch smoothness across corpora (Bernstein batch gcd) for audits.
 - Residue-wheel primorial widening and a hybrid wide+ECM portfolio arm
   (reimann factor_hybrid): moderate win, moderate effort.
+- Arm-level multi-base p-1 (the campaign already rotates bases 2,3; the
+  ARM is base-2 only): parked because a base-3 known-winner needs a
+  divisor-construction search over 3^(2q1)-1 that did not close in a
+  bounded session; the rotation code would otherwise ship untested.
+- ECM stage 2 baby-step/giant-step tables (sublinear B2 walk).
 
 ## Rejected with reasons
 

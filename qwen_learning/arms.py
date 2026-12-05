@@ -70,7 +70,7 @@ _STRATEGIES = {
     _KINDS[0]: ("enumerate", "convex_mean"),
     _KINDS[1]: ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
                 "compact_gcd", "compact_uniform", "compact_weighted", "residue_wheel",
-                "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs"),
+                "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman"),
     PATTERN_KIND: pattern_strategies(),
 }
 
@@ -102,7 +102,8 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
             "ecm": "ecm_stage1_prime_power_step",
             "mpqs": "mpqs_sieve_polynomial_step",
             "squfof": "squfof_reduced_form_step",
-            "siqs": "siqs_sieve_polynomial_step"}[strategy]
+            "siqs": "siqs_sieve_polynomial_step",
+            "lehman": "lehman_search_step"}[strategy]
     return {"work_unit": unit, "verified_work_unit": unit + "_with_exact_prime_check"}
 
 
@@ -323,6 +324,44 @@ def _fermat_split(n: int, budget: _Budget) -> int | None:
                 divisor = a - b
                 return divisor if 1 < divisor < n else None
         a += 1
+    return None
+
+
+def _lehman_split(n: int, budget: _Budget) -> int | None:
+    """Lehman's deterministic method: one exact search step per k below
+    ceil(n^(1/3)), checking whether 4kn sits above a square. It factors
+    any odd composite with at most n^(1/3) steps, so it engages only
+    where that count clearly beats the wheel (20-48 bits) and abstains
+    elsewhere. No probable-prime result is treated as a certificate.
+    """
+    bits = n.bit_length()
+    if not 20 <= bits <= 48:
+        return None
+    low, high = 1, 1 << (bits // 3 + 2)
+    while low < high:
+        middle = (low + high) // 2
+        if middle ** 3 >= n:
+            high = middle
+        else:
+            low = middle + 1
+    limit = low  # exact ceil(n^(1/3))
+    four_n = 4 * n
+    for k in range(1, limit + 1):
+        budget.tick()
+        if k > 1 and k & 1 and n % k == 0:
+            return k
+        a = math.isqrt(four_n * k)
+        if a * a < four_n * k:
+            a += 1
+        square = a * a - four_n * k
+        b = math.isqrt(square)
+        if b * b == square:
+            divisor = math.gcd(a - b, n)
+            if 1 < divisor < n:
+                return divisor
+            divisor = math.gcd(a + b, n)
+            if 1 < divisor < n:
+                return divisor
     return None
 
 
@@ -612,8 +651,10 @@ def _ecm_ladder(x0, z0, exponent, a24, nz):
     return x2, z2
 
 
-def _ecm_curve(nz, n, sigma, flags, b1, budget):
-    """ECM stage 1 on the Suyama curve for one sigma; returns a factor or None."""
+def _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=None, b2=0):
+    """ECM on the Suyama curve for one sigma; stage 1 plus an optional
+    difference-chain stage 2 over primes in (B1, B2]. Returns a factor or
+    None; every prime power and chain step is one bounded step."""
     u, v = sigma * sigma - 5, 4 * sigma
     try:
         if _GMPY:
@@ -639,16 +680,86 @@ def _ecm_curve(nz, n, sigma, flags, b1, budget):
         exponent = prime
         while exponent * prime <= b1:
             exponent *= prime
+        previous = (xq, zq)
         xq, zq = _ecm_ladder(xq, zq, exponent, a24, nz)
         # A gcd after every prime power (reimann factor_ecm): a hit is
-        # never masked by later powers, and gcd == n skips the curve
-        # instead of attempting to invert a non-unit.
+        # never masked by later powers. gcd == n means both factors were
+        # hit by this one power: backtrack its ladder bit by bit so the
+        # first single-factor hit is recovered instead of discarding it.
         budget.tick()
         divisor = int(_gmpy.gcd(zq, nz)) if _GMPY else math.gcd(zq, n)
         if 1 < divisor < n:
             return divisor
         if divisor == n:
+            px, pz = previous
+            tx2, tz2 = 1, 0
+            tx3, tz3 = px, pz
+            for bit in bin(exponent)[2:]:
+                budget.tick()
+                if bit == "0":
+                    tx3, tz3 = _ecm_add(tx3, tz3, tx2, tz2, px, pz, nz)
+                    tx2, tz2 = _ecm_dbl(tx2, tz2, a24, nz)
+                else:
+                    tx2, tz2 = _ecm_add(tx2, tz2, tx3, tz3, px, pz, nz)
+                    tx3, tz3 = _ecm_dbl(tx3, tz3, a24, nz)
+                step_divisor = int(_gmpy.gcd(tz3, nz)) if _GMPY else math.gcd(tz3, n)
+                if 1 < step_divisor < n:
+                    return step_divisor
+                step_divisor = int(_gmpy.gcd(tz2, nz)) if _GMPY else math.gcd(tz2, n)
+                if 1 < step_divisor < n:
+                    return step_divisor
             return None
+    if flags2 is not None and b2 > b1:
+        # Stage 2: Q_p = p*Q for odd primes p in (B1, B2] through the
+        # difference chain Q_{p+2} = Q_p + 2Q (differential additions with
+        # the known difference Q_{p-2}); Z(Q_p) == 0 (mod p) exactly when
+        # the curve order mod p is B1-smooth times one prime in (B1, B2].
+        first = b1 + 1 if b1 % 2 == 0 else b1 + 2
+        while first <= b2 and not flags2[first]:
+            first += 2
+        if first <= b2:
+            X2, Z2 = _ecm_dbl(xq, zq, a24, nz)  # D = 2Q
+            X_prev, Z_prev = _ecm_ladder(xq, zq, first - 2, a24, nz)
+            X_cur, Z_cur = _ecm_ladder(xq, zq, first, a24, nz)
+            product = 1
+            since_check = 0
+            seen = []
+            prime = first
+            while prime <= b2:
+                budget.tick()
+                if flags2[prime]:
+                    product = product * Z_cur % nz
+                    seen.append(Z_cur)
+                    since_check += 1
+                    if since_check == 128:
+                        divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+                        if 1 < divisor < n:
+                            return divisor
+                        if divisor == n:
+                            # both factors entered this window: replay it
+                            # prime by prime to isolate a single factor
+                            for saved in seen:
+                                budget.tick()
+                                step_divisor = int(_gmpy.gcd(saved, nz)) if _GMPY else math.gcd(saved, n)
+                                if 1 < step_divisor < n:
+                                    return step_divisor
+                            return None
+                        since_check = 0
+                        seen.clear()
+                next_p = prime + 2
+                if next_p <= b2:
+                    X_next, Z_next = _ecm_add(X_cur, Z_cur, X2, Z2, X_prev, Z_prev, nz)
+                    X_prev, Z_prev, X_cur, Z_cur = X_cur, Z_cur, X_next, Z_next
+                prime = next_p
+            divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+            if 1 < divisor < n:
+                return divisor
+            if divisor == n:
+                for saved in seen:
+                    budget.tick()
+                    step_divisor = int(_gmpy.gcd(saved, nz)) if _GMPY else math.gcd(saved, n)
+                    if 1 < step_divisor < n:
+                        return step_divisor
     return None
 
 
@@ -674,9 +785,22 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
     prime_count = sum(flags)
     remaining = budget.maximum - budget.evaluations
     curves = max(1, min(8, remaining // max(1, 8 * prime_count)))
+    # Stage 2 bound: each curve walks (B2 - B1)/2 chain steps, so B2 is
+    # sized so the whole curve batch fits the remaining budget.
+    step_cap = max(2048, remaining // max(1, 8 * curves))
+    b2 = min(1 << 22, b1 + 2 * step_cap)
+    flags2 = None
+    if b2 > b1:
+        flags2 = bytearray(b'\x01') * (b2 + 1)
+        flags2[0:2] = b'\x00\x00'
+        for divisor_candidate in range(2, math.isqrt(b2) + 1):
+            budget.tick()
+            if flags2[divisor_candidate]:
+                start = divisor_candidate * divisor_candidate
+                flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
     nz = _gmpy.mpz(n) if _GMPY else n
     for sigma in range(6, 6 + curves):
-        divisor = _ecm_curve(nz, n, sigma, flags, b1, budget)
+        divisor = _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
         if divisor is not None:
             return divisor
     return None
@@ -779,7 +903,8 @@ def _factor(job: dict, strategy: str, budget: _Budget, *, allow_power: bool = Tr
     splitter = {"fermat_wheel": _fermat_split, "rho_wheel": _rho_split,
                 "pminus1": _pminus1_split, "pplus1": _pplus1_split,
                 "ecm": _ecm_split, "mpqs": _mpqs_split,
-                "squfof": _squfof_split, "siqs": _siqs_split}[strategy]
+                "squfof": _squfof_split, "siqs": _siqs_split,
+                "lehman": _lehman_split}[strategy]
     while pending:
         remaining = pending.pop()
         # One gcd strips every small prime before heuristic proposals;

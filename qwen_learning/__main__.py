@@ -60,6 +60,18 @@ def main():
     contribution.add_argument("--timeout-ms", type=int, default=60_000)
     contribution.add_argument("--workers", type=int, default=1,
                               help="parallel case workers (1-32)")
+    omni = sub.add_parser("omni",
+                           help="The single coherent learner harness: every layer, one brain")
+    omni.add_argument("file", type=Path)
+    omni.add_argument("--cases", type=int, default=28)
+    omni.add_argument("--max-evaluations", type=int, default=4_000_000)
+    omni.add_argument("--timeout-ms", type=int, default=60_000)
+    omni.add_argument("--workers", type=int, default=1)
+    omni.add_argument("--episodes", type=int, default=1)
+    omni.add_argument("--generations", type=int, default=3)
+    omni.add_argument("--max-nodes", type=int, default=16)
+    omni.add_argument("--allow-model-weight-writes", action="store_true",
+                      help="let the served model propose learned-weight changes through the verified gate")
     combo = sub.add_parser("combo",
                             help="Giant combo learner: constants + contributions + organism episodes + weight rebalancing")
     combo.add_argument("file", type=Path)
@@ -241,6 +253,17 @@ def main():
         output(run_study(cases=args.cases, seed=args.seed,
                          max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
                          output=args.output, workers=args.workers))
+        return
+    if args.command == "omni":
+        if args.file.stat().st_size > 32768:
+            parser.error("Job file exceeds 32 KiB")
+        job = json.loads(args.file.read_text(encoding="utf-8"))
+        from .omni import run_omni
+        output(run_omni(Path(args.state), job, cases=args.cases, workers=args.workers,
+                        episodes=args.episodes, generations=args.generations,
+                        max_nodes=args.max_nodes, timeout_ms=args.timeout_ms,
+                        max_evaluations=args.max_evaluations,
+                        allow_model_weight_writes=args.allow_model_weight_writes))
         return
     if args.command == "combo":
         if args.file.stat().st_size > 32768:

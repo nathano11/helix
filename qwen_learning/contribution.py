@@ -24,7 +24,7 @@ from pathlib import Path
 from . import arms
 
 VERSION = "contribution-v1"
-STUDY_STRATEGIES = ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
+STUDY_STRATEGIES = ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel", "tiered_compact",
                     "compact_gcd", "compact_uniform", "compact_weighted",
                     "residue_wheel", "pminus1", "pplus1", "ecm", "mpqs",
                     "squfof", "siqs", "lehman")

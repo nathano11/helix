@@ -50,6 +50,12 @@ except ImportError:
     _siqs_impl = None
     _SIQS = False
 
+try:
+    from .vendor.homonculus_tiered_factor import (
+        AdaptiveTieredGroupFactor as _TieredEngine)
+except ImportError:
+    _TieredEngine = None
+
 VERSION = "2.1.0"
 MAX_EVALUATIONS = 16_000_000
 MAX_TIMEOUT_MS = 600_000
@@ -85,7 +91,8 @@ _STRATEGIES = {
     _KINDS[0]: ("enumerate", "convex_mean"),
     _KINDS[1]: ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
                 "compact_gcd", "compact_uniform", "compact_weighted", "residue_wheel",
-                "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman"),
+                "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman",
+                "tiered_compact"),
     PATTERN_KIND: pattern_strategies(),
 }
 
@@ -118,7 +125,8 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
             "mpqs": "mpqs_sieve_polynomial_step",
             "squfof": "squfof_reduced_form_step",
             "siqs": "siqs_sieve_polynomial_step",
-            "lehman": "lehman_search_step"}[strategy]
+            "lehman": "lehman_search_step",
+            "tiered_compact": "tiered_compact_engine_invocation"}[strategy]
     return {"work_unit": unit, "verified_work_unit": unit + "_with_exact_prime_check"}
 
 
@@ -912,6 +920,30 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
     return None
 
 
+_TIERED_COMPACT_DOMAIN = 1_000_000
+_TIERED_ENGINE_CACHE: dict[int, object] = {}
+
+
+def _tiered_compact_split(n: int, budget: _Budget) -> int | None:
+    """Round6 zero-Huffman constant-depth tiered factor engine: the
+    homonculus 1-byte SPF + 101^3 > 10^6 prime isolator over the prefix
+    products, vendored and hash-pinned. Handles n up to 10^6; above that
+    it abstains and the other arms run. One bounded step per invocation
+    and per found factor."""
+    if _TieredEngine is None or n > _TIERED_COMPACT_DOMAIN or n < 4:
+        return None
+    budget.tick()
+    engine = _TIERED_ENGINE_CACHE.get(1_000_000)
+    if engine is None:
+        engine = _TieredEngine(domain_max=1_000_000, use_tier1=False)
+        _TIERED_ENGINE_CACHE[1_000_000] = engine
+    divisor = engine.find_factor(n)
+    if type(divisor) is not int or not 1 < divisor < n or n % divisor:
+        return None
+    budget.tick()
+    return divisor
+
+
 def _mpqs_split(n: int, budget: _Budget) -> int | None:
     """Frozen single-polynomial MPQS, adapted from the Reimann factorization tree.
 
@@ -1017,6 +1049,7 @@ def _factor(job: dict, strategy: str, budget: _Budget, *, allow_power: bool = Tr
                 "pminus1": _pminus1_split, "pplus1": _pplus1_split,
                 "ecm": _ecm_split, "mpqs": _mpqs_split,
                 "squfof": _squfof_split, "siqs": _siqs_split,
+    "tiered_compact": _tiered_compact_split,
                 "lehman": _lehman_split}[strategy]
     while pending:
         remaining = pending.pop()

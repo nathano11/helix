@@ -289,6 +289,9 @@ def _trial_factors(remaining: int, strategy: str, budget: _Budget) -> list[int]:
     remaining = _strip_small(remaining, budget, factors)
     if remaining == 1:
         return sorted(factors)
+    if remaining < _DETERMINISTIC_MR_BOUND and _is_prime_deterministic(remaining, budget) is True:
+        factors.append(remaining)  # proven prime below the theorem's bound
+        return sorted(factors)
     divisor = 29 if strategy == "wheel_trial" else 25
     wheel_index = 6  # the gap right after residue 29
     limit = math.isqrt(remaining)
@@ -925,6 +928,11 @@ def _factor(job: dict, strategy: str, budget: _Budget, *, allow_power: bool = Tr
         remaining = _strip_small(remaining, budget, factors)
         if remaining == 1:
             continue
+        if remaining < _DETERMINISTIC_MR_BOUND:
+            verdict = _is_prime_deterministic(remaining, budget)
+            if verdict is True:
+                factors.append(remaining)  # proven prime (theorem, not heuristic)
+                continue
         if remaining < 121:
             factors.append(remaining)  # All primes <= sqrt(120) were checked.
             continue
@@ -990,6 +998,106 @@ def _trial_prime(prime: int, budget: _Budget) -> bool:
     return True
 
 
+# Proven-deterministic Miller-Rabin base set (Sorenson-Webster 2015): the
+# first twelve primes decide primality exactly for every integer below
+# 3,317,044,064,679,887,385,961,981 - a theorem, not a probable-prime
+# heuristic - which comfortably covers every factor below 2**64.
+_DETERMINISTIC_MR_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+_DETERMINISTIC_MR_BOUND = 3_317_044_064_679_887_385_961_981
+
+
+def _is_prime_deterministic(value: int, budget: _Budget) -> bool | None:
+    """Proven deterministic primality below 2**64 via strong Miller-Rabin
+    over the Sorenson-Webster bases; None above the proven bound so the
+    caller falls back to exhaustive trial division. One bounded step per
+    base round and per modular squaring."""
+    if value < 2:
+        return False
+    if value < _DETERMINISTIC_MR_BOUND:
+        for small in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            if value == small:
+                return True
+            if value % small == 0:
+                return False
+        d = value - 1
+        s = 0
+        while d % 2 == 0:
+            s += 1
+            d //= 2
+        for base in _DETERMINISTIC_MR_BASES:
+            budget.tick()
+            x = pow(base, d, value)
+            if x == 1 or x == value - 1:
+                continue
+            composite = True
+            for _ in range(s - 1):
+                budget.tick()
+                x = x * x % value
+                if x == value - 1:
+                    composite = False
+                    break
+            if composite:
+                return False
+        return True
+    return None
+
+
+def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """Exact Pocklington certificate for factors at or above 2**64:
+    factor n-1 = F * R by trial division through trial_limit, and when
+    F**2 > n a witness per prime r | F proves primality exactly. Returns
+    None when the certificate is out of reach; every division and every
+    modular power is one bounded step."""
+    if trial_limit < 2:
+        return None
+    remaining = value - 1
+    factor_parts: dict[int, int] = {}
+    flags = bytearray(b'\x01') * (trial_limit + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(trial_limit) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:trial_limit + 1:divisor] = b'\x00' * ((trial_limit - start) // divisor + 1)
+    for divisor in range(2, trial_limit + 1):
+        if not flags[divisor]:
+            continue
+        if divisor * divisor > remaining:
+            break
+        if remaining % divisor == 0:
+            count = 0
+            while remaining % divisor == 0:
+                budget.tick()
+                remaining //= divisor
+                count += 1
+            factor_parts[divisor] = count
+        if remaining == 1:
+            break
+    if remaining > 1 and remaining < _DETERMINISTIC_MR_BOUND:
+        budget.tick()
+        if _is_prime_deterministic(remaining, budget) is True:
+            factor_parts[remaining] = 1
+            remaining = 1
+    if remaining != 1:
+        return None
+    factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
+    if factored * factored <= value:
+        return None
+    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        budget.tick()
+        if pow(base, value - 1, value) != 1:
+            return False
+        certified = True
+        for divisor in factor_parts:
+            budget.tick()
+            if math.gcd(pow(base, (value - 1) // divisor, value) - 1, value) != 1:
+                certified = False
+                break
+        if certified:
+            return True
+    return None
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
@@ -1022,27 +1130,40 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
         return False, "invalid factor range or count"
     if factors != sorted(factors) or math.prod(factors) != n:
         return False, "factor product or ordering mismatch"
-    # Prime trial division is exhaustive: any composite integer has a prime
-    # divisor no larger than its square root. Sieve construction and traversal
-    # are separate from every solver and remain bounded under the same deadline;
-    # above the sieve allocation cap, wheel trial division carries the check.
+    # Hybrid exact primality, no probable-prime heuristic anywhere:
+    #   * proven-deterministic strong Miller-Rabin (Sorenson-Webster bases)
+    #     decides every factor below 2**64 exactly;
+    #   * an exact Pocklington certificate covers larger factors whose n-1
+    #     factors within the checker budget - precisely the factors the
+    #     pminus1/pplus1 arms find;
+    #   * exhaustive sieve/wheel trial division remains the final fallback.
     table_limit = max(math.isqrt(prime) for prime in set(factors))
     primes = _checker_primes(budget, table_limit)
-    if primes is None:
-        for prime in set(factors):
+    for prime in set(factors):
+        verdict = _is_prime_deterministic(prime, budget)
+        if verdict is not None:
+            if not verdict:
+                return False, "composite factor"
+            continue
+        trial_limit = min(1 << 20, max(1024, (budget.maximum - budget.evaluations) // 16))
+        verdict = _pocklington_certify(prime, budget, trial_limit)
+        if verdict is not None:
+            if not verdict:
+                return False, "composite factor"
+            continue
+        if primes is None:
             if not _trial_prime(prime, budget):
                 return False, "composite factor"
-        return True, "exact product and bounded exhaustive wheel trial division through each factor's square root"
-    for prime in set(factors):
-        limit = math.isqrt(prime)
-        probe = _gmpy.mpz(prime) if _GMPY and prime.bit_length() > 64 else prime
-        for divisor in primes:
-            if divisor > limit:
-                break
-            budget.tick()
-            if probe % divisor == 0:
-                return False, "composite factor"
-    return True, "exact product and complete sieve-prime divisibility through each factor's square root"
+        else:
+            limit = math.isqrt(prime)
+            probe = _gmpy.mpz(prime) if _GMPY and prime.bit_length() > 64 else prime
+            for divisor in primes:
+                if divisor > limit:
+                    break
+                budget.tick()
+                if probe % divisor == 0:
+                    return False, "composite factor"
+    return True, "exact product; factors proven by deterministic strong Miller-Rabin below 2**64, Pocklington certificates where reachable, exhaustive trial division otherwise"
 
 
 def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = True) -> dict:

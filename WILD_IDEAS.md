@@ -50,9 +50,13 @@ the complexity. Rejected = measured or reasoned away.
   derivative-gcd shortcut. Beyond ~16 digits the 24000x1000 grid yields
   too few smooth relations and the pipeline abstains honestly (None),
   never a fabricated factor.
-- Checker certification ceiling: factors up to ~57 bits certify inside
-  the 16M evaluation cap; larger found factors are reported as honest
-  budget_exhausted (verified against the v5 122-bit example).
+- Checker certification ceiling, as of the theorem wave: every factor
+  below 2**64 certifies through proven-deterministic strong Miller-Rabin
+  (Sorenson-Webster bases - a theorem, not a probable-prime heuristic);
+  factors at/above 2**64 certify through exact Pocklington certificates
+  when n-1 factors inside the budget, else exhaustive trial. The v5
+  122-bit example now returns a VERIFIED receipt in ~2.4 s. The next
+  frontier is ECPP (exact certification at any size) - see IDEAS_BEYOND.
 
 ## Parked (plausible, not yet worth the complexity)
 

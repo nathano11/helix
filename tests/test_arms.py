@@ -355,15 +355,53 @@ class TestArms(unittest.TestCase):
         job = {"kind": "integer_factorization", "problem": {"n": n},
                "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
                "verify": "independent_prime_product"}
-        # The full receipt path cannot certify a 61-bit factor inside the
-        # checker's 16M evaluation cap (trial certification needs ~71M
-        # prime divisions), so the honest outcome at this ceiling is
-        # budget_exhausted -- the split is real but never reported as a
-        # verified factorization.
+        # The whole receipt now verifies: the solver splits both 61-bit
+        # factors inside the 16M budget (4.2M for q's stage-2 prime, then
+        # the cofactors certify in hundreds of steps through the proven-
+        # deterministic Miller-Rabin shortcut in the exact wheel path),
+        # and the checker proves both factors prime with the same theorem.
         receipt = dispatch(job, strategy="pminus1", compare_baseline=False)
-        self.assertEqual(receipt["status"], "budget_exhausted", receipt["errors"])
-        self.assertIsNone(receipt["candidate"])
-        self.assertFalse(verify_receipt(receipt))  # unverified runs are never evidence
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_verifier_proves_57_bit_smooth_factors_inside_budget(self):
+        # Both factors are 57-bit with fully B1-smooth p-1: the pminus1 arm
+        # finds them in stage 1, and the proven-deterministic Miller-Rabin
+        # checker (Sorenson-Webster bases, valid below 2**64) certifies them
+        # in hundreds of steps. Under the old trial-division checker this
+        # receipt exhausted 16M evaluations and could never verify.
+        p, q = 96447333538125571, 107400343025105131
+        n = p * q
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="pminus1", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_deterministic_miller_rabin_matches_trial_and_catches_pseudoprimes(self):
+        import time as _time
+        from qwen_learning.arms import (_Budget, _is_prime_deterministic, _trial_prime)
+        budget = _Budget(16_000_000, _time.perf_counter() + 60)
+        for value in range(2, 20000):
+            self.assertEqual(_is_prime_deterministic(value, budget),
+                             _trial_prime(value, budget), value)
+        # strong pseudoprimes to small base sets must be exposed
+        self.assertFalse(_is_prime_deterministic(3215031751, budget))
+        self.assertFalse(_is_prime_deterministic(3825123056546413051, budget))
+        self.assertTrue(_is_prime_deterministic(2305843009213693951, budget))
+        self.assertIsNone(_is_prime_deterministic(10 ** 25, budget))  # proven bound
+
+    def test_pocklington_certifies_smooth_prime_beyond_2p64(self):
+        import time as _time
+        from qwen_learning.arms import _Budget, _pocklington_certify
+        budget = _Budget(16_000_000, _time.perf_counter() + 60)
+        p = 18669100420293132811  # 65-bit; p-1 = primorial43 * 1427
+        self.assertEqual(p.bit_length(), 65)
+        self.assertTrue(_pocklington_certify(p, budget, 1 << 20))
+        self.assertIn(_pocklington_certify(p * 3, budget, 1 << 20), (False, None))
 
     def test_ecm_backtrack_recovers_split_when_both_factors_hit_together(self):
         # sigma-6 Suyama curve, B1 = 2**10: both factors of 66931 * 69119

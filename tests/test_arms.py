@@ -1,0 +1,436 @@
+import copy
+import math
+import unittest
+from unittest.mock import patch
+
+from qwen_learning.arms import dispatch, verify_receipt, registry_schema, tools_schema, strategies_for
+
+
+def minimization(targets=None, lo=0, hi=20, evaluations=21):
+    return {"kind": "bounded_integer_minimization",
+            "problem": {"objective": "sum_squared_distance", "targets": targets if targets is not None else [2, 7, 8]},
+            "domain": {"x_min": lo, "x_max": hi},
+            "budget": {"max_evaluations": evaluations, "timeout_ms": 1000},
+            "verify": "independent_integer_enumeration"}
+
+
+def factor(n, evaluations=100000):
+    return {"kind": "integer_factorization", "problem": {"n": n},
+            "budget": {"max_evaluations": evaluations, "timeout_ms": 1000},
+            "verify": "independent_prime_product"}
+
+
+class TestArms(unittest.TestCase):
+    def test_handoff_and_measured_baseline(self):
+        result = dispatch(minimization())
+        self.assertEqual(result["candidate"], {"x": 6, "objective": 21})
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["cost"]["evaluations"], 2)
+        self.assertEqual(result["baseline"]["cost"]["evaluations"], 21)
+        self.assertEqual(result["verification"]["cost"]["evaluations"], 21)
+        self.assertEqual(result["cost"]["total_evaluations"], 44)
+        self.assertTrue(verify_receipt(result))
+
+    def test_ties_clipping_negative_and_large(self):
+        for targets, lo, hi, expected in [([0, 1], -5, 5, 0), ([100], 0, 20, 20),
+                                        ([-9, -8], -20, 0, -9), ([10**9], 10**9-2, 10**9, 10**9)]:
+            with self.subTest(targets=targets):
+                result = dispatch(minimization(targets, lo, hi, 50))
+                self.assertEqual(result["candidate"]["x"], expected)
+                self.assertTrue(verify_receipt(result))
+
+    def test_exhaustion_and_baseline_failure_are_explicit(self):
+        result = dispatch(minimization(evaluations=1))
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertIsNone(result["candidate"])
+        self.assertFalse(verify_receipt(result))
+        result = dispatch(minimization(evaluations=2))
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["baseline"]["status"], "budget_exhausted")
+
+    def test_baseline_strategy_has_no_fabricated_gain(self):
+        result = dispatch(minimization(), strategy="baseline")
+        self.assertEqual(result["arm"]["strategy"], "enumerate")
+        self.assertEqual(result["cost"]["evaluations"], result["baseline"]["cost"]["evaluations"])
+        self.assertEqual(result["cost"]["total_evaluations"], 42)
+        self.assertTrue(result["baseline"]["reused_candidate"])
+
+    def test_invalid_inputs_fail_closed(self):
+        jobs = [None, [], {"kind": "os.system", "command": "echo nope"}]
+        for path, value in [(('budget', 'max_evaluations'), True), (('budget', 'timeout_ms'), 0),
+                            (('problem', 'targets'), [True]), (('problem', 'targets'), []),
+                            (('problem', 'targets'), [float('nan')]),
+                            (('domain', 'x_max'), 100001), (('domain', 'x_min'), 99)]:
+            job = minimization()
+            job[path[0]][path[1]] = value
+            jobs.append(job)
+        job = minimization()
+        job['command'] = 'echo nope'
+        jobs.append(job)
+        for job in jobs:
+            with self.subTest(job=job):
+                self.assertIn(dispatch(job)["status"], {"rejected", "unsupported"})
+
+    def test_unknown_strategy_and_extra_nested_fields(self):
+        self.assertEqual(dispatch(minimization(), strategy="eval(code)")["status"], "rejected")
+        job = minimization()
+        job['problem']['code'] = 'x'
+        self.assertEqual(dispatch(job)["status"], "rejected")
+        self.assertEqual(dispatch(factor(1))["status"], "rejected")
+
+    def test_independent_checker_rejects_wrong_solver(self):
+        with patch('qwen_learning.arms._minimize', return_value={"x": 5, "objective": 22}):
+            result = dispatch(minimization())
+        self.assertEqual(result["status"], "rejected")
+        self.assertFalse(verify_receipt(result))
+
+    def test_authentication_rejects_solution_and_cost_tampering(self):
+        receipt = dispatch(minimization())
+        for path, value in [(('candidate', 'x'), 5), (('cost', 'elapsed_ms'), 0),
+                            (('arm', 'strategy'), 'enumerate')]:
+            forged = copy.deepcopy(receipt)
+            forged[path[0]][path[1]] = value
+            self.assertFalse(verify_receipt(forged))
+        self.assertTrue(verify_receipt(copy.deepcopy(receipt)))
+        with patch('qwen_learning.arms._RECEIPT_KEY', b'a different process key'):
+            self.assertFalse(verify_receipt(receipt))
+
+    def test_factorization_exact_and_independent(self):
+        for n, expected in [(2, [2]), (77, [7, 11]), (65536, [2]*16),
+                            (99991, [99991]), (4294967295, [3, 5, 17, 257, 65537])]:
+            with self.subTest(n=n):
+                receipt = dispatch(factor(n))
+                self.assertEqual(receipt["status"], "verified")
+                self.assertEqual(receipt["candidate"], {"factors": expected})
+                self.assertTrue(verify_receipt(receipt))
+        with patch('qwen_learning.arms._factor', return_value={"factors": [77]}):
+            self.assertEqual(dispatch(factor(77))["status"], "rejected")
+        self.assertEqual(dispatch(factor(10403, evaluations=1))["status"], "budget_exhausted")
+
+    def test_deadline_covers_verifier(self):
+        # Candidate is cheap; the independent checker still obeys the deadline.
+        job = minimization()
+        values = iter([0, 0, 0, 0, .1, .1])
+        with patch('qwen_learning.arms.time.perf_counter', side_effect=lambda: next(values, 2)):
+            receipt = dispatch(job)
+        self.assertEqual(receipt['status'], 'budget_exhausted')
+        self.assertFalse(receipt['verification']['passed'])
+
+    def test_factor_strategies_keep_budget_and_work_units_explicit(self):
+        self.assertEqual(strategies_for('integer_factorization')[:4],
+                         ('odd_trial', 'wheel_trial', 'fermat_wheel', 'rho_wheel'))
+        for strategy in strategies_for('integer_factorization'):
+            result = dispatch(factor(1009 * 1013), strategy=strategy)
+            self.assertEqual(result['status'], 'verified')
+            self.assertEqual(result['candidate']['factors'], [1009, 1013])
+            self.assertTrue(verify_receipt(result))
+            self.assertLessEqual(result['cost']['evaluations'], 100000)
+            if strategy in ('fermat_wheel', 'rho_wheel'):
+                self.assertNotEqual(result['cost']['work_unit'], result['baseline']['cost']['work_unit'])
+                limited = dispatch(factor(1009 * 1013, evaluations=1), strategy=strategy)
+                self.assertEqual(limited['status'], 'budget_exhausted')
+
+    def test_factorization_accepts_arbitrarily_large_integers(self):
+        # Fermat F5 and F6 lie just beyond the old 32-bit cap; 10**12+39 is
+        # a large prime whose certification needs a sieve through 10**6.
+        for n, expected in [(2**32 + 1, [641, 6700417]),
+                            (2**64 + 1, [274177, 67280421310721]),
+                            (10**12 + 39, [10**12 + 39])]:
+            with self.subTest(n=n):
+                receipt = dispatch(factor(n, evaluations=4_000_000))
+                self.assertEqual(receipt["status"], "verified", receipt["errors"])
+                self.assertEqual(receipt["candidate"], {"factors": expected})
+                self.assertTrue(verify_receipt(receipt))
+        # A hundreds-of-digits input is accepted and honestly exhausts its
+        # solver budget; it is never rejected by an input range cap.
+        huge = (1 << 1023) + 1157
+        receipt = dispatch(factor(huge, evaluations=100_000))
+        self.assertEqual(receipt["status"], "budget_exhausted")
+        self.assertIsNone(receipt["candidate"])
+        self.assertFalse(verify_receipt(receipt))
+
+    def test_zero_iteration_factor_still_obeys_deadline(self):
+        values = iter([0, 0])
+        with patch('qwen_learning.arms.time.perf_counter', side_effect=lambda: next(values, 2)):
+            result = dispatch(factor(2))
+        self.assertEqual(result['status'], 'budget_exhausted')
+
+    def test_receipt_recheck_respects_remaining_deadline(self):
+        result = dispatch(minimization())
+        self.assertTrue(verify_receipt(result, timeout_ms=1000))
+        for invalid in (0, -1, True, float('nan'), float('inf'), '1000', 600001):
+            self.assertFalse(verify_receipt(result, timeout_ms=invalid))
+        values = iter([0])
+        with patch('qwen_learning.arms.time.perf_counter', side_effect=lambda: next(values, 1)):
+            self.assertFalse(verify_receipt(result, timeout_ms=100))
+
+    def test_compact_strategies_pins_cost_and_large_fallback(self):
+        for strategy in ('compact_gcd', 'compact_uniform', 'compact_weighted'):
+            result = dispatch(factor(1009 * 101), strategy=strategy)
+            self.assertEqual(result['status'], 'verified')
+            self.assertEqual(result['candidate']['factors'], [101, 1009])
+            telemetry = result['cost']['compact']
+            self.assertTrue(telemetry['source_verified'])
+            self.assertGreater(telemetry['kernel_calls'], 0)
+            self.assertEqual(telemetry['allocation_tokens'], telemetry['gcd_calls'] +
+                             telemetry['remainder_checks'] + telemetry['spf_lookups'])
+            self.assertTrue(verify_receipt(result))
+            large = dispatch(factor(1009 * 1013), strategy=strategy)
+            self.assertEqual(large['status'], 'verified')
+            self.assertTrue(large['cost']['compact']['fallback_used'])
+            self.assertEqual(large['cost']['compact']['kernel_calls'], 0)
+            self.assertFalse(large['cost']['compact']['source_verified'])
+        with patch('qwen_learning.compact_arm.factor_compact', side_effect=ValueError('artifact identity mismatch')):
+            rejected = dispatch(factor(77), strategy='compact_weighted')
+        self.assertEqual(rejected['status'], 'rejected')
+        self.assertIsNone(rejected['candidate'])
+        self.assertFalse(verify_receipt(rejected))
+
+    def test_native_residue_strategy_is_exact_bounded_and_measured(self):
+        from qwen_learning.residue_factor import clear_mask_cache
+        clear_mask_cache()
+        first = dispatch(factor(1009*1063), strategy='residue_wheel')
+        self.assertEqual(first['status'], 'verified')
+        self.assertEqual(first['candidate']['factors'], [1009,1063])
+        self.assertEqual(first['cost']['residue']['max_positions'], 64)
+        self.assertEqual(first['cost']['residue']['moduli'], [16,24])
+        self.assertGreater(first['cost']['residue']['work']['quadratic_residue_build'], 0)
+        warm = dispatch(factor(1009*1063), strategy='residue_wheel')
+        self.assertEqual(warm['status'], 'verified')
+        self.assertTrue(warm['cost']['residue']['cache_used'])
+        self.assertGreater(warm['cost']['residue']['work']['mask_cache_lookup'], 0)
+        self.assertTrue(verify_receipt(warm))
+        limited = dispatch(factor(1009*1063, evaluations=1), strategy='residue_wheel')
+        self.assertEqual(limited['status'], 'budget_exhausted')
+
+    def test_perfect_power_pattern_recognition_and_pminus1_arm(self):
+        # Perfect-power pre-step: exact nth-root recognition before any
+        # heuristic, exercised through several arms.
+        for n, expected in [(10**12, [2] * 12 + [5] * 12), (65536, [2] * 16), (3**20, [3] * 20)]:
+            for strategy in ("wheel_trial", "pminus1"):
+                with self.subTest(n=n, strategy=strategy):
+                    receipt = dispatch(factor(n, 100_000), strategy=strategy)
+                    self.assertEqual(receipt["status"], "verified", receipt["errors"])
+                    self.assertEqual(receipt["candidate"], {"factors": expected})
+                    self.assertTrue(verify_receipt(receipt))
+        # Pollard p-1: a smooth prime next to a prime whose predecessor
+        # carries a large prime factor must split via stage 1 only.
+        def is_prime(value):
+            if value < 2 or value % 2 == 0:
+                return value == 2
+            return all(value % d for d in range(3, math.isqrt(value) + 1, 2))
+        wheel_product = 2 * 3 * 5 * 7 * 11 * 13
+        p = next(v for v in range(wheel_product + 1, 2_000_000, wheel_product) if is_prime(v))
+        step = 2 * 1_000_003
+        q = next(v for v in range(step + 1, 10**8, step) if is_prime(v))
+        n = p * q
+        receipt = dispatch(factor(n, 4_000_000), strategy="pminus1")
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_pplus1_arm_splits_smooth_successors(self):
+        # Williams p+1 stage 1: p+1 is divisible by a small primorial and
+        # at least one tried parameter (5, 7, 9) is effective for p, so the
+        # arm splits deterministically; q+1 carries a large prime factor so
+        # only p+1 smoothness can split the product.
+        def is_prime(value):
+            if value < 2 or value % 2 == 0:
+                return value == 2
+            return all(value % d for d in range(3, math.isqrt(value) + 1, 2))
+        def effective(p, parameter):
+            return pow(parameter * parameter - 4, (p - 1) // 2, p) == p - 1
+        primorial = 2 * 3 * 5 * 7 * 11 * 13 * 17 * 19
+        p = 2 * primorial - 1
+        while not (is_prime(p) and any(effective(p, parameter) for parameter in (29, 31))):
+            p += primorial
+            self.assertLess(p, 10**9, "no suitable p+1-smooth prime found")
+        step = 2 * 1_000_003
+        q = next(v for v in range(step - 1, 10**8, step) if is_prime(v))
+        n = p * q
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 4_000_000, "timeout_ms": 120_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="pplus1")
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_ecm_splits_known_midrange_semiprimes(self):
+        # Hardcoded winners calibrated once against this exact frozen
+        # implementation (fixed Suyama sigmas, B1 from a 4M budget): the
+        # arm splits these ~97-bit semiprimes deterministically, and the
+        # independent checker re-proves every factor from scratch.
+        cases = [
+            (57348566694467, 41180435588311),
+            (69263217170267, 67799447872523),
+            (64016455941329, 35420785948117),
+        ]
+        for p, q in cases:
+            with self.subTest(p=p, q=q):
+                n = p * q
+                job = {"kind": "integer_factorization", "problem": {"n": n},
+                       "budget": {"max_evaluations": 8_000_000, "timeout_ms": 240_000},
+                       "verify": "independent_prime_product"}
+                receipt = dispatch(job, strategy="ecm", compare_baseline=False)
+                self.assertEqual(receipt["status"], "verified", receipt["errors"])
+                self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+                self.assertTrue(verify_receipt(receipt))
+        # Below 96 bits the arm declines and the exact wheel finishes.
+        small = dispatch(factor(2**64 + 1, 4_000_000), strategy="ecm", compare_baseline=False)
+        self.assertEqual(small["status"], "verified", small["errors"])
+        self.assertEqual(small["candidate"], {"factors": [274177, 67280421310721]})
+
+    def test_mpqs_splits_known_97bit_semiprime(self):
+        # Frozen MPQS from the Reimann factorization tree; deterministic
+        # winner calibrated against the pinned module: primes just above
+        # 2**47 and 2**49. The independent checker certifies both factors.
+        p, q = 140737488355333, 562949953421381
+        n = p * q
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="mpqs", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+        # Below the engagement range the arm abstains and the exact wheel
+        # finishes; a tight budget still exhausts honestly.
+        small = dispatch(factor(2**64 + 1, 16_000_000), strategy="mpqs", compare_baseline=False)
+        self.assertEqual(small["status"], "verified", small["errors"])
+        self.assertEqual(small["candidate"], {"factors": [274177, 67280421310721]})
+        tight = dispatch(job, strategy="mpqs", compare_baseline=False) if False else dispatch(
+            {"kind": "integer_factorization", "problem": {"n": n},
+             "budget": {"max_evaluations": 10, "timeout_ms": 1000},
+             "verify": "independent_prime_product"}, strategy="mpqs", compare_baseline=False)
+        self.assertEqual(tight["status"], "budget_exhausted")
+
+    def test_squfof_splits_known_65bit_semiprime(self):
+        # Frozen SQUFOF from the Reimann tree (Gower-Wagstaff walk of the
+        # ambiguous class-group forms); deterministic winner: primes just
+        # above 2**32. The exact wheel finishes the cofactors.
+        p, q = 4294967311, 5294967299
+        n = p * q
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 120_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="squfof", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+        # Below the engagement range the arm abstains and the wheel runs.
+        small = dispatch(factor(2**32 + 1, 16_000_000), strategy="squfof", compare_baseline=False)
+        self.assertEqual(small["status"], "verified", small["errors"])
+        self.assertEqual(small["candidate"], {"factors": [641, 6700417]})
+
+    def test_pminus1_stage2_catches_single_large_prime_factor(self):
+        # p-1 = 30030 * q with q = 1000187 in (B1, B2]; r-1 keeps a prime
+        # above B2, so only the stage-2 continuation can split n.
+        p, q = 30035615611, 1099511627791
+        n = p * q
+        from qwen_learning.arms import _Budget, _pminus1_split
+        import time as _time
+        budget = _Budget(16_000_000, _time.perf_counter() + 240)
+        self.assertEqual(_pminus1_split(n, budget), p)
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 240_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="pminus1", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_pminus1_stage2_reaches_27_bit_large_prime(self):
+        # Reimann factorization-machine v5 example: p-1 = 2 * 3^4 * 17 *
+        # 467 * 8447 * 133364461 (single 27-bit large prime above the old
+        # 4.19M stage-2 cap) and q-1 = 2 * 3^2 * 547 * 863 * 3413 *
+        # 70803463, so the budget-driven B2 up to 2**27 must catch q.
+        p, q = 1448849998751205907, 2053342588621326463
+        n = p * q
+        self.assertEqual(n, 2974985406959806750341908499181016941)
+        from qwen_learning.arms import _Budget, _pminus1_split
+        import time as _time
+        budget = _Budget(16_000_000, _time.perf_counter() + 300)
+        self.assertIn(_pminus1_split(n, budget), (p, q))
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
+               "verify": "independent_prime_product"}
+        # The full receipt path cannot certify a 61-bit factor inside the
+        # checker's 16M evaluation cap (trial certification needs ~71M
+        # prime divisions), so the honest outcome at this ceiling is
+        # budget_exhausted -- the split is real but never reported as a
+        # verified factorization.
+        receipt = dispatch(job, strategy="pminus1", compare_baseline=False)
+        self.assertEqual(receipt["status"], "budget_exhausted", receipt["errors"])
+        self.assertIsNone(receipt["candidate"])
+        self.assertFalse(verify_receipt(receipt))  # unverified runs are never evidence
+
+    def test_siqs_splits_known_semiprimes(self):
+        # Self-initializing QS: deterministic winners, primes just above
+        # powers of two. The full receipt path uses the 97-bit winner; the
+        # 113-bit winner exercises the splitter beyond the certification
+        # ceiling, where only an honest budget_exhausted is possible.
+        p, q = 281474976710677, 281474993487889
+        n = p * q
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 300_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
+        self.assertTrue(verify_receipt(receipt))
+        # Beyond the 102-bit verified-receipt ceiling the arm abstains (the
+        # found factors could not be exactly certified), but the sieve
+        # itself still splits 113-bit semiprimes in seconds.
+        from qwen_learning.siqs import siqs as direct_siqs
+        big_p, big_q = 72057594037928017, 72057594306363403
+        self.assertIn(direct_siqs(big_p * big_q, B=8000, M=1 << 16, max_a=400),
+                       (big_p, big_q))
+        from qwen_learning.arms import _siqs_split
+        import time as _time
+        from qwen_learning.arms import _Budget
+        budget = _Budget(16_000_000, _time.perf_counter() + 60)
+        self.assertIsNone(_siqs_split(big_p * big_q, budget))  # honest abstention
+
+    def test_verifier_never_reads_caller_data_after_authentication(self):
+        import qwen_learning.arms as arms
+        receipt = dispatch(minimization())
+        compare = arms.hmac.compare_digest
+
+        def mutate_after_auth(left, right):
+            receipt['candidate']['x'] = -1
+            receipt['status'] = 'rejected'
+            return compare(left, right)
+
+        with patch('qwen_learning.arms.hmac.compare_digest', side_effect=mutate_after_auth):
+            self.assertTrue(verify_receipt(receipt))
+        self.assertFalse(verify_receipt(receipt))
+
+    def test_schema_contains_only_allowlisted_jobs(self):
+        self.assertEqual(len(registry_schema()['oneOf']), 3)
+        self.assertEqual(len(tools_schema()), 3)
+        factor_schema = next(s for s in registry_schema()['oneOf']
+                             if s['properties']['kind']['const'] == 'integer_factorization')
+        self.assertNotIn('maximum', factor_schema['properties']['problem']['properties']['n'])
+
+    def test_pattern_end_to_end_and_failed_holdout(self):
+        job = {'kind': 'numeric_pattern_fit', 'problem': {
+            'training': [{'x': x, 'y': x*x+1} for x in range(5)],
+            'validation': [{'x': x, 'y': x*x+1} for x in range(5, 8)],
+            'predict_x': [9], 'max_degree': 2},
+            'budget': {'max_evaluations': 10000, 'timeout_ms': 1000},
+            'verify': 'independent_rational_holdout'}
+        result = dispatch(job)
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(result['candidate']['predictions'], [{'x': 9, 'y': [82, 1]}])
+        self.assertEqual(result['candidate']['claim'], 'finite_validation_only')
+        self.assertTrue(verify_receipt(result))
+        self.assertEqual(result['baseline']['status'], 'verified')
+        job['problem']['validation'][0]['y'] += 1
+        result = dispatch(job)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertFalse(verify_receipt(result))
+
+
+if __name__ == '__main__':
+    unittest.main()

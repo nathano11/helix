@@ -1,0 +1,4 @@
+[
+  {"kind":"bounded_integer_minimization","problem":{"objective":"sum_squared_distance","targets":[2,7,8]},"domain":{"x_min":0,"x_max":20},"budget":{"max_evaluations":10000,"timeout_ms":1000},"verify":"independent_integer_enumeration"},
+  {"kind":"integer_factorization","problem":{"n":10403},"budget":{"max_evaluations":10000,"timeout_ms":1000},"verify":"independent_prime_product"}
+]

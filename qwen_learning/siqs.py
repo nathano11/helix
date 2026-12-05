@@ -1,0 +1,147 @@
+"""Self-initializing quadratic sieve (SIQS), built on the frozen MPQS pieces.
+
+Extends the Reimann-tree single-polynomial sieve: each a is now the product
+of two primes near sqrt(2n)/M, giving four b roots per a via CRT, so the
+expensive a-selection runs once per four polynomials. Sieving, the exact
+candidate check and the GF(2) kernel follow the hash-pinned
+vendor.reimann_mpqs module (with its a-parity columns).
+
+This is still the heuristic smooth-relations method. In pure Python + numpy
+it is practical to roughly 130-bit semiprimes; a random 2048-bit modulus is
+out of reach, as for every classical method.
+"""
+from __future__ import annotations
+
+from math import gcd, isqrt, log2
+
+import numpy as np
+
+from .vendor.reimann_mpqs import (_gf2_kernel_combinations, is_prime, jacobi,
+                                  primes_upto, tonelli)
+
+
+def _ith_odd_prime_like(n: int, start: int, index: int, skip: int = 0) -> int:
+    """The index-th odd prime p >= start, p != skip, p % 4 == 3, (n / p) = 1."""
+    cand = start | 1
+    seen = 0
+    while True:
+        if cand % 4 == 3 and cand != skip and is_prime(cand) and jacobi(n, cand) == 1:
+            if seen == index:
+                return cand
+            seen += 1
+        cand += 2
+
+
+def _b_roots(n: int, q1: int, q2: int) -> list[int]:
+    """The four b roots of b^2 = n mod (q1 q2) via CRT; q1, q2 are 3 mod 4."""
+    r1 = pow(n, (q1 + 1) // 4, q1)
+    r2 = pow(n, (q2 + 1) // 4, q2)
+    a = q1 * q2
+    t1 = (q2 * pow(q2, -1, q1)) % a
+    t2 = (q1 * pow(q1, -1, q2)) % a
+    roots = []
+    for s1 in (1, -1):
+        for s2 in (1, -1):
+            b = (s1 * r1 * t1 + s2 * r2 * t2) % a
+            if b % 2 == 0:
+                b = a - b
+            if (b * b - n) % (2 * a) != 0:
+                b += a
+            roots.append(b)
+    # Parity adjustments can collapse pairs of CRT combinations onto
+    # the same odd b; keep each distinct polynomial once.
+    return sorted(set(roots))
+
+
+def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None):
+    """Return a nontrivial factor of n, or None."""
+    if n % 2 == 0:
+        return 2
+    r = isqrt(n)
+    if r * r == n:
+        return r
+    fb = [p for p in primes_upto(B) if jacobi(n, p) == 1]
+    size = 2 * M + 1
+    idx = np.arange(-M, M + 1, dtype=np.int64)
+    target = max(isqrt(2 * n) // M, 7)
+    half = max(isqrt(target), 5)
+    rels = []
+    for a_no in range(max_a):
+        if tick is not None:
+            tick()
+        q1 = _ith_odd_prime_like(n, half, a_no)
+        q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
+        a = q1 * q2
+        c0s = {}
+        for b in _b_roots(n, q1, q2):
+            if tick is not None:
+                tick()
+            c0 = (b * b - n) // a
+            c0s[b] = c0
+            logs = np.zeros(size)
+            for p in fb:
+                if a % p == 0:
+                    continue
+                rp = tonelli(n % p, p)
+                ainv = pow(a, -1, p)
+                for sgn in (1, -1):
+                    x0 = ((-b + sgn * rp) * ainv) % p
+                    if x0 > M:
+                        x0 -= p
+                    start = x0 + M
+                    if 0 <= start < size:
+                        logs[start::p] += log2(p)
+            value_log = log2(a) + 2.0 * log2(M)
+            thresh = value_log - 10.0
+            for xi in np.where(logs > thresh)[0]:
+                x = int(idx[xi])
+                v = a * x * x + 2 * b * x + c0
+                sign = 1 if v > 0 else -1
+                v = abs(v)
+                e = [0] * len(fb)
+                for i, p in enumerate(fb):
+                    if a % p == 0:
+                        continue
+                    while v % p == 0:
+                        e[i] += 1
+                        v //= p
+                if v != 1:
+                    continue
+                if tick is not None:
+                    tick()
+                e.append(1 if sign < 0 else 0)
+                rels.append((x, a, b, e))
+        if len(rels) >= len(fb) + 1 + len({a for _, a, _, _ in rels}) + 16:
+            break
+    distinct_a = sorted({a for _, a, _, _ in rels})
+    if len(rels) < len(fb) + 1 + len(distinct_a) + 4:
+        return None
+    a_index = {a: i for i, a in enumerate(distinct_a)}
+    width = len(fb) + 1 + len(distinct_a)
+    rows = []
+    for _, a, _, e in rels:
+        row = [e[i] & 1 for i in range(len(fb) + 1)] + [0] * len(distinct_a)
+        row[len(fb) + 1 + a_index[a]] = 1
+        rows.append(row)
+    for c in _gf2_kernel_combinations(rows):
+        if tick is not None:
+            tick()
+        X, tot = 1, [0] * width
+        for j, (x, a, b, e) in enumerate(rels):
+            if c[j]:
+                X = X * (a * x + b) % n
+                for i in range(len(fb) + 1):
+                    tot[i] += e[i]
+                tot[len(fb) + 1 + a_index[a]] += 1
+        Y = 1
+        for i, p in enumerate(fb):
+            Y = Y * pow(p, tot[i] // 2, n) % n
+        for i, a in enumerate(distinct_a):
+            Y = Y * pow(a, tot[len(fb) + 1 + i] // 2, n) % n
+        g = gcd((X - Y) % n, n)
+        if 1 < g < n:
+            return g
+        g = gcd((X + Y) % n, n)
+        if 1 < g < n:
+            return g
+    return None

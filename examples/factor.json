@@ -1,0 +1,6 @@
+{
+  "kind": "integer_factorization",
+  "problem": {"n": 10403},
+  "budget": {"max_evaluations": 100000, "timeout_ms": 1000},
+  "verify": "independent_prime_product"
+}

@@ -1,0 +1,1083 @@
+"""Bounded, offline, independently checked numerical tools.
+
+Only the functions registered here run; job data never becomes Python, a shell
+command, a path, or a network request. Budgets cover each solver separately;
+the independent checker has its own evaluation cap and shares the job deadline.
+Factor jobs accept integers of any size; only the configured evaluation and
+deadline budgets bound a run. Receipts authenticate measured work within this
+process. Saved receipts remain evidence, but must be rerun before they can
+train a newly started learner.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import time
+from typing import Any
+
+from .patterns import (KIND as PATTERN_KIND, pattern_schema, pattern_strategies,
+                       solve_pattern, validate_pattern_job, verify_pattern)
+
+try:
+    import gmpy2 as _gmpy
+    _GMPY = True
+except ImportError:
+    _gmpy = None
+    _GMPY = False
+
+try:
+    from .vendor.reimann_mpqs import mpqs as _mpqs_impl
+    _MPQS = True
+except ImportError:
+    _mpqs_impl = None
+    _MPQS = False
+
+try:
+    from .vendor.reimann_squfof import squfof as _squfof_impl
+    _SQUFOF = True
+except ImportError:
+    _squfof_impl = None
+    _SQUFOF = False
+
+try:
+    from .siqs import siqs as _siqs_impl
+    _SIQS = True
+except ImportError:
+    _siqs_impl = None
+    _SIQS = False
+
+VERSION = "2.1.0"
+MAX_EVALUATIONS = 16_000_000
+MAX_TIMEOUT_MS = 600_000
+MAX_TARGETS = 128
+MAX_DOMAIN_SIZE = 100_000
+MAX_OBJECTIVE_WORK = 1_000_000
+# The independent checker may spend more bounded steps than one solver budget:
+# certifying a large prime factor can require divisibility through its square
+# root. This cap plus the shared deadline keeps verification bounded.
+CHECKER_MAX_EVALUATIONS = 16_000_000
+# Sieve allocation cap: the prime table is never larger than this many flags.
+_SIEVE_LIMIT_CAP = 16_777_216
+_RECEIPT_KEY = secrets.token_bytes(32)
+_KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND)
+_VERIFIER_PRIMES: tuple[int, ...] | None = None
+_VERIFIER_PRIMES_LIMIT = 0
+_STRATEGIES = {
+    _KINDS[0]: ("enumerate", "convex_mean"),
+    _KINDS[1]: ("odd_trial", "wheel_trial", "fermat_wheel", "rho_wheel",
+                "compact_gcd", "compact_uniform", "compact_weighted", "residue_wheel",
+                "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs"),
+    PATTERN_KIND: pattern_strategies(),
+}
+
+
+def strategies_for(kind: str) -> tuple[str, ...]:
+    """Canonical allowlisted strategies, baseline first; defaults stay stable."""
+    if type(kind) is not str or kind not in _STRATEGIES:
+        raise ValueError("unsupported job kind")
+    return _STRATEGIES[kind]
+
+
+def registered_kinds() -> tuple[str, ...]:
+    return _KINDS
+
+
+def _work_units(kind: str, strategy: str) -> dict[str, str]:
+    if kind == PATTERN_KIND:
+        return {"work_unit": strategy + "_rational_step",
+                "verified_work_unit": strategy + "_rational_step_with_holdout_check"}
+    if kind == _KINDS[0]:
+        return {"work_unit": "integer_objective_evaluation",
+                "verified_work_unit": "integer_objective_evaluation"}
+    unit = {"odd_trial": "trial_divisibility_test", "wheel_trial": "trial_divisibility_test",
+            "fermat_wheel": "fermat_search_step", "rho_wheel": "rho_search_step",
+            "compact_gcd": "compact_gcd_allocation_token", "compact_uniform": "compact_uniform_allocation_token",
+            "compact_weighted": "compact_weighted_allocation_token", "residue_wheel": "residue_search_step",
+            "pminus1": "pollard_pminus1_stage1_power_step",
+            "pplus1": "williams_pplus1_stage1_lucas_step",
+            "ecm": "ecm_stage1_prime_power_step",
+            "mpqs": "mpqs_sieve_polynomial_step",
+            "squfof": "squfof_reduced_form_step",
+            "siqs": "siqs_sieve_polynomial_step"}[strategy]
+    return {"work_unit": unit, "verified_work_unit": unit + "_with_exact_prime_check"}
+
+
+class InvalidJob(ValueError):
+    pass
+
+
+class BudgetExhausted(RuntimeError):
+    pass
+
+
+def _keys(value: Any, expected: set[str], label: str) -> None:
+    if type(value) is not dict or set(value) != expected:
+        raise InvalidJob(f"{label} requires exactly {sorted(expected)}")
+
+
+def _integer(value: Any, lo: int, hi: int | None, label: str) -> int:
+    if type(value) is not int or value < lo or (hi is not None and value > hi):
+        bound = f" in [{lo}, {hi}]" if hi is not None else f" >= {lo}"
+        raise InvalidJob(f"{label} must be an integer{bound}")
+    return value
+
+
+def validate_job(job: Any) -> dict[str, Any]:
+    """Return a detached normalized job, rejecting coercions and extra fields."""
+    if type(job) is dict and job.get("kind") == PATTERN_KIND:
+        try:
+            return validate_pattern_job(job)
+        except ValueError as exc:
+            raise InvalidJob(str(exc)) from exc
+    _keys(job, {"kind", "problem", "domain", "budget", "verify"}
+          if type(job) is dict and job.get("kind") == _KINDS[0]
+          else {"kind", "problem", "budget", "verify"}, "job")
+    if type(job["kind"]) is not str or job["kind"] not in _KINDS:
+        raise InvalidJob("unsupported job kind")
+    _keys(job["budget"], {"max_evaluations", "timeout_ms"}, "budget")
+    _integer(job["budget"]["max_evaluations"], 1, MAX_EVALUATIONS, "max_evaluations")
+    _integer(job["budget"]["timeout_ms"], 1, MAX_TIMEOUT_MS, "timeout_ms")
+    if job["kind"] == _KINDS[0]:
+        _keys(job["problem"], {"objective", "targets"}, "problem")
+        if job["problem"]["objective"] != "sum_squared_distance":
+            raise InvalidJob("unsupported objective")
+        targets = job["problem"]["targets"]
+        if type(targets) is not list or not 1 <= len(targets) <= MAX_TARGETS:
+            raise InvalidJob(f"targets must contain 1 through {MAX_TARGETS} integers")
+        for value in targets:
+            _integer(value, -(10**9), 10**9, "target")
+        _keys(job["domain"], {"x_min", "x_max"}, "domain")
+        lo = _integer(job["domain"]["x_min"], -(10**9), 10**9, "x_min")
+        hi = _integer(job["domain"]["x_max"], -(10**9), 10**9, "x_max")
+        width = hi - lo + 1
+        if not 1 <= width <= MAX_DOMAIN_SIZE or width * len(targets) > MAX_OBJECTIVE_WORK:
+            raise InvalidJob("domain is reversed or exceeds bounded verification work")
+        if job["verify"] != "independent_integer_enumeration":
+            raise InvalidJob("verify must be independent_integer_enumeration")
+    else:
+        _keys(job["problem"], {"n"}, "problem")
+        # Integer factorization accepts arbitrarily large integers; the
+        # evaluation and deadline budgets are the only bounds on a run.
+        _integer(job["problem"]["n"], 2, None, "n")
+        if job["verify"] != "independent_prime_product":
+            raise InvalidJob("verify must be independent_prime_product")
+    return copy.deepcopy(job)
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _seal(receipt: dict) -> dict:
+    receipt["authentication"] = {
+        "scope": "current_process", "mac": hmac.new(_RECEIPT_KEY, _canonical(receipt), hashlib.sha256).hexdigest()
+    }
+    return receipt
+
+
+class _Budget:
+    def __init__(self, maximum: int, deadline: float):
+        self.maximum = maximum
+        self.deadline = deadline
+        self.evaluations = 0
+        self.pattern_probes = 0
+        self.started = time.perf_counter()
+
+    def tick(self) -> None:
+        if self.evaluations >= self.maximum:
+            raise BudgetExhausted("evaluation budget exhausted")
+        # The wall deadline is sampled every 64 steps and always on the
+        # first; the step count itself remains exact on every tick.
+        if self.evaluations & 63 == 0:
+            self.check()
+        self.evaluations += 1
+
+    def check(self) -> None:
+        if time.perf_counter() >= self.deadline:
+            raise BudgetExhausted("job deadline exceeded")
+
+    def cost(self) -> dict:
+        result = {"evaluations": self.evaluations,
+                  "pattern_probes": self.pattern_probes,
+                  "elapsed_ms": max(0.0, (time.perf_counter() - self.started) * 1000)}
+        if hasattr(self, "compact"):
+            result["compact"] = copy.deepcopy(self.compact)
+        if hasattr(self, "residue"):
+            result["residue"] = copy.deepcopy(self.residue)
+        return result
+
+
+def _minimize(job: dict, strategy: str, budget: _Budget) -> dict:
+    targets = job["problem"]["targets"]
+    lo, hi = job["domain"]["x_min"], job["domain"]["x_max"]
+    if strategy == "enumerate":
+        candidates = range(lo, hi + 1)
+    else:
+        quotient = sum(targets) // len(targets)
+        candidates = sorted({max(lo, min(hi, quotient)), max(lo, min(hi, quotient + 1))})
+    best = None
+    for x in candidates:
+        budget.tick()
+        value = sum((x - target) ** 2 for target in targets)
+        if best is None or (value, x) < (best["objective"], best["x"]):
+            best = {"x": x, "objective": value}
+    return best
+
+
+_SMALL_STRIP_PRIMES = (2, 3, 5, 7, 11, 13, 17, 19, 23)
+_SMALL_STRIP_PRODUCT = 2 * 3 * 5 * 7 * 11 * 13 * 17 * 19 * 23
+
+
+def _strip_small(remaining: int, budget: _Budget, factors: list[int]) -> int:
+    """Repeated gcds extract every prime below 24 with full multiplicity;
+    each gcd and each extraction is one bounded step."""
+    while True:
+        shared = math.gcd(remaining, _SMALL_STRIP_PRODUCT)
+        if shared == 1:
+            return remaining
+        budget.tick()
+        for prime in _SMALL_STRIP_PRIMES:
+            while shared % prime == 0:
+                budget.tick()
+                factors.append(prime)
+                remaining //= prime
+                shared //= prime
+
+
+def _trial_factors(remaining: int, strategy: str, budget: _Budget) -> list[int]:
+    """Exact trial division: one gcd strips the small primes, then a
+    6k±1 (or odd-only) wheel runs to a square root computed once per split.
+    An optional GMP backend accelerates the modulo work for large n;
+    results are identical with or without it.
+    """
+    factors: list[int] = []
+    remaining = _strip_small(remaining, budget, factors)
+    if remaining == 1:
+        return sorted(factors)
+    divisor = 25
+    limit = math.isqrt(remaining)
+    fast = _gmpy.mpz(remaining) if _GMPY else None
+    while divisor <= limit:
+        budget.tick()
+        if fast is not None:
+            if fast % divisor == 0:
+                fast //= divisor
+                factors.append(divisor)
+                limit = math.isqrt(int(fast))
+                continue
+        elif remaining % divisor == 0:
+            remaining //= divisor
+            factors.append(divisor)
+            limit = math.isqrt(remaining)
+            continue
+        if strategy == "odd_trial":
+            divisor += 2
+        elif divisor % 6 == 5:
+            divisor += 2
+        else:
+            divisor += 4
+    if fast is not None:
+        remaining = int(fast)
+    if remaining > 1:
+        factors.append(remaining)
+    return sorted(factors)
+
+
+def _fermat_split(n: int, budget: _Budget) -> int | None:
+    """At most 64 exact difference-of-squares probes, then abstain."""
+    a = math.isqrt(n)
+    if a * a < n:
+        a += 1
+    for _ in range(64):
+        budget.tick()
+        delta = a * a - n
+        if _GMPY:
+            if _gmpy.is_square(delta):
+                b = int(_gmpy.isqrt(delta))
+                divisor = a - b
+                return divisor if 1 < divisor < n else None
+        else:
+            b = math.isqrt(delta)
+            if b * b == delta:
+                divisor = a - b
+                return divisor if 1 < divisor < n else None
+        a += 1
+    return None
+
+
+def _rho_split(n: int, budget: _Budget) -> int | None:
+    """Budget-bounded Pollard-rho with Brent cycle detection and batched gcd.
+
+    Effort is capped at a quarter of the remaining budget (at least 3072
+    steps) so the exact wheel fallback always keeps budget to finish.
+    Each modular polynomial update and each gcd consumes one bounded step;
+    the batch gcd removes most gcd calls so more iterations fit a budget.
+    No probable-prime result is treated as a prime certificate.
+    """
+    cap = max(3072, (budget.maximum - budget.evaluations) // 4)
+    steps = 0
+    nz = _gmpy.mpz(n) if _GMPY else n
+    for constant, initial in ((1, 2), (3, 2), (5, 3)):
+        y = _gmpy.mpz(initial) if _GMPY else initial
+        cz = _gmpy.mpz(constant) if _GMPY else constant
+        batch = 128
+        divisor = 1
+        radius = 1
+        product = _gmpy.mpz(1) if _GMPY else 1
+        saved = y
+        while divisor == 1:
+            if steps >= cap:
+                return None
+            x = y
+            for _ in range(radius):
+                if steps >= cap:
+                    return None
+                budget.tick()
+                steps += 1
+                y = (y * y + cz) % nz
+            step = 0
+            while step < radius and divisor == 1:
+                if steps >= cap:
+                    return None
+                saved = y
+                for _ in range(min(batch, radius - step)):
+                    if steps >= cap:
+                        break
+                    budget.tick()
+                    steps += 1
+                    y = (y * y + cz) % nz
+                    product = product * abs(x - y) % nz
+                if steps >= cap:
+                    return None
+                budget.tick()
+                steps += 1
+                divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+                step += batch
+            radius *= 2
+        if divisor == n:
+            # Batched product hit both factors; re-walk the last batch exactly.
+            divisor = 1
+            y = saved
+            while divisor == 1:
+                if steps >= cap:
+                    return None
+                budget.tick()
+                steps += 1
+                y = (y * y + cz) % nz
+                divisor = int(_gmpy.gcd(abs(x - y), nz)) if _GMPY else math.gcd(abs(x - y), n)
+        if 1 < divisor < n:
+            return divisor
+        if divisor == n:
+            break
+    return None
+
+
+def _integer_kth_root(n: int, k: int) -> int | None:
+    """Exact integer k-th root via binary search, or None when n is not a k-th power."""
+    low, high = 2, 1 << (n.bit_length() // k + 2)
+    while low <= high:
+        middle = (low + high) // 2
+        power = middle ** k
+        if power == n:
+            return middle
+        if power < n:
+            low = middle + 1
+        else:
+            high = middle - 1
+    return None
+
+
+def _pi_estimate(x: float) -> float:
+    """Coarse prime-count estimate used only to scale stage-2 bounds."""
+    if x < 2.0:
+        return 0.0
+    logarithm = math.log(x)
+    return x / logarithm + x / (logarithm * logarithm)
+
+
+def _pminus1_split(n: int, budget: _Budget) -> int | None:
+    """Pollard p-1 stage 1; one bounded step per sieve pass, prime, and power.
+
+    The smoothness bound B1 derives from the remaining budget, so small
+    jobs stay cheap and large jobs may probe deeper. No probable-prime
+    result is treated as a prime certificate; failure falls back to the
+    exact wheel.
+    """
+    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 4))
+    flags = bytearray(b'\x01') * (b1 + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(b1) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
+    base = _gmpy.mpz(2) if _GMPY else 2
+    nz = _gmpy.mpz(n) if _GMPY else n
+    for prime in range(2, b1 + 1):
+        if flags[prime]:
+            budget.tick()
+            exponent = prime
+            while exponent * prime <= b1:
+                exponent *= prime
+            base = (_gmpy.powmod(base, exponent, nz) if _GMPY else pow(base, exponent, n))
+            divisor = int(_gmpy.gcd(base - 1, nz)) if _GMPY else math.gcd(base - 1, n)
+            if 1 < divisor < n:
+                return divisor
+            if divisor == n:
+                return None
+    # Stage 2 continuation: one prime factor of p-1 in (B1, B2] per factor.
+    # B2 scales with the remaining budget up to 2**27 so a single large
+    # prime up to ~134M can be reached. The walk streams straight from the
+    # sieve flags (no prime list is materialized) and charges one bounded
+    # step per prime plus one per newly seen gap; batched gcds isolate a
+    # factor, and a gcd of n is replayed prime-by-prime to split it.
+    remaining = budget.maximum - budget.evaluations
+    b2 = min(1 << 27, max(2048, remaining // 8))
+    if remaining >= 8_000_000:
+        b2 = 1 << 27
+    if b2 <= b1:
+        return None
+    while b2 > b1 + 1:
+        span = _pi_estimate(b2) - _pi_estimate(b1)
+        if math.isqrt(b2) + span + span / 256 + 128 <= remaining:
+            break
+        b2 = max(b1 + 1, int(b2 * 0.8))
+    if b2 <= b1:
+        return None
+    flags2 = bytearray(b'\x01') * (b2 + 1)
+    flags2[0:2] = b'\x00\x00'
+    for divisor_candidate in range(2, math.isqrt(b2) + 1):
+        budget.tick()
+        if flags2[divisor_candidate]:
+            start = divisor_candidate * divisor_candidate
+            flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
+    table = {}
+    # Anchor at base**b1 so the accumulator walks base**prime directly:
+    # a prime q in (B1, B2] is caught when base**(M*q) == 1 (mod p).
+    current = (_gmpy.powmod(base, b1, nz) if _GMPY else pow(base, b1, n))
+    product = current - 1
+    previous = b1
+    since_check = 0
+    seen: list[int] = []
+    for prime in range(b1 + 1, b2 + 1):
+        if not flags2[prime]:
+            continue
+        budget.tick()
+        gap = prime - previous
+        if gap not in table:
+            table[gap] = (_gmpy.powmod(base, gap, nz) if _GMPY else pow(base, gap, n))
+        current = current * table[gap] % nz
+        product = product * (current - 1) % nz
+        previous = prime
+        seen.append(current)
+        since_check += 1
+        if since_check == 256:
+            divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+            if 1 < divisor < n:
+                return divisor
+            if divisor == n:
+                # Both factors entered this window; replay it one prime at
+                # a time to isolate a single factor.
+                for saved in seen:
+                    budget.tick()
+                    step_divisor = int(_gmpy.gcd(saved - 1, nz)) if _GMPY else math.gcd(saved - 1, n)
+                    if 1 < step_divisor < n:
+                        return step_divisor
+                return None
+            since_check = 0
+            seen.clear()
+    if current is None:
+        return None
+    divisor = int(_gmpy.gcd(product, nz)) if _GMPY else math.gcd(product, n)
+    if 1 < divisor < n:
+        return divisor
+    if divisor == n:
+        for saved in seen:
+            budget.tick()
+            step_divisor = int(_gmpy.gcd(saved - 1, nz)) if _GMPY else math.gcd(saved - 1, n)
+            if 1 < step_divisor < n:
+                return step_divisor
+    return None
+
+def _pplus1_split(n: int, budget: _Budget) -> int | None:
+    """Williams p+1 stage 1 via Chebyshev composition of Lucas V sequences.
+
+    Finds p when p+1 is B1-smooth for at least one tried parameter. One
+    bounded step per prime power; the chain per power is at most
+    log2(B1) modular products. No probable-prime result is treated as a
+    prime certificate; failure falls back to the exact wheel.
+    """
+    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 8))
+    flags = bytearray(b'\x01') * (b1 + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(b1) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
+    nz = _gmpy.mpz(n) if _GMPY else n
+    # Several parameters: for primes whose p+1 smoothness is captured by a
+    # shared primorial, only parameters with P**2-4 outside that primorial
+    # can be effective, so later choices (29, 31) rescue those cases.
+    for parameter in (5, 7, 9, 13, 17, 23, 29, 31):
+        value = _gmpy.mpz(parameter) if _GMPY else parameter
+        # Degeneracy gate: when P**2-4 shares a factor with n the Lucas
+        # sequence cannot distinguish that factor (and a shared factor is
+        # itself a split); gcd == n abandons the parameter entirely.
+        budget.tick()
+        gate = int(_gmpy.gcd(value * value - 4, nz)) if _GMPY else math.gcd(parameter * parameter - 4, n)
+        if 1 < gate < n:
+            return gate
+        if gate == n:
+            continue
+        for prime in range(2, b1 + 1):
+            if not flags[prime]:
+                continue
+            budget.tick()
+            exponent = prime
+            while exponent * prime <= b1:
+                exponent *= prime
+            # U_e(value) through the (U_k, U_{k-1}) pair chain:
+            #   double: (U_2k, U_2k-1) = (U_k^2-2, U_k U_{k-1} - value)
+            #   add:    (U_2k+1, U_2k)  = (value U_2k - U_2k-1, U_2k)
+            high, low = value, 2 if not _GMPY else _gmpy.mpz(2)
+            # Start from the second-highest bit: the chain begins at k=1.
+            bit = exponent.bit_length() - 2
+            while bit >= 0:
+                doubled_high = (high * high - 2) % nz
+                doubled_low = (high * low - value) % nz
+                if (exponent >> bit) & 1:
+                    high, low = (value * doubled_high - doubled_low) % nz, doubled_high
+                else:
+                    high, low = doubled_high, doubled_low
+                bit -= 1
+            value = high
+            # A gcd after every prime power (reimann factor_plusone): no
+            # divisor is ever masked by a later power in the same chain.
+            budget.tick()
+            divisor = int(_gmpy.gcd(value - 2, nz)) if _GMPY else math.gcd(value - 2, n)
+            if 1 < divisor < n:
+                return divisor
+            if divisor == n:
+                break
+    return None
+
+
+def _ecm_add(x1, z1, x2, z2, xd, zd, nz):
+    """Montgomery differential add: returns P1+P2 given P1-P2 = (xd, zd)."""
+    u = (x1 + z1) * (x2 - z2) % nz
+    v = (x1 - z1) * (x2 + z2) % nz
+    return zd * (u + v) * (u + v) % nz, xd * (u - v) * (u - v) % nz
+
+
+def _ecm_dbl(x, z, a24, nz):
+    """Montgomery point doubling with a24 = (A+2)/4."""
+    s = (x + z) * (x + z) % nz
+    t = (x - z) * (x - z) % nz
+    return s * t % nz, (s - t) * (t + a24 * (s - t)) % nz
+
+
+def _ecm_ladder(x0, z0, exponent, a24, nz):
+    """Montgomery x-only ladder: returns (X, Z) of exponent times (x0, z0)."""
+    x2, z2 = 1, 0  # R0 = point at infinity
+    x3, z3 = x0, z0  # R1 = the base point
+    for bit in bin(exponent)[2:]:
+        if bit == "0":
+            x3, z3 = _ecm_add(x3, z3, x2, z2, x0, z0, nz)
+            x2, z2 = _ecm_dbl(x2, z2, a24, nz)
+        else:
+            x2, z2 = _ecm_add(x2, z2, x3, z3, x0, z0, nz)
+            x3, z3 = _ecm_dbl(x3, z3, a24, nz)
+    return x2, z2
+
+
+def _ecm_curve(nz, n, sigma, flags, b1, budget):
+    """ECM stage 1 on the Suyama curve for one sigma; returns a factor or None."""
+    u, v = sigma * sigma - 5, 4 * sigma
+    try:
+        if _GMPY:
+            x0 = (u ** 3) * _gmpy.invert(v ** 3, nz) % nz
+            a = ((v - u) ** 3 * (3 * u + v) * _gmpy.invert(4 * (u ** 3) * v, nz) - 2) % nz
+            a24 = (a + 2) * _gmpy.invert(4, nz) % nz
+        else:
+            x0 = (u ** 3) * pow(v ** 3, -1, n) % n
+            a = ((v - u) ** 3 * (3 * u + v) * pow(4 * (u ** 3) * v, -1, n) - 2) % n
+            a24 = (a + 2) * pow(4, -1, n) % n
+    except (ZeroDivisionError, ValueError):
+        # A non-invertible denominator already reveals a factor.
+        for denominator in (v ** 3, 4 * (u ** 3) * v, 4):
+            divisor = math.gcd(denominator, n)
+            if 1 < divisor < n:
+                return divisor
+        return None
+    xq, zq = x0, 1
+    for prime in range(2, b1 + 1):
+        if not flags[prime]:
+            continue
+        budget.tick()
+        exponent = prime
+        while exponent * prime <= b1:
+            exponent *= prime
+        xq, zq = _ecm_ladder(xq, zq, exponent, a24, nz)
+        # A gcd after every prime power (reimann factor_ecm): a hit is
+        # never masked by later powers, and gcd == n skips the curve
+        # instead of attempting to invert a non-unit.
+        budget.tick()
+        divisor = int(_gmpy.gcd(zq, nz)) if _GMPY else math.gcd(zq, n)
+        if 1 < divisor < n:
+            return divisor
+        if divisor == n:
+            return None
+    return None
+
+
+def _ecm_split(n: int, budget: _Budget) -> int | None:
+    """Lenstra ECM stage 1 on Montgomery curves with fixed Suyama sigmas.
+
+    Engages only above 80 bits where trial/rho budgets start to dominate;
+    smaller inputs use the exact wheel directly. One bounded step per
+    prime-power scalar multiplication, and the ladder work inside each
+    step is bounded by log2(B1). No probable-prime result is treated as a
+    prime certificate; failure falls back to the exact wheel.
+    """
+    if n.bit_length() < 80:
+        return None
+    b1 = min(1_048_576, max(1024, (budget.maximum - budget.evaluations) // 8))
+    flags = bytearray(b'\x01') * (b1 + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(b1) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
+    prime_count = sum(flags)
+    remaining = budget.maximum - budget.evaluations
+    curves = max(1, min(8, remaining // max(1, 8 * prime_count)))
+    nz = _gmpy.mpz(n) if _GMPY else n
+    for sigma in range(6, 6 + curves):
+        divisor = _ecm_curve(nz, n, sigma, flags, b1, budget)
+        if divisor is not None:
+            return divisor
+    return None
+
+
+def _mpqs_split(n: int, budget: _Budget) -> int | None:
+    """Frozen single-polynomial MPQS, adapted from the Reimann factorization tree.
+
+    Engages between 80 and 110 bits where sieving beats rho/ECM budgets;
+    outside that range it abstains and the exact wheel finishes. One
+    bounded step per sieve polynomial, candidate relation and kernel
+    dependency. The frozen module is hash-pinned and only ever returns a
+    proper divisor or None; the final factorization is always certified by
+    the independent exact checker. numpy is required for this arm; without
+    it the arm abstains.
+    """
+    bits = n.bit_length()
+    if not _MPQS or not 80 <= bits <= 110:
+        return None
+    scale = max(0, (bits - 96) // 16)
+    factor_base = min(16000, 4000 << scale)
+    max_polys = min(8000, 2000 << scale)
+    try:
+        divisor = _mpqs_impl(n, B=factor_base, M=1 << 16,
+                            max_polys=max_polys, tick=budget.tick)
+    except RuntimeError:
+        return None
+    if type(divisor) is not int or not 1 < divisor < n or n % divisor:
+        return None
+    return divisor
+
+
+def _siqs_split(n: int, budget: _Budget) -> int | None:
+    """Self-initializing quadratic sieve built on the frozen MPQS pieces.
+
+    Multi-prime a with four CRT b roots per selection, engaging from 80 to
+    102 bits so every found factor stays inside the exact certification
+    ceiling. One bounded step per a-selection, per polynomial, per
+    relation and per kernel dependency. Returns a proper divisor or None;
+    the independent exact checker certifies the complete factorization.
+    numpy is required; without it the arm abstains.
+    """
+    bits = n.bit_length()
+    if not _SIQS or not 80 <= bits <= 102:
+        return None
+    if bits <= 96:
+        factor_base, max_a = 4000, 200
+    else:
+        factor_base, max_a = 8000, 600
+    divisor = _siqs_impl(n, B=factor_base, M=1 << 16, max_a=max_a, tick=budget.tick)
+    if type(divisor) is not int or not 1 < divisor < n or n % divisor:
+        return None
+    return divisor
+
+
+def _squfof_split(n: int, budget: _Budget) -> int | None:
+    """Frozen SQUFOF from the Reimann tree: the ambiguous-form class-group walk.
+
+    Engages from 40 to 96 bits where the wheel gets slow and rho/ECM are
+    not yet needed; outside that range it abstains and the exact wheel
+    finishes. One bounded step per reduced-form cycle iteration and per
+    multiplier. Returns a proper divisor or None; the independent exact
+    checker certifies the complete factorization.
+    """
+    if not _SQUFOF or not 40 <= n.bit_length() <= 96:
+        return None
+    divisor = _squfof_impl(n, tick=budget.tick)
+    if type(divisor) is not int or not 1 < divisor < n or n % divisor:
+        return None
+    return divisor
+
+
+def _factor(job: dict, strategy: str, budget: _Budget, *, allow_power: bool = True) -> dict:
+    budget.check()
+    n = job["problem"]["n"]
+    # Shared pattern pre-step for every arm: exact perfect-power recognition.
+    # One bounded tick per exponent probe; the binary search inside each
+    # probe is at most bit-length multiplications. A recognized power is
+    # factored through its root so the complete factor list stays exact.
+    if allow_power and n >= 4:
+        for exponent in range(2, n.bit_length()):
+            budget.tick()
+            budget.pattern_probes += 1
+            root = _integer_kth_root(n, exponent)
+            if root is not None:
+                sub = _factor({"problem": {"n": root}}, strategy, budget)
+                return {"factors": sorted(sub["factors"] * exponent)}
+    if strategy == "residue_wheel":
+        from .residue_factor import factor_residue
+        return factor_residue(n, budget,
+                              lambda remaining, shared: _trial_factors(remaining, "wheel_trial", shared))
+    if strategy in ("compact_gcd", "compact_uniform", "compact_weighted"):
+        from .compact_arm import factor_compact
+        return factor_compact(n, strategy, budget,
+                              lambda remaining, shared: _trial_factors(remaining, "wheel_trial", shared))
+    if strategy in ("odd_trial", "wheel_trial"):
+        return {"factors": _trial_factors(n, strategy, budget)}
+    pending = [n]
+    factors: list[int] = []
+    splitter = {"fermat_wheel": _fermat_split, "rho_wheel": _rho_split,
+                "pminus1": _pminus1_split, "pplus1": _pplus1_split,
+                "ecm": _ecm_split, "mpqs": _mpqs_split,
+                "squfof": _squfof_split, "siqs": _siqs_split}[strategy]
+    while pending:
+        remaining = pending.pop()
+        # One gcd strips every small prime before heuristic proposals;
+        # every extraction is charged as one bounded step.
+        remaining = _strip_small(remaining, budget, factors)
+        if remaining == 1:
+            continue
+        if remaining < 121:
+            factors.append(remaining)  # All primes <= sqrt(120) were checked.
+            continue
+        if remaining <= 65_535:
+            # At most 86 distinct wheel positions suffice in this range. In particular,
+            # after splitting a semiprime its small prime factors should not
+            # spend hundreds of rho steps looking for nonexistent divisors.
+            factors.extend(_trial_factors(remaining, "wheel_trial", budget))
+            continue
+        divisor = splitter(remaining, budget)
+        if divisor is None:
+            factors.extend(_trial_factors(remaining, "wheel_trial", budget))
+        else:
+            pending.extend((divisor, remaining // divisor))
+    return {"factors": sorted(factors)}
+
+
+def _checker_primes(budget: _Budget, limit: int) -> tuple[int, ...] | None:
+    """Exact prime table through the requested limit, or None when that table
+    would need more than the sieve allocation cap.
+
+    Construction is timed and charged to the first independent check; only a
+    complete immutable table is cached and only the largest table is retained.
+    The solver never consults this table. Each sieve scan pass and each emitted
+    prime counts one bounded construction step. Callers that receive None use
+    exhaustive wheel trial division instead, still under the same budget.
+    """
+    global _VERIFIER_PRIMES, _VERIFIER_PRIMES_LIMIT
+    if limit > _SIEVE_LIMIT_CAP:
+        return None
+    if _VERIFIER_PRIMES is not None and _VERIFIER_PRIMES_LIMIT >= limit:
+        return _VERIFIER_PRIMES
+    flags = bytearray(b'\x01') * (limit + 1)
+    flags[0:2] = b'\x00\x00'
+    for divisor in range(2, math.isqrt(limit) + 1):
+        budget.tick()
+        if flags[divisor]:
+            start = divisor * divisor
+            flags[start:limit + 1:divisor] = b'\x00' * ((limit - start) // divisor + 1)
+    primes = []
+    for value in range(2, limit + 1):
+        if flags[value]:
+            budget.tick()
+            primes.append(value)
+    _VERIFIER_PRIMES, _VERIFIER_PRIMES_LIMIT = tuple(primes), limit
+    return _VERIFIER_PRIMES
+
+
+def _trial_prime(prime: int, budget: _Budget) -> bool:
+    """Exhaustive 6k±1 trial division; exact, solver-independent, bounded."""
+    if prime == 2 or prime == 3:
+        return True
+    if prime % 2 == 0 or prime % 3 == 0:
+        return False
+    probe = _gmpy.mpz(prime) if _GMPY and prime.bit_length() > 64 else prime
+    divisor, step = 5, 2
+    while divisor * divisor <= prime:
+        budget.tick()
+        if probe % divisor == 0:
+            return False
+        divisor += step
+        step = 6 - step
+    return True
+
+
+def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
+    budget.check()
+    if job["kind"] == PATTERN_KIND:
+        return verify_pattern(job, candidate, budget)
+    if type(candidate) is not dict:
+        return False, "candidate must be an object"
+    if job["kind"] == _KINDS[0]:
+        if set(candidate) != {"x", "objective"} or any(type(v) is not int for v in candidate.values()):
+            return False, "malformed minimization candidate"
+        targets = job["problem"]["targets"]
+        lo, hi = job["domain"]["x_min"], job["domain"]["x_max"]
+        n, s, ss = len(targets), sum(targets), sum(t * t for t in targets)
+        # Independent exhaustive checker uses polynomial expansion, not the
+        # solver's distance loop or mean-based candidate construction.
+        best = None
+        for x in range(lo, hi + 1):
+            budget.tick()
+            item = (n * x * x - 2 * s * x + ss, x)
+            if best is None or item < best:
+                best = item
+        return (candidate["objective"], candidate["x"]) == best, "exhaustive integer optimum; ties choose smallest x"
+    if set(candidate) != {"factors"} or type(candidate["factors"]) is not list:
+        return False, "malformed factor candidate"
+    factors = candidate["factors"]
+    n = job["problem"]["n"]
+    # Every factor is at least 2, so n.bit_length() bounds the possible factor
+    # count exactly; the small floor keeps conventional jobs simple.
+    if (not 1 <= len(factors) <= max(32, n.bit_length() + 1) or
+            any(type(p) is not int or not 2 <= p <= n for p in factors)):
+        return False, "invalid factor range or count"
+    if factors != sorted(factors) or math.prod(factors) != n:
+        return False, "factor product or ordering mismatch"
+    # Prime trial division is exhaustive: any composite integer has a prime
+    # divisor no larger than its square root. Sieve construction and traversal
+    # are separate from every solver and remain bounded under the same deadline;
+    # above the sieve allocation cap, wheel trial division carries the check.
+    table_limit = max(math.isqrt(prime) for prime in set(factors))
+    primes = _checker_primes(budget, table_limit)
+    if primes is None:
+        for prime in set(factors):
+            if not _trial_prime(prime, budget):
+                return False, "composite factor"
+        return True, "exact product and bounded exhaustive wheel trial division through each factor's square root"
+    for prime in set(factors):
+        limit = math.isqrt(prime)
+        probe = _gmpy.mpz(prime) if _GMPY and prime.bit_length() > 64 else prime
+        for divisor in primes:
+            if divisor > limit:
+                break
+            budget.tick()
+            if probe % divisor == 0:
+                return False, "composite factor"
+    return True, "exact product and complete sieve-prime divisibility through each factor's square root"
+
+
+def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = True) -> dict:
+    """Execute an allowlisted job; return a signed, JSON-serializable receipt.
+
+    Strategies come from strategies_for(kind). The aliases
+    analytic/baseline select the corresponding strategy for that job kind.
+    max_evaluations applies independently to candidate and baseline searches.
+    All phases share timeout_ms; checker evaluations are capped separately.
+    """
+    started = time.perf_counter()
+    kind = job.get("kind") if type(job) is dict else None
+    receipt = {"schema_version": 1, "kind": kind if type(kind) is str else None,
+               "job": None, "job_id": None, "status": "rejected",
+               "arm": {"name": "offline_exact", "version": VERSION, "strategy": None},
+               "candidate": None, "baseline": None,
+               "verification": {"passed": False, "independent": True, "checker": None,
+                                "reason": "not run", "cost": {"evaluations": 0, "elapsed_ms": 0.0}},
+               "cost": {"evaluations": 0, "elapsed_ms": 0.0, "total_evaluations": 0,
+                        "total_elapsed_ms": 0.0, "verified_evaluations": 0, "verified_elapsed_ms": 0.0},
+               "errors": []}
+    if type(kind) is str and kind not in _KINDS:
+        receipt["status"] = "unsupported"
+        receipt["errors"] = ["job kind is not registered"]
+        return _seal(receipt)
+    try:
+        job = validate_job(job)
+        if type(compare_baseline) is not bool:
+            raise InvalidJob("compare_baseline must be boolean")
+        baseline_strategy, preferred = strategies_for(kind)[:2]
+        if strategy is None or strategy == "analytic":
+            strategy = preferred
+        elif strategy == "baseline":
+            strategy = baseline_strategy
+        if type(strategy) is not str or strategy not in strategies_for(kind):
+            raise InvalidJob("strategy is not registered for this job")
+    except (InvalidJob, TypeError, ValueError) as exc:
+        receipt["errors"] = [str(exc)]
+        return _seal(receipt)
+    receipt["job"] = job
+    receipt["job_id"] = hashlib.sha256(_canonical(job)).hexdigest()
+    receipt["arm"]["strategy"] = strategy
+    receipt["cost"].update(_work_units(kind, strategy))
+    receipt["verification"]["checker"] = job["verify"]
+    deadline = started + job["budget"]["timeout_ms"] / 1000
+    budget = _Budget(job["budget"]["max_evaluations"], deadline)
+    solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern}[kind]
+    try:
+        receipt["candidate"] = solver(job, strategy, budget)
+    except BudgetExhausted as exc:
+        receipt["status"] = "budget_exhausted"
+        receipt["errors"].append(str(exc))
+    except (ValueError, OSError) as exc:
+        # A missing/corrupt pinned implementation is a rejected operation,
+        # never permission to load a different artifact or trust its output.
+        receipt["status"] = "rejected"
+        receipt["errors"].append(str(exc))
+    receipt["cost"].update(budget.cost())
+    if receipt["candidate"] is not None:
+        checker_budget = _Budget(CHECKER_MAX_EVALUATIONS, deadline)
+        receipt["verification"]["setup_included"] = kind == _KINDS[1] and _VERIFIER_PRIMES is None
+        try:
+            passed, reason = _verify(job, receipt["candidate"], checker_budget)
+            receipt["verification"].update(passed=passed, reason=reason)
+            receipt["status"] = "verified" if passed else "rejected"
+        except BudgetExhausted as exc:
+            receipt["status"] = "budget_exhausted"
+            receipt["verification"]["reason"] = str(exc)
+            receipt["errors"].append(str(exc))
+        receipt["verification"]["cost"] = checker_budget.cost()
+    verify_cost = receipt["verification"]["cost"]
+    receipt["cost"]["verified_evaluations"] = receipt["cost"]["evaluations"] + verify_cost["evaluations"]
+    receipt["cost"]["verified_elapsed_ms"] = receipt["cost"]["elapsed_ms"] + verify_cost["elapsed_ms"]
+    if compare_baseline and receipt["status"] == "verified":
+        if strategy == baseline_strategy:
+            base = {"candidate": copy.deepcopy(receipt["candidate"]), "status": "verified",
+                    "strategy": baseline_strategy, "cost": dict(receipt["cost"]), "reused_candidate": True}
+        else:
+            baseline_budget = _Budget(job["budget"]["max_evaluations"], deadline)
+            base = {"candidate": None, "status": "budget_exhausted", "strategy": baseline_strategy,
+                    "cost": {}, "reused_candidate": False}
+            try:
+                base["candidate"] = solver(job, baseline_strategy, baseline_budget)
+                base["status"] = "verified" if base["candidate"] == receipt["candidate"] else "rejected"
+            except BudgetExhausted:
+                pass
+            except (ValueError, OSError) as exc:
+                base["status"] = "rejected"
+                base["error"] = str(exc)
+            base["cost"] = baseline_budget.cost()
+            base["cost"].update(_work_units(kind, baseline_strategy))
+            base["cost"]["verified_evaluations"] = base["cost"]["evaluations"] + verify_cost["evaluations"]
+            base["cost"]["verified_elapsed_ms"] = base["cost"]["elapsed_ms"] + verify_cost["elapsed_ms"]
+            base["verification_cost_reused"] = True
+        receipt["baseline"] = base
+    base_cost = receipt["baseline"]["cost"] if receipt["baseline"] and not receipt["baseline"]["reused_candidate"] else {}
+    receipt["cost"]["total_evaluations"] = receipt["cost"]["verified_evaluations"] + base_cost.get("evaluations", 0)
+    receipt["cost"]["total_elapsed_ms"] = max(0.0, (time.perf_counter() - started) * 1000)
+    return _seal(receipt)
+
+
+def dispatch_for_pool(job: dict, strategy: str, compare_baseline: bool) -> dict:
+    """Picklable dispatch entry point for parallel CLI batches.
+
+    Worker processes import this function through the package (never
+    through __main__) and receive the episode receipt key via the pool
+    initializer, so every receipt re-authenticates in the parent exactly
+    as in serial evaluation."""
+    return dispatch(job, strategy=strategy, compare_baseline=compare_baseline)
+
+
+def verify_receipt(receipt: Any, *, timeout_ms: int | float | None = None) -> bool:
+    """Authenticate in-process measurements and independently recheck the answer.
+
+    A plain flag or a self-reported cost cannot train the learner. Persisted
+    receipts from another process must be regenerated through dispatch. A
+    caller's remaining deadline can bound this entire authentication/recheck;
+    invalid or exhausted timeout_ms returns False without accepting evidence.
+    """
+    try:
+        started = time.perf_counter()
+        if timeout_ms is None:
+            timeout_ms = MAX_TIMEOUT_MS
+        if type(timeout_ms) not in (int, float) or not math.isfinite(timeout_ms) or not 0 < timeout_ms <= MAX_TIMEOUT_MS:
+            return False
+        deadline = started + timeout_ms / 1000
+        if type(receipt) is not dict:
+            return False
+        payload = copy.deepcopy(receipt)
+        auth = payload.pop("authentication")
+        expected = hmac.new(_RECEIPT_KEY, _canonical(payload), hashlib.sha256).hexdigest()
+        if auth.get("scope") != "current_process" or not hmac.compare_digest(auth.get("mac", ""), expected):
+            return False
+        if payload["status"] != "verified" or not payload["verification"]["passed"]:
+            return False
+        job = validate_job(payload["job"])
+        if hashlib.sha256(_canonical(job)).hexdigest() != payload["job_id"]:
+            return False
+        checker = _Budget(CHECKER_MAX_EVALUATIONS, deadline)
+        passed = _verify(job, payload["candidate"], checker)[0]
+        checker.check()
+        return passed
+    except (KeyError, TypeError, ValueError, AttributeError, BudgetExhausted, OverflowError, RecursionError):
+        return False
+
+
+def registry_schema() -> dict:
+    """JSON Schema for the complete allowlisted job union."""
+    integer = {"type": "integer", "minimum": -(10**9), "maximum": 10**9}
+    budget = {"type": "object", "additionalProperties": False,
+              "required": ["max_evaluations", "timeout_ms"], "properties": {
+                  "max_evaluations": {"type": "integer", "minimum": 1, "maximum": MAX_EVALUATIONS},
+                  "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS}}}
+    minimize = {"type": "object", "additionalProperties": False,
+                "required": ["kind", "problem", "domain", "budget", "verify"], "properties": {
+                    "kind": {"const": _KINDS[0], "type": "string"}, "budget": budget,
+                    "verify": {"const": "independent_integer_enumeration", "type": "string"},
+                    "problem": {"type": "object", "additionalProperties": False, "required": ["objective", "targets"],
+                                "properties": {"objective": {"type": "string", "const": "sum_squared_distance"},
+                                               "targets": {"type": "array", "items": integer, "minItems": 1, "maxItems": MAX_TARGETS}}},
+                    "domain": {"type": "object", "additionalProperties": False, "required": ["x_min", "x_max"],
+                               "properties": {"x_min": integer, "x_max": integer}}}}
+    factor = {"type": "object", "additionalProperties": False,
+              "required": ["kind", "problem", "budget", "verify"], "properties": {
+                  "kind": {"const": _KINDS[1], "type": "string"}, "budget": budget,
+                  "verify": {"type": "string", "const": "independent_prime_product"},
+                  "problem": {"type": "object", "additionalProperties": False, "required": ["n"],
+                              "properties": {"n": {"type": "integer", "minimum": 2}}}}}
+    return {"oneOf": [minimize, factor, pattern_schema()]}
+
+
+def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
+    """OpenAI-compatible function schema, one tool per registered job kind."""
+    if kind not in _KINDS:
+        raise ValueError("unsupported job kind")
+    descriptions = {
+        _KINDS[0]: ("Run a bounded offline exact integer minimization with independent "
+                    "enumeration verification. No code or commands accepted."),
+        _KINDS[1]: ("Factor an integer of ANY size: there is no 32-bit input cap and no "
+                    "upper bound on n; arbitrary-precision inputs are accepted. Runs are "
+                    "bounded only by the evaluation budget and deadline, and every answer "
+                    "is independently verified. Never reject a number for its magnitude."),
+        PATTERN_KIND: ("Run a bounded offline exact numeric pattern fit with independent "
+                       "held-out verification. No code or commands accepted."),
+    }
+    return {"type": "function", "function": {
+        "name": "solve_" + kind,
+        "description": descriptions[kind],
+        "parameters": registry_schema()["oneOf"][_KINDS.index(kind)]}}
+
+
+def tools_schema() -> list[dict]:
+    return [tool_schema(kind) for kind in _KINDS]

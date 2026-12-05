@@ -1,0 +1,43 @@
+{
+  "kind": "numeric_pattern_fit",
+  "problem": {
+    "training": [
+      {
+        "x": 0,
+        "y": 3
+      },
+      {
+        "x": 1,
+        "y": 5
+      },
+      {
+        "x": 2,
+        "y": 7
+      }
+    ],
+    "validation": [
+      {
+        "x": 3,
+        "y": 9
+      },
+      {
+        "x": 4,
+        "y": 11
+      },
+      {
+        "x": 5,
+        "y": 13
+      }
+    ],
+    "predict_x": [
+      6,
+      7
+    ],
+    "max_degree": 1
+  },
+  "budget": {
+    "max_evaluations": 10000,
+    "timeout_ms": 1000
+  },
+  "verify": "independent_rational_holdout"
+}

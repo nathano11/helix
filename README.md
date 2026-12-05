@@ -1,0 +1,154 @@
+# HELIX — organism workspace
+
+HELIX is a local learning harness around an existing Qwen server: checked numerical arms, persistent strategy selection, bounded genetic experiments, scoped vector memory, a visual ancestry explorer, and reproducible evaluation. It is finite, local software; decentralized colonies and unrestricted universal solving are not implemented.
+
+Version 0.3 adds an exact geometry lab, packed modular filters, online integer policy weights, and bounded batch consolidation. See `GEOMETRY_RELEASE_REPORT.md` for the executed comparison and `GEOMETRY_SOURCE_AUDIT.md` for the Reimann source mapping. The previous 0.2 release ZIP and its acceptance report are preserved historical artifacts.
+
+## Start
+
+From this project directory in a normal PowerShell terminal:
+
+```powershell
+python -B -m qwen_learning serve
+```
+
+Open [HELIX on port 8092](http://127.0.0.1:8092/). It uses the existing model at [port 8091](http://127.0.0.1:8091/) without restarting it. Python 3.10+ and the standard library are sufficient. `Start-Learning.ps1` provides the same startup; `bash start-learning.sh` works from the project's WSL-mounted path. Keep `qwen_learning/ui.html` beside `service.py` when copying the package.
+
+- **Chat:** automatic tool selection, optional memory recall, ordinary answers, or explicit typed jobs. Chat text is not automatically archived or trained on.
+- **Organism:** bounded generations, branching, recipe DNA, ancestry, node inspection, and consolidation of verified candidates.
+- **Memory:** search, explicit notes, evidence lineage, scope metadata, and forgetting.
+- **Evidence:** inspect this browser session's returned receipts, export JSON, and copy the local test command.
+- **Geometry lab:** open [the exact cube and modular views](http://127.0.0.1:8092/geometry). Rotate the 64-address cube, inspect projection collisions, compare mod 8/16/24, and explicitly run checked residue learning. Its blue/red tetrahedra carry actual address labels.
+
+The lattice replays **recorded evaluation events** after a run finishes; it is not a streaming view. Node states and champions come from each event's snapshot. Idle particles are decorative, not simulated learning. Reduced-motion preferences are respected.
+
+## Commands
+
+Global options precede the command: `--state PATH`, `--base-url http://127.0.0.1:8091`, and `--model qwen4-35b-a3b`.
+
+```powershell
+python -B -m qwen_learning job examples/minimize.json
+python -B -m qwen_learning job examples/factor.json --no-learn
+python -B -m qwen_learning auto "Factor 10403 using at most 10000 evaluations and 1000 ms."
+python -B -m qwen_learning solve "Minimize squared distance to 2, 7 and 8 over integers 0 to 20."
+python -B -m qwen_learning organism examples/factor.json --generations 3 --branching 2 --max-nodes 16 --seed 0 --timeout-ms 5000
+python -B -m qwen_learning remember "Use explicit evaluation budgets for numerical experiments."
+python -B -m qwen_learning recall "evaluation budgets"
+python -B -m qwen_learning forget MEMORY_ID_RETURNED_BY_RECALL
+python -B -m qwen_learning status
+python -B -m qwen_learning rollback
+python -B -m qwen_learning geometry 10403 --moduli 8 16 24 --rotation 7
+python -B -m qwen_learning geometry 10403 --run --max-positions 128
+python -B -m qwen_learning batch examples/batch.json --batch-size 8
+python -B -m qwen_learning tune-batches examples/tuning-training.json examples/tuning-validation.json
+python -B -m qwen_learning batch examples/batch.json --batch-size auto
+python -B -m qwen_learning factor 4294967297 --strategy wheel_trial
+python -B -m qwen_learning organism examples/factor.json --generations 3 --workers 8
+python -B -m qwen_learning factor 10403 --all --workers 8 --no-baseline
+python -B -m qwen_learning contribution --output state-live/contribution.json
+python -B -m qwen_learning campaign 2974985406959806750341908499181016941 --arm pminus1 --state state-live/campaign-v5.json --chunks 20 --budget 1000000
+python -B -m qwen_learning sweep examples/factor.json --seeds 8 --generations 4 --max-nodes 64
+python -B -m qwen_learning sweep examples/factor.json --seeds 16 --swarm-workers 8
+python -B -m qwen_learning nfs 549957173251
+python -B -m qwen_learning batch-policy
+python -B -m qwen_learning batch-rollback
+python -B -m qwen_learning test-all --output runs/my-acceptance
+```
+
+Direct `job` and `organism` commands do not need model access. `auto --no-memory` disables recall; `job --strategy baseline` forces the simple installed baseline. `--explore` on `job`, `solve`, or `auto` requests explicit strategy exploration. Resume the same organism job and settings with `organism ... --resume`; restored champions are rechecked before certification.
+
+## What executes and learns
+
+| Job | Installed approaches | Independent evidence |
+| --- | --- | --- |
+| `bounded_integer_minimization` | Enumeration; exact mean candidates | Exact bounded objective check |
+| `integer_factorization` | `odd_trial`, `wheel_trial`, `fermat_wheel`, `rho_wheel`, `compact_gcd`, `compact_uniform`, `compact_weighted`, `residue_wheel`, `pminus1`, `pplus1`, `ecm`, `mpqs`, `squfof`, `siqs` | Product reconstruction and prime-factor checking |
+| `numeric_pattern_fit` | Lagrange and Newton polynomial fits | Exact rational checks on separately supplied validation points |
+
+Compact factor strategies use pinned, checked compact data; their eligible domain ends at 1,000,000, with an explicit exact-wheel fallback above it. The original frozen project data remains untouched. Costs include compact initialization, verification and fallback where applicable; learned routing does not automatically beat the baseline.
+
+`integer_factorization` accepts integers of any size: there is no 32-bit input cap. Solver budgets allow up to 16,000,000 evaluations and ten-minute deadlines. The independent checker scales its prime table to the largest submitted factor (sieve allocation is capped, with exhaustive wheel trial division above it) under its own 16,000,000-step cap and the shared deadline. Runs that would exceed a budget report `budget_exhausted` honestly; an unverified answer is never accepted, and no probable-prime shortcut is used.
+
+Every factor arm starts with a shared pattern pre-step that recognizes exact perfect powers (`n = a**k`) and factors them through their root. `pminus1` runs Pollard p-1 stage 1 with a smoothness bound derived from the remaining budget; `pplus1` runs Williams p+1 stage 1 through Chebyshev composition of Lucas V sequences with eight parameters, so p+1-smooth factors whose small primes all share a primorial are still reached; `ecm` runs Lenstra ECM stage 1 on Montgomery curves with fixed Suyama sigmas (engaging above 80 bits, where trial/rho budgets start to dominate); `mpqs` runs a hash-pinned single-polynomial quadratic sieve adapted from the Reimann factorization tree (engaging from 80 to 110 bits — it verifies 97-bit semiprimes in under a second on this machine); `squfof` runs the hash-pinned Gower-Wagstaff square-forms walk — the ambiguous-form realization of the class-group 2-part — engaging from 40 to 96 bits (64-bit semiprimes in ~30 ms); `pminus1` also runs a stage-2 continuation whose bound scales with the remaining budget up to 2^27 (single large primes of p-1 up to ~134M, streamed straight from the sieve flags with batched gcds and a per-window replay that isolates one factor); `pplus1` takes a gcd after every prime power with a P^2-4 degeneracy gate per parameter, and `ecm` takes a gcd after every prime power and skips a curve when the gcd is n (reimann factor_plusone/factor_ecm hardening), so no divisor is ever masked inside a chain; and `rho_wheel` uses Brent cycle detection with batched gcd, capped so the exact wheel fallback always keeps enough budget to finish. These are still bounded classical methods: a random 2048-bit RSA-style semiprime is not factorable by this harness (or by any comparable local software) — an exhausted budget is reported honestly, never a fabricated factorization.
+
+A GNFS project lives in `qwen_learning/nfs_scaffold.py` with the `nfs` CLI command: monic polynomial selection (f(m) = n exactly), rational/algebraic lattice log-sieving over a numpy grid, the frozen GF(2) kernel, an exact rational square root, and Montgomery's algebraic square root (quadratic-character columns make every kernel dependency an exact square; a field sqrt seeds a Newton lift whose p-adic precision doubles per step; an effective coefficient bound turns two consecutive identical reconstructions into an exactness witness). The whole pipeline is verified end to end: `nfs 549957173251` factors 8193^3 + 8193 + 1 into 2111 * 260519741 in ~2.6 s; every sieved relation is two-side smooth; every kernel dependency squares the rational product exactly. Lattice sieving with special-q, block Lanczos, and parameter optimization are explicitly not implemented.
+
+## Contribution learning and campaigns
+
+`contribution` measures when each strategy wins: every registered arm runs through the normal verified dispatch on a deterministic corpus (small factors, perfect powers, Fermat-close pairs, p-1/p+1-smooth semiprimes, generic semiprimes from 16 to 80 bits) and the report attributes each verified win to its strategy, per bucket of runtime-detectable features (bit length, perfect-power form, Fermat closeness). On the reference machine the full study takes about a minute: pminus1 leads with 6/28 wins, wheel_trial and fermat_wheel take 5 and 4, squfof and compact_gcd take 4 each, residue_wheel 3, rho and odd_trial 1 each; ecm, pplus1, mpqs and siqs win zero cases on this corpus because their niches (80+ bits with matching structure) sit outside it - the table records that honestly instead of inventing wins. The report also writes a priors map (bucket -> winning strategy); organism --priors REPORT reorders the unseen-strategy preference toward the measured winner for the current job bucket. Priors are ordering hints only: they never bypass receipts, budgets, or the exact checker.
+
+`campaign` keeps a sealed, chunk-advanceable state for a fixed classical attack (Pollard p-1 stage 1+2 with B2 up to 2^27, or Brent rho), so progress survives budget exhaustion instead of being discarded - the build-up-digit-by-digit mode. Every state is sha256-chained, re-validated before use, metered per operation class (sieve/modexp/modmul/gcd), and every reported divisor is re-verified by exact division. Five 1M-evaluation chunks split 2974985406959806750341908499181016941 this way (the last chunk of stage 2 caught q = 2053342588621326463). Campaigns change no asymptotic bound: on a random 2048-bit semiprime the same campaign exhausts its window honestly and reports no factor.
+
+Speed: trial division strips all primes below 24 with one gcd and recomputes its square root only on each split; an optional GMP backend (`pip install gmpy2`) accelerates the modulo work for large inputs, with identical results when it is absent; budget deadlines are sampled every 64 steps instead of on every tick. Measured on this machine: 2048-bit wheel scans ~15x faster, rho ~5x, p-1 ~6x. Organism episodes can additionally evaluate independent nodes through a local process pool (`--workers N`, 1-32): receipts, logical results and checkpoints are identical to the serial path, and a broken pool degrades to serial with an explicit fallback note.
+
+A model-proposed numeric pattern must exactly match one user-supplied JSON job or JSON problem containing `training`, `validation`, `predict_x` and `max_degree`. Missing or changed evidence returns `needs_data` without execution, learning, or receipt persistence. A full job also binds its budget and verifier. Pattern fits certify supplied finite observations, not a universal law or reliable extrapolation.
+
+Verified tasks can trigger one additional bounded challenger. Alternatives rotate rather than repeatedly testing the first one. The learner authenticates and rechecks receipts, requires distinct comparison evidence, preserves a deterministic baseline, and retains rollback history. Heterogeneous strategies use measured-cost admission; matching work units can use work comparisons. A faster solver does not establish faster full workflow execution.
+
+Admitted strategies normally skip baseline replay between audits. Audit slots are reserved persistently in blocks; each new learner instance audits its first learning request, and reservations may leave gaps. The request counter is a reservation identifier, not a completed-task count. Processing timing excludes final receipt persistence; the evaluation harness measures caller wall time separately.
+
+## DNA, generations and consolidation
+
+`batch` accepts a JSON list of up to 128 typed jobs. Verified updates remain visible within each block; policy, memory and receipts are flushed synchronously at the block boundary. Default blocks contain eight jobs. Each job retains its original limits and verification. A crash can lose the current uncommitted block; prepared receipts make partial commits explicit. `batch --phase holdout` executes without updating policy, memory or schedules.
+
+`tune-batches` measures a bounded set of consolidation sizes on caller-provided calibration jobs. It locks one candidate before comparing it with the baseline on separate validation jobs. These private measurement runs exercise learning writes, then discard the derived policy and memory; only a checked batch-size setting can be retained. Automatic batch execution uses the admitted setting or falls back to eight. Tuning cost and estimated break-even volume remain visible. Runtime tuning changes consolidation, never verification rules or per-job budgets.
+
+The geometry lab separates three different constructions: original tower angle sums, raw factor-residue pairs, and Fermat center filters. Native Reimann wheel motion is an arithmetic 64-cycle; the 24 rigid cube rotations are display symmetries and do not authorize factor pruning. Mod 8 and 16 share information. Combining mod 16 with mod 24 uses period 48. The executable residue engine also supports mod 32/48/64/96, with combined periods bounded by 192.
+
+`residue_wheel` is available to normal arm selection and organism strategy genes. It uses a fixed mod 16/24 filter, a 64-position Fermat search window, and exact wheel fallback. Its bounded cache stores only public residue masks. The geometry lab's separate online controller learns which of eleven fixed views to use; its real signed-int16 weights update from authenticated timings and can change subsequent choices. It requires matched versions, search bounds, cache modes and deadlines, and never trains on reserved evaluation inputs. These are harness policy weights; Qwen tensors are unchanged. Inspecting or rotating a view performs no learning or factor search.
+
+Recipe DNA version 2 packs four bytes: **version, strategy ID, mutation rate, exploration rate**. Its 16 A/C/G/T letters represent 32 bits at two bits per letter; a packed representation uses four bytes, while the readable text uses more. This is an exact encoding, not arbitrary-text compression or an information multiplier. The episode's random seed is separate from the recipe.
+
+The strategy gene selects an installed arm. Mutation and exploration genes control offspring generation and can undergo bounded edits. They cannot rewrite the objective, verifier, registry or resource limits. Exploration retains a nonzero floor. Chat dispatch and organism episodes share the same authenticated strategy-admission store, so an admitted strategy can seed either path and rollback applies to both. Superiority of inherited mutation/exploration rates has not been demonstrated.
+
+Episodes have at most twelve generations, branching six, and 256 nodes. Equivalent deterministic strategies are evaluated once per episode; duplicate descendants gain no new evidence. Offspring slots are distributed round-robin across verified survivors so late survivors are not starved, exploration prefers strategies never dispatched this episode, and a parent whose offspring all failed receives a recorded exploration boost — an executable heuristic whose superiority over fixed rates is not established. Champion and observed rankings use deterministic verified solver work first with wall time only as a tiebreak, so episode results no longer depend on timing noise. Consolidation ranks freshly verified candidates, retains lineage, and checkpoints the run. Resume revalidates saved evidence. An episode's fastest observed candidate is not automatically a globally promoted policy or native model adapter.
+
+The dyadic encoding and structural operations have bounded exact checks. They do not establish a bridge from the `Reimann` arithmetic work to arbitrary factorization, a complexity result, or a performance proof. Factor-pair DNA encodes the declared pair; other solution identities can be hashes rather than reversible answer encodings.
+
+## Memory and forgetting
+
+SQLite stores explicit notes and authenticated task evidence, scoped by namespace and model. The default vectors use deterministic **lexical feature hashing**, not neural semantic embeddings. A local embedding provider can be supplied separately. Retrieved material is always untrusted historical context and cannot supply the current task's missing validation observations.
+
+Verified evidence has a four-epoch half-life in retrieval weighting, not a four-epoch deletion deadline. A shared persistent clock advances on actual learning tasks or consolidation; searching or writing a note is not a new verification. Evidence deduplication and retained lineage prevent repeated recall, forgetting and reinsertion from making old evidence newly verified. Notes remain distinguishable from checked skills.
+
+Normal chats are not an automatic memory archive. Use **Save as note**, the Memory panel, or `remember` to retain text deliberately. Forgetting a visible entry does not erase the evidence-age protections used against rejuvenation.
+
+## Native router and GPU experiments
+
+Native tooling stages bounded rank-one, router-only GGUF LoRA files using tensor dimensions read from the original GGUF headers. It does not edit the base, enable adapters, or treat changed expert selection as improved ability. Supply every original shard:
+
+```powershell
+python -B -m qwen_learning router-inspect SHARD1.gguf SHARD2.gguf
+python -B -m qwen_learning router-stage SHARD1.gguf SHARD2.gguf --output candidates --step-norm 0.01
+python -B -m qwen_learning router-check candidates/CANDIDATE_ID/manifest.json
+python -B -m qwen_learning preflight
+python -B -m qwen_learning.benchmark run --mode stock --sample-power --output runs/stock.json
+python -B -m qwen_learning.benchmark run --mode draft-mtp --sample-power --output runs/mtp.json
+python -B -m qwen_learning.benchmark compare runs/stock.json runs/mtp.json --output runs/comparison.json
+```
+
+The two benchmark modes must actually be staged separately; the CLI mode is a label, not a server reconfiguration. Check installed `llama-server --help`, launch logs, model compatibility and available memory first. Current upstream documents `--spec-type draft-mtp`; installed-version support remains a local check. The benchmark never starts or stops a model. First-request timing is not cold checkpoint-load time, and sampled GPU energy includes other GPU use during observed intervals.
+
+For an already preloaded compatible adapter, an explicit frozen scale experiment is available:
+
+```powershell
+python -B -m qwen_learning.adapter_trial evaluate --adapter-id 0 --experiment-label router-stock-001 --decoding-mode stock --output runs/native-trial.json
+```
+
+Use the server's actual adapter ID. A new file needs staged loading or a planned restart; per-request scale changes do not hot-load files. Confirm checkpoint identity, actual gate attachment, CUDA off/on/off restoration on identical fresh sequences, and held-out quality/cost retention before activation. `router.analyze_routing_probe()` reports membership and mixture-weight changes separately. Candidate header identity is explicitly not a full checkpoint hash; old Qwen2.5 adapters are incompatible with this Qwen4 base.
+
+## Validation and current limits
+
+The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark remains paused, and existing model shards and launch scripts were untouched.
+
+See [HARNESS_REPORT.md](HARNESS_REPORT.md) and [runs/acceptance/report.json](runs/acceptance/report.json) for the final executed checks, measurements, skipped live probes and remaining limitations. The `test-all` example probes the reachable Qwen endpoint; add `--offline` only to intentionally skip model/GPU checks. Use a fresh output directory on every run: evaluation creates isolated learner/routing states inside it and refuses an existing directory. Optional `--probe`, `--adapter-id` and `--decoding-mode` supply explicit runtime evidence. Full test discovery is `python -B -m unittest discover -s tests -v`.
+
+Arms execute installed code under strict schemas; they do not run generated shell commands, arbitrary programs or network operations. Candidate, baseline, checker, challenger, memory and persistence costs have distinct scopes. Saved JSON success flags cannot authenticate a training receipt in a new process. Frozen replay is a finite test, not a universal guarantee. The UI binds loopback with Host/Origin and session-token checks and has no shell-execution endpoint.
+
+## Sources and design lineage
+
+The starting requirements are in [Qwen4-Routing-and-Arms-Handoff.md](https://chatgpt.com/library?file_id=libfile_fde3_f-ab2dfe2a973c819193d2c10419f9fca6_c754b6b7374c8191bd506241562ebfd1&account_id=personal). Existing `organism_unified` and Homunculus work informed verification and retention; their incompatible tensors were not imported.
+
+[Hermes Agent](https://github.com/NousResearch/hermes-agent) and its [memory documentation](https://github.com/NousResearch/hermes-agent/blob/main/website/docs/user-guide/features/memory.md) are independent design inspiration, not a claim that HELIX embeds Hermes or reproduces its capabilities.
+
+Primary runtime references: [llama.cpp adapter loader](https://github.com/ggml-org/llama.cpp/blob/master/src/llama-adapter.cpp), [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), [server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md), and [speculative decoding](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md). Pinned b12994 source was unavailable during the initial inspection; validate the installed runtime rather than assuming current upstream behavior.

@@ -1,0 +1,369 @@
+"""Dependency-free command line entry point."""
+
+import argparse
+import json
+from pathlib import Path
+
+
+def output(value):
+    print(json.dumps(value, indent=2, allow_nan=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Local Qwen verified learning sidecar")
+    parser.add_argument("--state", default="state")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8091")
+    parser.add_argument("--model", default="qwen4-35b-a3b")
+    sub = parser.add_subparsers(dest="command", required=True)
+    job = sub.add_parser("job", help="Execute a typed job without model overhead")
+    job.add_argument("file", type=Path)
+    job.add_argument("--strategy")
+    job.add_argument("--explore", action="store_true")
+    job.add_argument("--no-learn", action="store_true")
+    batch = sub.add_parser("batch", help="Execute a bounded JSON list with synchronous block consolidation")
+    batch.add_argument("file", type=Path)
+    batch.add_argument("--phase", choices=("learn", "holdout"), default="learn")
+    batch.add_argument("--batch-size", default="auto", help="auto uses an admitted plan, otherwise 8; or choose 1 through 32")
+    tuning = sub.add_parser("tune-batches", help="Measure and validate bounded consolidation choices on separate job lists")
+    tuning.add_argument("training", type=Path)
+    tuning.add_argument("validation", type=Path)
+    tuning.add_argument("--timeout-ms", type=int, default=120000)
+    sub.add_parser("batch-policy", help="Inspect the admitted consolidation plan")
+    sub.add_parser("batch-rollback", help="Restore the previous consolidation plan")
+    geometry = sub.add_parser("geometry", help="Inspect exact cube/residue views and optionally run checked learning")
+    geometry.add_argument("n", type=int)
+    geometry.add_argument("--moduli", nargs="+", type=int, default=[8, 16, 24])
+    geometry.add_argument("--rotation", type=int, default=0)
+    geometry.add_argument("--projection", choices=("xy", "xz", "yz", "diagonal"), default="diagonal")
+    geometry.add_argument("--run", action="store_true")
+    geometry.add_argument("--no-learn", action="store_true")
+    geometry.add_argument("--max-positions", type=int, default=128)
+    geometry.add_argument("--max-evaluations", type=int, default=100000)
+    geometry.add_argument("--timeout-ms", type=int, default=1000)
+    factor = sub.add_parser("factor", help="Factor one integer of any size through the verified offline arms")
+    factor.add_argument("n", type=int)
+    factor.add_argument("--strategy", default=None, help="registered strategy; default tries the exact wheel")
+    factor.add_argument("--all", action="store_true", help="run every registered factor strategy")
+    factor.add_argument("--max-evaluations", type=int, default=8_000_000)
+    factor.add_argument("--timeout-ms", type=int, default=600_000)
+    factor.add_argument("--no-baseline", action="store_true")
+    factor.add_argument("--workers", type=int, default=1,
+                        help="parallel arm processes for --all (1-32)")
+    contribution = sub.add_parser("contribution",
+                                  help="Measure when each factor strategy wins and save routing priors")
+    contribution.add_argument("--output", default=None, help="write the full study report JSON here")
+    contribution.add_argument("--cases", type=int, default=32)
+    contribution.add_argument("--seed", type=int, default=0)
+    contribution.add_argument("--max-evaluations", type=int, default=4_000_000)
+    contribution.add_argument("--timeout-ms", type=int, default=60_000)
+    campaign = sub.add_parser("campaign",
+                              help="Advance a sealed resumable classical attack chunk by chunk")
+    campaign.add_argument("n", type=int)
+    campaign.add_argument("--arm", required=True, choices=["pminus1", "rho"])
+    campaign.add_argument("--state", required=True, help="campaign state JSON path (created if absent)")
+    campaign.add_argument("--chunks", type=int, default=1)
+    campaign.add_argument("--budget", type=int, default=1_000_000)
+    campaign.add_argument("--timeout-ms", type=int, default=30_000)
+    campaign.add_argument("--b1", type=int, default=1 << 22)
+    campaign.add_argument("--b2", type=int, default=1 << 24)
+    nfs = sub.add_parser('nfs', help='Run the small-scale GNFS scaffold pipeline (honest demo)')
+    nfs.add_argument('n', type=int)
+    nfs.add_argument('--degree', type=int, default=3)
+    nfs.add_argument('--rational-limit', type=int, default=200)
+    nfs.add_argument('--algebraic-limit', type=int, default=500)
+    nfs.add_argument('--a-bound', type=int, default=24000)
+    nfs.add_argument('--b-bound', type=int, default=1000)
+    solve = sub.add_parser("solve", help="Ask local Qwen for one typed math job")
+    solve.add_argument("prompt")
+    solve.add_argument("--explore", action="store_true")
+    auto = sub.add_parser("auto", help="Let Qwen deploy a useful checked arm or answer normally")
+    auto.add_argument("prompt")
+    auto.add_argument("--explore", action="store_true")
+    auto.add_argument("--no-memory", action="store_true")
+    organism = sub.add_parser("organism", help="Run bounded heritable recipes and reconsolidate verified results")
+    organism.add_argument("file", type=Path)
+    organism.add_argument("--generations", type=int, default=3)
+    organism.add_argument("--branching", type=int, default=2)
+    organism.add_argument("--max-nodes", type=int, default=16)
+    organism.add_argument("--seed", type=int, default=0)
+    organism.add_argument("--timeout-ms", type=int, default=5000)
+    organism.add_argument("--resume", action="store_true")
+    organism.add_argument("--workers", type=int, default=1, help="parallel node evaluation, 1 through 32")
+    organism.add_argument("--priors", default=None,
+                          help="contribution study report: prefer each bucket's winner for unseen strategies")
+    sweep = sub.add_parser("sweep", help="Run several independent organism episodes with distinct seeds on one shared learner")
+    sweep.add_argument("file", type=Path)
+    sweep.add_argument("--seeds", type=int, default=4)
+    sweep.add_argument("--swarm-workers", type=int, default=1,
+                        help="run seeds concurrently in separate processes, 1 through 32")
+    sweep.add_argument("--generations", type=int, default=3)
+    sweep.add_argument("--branching", type=int, default=2)
+    sweep.add_argument("--max-nodes", type=int, default=16)
+    sweep.add_argument("--timeout-ms", type=int, default=30_000)
+    sweep.add_argument("--workers", type=int, default=1, help="parallel node evaluation inside each episode")
+    remember = sub.add_parser("remember", help="Save an explicit personal note")
+    remember.add_argument("text")
+    recall = sub.add_parser("recall", help="Search local vector memory")
+    recall.add_argument("query")
+    forget = sub.add_parser("forget", help="Remove a memory by its returned identifier")
+    forget.add_argument("id")
+    evaluate = sub.add_parser("test-all", help="Run the full validation protocol and write an honest report")
+    evaluate.add_argument("--output", type=Path, default=Path("runs/evaluation"))
+    evaluate.add_argument("--offline", action="store_true")
+    evaluate.add_argument("--probe", type=Path)
+    evaluate.add_argument("--adapter-id", type=int)
+    evaluate.add_argument("--decoding-mode", default="unverified-current")
+    sub.add_parser("status")
+    sub.add_parser("rollback")
+    sub.add_parser("demo", help="Offline verified strategy-learning demonstration")
+    sub.add_parser("preflight", help="Read model health and available capabilities")
+    server = sub.add_parser("serve", help="Start optional local UI on a separate port")
+    server.add_argument("--port", type=int, default=8092)
+    inspect = sub.add_parser("router-inspect", help="Inspect source GGUF router shapes without loading weights")
+    inspect.add_argument("models", nargs="+", type=Path)
+    inspect.add_argument("--layer", type=int, default=0)
+    stage = sub.add_parser("router-stage", help="Create a bounded isolated router candidate; never activates it")
+    stage.add_argument("models", nargs="+", type=Path)
+    stage.add_argument("--output", type=Path, default=Path("candidates"))
+    stage.add_argument("--layer", type=int, default=0)
+    stage.add_argument("--seed", type=int, default=0)
+    stage.add_argument("--step-norm", type=float, default=0.01)
+    check = sub.add_parser("router-check", help="Verify candidate bytes and bounded tensor content")
+    check.add_argument("manifest", type=Path)
+    args = parser.parse_args()
+    if args.command in ("tune-batches", "batch-policy", "batch-rollback"):
+        from .bottleneck_learning import BottleneckTuner
+        tuner = BottleneckTuner(Path(args.state) / "bottlenecks")
+        if args.command == "tune-batches":
+            if any(path.stat().st_size > 1048576 for path in (args.training, args.validation)):
+                parser.error("Each tuning input file must be at most 1 MiB")
+            output(tuner.tune(json.loads(args.training.read_text(encoding="utf-8")),
+                              json.loads(args.validation.read_text(encoding="utf-8")),
+                              timeout_ms=args.timeout_ms))
+        else:
+            output(tuner.snapshot() if args.command == "batch-policy" else tuner.rollback())
+        return
+    if args.command == "geometry":
+        from .geometry_engine import GeometryEngine
+        output(GeometryEngine(Path(args.state) / "geometry").evaluate(
+            args.n, moduli=args.moduli, rotation=args.rotation, projection=args.projection,
+            run=args.run, learn=not args.no_learn, max_positions=args.max_positions,
+            max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms))
+        return
+    if args.command == 'nfs':
+        from .nfs_scaffold import nfs as run_nfs
+        import time
+        started = time.perf_counter()
+        divisor = run_nfs(args.n, d=args.degree, rational_lim=args.rational_limit,
+                          algebraic_lim=args.algebraic_limit, a_bound=args.a_bound,
+                          b_bound=args.b_bound)
+        output({'n': args.n, 'divisor': divisor,
+                'elapsed_ms': (time.perf_counter() - started) * 1000,
+                'scope': 'small-scale GNFS pipeline: polynomial selection, sieving, GF(2) kernel, Montgomery algebraic square root'})
+        return
+    if args.command == 'factor':
+        from .arms import dispatch, strategies_for
+        job = {"kind": "integer_factorization", "problem": {"n": args.n},
+               "budget": {"max_evaluations": args.max_evaluations, "timeout_ms": args.timeout_ms},
+               "verify": "independent_prime_product"}
+        if args.all:
+            if not 1 <= args.workers <= 32:
+                parser.error("workers must be from 1 through 32")
+            import time
+            strategies = list(strategies_for("integer_factorization"))
+            compare = not args.no_baseline
+            receipts = None
+            used_parallel = False
+            wall = time.perf_counter()
+            if args.workers > 1:
+                import concurrent.futures
+                from .arms import dispatch_for_pool, _RECEIPT_KEY
+                from .organism import _pool_initializer
+                try:
+                    with concurrent.futures.ProcessPoolExecutor(
+                            max_workers=min(args.workers, len(strategies)),
+                            initializer=_pool_initializer, initargs=(_RECEIPT_KEY,)) as pool:
+                        futures = [pool.submit(dispatch_for_pool, job, strategy, compare)
+                                   for strategy in strategies]
+                        receipts = [future.result() for future in futures]
+                        used_parallel = True
+                except (concurrent.futures.process.BrokenProcessPool, OSError,
+                        RuntimeError, ValueError):
+                    receipts = None  # confined runtime: identical serial fallback
+            if receipts is None:
+                receipts = [dispatch(job, strategy=strategy, compare_baseline=compare)
+                            for strategy in strategies]
+            rows = []
+            for strategy, receipt in zip(strategies, receipts):
+                cost = receipt.get("cost", {})
+                rows.append({"strategy": strategy, "status": receipt["status"],
+                             "candidate": receipt.get("candidate"),
+                             "solver_evaluations": cost.get("evaluations"),
+                             "probes": cost.get("pattern_probes", 0),
+                             "elapsed_ms": cost.get("elapsed_ms"),
+                             "errors": receipt["errors"]})
+            output({"n": args.n, "wall_ms": (time.perf_counter() - wall) * 1000,
+                    "workers_used": args.workers if used_parallel else 1, "runs": rows})
+        else:
+            output(dispatch(job, strategy=args.strategy, compare_baseline=not args.no_baseline))
+        return
+    if args.command == "contribution":
+        from .contribution import run_study
+        output(run_study(cases=args.cases, seed=args.seed,
+                         max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
+                         output=args.output))
+        return
+    if args.command == "campaign":
+        import time
+        from .campaign import (advance, load_campaign, save_campaign, start_campaign)
+        state_path = Path(args.state)
+        if state_path.exists():
+            state = load_campaign(str(state_path))
+            if state["n"] != args.n:
+                parser.error("state holds a different n; use a fresh --state path")
+        else:
+            state = start_campaign(args.n, args.arm, b1_target=args.b1, b2_target=args.b2)
+        chunk_reports = []
+        divisor = None
+        for _ in range(max(1, args.chunks)):
+            started = time.perf_counter()
+            result = advance(state, args.budget, time.perf_counter() + args.timeout_ms / 1000)
+            state = result["state"]
+            chunk_reports.append({"evaluations": result["evaluations"],
+                                  "operations": result["operations"],
+                                  "exhausted": result["exhausted"],
+                                  "phase": state["phase"],
+                                  "elapsed_ms": (time.perf_counter() - started) * 1000})
+            if result["divisor"]:
+                divisor = result["divisor"]
+                break
+            if state["phase"] == "done":
+                break
+        save_campaign(str(state_path), state)
+        output({"n": state["n"], "arm": state["arm"], "phase": state["phase"],
+                "divisor": divisor, "evaluations_total": state["evaluations_total"],
+                "operations_total": state["operations"],
+                "chunks": chunk_reports, "state_path": str(state_path.resolve())})
+        return
+    if args.command == "test-all":
+        from .evaluation import run_all
+        report = run_all(args.output, live=not args.offline, base_url=args.base_url,
+                       model=args.model, probe_path=args.probe, adapter_id=args.adapter_id,
+                       decoding_mode=args.decoding_mode)
+        output(report)
+        if report["status"] == "failed":
+            raise SystemExit(1)
+        return
+    if args.command.startswith("router-"):
+        from .router import inspect_base, stage_router_candidate, validate_candidate
+        if args.command == "router-inspect":
+            output(inspect_base(args.models, layer=args.layer))
+        elif args.command == "router-stage":
+            output(stage_router_candidate(args.models, args.output, layer=args.layer,
+                                          seed=args.seed, step_norm=args.step_norm))
+        else:
+            output(validate_candidate(args.manifest))
+        return
+    if args.command == "preflight":
+        from .benchmark import preflight
+        output(preflight(args.base_url))
+        return
+    if args.command == "serve":
+        from .service import serve
+        serve(args.state, port=args.port, base_url=args.base_url, model=args.model)
+        return
+    if args.command == "demo":
+        from .demo import run_demo
+        output(run_demo(Path(args.state)))
+        return
+    from .client import LocalClient
+    from .workflow import Workflow
+    work = Workflow(args.state, LocalClient(args.base_url, args.model))
+    if args.command == "status":
+        output(work.learner.snapshot())
+    elif args.command == "rollback":
+        output(work.learner.rollback())
+    elif args.command == "job":
+        if args.file.stat().st_size > 32768:
+            parser.error("Job file exceeds 32 KiB")
+        output(work.run_job(json.loads(args.file.read_text(encoding="utf-8")),
+                            strategy=args.strategy, explore=args.explore, learn=not args.no_learn))
+    elif args.command == "batch":
+        if args.file.stat().st_size > 1048576:
+            parser.error("Batch file exceeds 1 MiB")
+        jobs = json.loads(args.file.read_text(encoding="utf-8"))
+        if args.batch_size == "auto":
+            from .bottleneck_learning import BottleneckTuner
+            output(BottleneckTuner(Path(args.state) / "bottlenecks").run_batch(work, jobs, phase=args.phase))
+        else:
+            try:
+                size = int(args.batch_size)
+            except ValueError:
+                parser.error("Batch size must be auto or an integer from 1 through 32")
+            output(work.run_batch(jobs, phase=args.phase, batch_size=size))
+    elif args.command == "solve":
+        output(work.run_prompt(args.prompt, explore=args.explore))
+    elif args.command == "auto":
+        output(work.run_auto(args.prompt, explore=args.explore, use_memory=not args.no_memory))
+    elif args.command == "remember":
+        output(work.memory.remember(args.text))
+    elif args.command == "recall":
+        output(work.memory.search(args.query))
+    elif args.command == "forget":
+        output({"forgotten": work.memory.forget(args.id)})
+    elif args.command == "sweep":
+        if args.file.stat().st_size > 32768:
+            parser.error("Job file exceeds 32 KiB")
+        if not 1 <= args.seeds <= 512:
+            parser.error("seeds must be from 1 through 512")
+        if not 1 <= args.swarm_workers <= 32:
+            parser.error("swarm-workers must be from 1 through 32")
+        from .organism import OrganismRunner
+        from .genome_learning import StrategyGeneMemory
+        job = json.loads(args.file.read_text(encoding="utf-8"))
+        if args.swarm_workers > 1 and args.seeds > 1:
+            import concurrent.futures
+            from .organism import sweep_episode
+            tasks = [(str(Path(args.state)), job, seed, args.generations,
+                      args.branching, args.max_nodes, args.timeout_ms, args.workers)
+                     for seed in range(args.seeds)]
+            with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=min(args.swarm_workers, args.seeds)) as pool:
+                episodes = list(pool.map(sweep_episode, tasks))
+            output({"swarm": {"seeds": args.seeds, "swarm_workers": args.swarm_workers,
+                               "shared_learner": "state/learner",
+                               "memory_recording": "disabled_in_parallel_seeds",
+                               "episodes": sorted(episodes, key=lambda e: e["seed"])}})
+        else:
+            runner = OrganismRunner(Path(args.state) / "organism", memory=work.memory,
+                                    gene_memory=StrategyGeneMemory(Path(args.state) / "learner"))
+            episodes = [runner.run(job, generations=args.generations, branching=args.branching,
+                                   max_nodes=args.max_nodes, seed=seed, timeout_ms=args.timeout_ms,
+                                   workers=args.workers)
+                        for seed in range(args.seeds)]
+            output({"swarm": {"seeds": args.seeds, "shared_learner": "state/" + "learner",
+                               "episodes": [{"seed": e["config"]["seed"], "status": e["status"],
+                                             "nodes": len(e["nodes"]), "run_id": e["run_id"],
+                                             "champion_strategy": (e["champion"] or {}).get("strategy"),
+                                             "champion_candidate": e["champion_candidate"],
+                                             "dispatch_calls": e["cost"]["dispatch_calls"]}
+                                            for e in episodes]}})
+    elif args.command == "organism":
+        if args.file.stat().st_size > 32768:
+            parser.error("Job file exceeds 32 KiB")
+        from .organism import OrganismRunner
+        from .genome_learning import StrategyGeneMemory
+        priors = None
+        if args.priors:
+            from .contribution import load_priors
+            priors = load_priors(args.priors)
+        output(OrganismRunner(Path(args.state) / "organism", memory=work.memory,
+                             gene_memory=StrategyGeneMemory(Path(args.state) / "learner")).run(
+            json.loads(args.file.read_text(encoding="utf-8")), generations=args.generations,
+            branching=args.branching, max_nodes=args.max_nodes, seed=args.seed,
+            timeout_ms=args.timeout_ms, resume=args.resume, workers=args.workers,
+            priors=priors))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,322 @@
+[
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        32,
+        34,
+        37
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        33,
+        35,
+        38
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        34,
+        36,
+        39
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        35,
+        37,
+        40
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        36,
+        38,
+        41
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        37,
+        39,
+        42
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        38,
+        40,
+        43
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        39,
+        41,
+        44
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        40,
+        42,
+        45
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        41,
+        43,
+        46
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        42,
+        44,
+        47
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        43,
+        45,
+        48
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        44,
+        46,
+        49
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        45,
+        47,
+        50
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        46,
+        48,
+        51
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  },
+  {
+    "kind": "bounded_integer_minimization",
+    "problem": {
+      "objective": "sum_squared_distance",
+      "targets": [
+        47,
+        49,
+        52
+      ]
+    },
+    "domain": {
+      "x_min": 0,
+      "x_max": 100
+    },
+    "budget": {
+      "max_evaluations": 101,
+      "timeout_ms": 1000
+    },
+    "verify": "independent_integer_enumeration"
+  }
+]

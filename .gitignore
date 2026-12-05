@@ -1,0 +1,10 @@
+# HELIX runtime state and scratch — regenerated locally, never committed
+state-live/
+runs/
+state/
+state-spark/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.lock
+.DS_Store

@@ -1,0 +1,15 @@
+[project]
+name = "qwen-verified-learning"
+version = "0.3.0"
+description = "Verified local task arms, strategy learning and staged router experiments"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+qwen-learning = "qwen_learning.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["qwen_learning*"]
+
+[tool.setuptools.package-data]
+qwen_learning = ["ui.html", "geometry_ui.html", "vendor/*.json"]

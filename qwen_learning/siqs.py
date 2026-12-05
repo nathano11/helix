@@ -112,22 +112,32 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                 tick()
             c0 = (b * b - n) // a
             c0s[b] = c0
-            logs = np.zeros(size)
+            # Quantized integer logs: sums are order-independent, so the
+            # slice loop, the bincount scatter, and the GPU scatter_add
+            # produce bit-identical sieves. LOG_SCALE = 256 keeps the
+            # quantization error below the threshold margin.
+            logs = np.zeros(size, dtype=np.int64)
+            seeds = []
             for p in fb:
                 if a % p == 0:
                     continue
                 rp = tonelli(n % p, p)
                 ainv = pow(a, -1, p)
+                quant = int(round(log2(p) * 256))
                 for sgn in (1, -1):
                     x0 = ((-b + sgn * rp) * ainv) % p
                     if x0 > M:
                         x0 -= p
                     start = x0 + M
                     if 0 <= start < size:
-                        logs[start::p] += log2(p)
-            value_log = log2(a) + 2.0 * log2(M)
-            thresh = value_log - 10.0
-            for xi in np.where(logs > thresh)[0]:
+                        seeds.append((start, p, quant))
+            indices = np.concatenate([np.arange(start, size, p, dtype=np.int64)
+                                      for start, p, _quant in seeds])
+            weights = np.concatenate([np.full((size - start + _p - 1) // _p, quant, dtype=np.int64)
+                                      for start, _p, quant in seeds])
+            logs = np.bincount(indices, weights=weights, minlength=size)
+            value_log = int(round((log2(a) + 2.0 * log2(M) - 10.0) * 256))
+            for xi in np.where(logs > value_log)[0]:
                 x = int(idx[xi])
                 v = a * x * x + 2 * b * x + c0
                 sign = 1 if v > 0 else -1
@@ -141,6 +151,10 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                         v //= p
                     if v == 1:
                         break  # fully factored: stop testing primes
+                    if v < p * p and v > B:
+                        break  # v is a large prime (factor-base primes were
+                        # all tested below p): the single-large-prime path
+                        # handles it; v <= B keeps dividing factor-base primes
                 if v == 1:
                     if tick is not None:
                         tick()

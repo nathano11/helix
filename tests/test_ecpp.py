@@ -1,0 +1,48 @@
+"""ECPP building blocks: verified pieces, honest downrun frontier."""
+import time
+import unittest
+
+from qwen_learning.ecpp import (WEBER_C, _curve_params, _jacobi_symbol,
+                                _weber_j, cornacchia)
+from qwen_learning.vendor.reimann_mpqs import tonelli
+
+
+class EcppTests(unittest.TestCase):
+    def test_weber_j_values_match_the_classic_invariants(self):
+        # The simplified Weber conversion j = w^3 with root w = -c must
+        # reproduce the classic j-invariants exactly (Ramanujan family).
+        expected = {-7: -(15 ** 3), -11: -(32 ** 3), -19: -(96 ** 3),
+                    -43: -(960 ** 3), -67: -(5280 ** 3), -163: -(640320 ** 3)}
+        modulus = 10 ** 30 + 7
+        for d, j_known in expected.items():
+            self.assertEqual(_weber_j(d, modulus), j_known % modulus, d)
+        self.assertEqual(set(WEBER_C), {-7, -11, -19, -43, -67, -163})
+
+    def test_jacobi_symbol_matches_known_values(self):
+        self.assertEqual(_jacobi_symbol(2, 7), 1)
+        self.assertEqual(_jacobi_symbol(2, 3), -1)
+        self.assertEqual(_jacobi_symbol(0, 5), 0)
+        self.assertEqual(_jacobi_symbol(5, 5), 0)
+
+    def test_cornacchia_solves_known_forms(self):
+        # 4*7 = 28 = 5^2 + 3*1^2 with r0^2 == -3 (mod 28): r0 = 5 works
+        self.assertEqual(cornacchia(28, 3, 5), (5, 1))
+        # 4*13 = 52 = 7^2 + 3*1^2 with r0 = 7 (7^2 = 49 == -3 mod 52)
+        self.assertEqual(cornacchia(52, 3, 7), (7, 1))
+        # no solution: 4*5 = 20, r0^2 == -3 mod 20 has no square-free fit
+        self.assertIsNone(cornacchia(20, 3, 3))
+
+    def test_curve_params_reject_singular_cases(self):
+        # j = 0 and j = 1728 are the singular constructions; the other
+        # Weber j-values give proper curve parameters.
+        modulus = 10 ** 30 + 7
+        j7 = _weber_j(-7, modulus)
+        params = _curve_params(j7, modulus)
+        self.assertIsNotNone(params)
+        a_coef, b_coef = params
+        self.assertNotEqual((4 * a_coef ** 3 + 27 * b_coef ** 2) % modulus, 0)
+        self.assertIsNone(_curve_params(1728 % modulus, modulus))
+
+
+if __name__ == "__main__":
+    unittest.main()

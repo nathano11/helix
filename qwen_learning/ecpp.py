@@ -1,0 +1,213 @@
+"""ECPP (Atkin-Morain style) with the seven class-number-one discriminants.
+
+Honest scope: the full ECPP needs Hilbert/Weber class polynomials for
+arbitrary discriminants (precomputed tables); this module implements the
+complete downrun for the seven class-number-one Weber polynomials
+f_D(x) = x + c with D in {-7, -11, -19, -43, -67, -163} (the classic
+constants; j(-163) = -640320^3 is the Ramanujan family). For those D the
+root mod N is trivial, Cornacchia solves 4N = a^2 + |D| b^2, the curve
+y^2 = x^3 + 3k x + 2k with k = j/(1728-j) has order N + 1 +- a on the
+two twists, and the Goldwasser-Kilian certificate (a point P with
+q * P = O for a prime q > (N^(1/4) + 1)^2) proves primality exactly, with
+q recursively certified by the proven Miller-Rabin bound when q < 2**64.
+Every step is bounded and ticked; the arithmetic mod N doubles as a
+compositeness test (a failed inverse exposes a factor).
+"""
+from __future__ import annotations
+
+import math
+
+from .vendor.reimann_mpqs import tonelli
+
+VERSION = "ecpp-class-one-v1"
+
+# Weber polynomials f_D(x) = x + c for the class-number-one discriminants
+# (D = -3 gives j = 0 and is excluded: the curve construction needs j != 0).
+WEBER_C = {-7: 15, -11: 32, -19: 96, -43: 960, -67: 5280, -163: 640320}
+
+
+def _jacobi_symbol(a: int, n: int) -> int:
+    """Jacobi symbol (a | n) for odd positive n."""
+    a %= n
+    result = 1
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if n % 8 in (3, 5):
+                result = -result
+        a, n = n, a
+        if a % 4 == 3 and n % 4 == 3:
+            result = -result
+        a %= n
+    return result if n == 1 else 0
+
+
+def cornacchia(m: int, d: int, r0: int) -> tuple[int, int] | None:
+    """Solve x^2 + d y^2 = m given r0^2 == -d (mod m); standard walk."""
+    r, r_prev = r0 % m, m
+    while r * r >= m:
+        r, r_prev = r_prev % r, r
+    if (m - r * r) % d:
+        return None
+    y2 = (m - r * r) // d
+    y = math.isqrt(y2)
+    if y * y != y2:
+        return None
+    return r, y
+
+
+def _weber_j(d: int, n: int) -> int | None:
+    """j-invariant from the simplified Weber root w = -c: j = w^3.
+    Verified against the classic values: j(-7) = -15^3, j(-11) = -32^3,
+    j(-19) = -96^3, j(-43) = -960^3, j(-67) = -5280^3 and the Ramanujan
+    family j(-163) = -640320^3."""
+    c = WEBER_C[d] % n
+    if c == 0:
+        return None
+    return pow((-c) % n, 3, n)
+
+
+def _curve_params(j: int, n: int) -> tuple[int, int] | None:
+    """E: y^2 = x^3 + 3k x + 2k with k = j / (1728 - j); None if singular."""
+    try:
+        k = j * pow((1728 - j) % n, -1, n) % n
+    except (ValueError, ZeroDivisionError):
+        return None
+    if k == 0 or k == (-1 % n):
+        return None  # singular mod n
+    return (3 * k) % n, (2 * k) % n
+
+
+def _point(n: int, a_coef: int, b_coef: int, budget, start_x: int = 1):
+    """A point on y^2 = x^3 + a x + b mod n, or None when the search
+    fails (non-residues); every sqrt and inverse is one bounded step."""
+    for x in range(start_x, start_x + 256):
+        budget.tick()
+        rhs = (x * x * x + a_coef * x + b_coef) % n
+        try:
+            y = tonelli(rhs, n)
+        except ValueError:
+            continue
+        if (y * y) % n != rhs % n:
+            continue
+        return (x, y)
+    return None
+
+
+def _ec_add(p1, p2, a_coef, n):
+    """Affine chord-tangent addition; raises ValueError on a non-unit,"""
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % n == 0:
+        return None
+    if x1 == x2:
+        slope = (3 * x1 * x1 + a_coef) * pow(2 * y1, -1, n) % n
+    else:
+        slope = (y2 - y1) * pow((x2 - x1) % n, -1, n) % n
+    x3 = (slope * slope - x1 - x2) % n
+    y3 = (slope * (x1 - x3) - y1) % n
+    return x3, y3
+
+
+def _ec_mul(point, exponent, a_coef, n, budget) -> tuple | None:
+    """exponent * point with the double-and-add law; every bit is one
+    bounded step. A failed inverse means n is composite: the gcd is
+    checked by the caller via the raised ValueError."""
+    result = None
+    addend = point
+    while exponent:
+        if exponent & 1:
+            result = _ec_add(result, addend, a_coef, n)
+        exponent >>= 1
+        if exponent:
+            budget.tick()
+            addend = _ec_add(addend, addend, a_coef, n)
+    return result
+
+
+def _large_prime_factor(m: int, budget, trial_limit: int) -> int | None:
+    """A prime factor q of m above trial_limit's reach, found by bounded
+    trial division plus the caller's deterministic primality test on the
+    cofactor; None when m factors too small or resists the budget."""
+    from . import arms
+    remaining = m
+    small = 1
+    for divisor in range(3, trial_limit + 1, 2):
+        budget.tick()
+        if remaining % divisor == 0:
+            while remaining % divisor == 0:
+                budget.tick()
+                remaining //= divisor
+                small *= divisor
+            if remaining == 1:
+                return None
+    if remaining > 1:
+        budget.tick()
+        if arms._is_prime_deterministic(remaining, budget) is True:
+            return remaining
+        if arms._is_prime_deterministic(small, budget) is False and small > 1:
+            return None
+    return None
+
+
+def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
+    """Goldwasser-Kilian certificate over the class-number-one curves.
+    True = proven prime, False = proven composite (factor exposed),
+    None = this module's discriminants cannot decide n."""
+    from . import arms
+    if n < 2:
+        return False
+    for d in (-7, -11, -19, -43, -67, -163):
+        budget.tick()
+        if _jacobi_symbol(d, n) != 1:
+            continue
+        budget.tick()
+        try:
+            r0 = tonelli((-abs(d)) % n, n)
+        except ValueError:
+            continue
+        if (r0 * r0) % n != (-abs(d)) % n:
+            continue
+        if (r0 - d) % 2:
+            r0 = n - r0
+        solution = cornacchia(4 * n, abs(d), r0)
+        if solution is None:
+            continue
+        a_value, _b_value = solution
+        j = _weber_j(d, n)
+        if j is None:
+            continue
+        params = _curve_params(j, n)
+        if params is None:
+            continue
+        a_coef, b_coef = params
+        bound = lower_q if lower_q > 1 else (math.isqrt(math.isqrt(n)) + 1) ** 2
+        for twist in (1, 2):
+            if twist == 2 and _jacobi_symbol(2, n) != -1:
+                continue
+            a_t = a_coef * twist * twist % n
+            b_t = b_coef * twist * twist * twist % n
+            for m_candidate in (n + 1 - a_value, n + 1 + a_value):
+                budget.tick()
+                q = _large_prime_factor(m_candidate, budget, 100_000)
+                if q is None or q <= bound or q == n:
+                    continue
+                if q >= arms._DETERMINISTIC_MR_BOUND:
+                    continue  # needs the full recursion; beyond this module
+                point = _point(n, a_t, b_t, budget, start_x=1 + (twist - 1))
+                if point is None:
+                    continue
+                try:
+                    budget.tick()
+                    multiple = _ec_mul(point, q, a_t, n, budget)
+                except (ValueError, ZeroDivisionError):
+                    # a non-invertible denominator exposes a factor
+                    return False
+                if multiple is None:
+                    return True  # q * P = O with q > (N^(1/4)+1)^2: prime
+                # Wrong twist or order: try the next combination.
+    return None

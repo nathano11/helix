@@ -40,6 +40,10 @@ the complexity. Rejected = measured or reasoned away.
 11. **Williams p+1 stage 2**: the exact mirror of the p-1 continuation - V_{M(k+2)} = V_{Mk} V_{2M} - V_{M(k-2)} second-order walk over odd k, batched gcds with window replay; the measured study now credits pplus1 with 2 wins (up from 0). Verified on p+1 = primorial19 * 1048601 where all eight parameters miss in stage 1.
 12. **learn command**: one step re-measures constants and strategy contributions and refreshes both reports - the always-learning loop as a single command.
 
+14. **Giant combo learner**: LANDED - one weighted strategy ordering per bucket from the study orders, the organism's verified episode wins, and the gene policy, with a meta-layer that rebalances the merge weights by measured hits (water-filling floors, decay); combo-policy.json persists between runs so the policy self-propagates. The constants layer is adopted globally, never weighted.
+15. **ECPP attempt (said no to before)**: TRIED - fetched the downrun structure, derived the simplified Weber conversion j = w^3 (verified exactly against the classic invariants including the Ramanujan family j(-163) = -640320^3), implemented Cornacchia, the seven class-number-one Weber polynomials, the curve construction and the Goldwasser-Kilian downrun skeleton with tests for every verified piece. The end-to-end demo prime search is postponed by owner decision; full ECPP still needs class polynomials for general discriminants.
+16. **GPU sieve**: MEASURED - cupy installed on the RTX 5090 and working; the integer-log scatter_add is bit-identical to bincount but 6.8 ms/poly vs 0.7 ms/poly at B=8000 (transfers dominate at this granularity), so the CPU bincount stays default and the GPU route is recorded for bigger grids.
+
 10. **ECM stage 2**: difference-chain continuation over primes in
     (B1, B2] with budget-driven B2 up to 2^22, batched gcds with
     per-window replay, and a stage-1 bit-level backtrack that recovers a

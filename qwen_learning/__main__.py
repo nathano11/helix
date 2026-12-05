@@ -60,6 +60,16 @@ def main():
     contribution.add_argument("--timeout-ms", type=int, default=60_000)
     contribution.add_argument("--workers", type=int, default=1,
                               help="parallel case workers (1-32)")
+    combo = sub.add_parser("combo",
+                            help="Giant combo learner: constants + contributions + organism episodes + weight rebalancing")
+    combo.add_argument("file", type=Path)
+    combo.add_argument("--cases", type=int, default=28)
+    combo.add_argument("--max-evaluations", type=int, default=4_000_000)
+    combo.add_argument("--timeout-ms", type=int, default=60_000)
+    combo.add_argument("--workers", type=int, default=1)
+    combo.add_argument("--episodes", type=int, default=1)
+    combo.add_argument("--generations", type=int, default=3)
+    combo.add_argument("--max-nodes", type=int, default=16)
     learn = sub.add_parser("learn",
                            help="Re-measure constants and strategy contributions, refresh both reports")
     learn.add_argument("--cases", type=int, default=28)
@@ -231,6 +241,64 @@ def main():
         output(run_study(cases=args.cases, seed=args.seed,
                          max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
                          output=args.output, workers=args.workers))
+        return
+    if args.command == "combo":
+        if args.file.stat().st_size > 32768:
+            parser.error("Job file exceeds 32 KiB")
+        from .combo import (fresh_combo, load_combo, merge_order, observe_bucket,
+                            save_combo, update_weights)
+        from .constants_study import run_constants_study
+        from .contribution import bucket_key, detect_features, run_study
+        from .organism import OrganismRunner, _load_episode_priors
+        from .strategy_router import learn_router
+        from .genome_learning import StrategyGeneMemory
+        state_path = Path(args.state)
+        state_path.mkdir(parents=True, exist_ok=True)
+        combo_path = state_path / "combo-policy.json"
+        combo_state = load_combo(str(combo_path)) if combo_path.is_file() else fresh_combo()
+        constants = run_constants_study(output=str(state_path / "constants.json"))
+        contribution = run_study(cases=args.cases, seed=0,
+                                 max_evaluations=args.max_evaluations,
+                                 timeout_ms=args.timeout_ms,
+                                 output=str(state_path / "contribution.json"),
+                                 workers=args.workers)
+        table = learn_router(contribution["rows"])
+        for bucket, order in table.items():
+            combo_state["layers"]["study"][bucket] = order
+        job = json.loads(args.file.read_text(encoding="utf-8"))
+        bucket = bucket_key(detect_features(job["problem"]["n"]))
+        runner = OrganismRunner(state_path / "combo-organism",
+                                gene_memory=StrategyGeneMemory(state_path / "learner"))
+        episodes = []
+        for episode_no in range(max(1, args.episodes)):
+            episode_priors = _load_episode_priors(state_path / "combo-organism")
+            merged_priors = {}
+            for prior_bucket in table:
+                merged_priors[prior_bucket] = merge_order(
+                    table, episode_priors, {}, prior_bucket, combo_state["weights"])
+            report = runner.run(job, generations=args.generations, branching=2,
+                                max_nodes=args.max_nodes, seed=episode_no,
+                                timeout_ms=4 * args.timeout_ms, workers=1,
+                                priors=merged_priors, record_episode_priors=True)
+            winners = [node["strategy"] for node in report["nodes"]
+                       if node.get("status") == "verified"]
+            for winner in winners:
+                combo_state = observe_bucket(combo_state, bucket, winner)
+            episode_priors = _load_episode_priors(state_path / "combo-organism")
+            counts = episode_priors.get(bucket, {})
+            if counts:
+                top = max(counts, key=lambda name: (counts[name], name))
+                combo_state["layers"]["episode"][bucket] = [top]
+            gene = report.get("gene_selection", {})
+            if isinstance(gene.get("strategy"), str):
+                combo_state["layers"]["gene"][bucket] = [gene["strategy"]]
+            episodes.append({"episode": episode_no, "status": report["status"],
+                             "verified_winners": sorted(set(winners)),
+                             "nodes": len(report["nodes"])})
+        combo_state["weights"] = update_weights(combo_state["weights"], combo_state["hits"])
+        save_combo(str(combo_path), combo_state)
+        output({"combo": combo_state, "episodes": episodes,
+                "next": "the merged policy now prefers what every layer has verified winning"})
         return
     if args.command == "learn":
         from .constants_study import run_constants_study

@@ -98,6 +98,8 @@ def main():
     organism.add_argument("--workers", type=int, default=1, help="parallel node evaluation, 1 through 32")
     organism.add_argument("--priors", default=None,
                           help="contribution study report: prefer each bucket's winner for unseen strategies")
+    organism.add_argument("--episode-priors", action="store_true",
+                          help="record verified wins per bucket and prefer them in later episodes")
     sweep = sub.add_parser("sweep", help="Run several independent organism episodes with distinct seeds on one shared learner")
     sweep.add_argument("file", type=Path)
     sweep.add_argument("--seeds", type=int, default=4)
@@ -395,7 +397,7 @@ def main():
             json.loads(args.file.read_text(encoding="utf-8")), generations=args.generations,
             branching=args.branching, max_nodes=args.max_nodes, seed=args.seed,
             timeout_ms=args.timeout_ms, resume=args.resume, workers=args.workers,
-            priors=priors))
+            priors=priors, record_episode_priors=args.episode_priors))
 
 
 if __name__ == "__main__":

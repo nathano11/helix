@@ -87,6 +87,37 @@ class ContributionTests(unittest.TestCase):
             self.assertTrue(newcomers)
             self.assertEqual(newcomers[0]["strategy"], "rho_wheel")
 
+    def test_episode_priors_accumulate_and_bound(self):
+        from qwen_learning.organism import _load_episode_priors, _save_episode_priors
+        with tempfile.TemporaryDirectory() as tmp:
+            _save_episode_priors(Path(tmp), {"k1": {"a": 5, "b": 1}, "k2": {"c": 2}})
+            self.assertEqual(_load_episode_priors(Path(tmp)),
+                             {"k1": {"a": 5, "b": 1}, "k2": {"c": 2}})
+            (Path(tmp) / "episode-priors.json").write_text("not json", encoding="utf-8")
+            self.assertEqual(_load_episode_priors(Path(tmp)), {})  # tampered -> ignored
+            big = {"k%d" % i: {"s%d" % j: 1 for j in range(100)} for i in range(50)}
+            _save_episode_priors(Path(tmp), big)
+            kept = _load_episode_priors(Path(tmp))
+            self.assertLessEqual(sum(len(c) for c in kept.values()), 4096)
+            self.assertGreater(sum(len(c) for c in kept.values()), 0)
+
+    def test_organism_episode_priors_prefer_seeded_winner(self):
+        from qwen_learning.organism import (OrganismRunner, _save_episode_priors)
+        n = 10007 * 10009
+        key = bucket_key(detect_features(n))
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 200_000, "timeout_ms": 5_000},
+               "verify": "independent_prime_product"}
+        with tempfile.TemporaryDirectory() as tmp:
+            _save_episode_priors(Path(tmp), {key: {"rho_wheel": 7, "squfof": 2}})
+            runner = OrganismRunner(Path(tmp))
+            report = runner.run(job, generations=2, branching=1, max_nodes=4, seed=0,
+                                timeout_ms=60_000, workers=1, record_episode_priors=True)
+            newcomers = [node for node in report["nodes"]
+                         if node.get("origin") == "newcomer"]
+            self.assertTrue(newcomers)
+            self.assertEqual(newcomers[0]["strategy"], "rho_wheel")
+
     def test_organism_rejects_unknown_prior_strategies(self):
         from qwen_learning.organism import OrganismRunner
         job = {"kind": "integer_factorization", "problem": {"n": 10007 * 10009},

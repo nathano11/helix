@@ -1124,15 +1124,14 @@ def _is_prime_deterministic(value: int, budget: _Budget) -> bool | None:
     return None
 
 
-def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
-    """Exact Pocklington certificate for factors at or above 2**64:
-    factor n-1 = F * R by trial division through trial_limit, and when
-    F**2 > n a witness per prime r | F proves primality exactly. Returns
-    None when the certificate is out of reach; every division and every
-    modular power is one bounded step."""
+def _factor_to_limit(value: int, budget: _Budget, trial_limit: int) -> tuple[dict, int]:
+    """Trial-factor value through trial_limit; returns (prime powers,
+    leftover). A leftover below the proven Miller-Rabin bound that is
+    prime folds into the factored part; anything else stays as leftover.
+    Every sieve pass, division, and proof step is one bounded step."""
     if trial_limit < 2:
-        return None
-    remaining = value - 1
+        return {}, value
+    remaining = value
     factor_parts: dict[int, int] = {}
     flags = bytearray(b'\x01') * (trial_limit + 1)
     flags[0:2] = b'\x00\x00'
@@ -1160,6 +1159,16 @@ def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool 
         if _is_prime_deterministic(remaining, budget) is True:
             factor_parts[remaining] = 1
             remaining = 1
+    return factor_parts, remaining
+
+
+def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """Exact Pocklington certificate for factors at or above 2**64:
+    factor n-1 = F * R by trial division through trial_limit, and when
+    F**2 > n a witness per prime r | F proves primality exactly. Returns
+    None when the certificate is out of reach; every division and every
+    modular power is one bounded step."""
+    factor_parts, remaining = _factor_to_limit(value - 1, budget, trial_limit)
     if remaining != 1:
         return None
     factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
@@ -1177,6 +1186,78 @@ def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool 
                 break
         if certified:
             return True
+    return None
+
+
+def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """BLS75 Combined Theorem 1 (Brillhart-Lehmer-Selfridge 1975), as
+    stated in Caldwell's Primality Proving 3.3: with n-1 = F1*R1 and
+    n+1 = F2*R2, F1 and F2 completely factored, Conditions (I) and (II)
+    holding, and n < max(F1^2*F2/2, F1*F2^2/2), n is prime. The proof:
+    every prime divisor q of n satisfies q = k*F1 + 1 (Pocklington) and
+    q = k*F2 +- 1 (Morrison), so a composite n forces both
+    n > (1+F1)(1+F1*F2/2) and n > (F2-1)(1+F1*F2/2). Exact; None when
+    out of reach."""
+    if trial_limit < 2:
+        return None
+    parts_1, remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
+    parts_2, remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
+    if remaining_1 != 1 or remaining_2 != 1:
+        return None
+    f1 = math.prod(divisor ** count for divisor, count in parts_1.items())
+    f2 = math.prod(divisor ** count for divisor, count in parts_2.items())
+    if value >= max(f1 * f1 * f2 // 2, f1 * f2 * f2 // 2):
+        return None
+    # Condition I: one base witnessing every prime dividing F1.
+    condition_i = False
+    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        budget.tick()
+        if pow(base, value - 1, value) != 1:
+            return False
+        certified = True
+        for divisor in parts_1:
+            budget.tick()
+            common = math.gcd(pow(base, (value - 1) // divisor, value) - 1, value)
+            if 1 < common < value:
+                return False
+            if common != 1:
+                certified = False
+                break
+        if certified:
+            condition_i = True
+            break
+    if not condition_i:
+        return None
+    # Condition II: one Lucas sequence witnessing every prime dividing F2.
+    for q_parameter in (-1, 2, 3, 5, 7, 11, -2, -3, 13):
+        if q_parameter % value == 0:
+            continue
+        budget.tick()
+        if _jacobi(q_parameter, value) != -1:
+            continue
+        for parameter in range(1, 512):
+            discriminant = parameter * parameter - 4 * q_parameter
+            if discriminant % value == 0:
+                continue
+            budget.tick()
+            if _jacobi(discriminant, value) != -1:
+                continue
+            u_plus, _v_plus = _lucas_uv(value + 1, parameter, q_parameter, value, budget)
+            if u_plus % value != 0:
+                continue
+            certified = True
+            for divisor in parts_2:
+                budget.tick()
+                u_quotient, _v_quotient = _lucas_uv((value + 1) // divisor, parameter,
+                                                   q_parameter, value, budget)
+                common = math.gcd(u_quotient, value)
+                if 1 < common < value:
+                    return False
+                if common != 1:
+                    certified = False
+                    break
+            if certified:
+                return True
     return None
 
 
@@ -1225,34 +1306,7 @@ def _morrison_certify(value: int, budget: _Budget, trial_limit: int) -> bool | N
     prover."""
     if trial_limit < 2:
         return None
-    remaining = value + 1
-    factor_parts: dict[int, int] = {}
-    flags = bytearray(b'\x01') * (trial_limit + 1)
-    flags[0:2] = b'\x00\x00'
-    for divisor in range(2, math.isqrt(trial_limit) + 1):
-        budget.tick()
-        if flags[divisor]:
-            start = divisor * divisor
-            flags[start:trial_limit + 1:divisor] = b'\x00' * ((trial_limit - start) // divisor + 1)
-    for divisor in range(2, trial_limit + 1):
-        if not flags[divisor]:
-            continue
-        if divisor * divisor > remaining:
-            break
-        if remaining % divisor == 0:
-            count = 0
-            while remaining % divisor == 0:
-                budget.tick()
-                remaining //= divisor
-                count += 1
-            factor_parts[divisor] = count
-        if remaining == 1:
-            break
-    if remaining > 1 and remaining < _DETERMINISTIC_MR_BOUND:
-        budget.tick()
-        if _is_prime_deterministic(remaining, budget) is True:
-            factor_parts[remaining] = 1
-            remaining = 1
+    factor_parts, remaining = _factor_to_limit(value + 1, budget, trial_limit)
     if remaining != 1:
         return None
     factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
@@ -1344,6 +1398,11 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
                 return False, "composite factor"
             continue
         trial_limit = min(1 << 20, max(1024, (budget.maximum - budget.evaluations) // 16))
+        verdict = _bls75_certify(prime, budget, trial_limit)
+        if verdict is not None:
+            if not verdict:
+                return False, "composite factor"
+            continue
         verdict = _pocklington_certify(prime, budget, trial_limit)
         if verdict is not None:
             if not verdict:

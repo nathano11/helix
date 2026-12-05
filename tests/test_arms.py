@@ -436,6 +436,23 @@ class TestArms(unittest.TestCase):
         self.assertIn(_morrison_certify(p * 3, budget, 1 << 20), (False, None))
         self.assertIn(_morrison_certify(p * 7, budget, 1 << 20), (False, None))
 
+    def test_bls75_combined_certifies_2p64_plus_13(self):
+        # BLS75 Combined Theorem 1 (Brillhart-Lehmer-Selfridge 1975, as
+        # stated in Caldwell's Primality Proving 3.3): p = 2**64 + 13 with
+        # p-1 = 2^2 * 7 * 658812288346769701 and p+1 = 2 * 3 * 5 *
+        # 614891469123651721 - both sides factor completely inside the
+        # trial budget, Conditions (I) and (II) hold, and
+        # p < max(F1^2*F2/2, F1*F2^2/2), so the combined certificate
+        # proves primality exactly; the composite p*3 is exposed.
+        import time as _time
+        from qwen_learning.arms import _Budget, _bls75_certify
+        p = 2 ** 64 + 13
+        self.assertEqual(p, 18446744073709551629)
+        budget = _Budget(16_000_000, _time.perf_counter() + 120)
+        self.assertTrue(_bls75_certify(p, budget, 1 << 20))
+        budget2 = _Budget(16_000_000, _time.perf_counter() + 120)
+        self.assertFalse(_bls75_certify(p * 3, budget2, 1 << 20))
+
     def test_jacobi_and_lucas_chain_match_definition(self):
         import time as _time
         from qwen_learning.arms import _Budget, _jacobi, _lucas_uv

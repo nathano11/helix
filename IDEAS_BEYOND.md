@@ -47,9 +47,7 @@ against the harness contract: bounded, offline, independently verified.
 
 ## Assessed and parked with reasons
 
-- **BLS75 n-1/n+1 hybrid certificates**: Pocklington already covers the
-  smooth side; BLS75 adds n+1 (Lucas) certificates - real but marginal
-  beyond Pocklington+ECPP.
+- **BLS75 Combined Theorem 1**: LANDED - implemented exactly as stated in the paper (n < max(F1^2*F2/2, F1*F2^2/2), Conditions I and II), verified on p = 2**64 + 13 and its composite multiples. ECPP is now the only higher certification rung left.
 - **probabilistic tests anywhere (BPSW, probable-prime):** rejected by
   contract forever, regardless of how good the odds are.
 - **Quantum factorization:** no local quantum hardware exists; Shor is

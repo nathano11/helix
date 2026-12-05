@@ -147,6 +147,51 @@ def breed_recipe(dna, rng, strategy_count, prefer=None):
                    "parent_genes": genes, "child_genes": decode_recipe(child)}
 
 
+EPISODE_PRIORS_VERSION = "episode-priors-v1"
+EPISODE_PRIORS_MAX_ENTRIES = 4096
+
+
+def _load_episode_priors(state_dir) -> dict:
+    """Bucket -> {strategy: verified-win count} from prior episodes.
+    Structural validation only; a foreign or tampered file is ignored so
+    experience can never override the verified-receipt contract."""
+    path = Path(state_dir) / "episode-priors.json"
+    if not path.is_file() or path.stat().st_size > 1_000_000:
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    if (type(payload) is not dict or payload.get("version") != EPISODE_PRIORS_VERSION
+            or type(payload.get("buckets")) is not dict):
+        return {}
+    clean = {}
+    for key, counts in payload["buckets"].items():
+        if type(key) is not str or type(counts) is not dict:
+            continue
+        clean[key] = {name: count for name, count in counts.items()
+                      if type(name) is str and type(count) is int and count > 0}
+    return clean
+
+
+def _save_episode_priors(state_dir, buckets: dict) -> None:
+    """Persist bounded episode priors; the least-won entries drop first."""
+    total = sum(len(counts) for counts in buckets.values())
+    while total > EPISODE_PRIORS_MAX_ENTRIES:
+        worst_key, worst_name, worst_count = None, None, None
+        for key, counts in buckets.items():
+            for name, count in counts.items():
+                if worst_count is None or (count, name) < (worst_count, worst_name):
+                    worst_key, worst_name, worst_count = key, name, count
+        del buckets[worst_key][worst_name]
+        if not buckets[worst_key]:
+            del buckets[worst_key]
+        total -= 1
+    payload = {"version": EPISODE_PRIORS_VERSION, "buckets": buckets}
+    (Path(state_dir) / "episode-priors.json").write_text(
+        json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
 def _offspring_dna(parent_dna, rng, strategy_count, child_statuses=(), prefer=()):
     """One offspring recipe with two executable heuristics.
 
@@ -265,7 +310,8 @@ class OrganismRunner:
         self._initialization_charged = False
 
     def run(self, job, generations=3, branching=2, max_nodes=16, seed=0, timeout_ms=5000,
-            *, resume=False, stop_after_generation=None, workers=1, priors=None):
+            *, resume=False, stop_after_generation=None, workers=1, priors=None,
+            record_episode_priors=False):
         """Run at most twelve generations / 256 nodes; stop_after_generation is a test pause.
 
         A generation is an atomic checkpoint. Repeating with resume=True replays
@@ -298,15 +344,27 @@ class OrganismRunner:
         # bypass receipts or budgets; they only shape exploration order.
         prior_key = None
         if priors is not None:
-            if (type(priors) is not dict or not priors or any(
-                    type(k) is not str or type(v) is not str for k, v in priors.items())):
-                raise ValueError("priors must map bucket keys to registered strategy names")
-            unknown = [v for v in priors.values() if v not in registry]
-            if unknown:
-                raise ValueError(f"priors name unregistered strategies: {unknown}")
-            if normalized["kind"] == "integer_factorization":
-                from .contribution import bucket_key, detect_features
-                prior_key = bucket_key(detect_features(normalized["problem"]["n"]))
+            if type(priors) is not dict or not priors:
+                raise ValueError("priors must map bucket keys to strategy names or ordered lists")
+            for key, value in priors.items():
+                if type(key) is not str:
+                    raise ValueError("priors must map bucket keys to strategy names or ordered lists")
+                if type(value) is str:
+                    values = [value]
+                elif type(value) is list and value and all(type(v) is str for v in value):
+                    values = value
+                else:
+                    raise ValueError("priors values must be a strategy name or an ordered list of names")
+                unknown = [v for v in values if v not in registry]
+                if unknown:
+                    raise ValueError(f"priors name unregistered strategies: {unknown}")
+        if type(record_episode_priors) is not bool:
+            raise ValueError("record_episode_priors must be boolean")
+        if (priors is not None or record_episode_priors) and normalized["kind"] == "integer_factorization":
+            from .contribution import bucket_key, detect_features
+            prior_key = bucket_key(detect_features(normalized["problem"]["n"]))
+        episode_priors = (_load_episode_priors(self.state_dir)
+                          if record_episode_priors else {})
         # Preserve the caller's entire task contract and per-node work budget.
         # A node starts only if its full original timeout fits the remaining run.
         per_node_ms = normalized["budget"]["timeout_ms"]
@@ -480,10 +538,23 @@ class OrganismRunner:
                     target = min(available, max(1, len(parents)*branching))
                     dispatched = [n["strategy"] for n in state["nodes"] if n["receipt"] is not None]
                     unseen_ids = sorted(i for i, name in enumerate(registry) if name not in dispatched)
-                    if priors and prior_key:
-                        preferred = priors.get(prior_key)
-                        if preferred is not None:
-                            unseen_ids.sort(key=lambda i: 0 if registry[i] == preferred else 1)
+                    preferred_order = priors.get(prior_key) if priors and prior_key else None
+                    if type(preferred_order) is str:
+                        preferred_order = [preferred_order]
+                    episode_order = None
+                    if episode_priors and prior_key and prior_key in episode_priors:
+                        counts = episode_priors[prior_key]
+                        episode_order = sorted(counts, key=lambda name: (-counts[name], name))
+                    def unseen_key(i):
+                        name = registry[i]
+                        study_pos = (preferred_order.index(name)
+                                     if preferred_order and name in preferred_order
+                                     else len(preferred_order or ()))
+                        episode_pos = (episode_order.index(name)
+                                       if episode_order and name in episode_order
+                                       else len(episode_order or ()))
+                        return (study_pos, episode_pos, i)
+                    unseen_ids.sort(key=unseen_key)
                     inherited_slots = max(0, target - 1)
                     # Fair round-robin: every verified survivor gets one
                     # offspring slot before any parent gets a second, so late
@@ -670,6 +741,18 @@ class OrganismRunner:
                 persisted_elapsed_scope="through final checkpoint serialization start; returned time includes final write and report construction")
             if final_elapsed >= timeout_ms:
                 report["status"] = "budget_exhausted"
+            if record_episode_priors and prior_key and report["status"] == "completed":
+                # Every verified node is a measured win for its bucket; the
+                # episode-priors file accumulates these across episodes and
+                # only ever influences the unseen-strategy ordering.
+                buckets = _load_episode_priors(self.state_dir)
+                for node in state["nodes"]:
+                    if node.get("status") == "verified":
+                        name = node.get("strategy")
+                        if name in registry:
+                            entry = buckets.setdefault(prior_key, {})
+                            entry[name] = entry.get(name, 0) + 1
+                _save_episode_priors(self.state_dir, buckets)
             return report
 
     def _load(self, path, identity, run_id):

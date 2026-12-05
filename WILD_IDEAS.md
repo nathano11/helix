@@ -76,6 +76,13 @@ the complexity. Rejected = measured or reasoned away.
   independently checkable, so only admissible as an optional ordering
   experiment OUTSIDE the verified arms.
 - Batch smoothness across corpora (Bernstein batch gcd) for audits.
+- Parallel contribution study (contribution/learn --workers N): LANDED -
+  cases run across the proven receipt-key process pool; logical outcomes
+  identical to serial (locked by an equivalence test), per-arm evaluation
+  counts are process-local for the cache-charging compact/residue arms.
+- wheel-210 checker trial: LANDED - the exhaustive fallback now walks the
+  48-gap cycle instead of 6k+-1 (~3.75x fewer divisions on the >=2^64
+  unsmooth path), exact and spot-checked against known composites.
 - Residue-wheel primorial widening and a hybrid wide+ECM portfolio arm
   (reimann factor_hybrid): moderate win, moderate effort.
 - Arm-level multi-base p-1 (the campaign already rotates bases 2,3; the

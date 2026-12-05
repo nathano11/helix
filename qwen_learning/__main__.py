@@ -58,11 +58,15 @@ def main():
     contribution.add_argument("--seed", type=int, default=0)
     contribution.add_argument("--max-evaluations", type=int, default=4_000_000)
     contribution.add_argument("--timeout-ms", type=int, default=60_000)
+    contribution.add_argument("--workers", type=int, default=1,
+                              help="parallel case workers (1-32)")
     learn = sub.add_parser("learn",
                            help="Re-measure constants and strategy contributions, refresh both reports")
     learn.add_argument("--cases", type=int, default=28)
     learn.add_argument("--max-evaluations", type=int, default=4_000_000)
     learn.add_argument("--timeout-ms", type=int, default=60_000)
+    learn.add_argument("--workers", type=int, default=1,
+                        help="parallel case workers for the contribution study (1-32)")
     campaign = sub.add_parser("campaign",
                               help="Advance a sealed resumable classical attack chunk by chunk")
     campaign.add_argument("n", type=int)
@@ -226,7 +230,7 @@ def main():
         from .contribution import run_study
         output(run_study(cases=args.cases, seed=args.seed,
                          max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
-                         output=args.output))
+                         output=args.output, workers=args.workers))
         return
     if args.command == "learn":
         from .constants_study import run_constants_study
@@ -237,7 +241,8 @@ def main():
         contribution = run_study(cases=args.cases, seed=0,
                                  max_evaluations=args.max_evaluations,
                                  timeout_ms=args.timeout_ms,
-                                 output=str(state_path / "contribution.json"))
+                                 output=str(state_path / "contribution.json"),
+                                 workers=args.workers)
         top = sorted(((value["wins"], name) for name, value in
                       contribution["contribution"].items()), reverse=True)
         output({"constants": {name: {"default": entry["default"],

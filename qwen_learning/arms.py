@@ -1064,19 +1064,22 @@ def _checker_primes(budget: _Budget, limit: int) -> tuple[int, ...] | None:
 
 
 def _trial_prime(prime: int, budget: _Budget) -> bool:
-    """Exhaustive 6k±1 trial division; exact, solver-independent, bounded."""
-    if prime == 2 or prime == 3:
+    """Exhaustive wheel-210 trial division; exact, solver-independent,
+    bounded. The 48-gap cycle skips every multiple of 2, 3, 5 and 7 -
+    none of which can divide an odd candidate not divisible by 3, 5 or 7.
+    """
+    if prime in (2, 3, 5, 7):
         return True
-    if prime % 2 == 0 or prime % 3 == 0:
+    if prime % 2 == 0 or prime % 3 == 0 or prime % 5 == 0 or prime % 7 == 0:
         return False
     probe = _gmpy.mpz(prime) if _GMPY and prime.bit_length() > 64 else prime
-    divisor, step = 5, 2
+    divisor, wheel_index = 11, 1  # residues coprime to 210, starting at 11
     while divisor * divisor <= prime:
         budget.tick()
         if probe % divisor == 0:
             return False
-        divisor += step
-        step = 6 - step
+        divisor += _wheel210_gaps()[wheel_index]
+        wheel_index = (wheel_index + 1) % len(_wheel210_gaps())
     return True
 
 

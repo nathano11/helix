@@ -56,6 +56,23 @@ class ContributionTests(unittest.TestCase):
         total_runs = sum(c["runs"] for c in report["contribution"].values())
         self.assertEqual(total_runs, 4 * len(STUDY_STRATEGIES))
 
+    def test_parallel_study_matches_serial_exactly(self):
+        # Logical outcomes (status and winner per case) are deterministic;
+        # per-arm evaluation counts are process-local because the
+        # compact/residue arms charge their module-level cache construction
+        # to the first in-process user, and elapsed_ms is wall clock.
+        def logical(rows):
+            return [{"n": row["n"], "bucket": row["bucket"],
+                     "winner": row["winner"],
+                     "attempts": [(attempt["strategy"], attempt["status"])
+                                    for attempt in row["attempts"]]}
+                    for row in rows]
+        serial = run_study(cases=4, seed=3, max_evaluations=50_000,
+                           timeout_ms=10_000, workers=1)
+        parallel = run_study(cases=4, seed=3, max_evaluations=50_000,
+                             timeout_ms=10_000, workers=2)
+        self.assertEqual(logical(serial["rows"]), logical(parallel["rows"]))
+
     def test_report_round_trip_and_priors(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "study.json"

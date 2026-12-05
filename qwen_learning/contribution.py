@@ -182,8 +182,32 @@ def study_cases(count: int = 32, seed: int = 0):
     return cases[:count]
 
 
+def _study_case(args):
+    """Picklable one-case study worker: all fifteen dispatches for one n."""
+    n, label, max_evaluations, timeout_ms = args
+    from . import arms
+    features = detect_features(n)
+    key = bucket_key(features)
+    job = {"kind": "integer_factorization", "problem": {"n": n},
+           "budget": {"max_evaluations": max_evaluations, "timeout_ms": timeout_ms},
+           "verify": "independent_prime_product"}
+    attempts = []
+    for strategy in STUDY_STRATEGIES:
+        receipt = arms.dispatch(job, strategy=strategy, compare_baseline=False)
+        cost = receipt.get("cost", {})
+        attempts.append({"strategy": strategy, "status": receipt["status"],
+                         "evaluations": cost.get("evaluations"),
+                         "elapsed_ms": cost.get("elapsed_ms")})
+    verified = [a for a in attempts if a["status"] == "verified"]
+    winner = min(verified, key=lambda a: a["evaluations"]) if verified else None
+    return {"n": n, "label": label, "bucket": key, "features": features,
+            "attempts": attempts, "winner": winner["strategy"] if winner else None,
+            "winner_evaluations": winner["evaluations"] if winner else None}
+
+
 def run_study(cases: int = 32, seed: int = 0, max_evaluations: int = 4_000_000,
-              timeout_ms: int = 60_000, output: str | None = None) -> dict:
+              timeout_ms: int = 60_000, output: str | None = None,
+              workers: int = 1) -> dict:
     """Dispatch every strategy on every case; attribute verified wins."""
     if type(cases) is not int or not 1 <= cases <= 128:
         raise ValueError("cases must be from 1 through 128")
@@ -191,26 +215,25 @@ def run_study(cases: int = 32, seed: int = 0, max_evaluations: int = 4_000_000,
         raise ValueError("max_evaluations out of range")
     if type(timeout_ms) is not int or not 1 <= timeout_ms <= arms.MAX_TIMEOUT_MS:
         raise ValueError("timeout_ms out of range")
+    if type(workers) is not int or not 1 <= workers <= 32:
+        raise ValueError("workers must be from 1 through 32")
     started = time.perf_counter()
-    rows = []
-    for n, label in study_cases(cases, seed):
-        features = detect_features(n)
-        key = bucket_key(features)
-        job = {"kind": "integer_factorization", "problem": {"n": n},
-               "budget": {"max_evaluations": max_evaluations, "timeout_ms": timeout_ms},
-               "verify": "independent_prime_product"}
-        attempts = []
-        for strategy in STUDY_STRATEGIES:
-            receipt = arms.dispatch(job, strategy=strategy, compare_baseline=False)
-            cost = receipt.get("cost", {})
-            attempts.append({"strategy": strategy, "status": receipt["status"],
-                             "evaluations": cost.get("evaluations"),
-                             "elapsed_ms": cost.get("elapsed_ms")})
-        verified = [a for a in attempts if a["status"] == "verified"]
-        winner = min(verified, key=lambda a: a["evaluations"]) if verified else None
-        rows.append({"n": n, "label": label, "bucket": key, "features": features,
-                     "attempts": attempts, "winner": winner["strategy"] if winner else None,
-                     "winner_evaluations": winner["evaluations"] if winner else None})
+    corpus = study_cases(cases, seed)
+    tasks = [(n, label, max_evaluations, timeout_ms) for n, label in corpus]
+    rows = None
+    if workers > 1 and len(tasks) >= 2:
+        import concurrent.futures
+        try:
+            from .organism import _pool_initializer
+            with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=min(workers, len(tasks)),
+                    initializer=_pool_initializer, initargs=(arms._RECEIPT_KEY,)) as pool:
+                rows = list(pool.map(_study_case, tasks))
+        except (concurrent.futures.process.BrokenProcessPool, OSError,
+                RuntimeError, ValueError, ImportError):
+            rows = None  # confined runtime: identical serial fallback
+    if rows is None:
+        rows = [_study_case(task) for task in tasks]
     report = summarize(rows)
     report["study"] = {"version": VERSION, "arm_version": arms.VERSION,
                         "cases": len(rows), "seed": seed,

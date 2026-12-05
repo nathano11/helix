@@ -86,6 +86,7 @@ the complexity. Rejected = measured or reasoned away.
   cases run across the proven receipt-key process pool; logical outcomes
   identical to serial (locked by an equivalence test), per-arm evaluation
   counts are process-local for the cache-charging compact/residue arms.
+- Full-precision quantized sieve: LANDED - the SIQS integer logs moved to 2^16 fixed point (per-term error 2^-17 log2 units) with a provable catch-all band (term count x 0.5 units): the quantized filter admits everything the real-valued sieve admits, at identical integer-scatter cost; no guessing needed because the rounding error is bounded exactly.
 - SIQS inner-loop early exit (v == 1): LANDED - the factor-base trial stops the moment the residual is fully factored; the v < p*p early exit was tried and REVERTED because the honest A/B showed it converts full relations into unpaired partials and starves the kernel at B = 8000 (recorded, not shipped).
 - p-1 stage-2 numpy prime scan: LANDED - the 134M-byte composite scan moves into C; the v5 122-bit split dropped from 2.4 s to 1.7 s with identical 4.18M evaluations (pure wall-time win, accounting untouched).
 - campaign sieve memoization by limit: LANDED - a campaign process re-sieves the same bound every chunk; the cache removes the rebuild (v5 campaign chunks shrink 1.36 s to 1.05 s across the run).

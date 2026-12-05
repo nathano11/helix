@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from math import gcd, isqrt, log2
 
+LOG_SCALE = 1 << 16
+
 import numpy as np
 
 from .vendor.reimann_mpqs import (_gf2_kernel_combinations, is_prime, jacobi,
@@ -114,8 +116,13 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             c0s[b] = c0
             # Quantized integer logs: sums are order-independent, so the
             # slice loop, the bincount scatter, and the GPU scatter_add
-            # produce bit-identical sieves. LOG_SCALE = 256 keeps the
-            # quantization error below the threshold margin.
+            # produce bit-identical sieves. LOG_SCALE = 2**16 puts the
+            # per-term rounding error at 2**-17 log2 units, and the
+            # admission threshold widens by the provable catch-all band
+            # (term count * 0.5 units): every candidate whose true
+            # log-sum exceeds the threshold passes the quantized filter,
+            # so no smooth relation can ever be lost to quantization,
+            # while the integer scatter costs the same as a coarse one.
             logs = np.zeros(size, dtype=np.int64)
             seeds = []
             for p in fb:
@@ -123,7 +130,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                     continue
                 rp = tonelli(n % p, p)
                 ainv = pow(a, -1, p)
-                quant = int(round(log2(p) * 256))
+                quant = int(round(log2(p) * LOG_SCALE))
                 for sgn in (1, -1):
                     x0 = ((-b + sgn * rp) * ainv) % p
                     if x0 > M:
@@ -136,8 +143,13 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             weights = np.concatenate([np.full((size - start + _p - 1) // _p, quant, dtype=np.int64)
                                       for start, _p, quant in seeds])
             logs = np.bincount(indices, weights=weights, minlength=size)
-            value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * 256))
-            for xi in np.where(logs > value_log)[0]:
+            value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * LOG_SCALE))
+            # Provable catch-all: every term rounds within half a unit,
+            # so a candidate's quantized sum is within len(seeds)/2 units
+            # of its true sum; widening by that bound admits everything
+            # the real-valued sieve would admit.
+            band = len(seeds) // 2 + 1
+            for xi in np.where(logs > value_log - band)[0]:
                 x = int(idx[xi])
                 v = a * x * x + 2 * b * x + c0
                 sign = 1 if v > 0 else -1

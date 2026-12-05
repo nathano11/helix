@@ -108,6 +108,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
         q1 = _ith_odd_prime_like(n, half, a_no)
         q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
         a = q1 * q2
+        active = [(i, p) for i, p in enumerate(fb) if a % p]
         c0s = {}
         for b in _b_roots(n, q1, q2):
             if tick is not None:
@@ -125,9 +126,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             # while the integer scatter costs the same as a coarse one.
             logs = np.zeros(size, dtype=np.int64)
             seeds = []
-            for p in fb:
-                if a % p == 0:
-                    continue
+            for _i, p in active:
                 rp = tonelli(n % p, p)
                 ainv = pow(a, -1, p)
                 quant = int(round(log2(p) * LOG_SCALE))
@@ -155,9 +154,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                 sign = 1 if v > 0 else -1
                 v = abs(v)
                 e = [0] * len(fb)
-                for i, p in enumerate(fb):
-                    if a % p == 0:
-                        continue
+                for i, p in active:
                     while v % p == 0:
                         e[i] += 1
                         v //= p

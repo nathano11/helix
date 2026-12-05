@@ -943,20 +943,26 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     """Self-initializing quadratic sieve built on the frozen MPQS pieces.
 
     Multi-prime a with four CRT b roots per selection, engaging from 80 to
-    102 bits so every found factor stays inside the exact certification
-    ceiling. One bounded step per a-selection, per polynomial, per
-    relation and per kernel dependency. Returns a proper divisor or None;
-    the independent exact checker certifies the complete factorization.
-    numpy is required; without it the arm abstains.
+    128 bits: factors at or below 2**64 are provable by the deterministic
+    Miller-Rabin bound, so 128-bit semiprimes with 64-bit factors carry
+    verified receipts (the former 102-bit ceiling is superseded by the
+    proven checker). One bounded step per a-selection, per polynomial,
+    per relation and per kernel dependency. Returns a proper divisor or
+    None; the independent exact checker certifies the complete
+    factorization. numpy is required; without it the arm abstains.
     """
     bits = n.bit_length()
-    if not _SIQS or not 80 <= bits <= 102:
+    if not _SIQS or not 80 <= bits <= 128:
         return None
     if bits <= 96:
-        factor_base, max_a = 4000, 200
+        factor_base, max_a, sieve_width = 4000, 200, 1 << 16
+    elif bits <= 110:
+        factor_base, max_a, sieve_width = 8000, 600, 1 << 16
+    elif bits <= 120:
+        factor_base, max_a, sieve_width = 12000, 1200, 1 << 17
     else:
-        factor_base, max_a = 8000, 600
-    divisor = _siqs_impl(n, B=factor_base, M=1 << 16, max_a=max_a, tick=budget.tick,
+        factor_base, max_a, sieve_width = 16000, 2400, 1 << 17
+    divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
                          threshold=_SIQS_THRESHOLD)
     if type(divisor) is not int or not 1 < divisor < n or n % divisor:
         return None

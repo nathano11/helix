@@ -513,8 +513,9 @@ class TestArms(unittest.TestCase):
     def test_siqs_splits_known_semiprimes(self):
         # Self-initializing QS: deterministic winners, primes just above
         # powers of two. The full receipt path uses the 97-bit winner; the
-        # 113-bit winner exercises the splitter beyond the certification
-        # ceiling, where only an honest budget_exhausted is possible.
+        # 113-bit winner exercises the extended band - its 57-bit factors
+        # are provable by the deterministic Miller-Rabin bound, so the
+        # former certification ceiling no longer applies.
         p, q = 281474976710677, 281474993487889
         n = p * q
         job = {"kind": "integer_factorization", "problem": {"n": n},
@@ -524,9 +525,9 @@ class TestArms(unittest.TestCase):
         self.assertEqual(receipt["status"], "verified", receipt["errors"])
         self.assertEqual(receipt["candidate"], {"factors": sorted([p, q])})
         self.assertTrue(verify_receipt(receipt))
-        # Beyond the 102-bit verified-receipt ceiling the arm abstains (the
-        # found factors could not be exactly certified), but the sieve
-        # itself still splits 113-bit semiprimes in seconds.
+        # The extended band splits 113-bit semiprimes through the arm
+        # itself (the splitter returns one of the factors), and the direct
+        # sieve agrees.
         from qwen_learning.siqs import siqs as direct_siqs
         big_p, big_q = 72057594037928017, 72057594306363403
         self.assertIn(direct_siqs(big_p * big_q, B=8000, M=1 << 16, max_a=400),
@@ -534,8 +535,26 @@ class TestArms(unittest.TestCase):
         from qwen_learning.arms import _siqs_split
         import time as _time
         from qwen_learning.arms import _Budget
-        budget = _Budget(16_000_000, _time.perf_counter() + 60)
-        self.assertIsNone(_siqs_split(big_p * big_q, budget))  # honest abstention
+        budget = _Budget(16_000_000, _time.perf_counter() + 180)
+        self.assertIn(_siqs_split(big_p * big_q, budget), (big_p, big_q))
+
+    def test_siqs_verified_128_bit_frontier(self):
+        # The extended band carries verified receipts to 128 bits: the
+        # sieve finds the 64-bit prime factor, the deterministic
+        # Miller-Rabin bound certifies it, and the smooth cofactor falls
+        # to the exact wheel. Measured at ~25 s on this machine.
+        p, q = 18446744073709551557, 18374686479671623681
+        n = p * q
+        self.assertEqual(n.bit_length(), 128)
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 600_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        factors = receipt["candidate"]["factors"]
+        self.assertEqual(math.prod(factors), n)
+        self.assertIn(p, factors)
+        self.assertTrue(verify_receipt(receipt))
 
     def test_siqs_large_prime_variant_reaches_121_bits(self):
         # Single-large-prime variation: partial relations keyed by their

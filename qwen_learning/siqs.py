@@ -72,6 +72,40 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None):
         q1 = _ith_odd_prime_like(n, half, a_no)
         q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
         a = q1 * q2
+def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
+         large_bound: int | None = None):
+    """Return a nontrivial factor of n, or None.
+
+    Single-large-prime variation: a candidate whose residual is one value
+    in (B, large_bound] is kept as a partial relation keyed by that value;
+    two partials with the same residual combine into a full relation whose
+    residual is the square of the large prime - automatically even, so the
+    combined row enters the kernel with no extra columns and spans both
+    polynomials' a-parity bits. Budget-bounded: every stored partial and
+    every combination is one bounded step, and the partial store is capped.
+    """
+    if n % 2 == 0:
+        return 2
+    r = isqrt(n)
+    if r * r == n:
+        return r
+    if large_bound is None:
+        large_bound = B * B
+    large_bound = min(large_bound, B * B)
+    partial_cap = 1 << 16
+    fb = [p for p in primes_upto(B) if jacobi(n, p) == 1]
+    size = 2 * M + 1
+    idx = np.arange(-M, M + 1, dtype=np.int64)
+    target = max(isqrt(2 * n) // M, 7)
+    half = max(isqrt(target), 5)
+    rels = []
+    partials = {}
+    for a_no in range(max_a):
+        if tick is not None:
+            tick()
+        q1 = _ith_odd_prime_like(n, half, a_no)
+        q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
+        a = q1 * q2
         c0s = {}
         for b in _b_roots(n, q1, q2):
             if tick is not None:
@@ -105,34 +139,52 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None):
                     while v % p == 0:
                         e[i] += 1
                         v //= p
-                if v != 1:
-                    continue
-                if tick is not None:
-                    tick()
-                e.append(1 if sign < 0 else 0)
-                rels.append((x, a, b, e))
-        if len(rels) >= len(fb) + 1 + len({a for _, a, _, _ in rels}) + 16:
+                if v == 1:
+                    if tick is not None:
+                        tick()
+                    e.append(1 if sign < 0 else 0)
+                    rels.append(([x], [a], [b], e))
+                elif v < large_bound:
+                    if tick is not None:
+                        tick()
+                    e.append(1 if sign < 0 else 0)
+                    stored = partials.get(v)
+                    if stored is None:
+                        if len(partials) < partial_cap:
+                            partials[v] = ([x], [a], [b], e)
+                    else:
+                        if tick is not None:
+                            tick()
+                        combined = ([x] + stored[0], [a] + stored[1],
+                                    [b] + stored[2],
+                                    [e[i] + stored[3][i] for i in range(len(e))])
+                        rels.append(combined)
+                        del partials[v]
+        if len(rels) >= len(fb) + 1 + len({a for _, a_list, _, _ in rels for a in a_list}) + 16:
             break
-    distinct_a = sorted({a for _, a, _, _ in rels})
+    distinct_a = sorted({a for _, a_list, _, _ in rels for a in a_list})
     if len(rels) < len(fb) + 1 + len(distinct_a) + 4:
         return None
     a_index = {a: i for i, a in enumerate(distinct_a)}
     width = len(fb) + 1 + len(distinct_a)
     rows = []
-    for _, a, _, e in rels:
+    for _, a_list, _, e in rels:
         row = [e[i] & 1 for i in range(len(fb) + 1)] + [0] * len(distinct_a)
-        row[len(fb) + 1 + a_index[a]] = 1
+        for a in a_list:
+            row[len(fb) + 1 + a_index[a]] = 1
         rows.append(row)
     for c in _gf2_kernel_combinations(rows):
         if tick is not None:
             tick()
         X, tot = 1, [0] * width
-        for j, (x, a, b, e) in enumerate(rels):
+        for j, (x_list, a_list, b_list, e) in enumerate(rels):
             if c[j]:
-                X = X * (a * x + b) % n
+                for x, a, b in zip(x_list, a_list, b_list):
+                    X = X * (a * x + b) % n
                 for i in range(len(fb) + 1):
                     tot[i] += e[i]
-                tot[len(fb) + 1 + a_index[a]] += 1
+                for a in a_list:
+                    tot[len(fb) + 1 + a_index[a]] += 1
         Y = 1
         for i, p in enumerate(fb):
             Y = Y * pow(p, tot[i] // 2, n) % n

@@ -69,7 +69,7 @@ the complexity. Rejected = measured or reasoned away.
 - ECM stage 2 baby-step/giant-step (sublinear in B2): the difference-chain
   continuation is in; the baby/giant version would widen B2 at the same
   cost but needs careful table management.
-- Single-large-prime variation for MPQS/SIQS: real speedup, multi-day job.
+- Single-large-prime variation for SIQS: LANDED - partial relations keyed by residual pair into full relations (combined rows span both polynomials' a-parity bits); the honest range moved from 113 to 121 bits (6.2 s). The MPQS port of the same idea remains parked.
 - GNFS special-q lattice sieving + block Lanczos: the scaffold's next
   frontier; needs the linear-algebra stage first.
 - Swarm MLP/distillation (reimann swarm_consolidation): outputs are not

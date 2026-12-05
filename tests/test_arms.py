@@ -537,6 +537,15 @@ class TestArms(unittest.TestCase):
         budget = _Budget(16_000_000, _time.perf_counter() + 60)
         self.assertIsNone(_siqs_split(big_p * big_q, budget))  # honest abstention
 
+    def test_siqs_large_prime_variant_reaches_121_bits(self):
+        # Single-large-prime variation: partial relations keyed by their
+        # residual pair up into full relations, stretching the sieve to a
+        # 121-bit semiprime in seconds on this machine (the pre-variation
+        # documented range ended at 113 bits).
+        from qwen_learning.siqs import siqs as direct_siqs
+        p, q = 1152921504606847009, 1152922604118474757
+        self.assertIn(direct_siqs(p * q, B=8000, M=1 << 16, max_a=1200), (p, q))
+
     def test_verifier_never_reads_caller_data_after_authentication(self):
         import qwen_learning.arms as arms
         receipt = dispatch(minimization())

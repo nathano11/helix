@@ -73,7 +73,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None):
         q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
         a = q1 * q2
 def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
-         large_bound: int | None = None):
+         large_bound: int | None = None, threshold: float = 10.0):
     """Return a nontrivial factor of n, or None.
 
     Single-large-prime variation: a candidate whose residual is one value
@@ -136,7 +136,7 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             weights = np.concatenate([np.full((size - start + _p - 1) // _p, quant, dtype=np.int64)
                                       for start, _p, quant in seeds])
             logs = np.bincount(indices, weights=weights, minlength=size)
-            value_log = int(round((log2(a) + 2.0 * log2(M) - 10.0) * 256))
+            value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * 256))
             for xi in np.where(logs > value_log)[0]:
                 x = int(idx[xi])
                 v = a * x * x + 2 * b * x + c0

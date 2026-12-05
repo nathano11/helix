@@ -74,6 +74,8 @@ _PMINUS1_BATCH = 256
 _PP1_B1_DIVISOR = 8
 _ECM_B1_DIVISOR = 8
 _ECM_MAX_CURVES = 8
+_ECM_SIGMA_START = 6
+_SIQS_THRESHOLD = 10.0
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND)
@@ -903,7 +905,7 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
                 start = divisor_candidate * divisor_candidate
                 flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
     nz = _gmpy.mpz(n) if _GMPY else n
-    for sigma in range(6, 6 + curves):
+    for sigma in range(_ECM_SIGMA_START, _ECM_SIGMA_START + curves):
         divisor = _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
         if divisor is not None:
             return divisor
@@ -954,7 +956,8 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
         factor_base, max_a = 4000, 200
     else:
         factor_base, max_a = 8000, 600
-    divisor = _siqs_impl(n, B=factor_base, M=1 << 16, max_a=max_a, tick=budget.tick)
+    divisor = _siqs_impl(n, B=factor_base, M=1 << 16, max_a=max_a, tick=budget.tick,
+                         threshold=_SIQS_THRESHOLD)
     if type(divisor) is not int or not 1 < divisor < n or n % divisor:
         return None
     return divisor

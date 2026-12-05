@@ -21,7 +21,8 @@ class ConstantsStudyTests(unittest.TestCase):
     def test_sweep_registry_covers_the_tuning_constants(self):
         names = {sweep["name"] for sweep in SWEEPS}
         self.assertEqual(names, {"fermat_probes", "rho_batch", "pminus1_batch",
-                                 "pminus1_b1_divisor", "ecm_max_curves"})
+                                 "pminus1_b1_divisor", "ecm_max_curves",
+                                 "ecm_sigma_start", "siqs_threshold"})
         for sweep in SWEEPS:
             self.assertTrue(hasattr(arms, sweep["constant"]))
             self.assertIn(getattr(arms, sweep["constant"]), sweep["candidates"])

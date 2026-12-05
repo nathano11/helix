@@ -1,0 +1,76 @@
+# Wild ideas: what was thrown and what stuck
+
+Every idea from the improvement campaign is recorded and judged by measured
+evidence plus the harness contract: bounded, offline, independently verified,
+honest. Stuck = implemented and tested. Parked = plausible but not yet worth
+the complexity. Rejected = measured or reasoned away.
+
+## Stuck (implemented, tested, measured)
+
+1. **wheel-210 trial division**: wheel_trial now walks the 48-gap cycle over
+   numbers coprime to 2*3*5*7 instead of 6k+-1. Multiples of 5/7 cannot
+   divide what the gcd strip leaves behind, so results are identical; large
+   trial runs cost roughly 30% fewer divisibility tests (2^64+1 certifies
+   with 1.87M tests). odd_trial stays the untouched odd-only baseline.
+2. **Learned router**: a deterministic decision rule fitted from the
+   contribution study - each bucket (bit length, power form, Fermat
+   closeness) maps to its measured winner, ties broken by global win share
+   then name. Orders `factor --all --router REPORT` and the organism's
+   unseen-strategy preference (`--priors`). Ordering only: receipts,
+   budgets, and verification are never touched.
+3. **Resumable campaigns** (p-1 stage 1+2, Brent rho, ECM stage 1):
+   sha256-sealed, chunk-advanceable search states with per-operation
+   metering (sieve/ladder/modexp/modmul/gcd) - the build-up-digit-by-digit
+   mode. Five 1M-evaluation chunks split the v5 122-bit example.
+4. **p-1 multi-base rotation**: a campaign rotates bases (2, then 3, ...)
+   after a full stage-2 window misses, instead of discarding the structure.
+5. **p+1/ECM hardening** (from the reimann organism_prime arms): gcd after
+   every prime power, P^2-4 degeneracy gate, gcd=n curve skip.
+6. **Contribution study + priors**: all 14 arms measured on a deterministic
+   28-case corpus; per-bucket winners and honest per-strategy win shares
+   (pminus1 6/28, wheel_trial 5, fermat 4, compact_gcd 4, squfof 4,
+   residue_wheel 3, rho/odd_trial 1, ecm/pplus1/mpqs/siqs 0 - their niches
+   sit outside the corpus; recorded, not invented).
+7. **factor --all --workers N**: all arms concurrently through the proven
+   organism process pool with shared receipt keys and serial fallback.
+8. **p-1 stage 2 with B2 up to 2^27**: budget-driven, streamed straight
+   from the sieve flags, per-window replay isolating one factor.
+
+## Parked (plausible, not yet worth the complexity)
+
+- ECM stage 2 (continued fractions / baby-step giant-step): the real prize
+  for the 80-160-bit band; no reference implementation exists anywhere in
+  the reimann tree, so this is a literature port, not a port.
+- Single-large-prime variation for MPQS/SIQS: real speedup, multi-day job.
+- GNFS special-q lattice sieving + block Lanczos: the scaffold's next
+  frontier; needs the linear-algebra stage first.
+- Swarm MLP/distillation (reimann swarm_consolidation): outputs are not
+  independently checkable, so only admissible as an optional ordering
+  experiment OUTSIDE the verified arms.
+- Batch smoothness across corpora (Bernstein batch gcd) for audits.
+- Residue-wheel primorial widening and a hybrid wide+ECM portfolio arm
+  (reimann factor_hybrid): moderate win, moderate effort.
+
+## Rejected with reasons
+
+- The 'semismooth' v5 port: it is a fixed 1061-prime stage-2 window
+  (B2 = 9973); HELIX's budget-driven B2 up to 2^27 strictly subsumes it
+  (verified against the v5 example).
+- Neural hidden layers inside the verified arms: uncheckable outputs break
+  the harness contract. The organism's genome + exact checker readout is
+  the checkable analog.
+- The 16-handle attacks as code: their origin (handle_lever_brain.py) is a
+  reduced-round SHA-256 sensing benchmark; its inputs do not exist in
+  HELIX. The methodology (pay-per-probe accounting, oracle comparison,
+  exact readout) was already HELIX's receipt design.
+- 2-adic secant levers and pair-problem arms: need reimann tower L-values.
+- CFRAC: superseded by MPQS/SIQS; the tree's dixon.py is reference-only.
+- Probable-prime shortcuts, anywhere, ever: rejected by the contract.
+
+## The loop
+
+`contribution` re-measures everything after any arm changes (it is the
+'learn what sticks' step); `organism --priors` and `factor --all --router`
+consume the fresh report, and `campaign` accumulates sealed work across
+budget windows. Re-run the study after every arm edit - the router and
+priors are only as honest as their last measurement.

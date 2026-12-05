@@ -248,17 +248,35 @@ def _strip_small(remaining: int, budget: _Budget, factors: list[int]) -> int:
                 shared //= prime
 
 
+_WHEEL210_GAPS: tuple[int, ...] | None = None
+
+
+def _wheel210_gaps() -> tuple[int, ...]:
+    """Gap cycle between numbers coprime to 2*3*5*7 (phi(210) = 48)."""
+    global _WHEEL210_GAPS
+    if _WHEEL210_GAPS is None:
+        residues = [r for r in range(1, 211) if math.gcd(r, 210) == 1]
+        _WHEEL210_GAPS = tuple(
+            (residues[(i + 1) % len(residues)] - residues[i])
+            + (210 if residues[(i + 1) % len(residues)] <= residues[i] else 0)
+            for i in range(len(residues)))
+    return _WHEEL210_GAPS
+
+
 def _trial_factors(remaining: int, strategy: str, budget: _Budget) -> list[int]:
-    """Exact trial division: one gcd strips the small primes, then a
-    6k±1 (or odd-only) wheel runs to a square root computed once per split.
-    An optional GMP backend accelerates the modulo work for large n;
-    results are identical with or without it.
+    """Exact trial division: one gcd strips every prime below 24, then
+    odd_trial walks odd divisors and wheel_trial walks the 48-gap wheel
+    over numbers coprime to 2*3*5*7 (multiples of 5 or 7 cannot divide
+    what the strip left behind), each to a square root computed once per
+    split. An optional GMP backend accelerates the modulo work for large
+    n; results are identical with or without it.
     """
     factors: list[int] = []
     remaining = _strip_small(remaining, budget, factors)
     if remaining == 1:
         return sorted(factors)
-    divisor = 25
+    divisor = 29 if strategy == "wheel_trial" else 25
+    wheel_index = 6  # the gap right after residue 29
     limit = math.isqrt(remaining)
     fast = _gmpy.mpz(remaining) if _GMPY else None
     while divisor <= limit:
@@ -276,10 +294,9 @@ def _trial_factors(remaining: int, strategy: str, budget: _Budget) -> list[int]:
             continue
         if strategy == "odd_trial":
             divisor += 2
-        elif divisor % 6 == 5:
-            divisor += 2
         else:
-            divisor += 4
+            divisor += _wheel210_gaps()[wheel_index]
+            wheel_index = (wheel_index + 1) % len(_wheel210_gaps())
     if fast is not None:
         remaining = int(fast)
     if remaining > 1:

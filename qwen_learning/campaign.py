@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 VERSION = "campaign-v1"
-ARMS = ("pminus1", "rho")
+ARMS = ("pminus1", "rho", "ecm")
 
 
 def _canonical(value) -> str:
@@ -32,7 +32,8 @@ def _seal(state: dict) -> str:
 
 
 def start_campaign(n: int, arm: str, *, b1_target: int = 1 << 22,
-                   b2_target: int = 1 << 24, c: int = 1) -> dict:
+                   b2_target: int = 1 << 24, c: int = 1,
+                   bases: tuple = (2,), curves: int = 32) -> dict:
     """Fresh campaign state for one classical attack on n."""
     if type(n) is not int or n < 4:
         raise ValueError("n must be an integer >= 4")
@@ -43,10 +44,23 @@ def start_campaign(n: int, arm: str, *, b1_target: int = 1 << 22,
             raise ValueError("b1_target must be from 2 through 2**22")
         if not b1_target <= b2_target <= 1 << 27:
             raise ValueError("b2_target must be from b1_target through 2**27")
+        if (type(bases) not in (tuple, list) or not 1 <= len(bases) <= 16 or
+                any(type(base) is not int or base < 2 for base in bases)):
+            raise ValueError("bases must hold 1 through 16 integers >= 2")
         state = {"version": VERSION, "arm": "pminus1", "n": n,
                  "phase": "stage1", "b1_target": b1_target, "b2_target": b2_target,
-                 "next_prime": 3, "accumulator": pow(2, 1, n), "bases_done": 1,
+                 "bases": [int(base) for base in bases], "base_index": 0,
+                 "next_prime": 3, "accumulator": pow(int(bases[0]), 1, n),
                  "chunks": 0, "evaluations_total": 0, "operations": {}}
+    elif arm == "ecm":
+        if not 64 <= b1_target <= 1 << 20:
+            raise ValueError("ecm b1_target must be from 64 through 2**20")
+        if not 1 <= curves <= 1024:
+            raise ValueError("curves must be from 1 through 1024")
+        state = {"version": VERSION, "arm": "ecm", "n": n, "phase": "curve",
+                 "b1_target": b1_target, "sigma": 6, "curves_done": 0,
+                 "max_curves": int(curves), "next_prime": 2, "xq": None, "zq": None,
+                 "a24": None, "chunks": 0, "evaluations_total": 0, "operations": {}}
     else:
         state = {"version": VERSION, "arm": "rho", "n": n, "phase": "rho",
                  "constant": int(c), "x": 2, "y": 2, "radius": 1,
@@ -68,7 +82,7 @@ def validate_state(state: dict) -> bool:
         return False
     if state["arm"] == "pminus1":
         for key in ("phase", "b1_target", "b2_target", "next_prime", "accumulator",
-                    "bases_done", "chunks", "evaluations_total", "operations"):
+                    "bases", "base_index", "chunks", "evaluations_total", "operations"):
             if key not in state:
                 return False
         if state["phase"] not in ("stage1", "stage2", "done"):
@@ -81,7 +95,30 @@ def validate_state(state: dict) -> bool:
         for key in ("b1_target", "b2_target", "next_prime", "accumulator", "chunks"):
             if type(state[key]) is not int or state[key] < 0:
                 return False
+        if (type(state["bases"]) is not list or not 1 <= len(state["bases"]) <= 16 or
+                any(type(base) is not int or base < 2 for base in state["bases"])):
+            return False
+        if type(state["base_index"]) is not int or not 0 <= state["base_index"] < len(state["bases"]):
+            return False
         return 2 <= state["b1_target"] <= 1 << 22 and state["b1_target"] <= state["b2_target"] <= 1 << 27
+    if state["arm"] == "ecm":
+        for key in ("phase", "b1_target", "sigma", "curves_done", "max_curves",
+                    "next_prime", "xq", "zq", "a24", "chunks",
+                    "evaluations_total", "operations"):
+            if key not in state:
+                return False
+        if state["phase"] not in ("curve", "done"):
+            return False
+        if (type(state["b1_target"]) is not int or not 64 <= state["b1_target"] <= 1 << 20 or
+                type(state["sigma"]) is not int or state["sigma"] < 2 or
+                type(state["curves_done"]) is not int or type(state["max_curves"]) is not int or
+                not 0 <= state["curves_done"] <= state["max_curves"] <= 1024 or
+                type(state["next_prime"]) is not int or state["next_prime"] < 2):
+            return False
+        for key in ("xq", "zq", "a24"):
+            if state[key] is not None and type(state[key]) is not int:
+                return False
+        return True
     for key in ("constant", "x", "y", "radius", "step", "batch", "product",
                 "batch_start", "steps_done", "chunks", "evaluations_total",
                 "operations"):
@@ -126,6 +163,9 @@ def advance(state: dict, max_evaluations: int, deadline: float) -> dict:
                 "evaluations": 0, "operations": {}}
     if state["arm"] == "pminus1":
         state, divisor, exhausted, evaluations, ops = _advance_pminus1(
+            state, max_evaluations, deadline)
+    elif state["arm"] == "ecm":
+        state, divisor, exhausted, evaluations, ops = _advance_ecm(
             state, max_evaluations, deadline)
     else:
         state, divisor, exhausted, evaluations, ops = _advance_rho(
@@ -249,10 +289,98 @@ def _advance_pminus1(state, max_evaluations, deadline):
                         divisor = step_found
                         break
             if divisor is None:
-                state["phase"] = "done"
-                state["exhausted_final"] = True
+                if state["base_index"] + 1 < len(state["bases"]):
+                    # try the next base with a fresh stage-1 run
+                    state["base_index"] += 1
+                    state["accumulator"] = pow(state["bases"][state["base_index"]], 1, n)
+                    state["phase"] = "stage1"
+                    state["next_prime"] = 3
+                else:
+                    state["phase"] = "done"
+                    state["exhausted_final"] = True
     return state, divisor, exhausted, evaluations, ops
 
+
+def _advance_ecm(state, max_evaluations, deadline):
+    """Resumable ECM stage 1: one Suyama curve after another, each
+    curve advanceable prime-power by prime-power across chunks."""
+    from . import arms as _arms
+    ops: dict = {}
+    evaluations = 0
+    exhausted = False
+    divisor = None
+    n = state["n"]
+    flags = _sieve_flags(state["b1_target"], ops)
+    evaluations += ops.get("sieve_tick", 0)
+    while True:
+        if time.perf_counter() >= deadline or evaluations >= max_evaluations:
+            exhausted = True
+            break
+        if state["phase"] == "done":
+            break
+        if state["curves_done"] >= state["max_curves"]:
+            state["phase"] = "done"
+            state["exhausted_final"] = True
+            break
+        if state["a24"] is None or state["xq"] is None:
+            # set up the next Suyama curve (a non-invertible denominator
+            # either reveals a factor or skips the curve, never inverts it)
+            sigma = state["sigma"]
+            u, v = sigma * sigma - 5, 4 * sigma
+            try:
+                x0 = (u ** 3) * pow(v ** 3, -1, n) % n
+                a = ((v - u) ** 3 * (3 * u + v) * pow(4 * (u ** 3) * v, -1, n) - 2) % n
+                a24 = (a + 2) * pow(4, -1, n) % n
+            except (ValueError, ZeroDivisionError):
+                for denominator in (v ** 3, 4 * (u ** 3) * v, 4):
+                    ops["gcd"] = ops.get("gcd", 0) + 1
+                    evaluations += 1
+                    setup_found = _verify_divisor(n, math.gcd(denominator, n))
+                    if setup_found:
+                        divisor = setup_found
+                        break
+                if divisor is None:
+                    state["sigma"] += 1
+                    state["curves_done"] += 1
+                    continue
+                break
+            state["xq"], state["zq"], state["a24"] = x0, 1, a24
+            state["next_prime"] = 2
+        xq, zq, a24 = state["xq"], state["zq"], state["a24"]
+        prime = state["next_prime"]
+        skipped = False
+        while prime <= state["b1_target"]:
+            if time.perf_counter() >= deadline or evaluations >= max_evaluations:
+                exhausted = True
+                break
+            if flags[prime]:
+                ops["ladder"] = ops.get("ladder", 0) + 1
+                evaluations += 1
+                exponent = prime
+                while exponent * prime <= state["b1_target"]:
+                    exponent *= prime
+                xq, zq = _arms._ecm_ladder(xq, zq, exponent, a24, n)
+                ops["gcd"] = ops.get("gcd", 0) + 1
+                evaluations += 1
+                common = math.gcd(zq, n)
+                found = _verify_divisor(n, common)
+                if found:
+                    divisor = found
+                    break
+                if common == n:
+                    skipped = True
+                    break
+            prime += 2 if prime > 2 else 1
+        state["xq"], state["zq"] = xq, zq
+        state["next_prime"] = prime
+        if divisor is not None or exhausted:
+            break
+        if prime > state["b1_target"] or skipped:
+            state["sigma"] += 1
+            state["curves_done"] += 1
+            state["xq"] = state["zq"] = state["a24"] = None
+            state["next_prime"] = 2
+    return state, divisor, exhausted, evaluations, ops
 
 def _advance_rho(state, max_evaluations, deadline):
     ops: dict = {}

@@ -49,6 +49,8 @@ def main():
     factor.add_argument("--no-baseline", action="store_true")
     factor.add_argument("--workers", type=int, default=1,
                         help="parallel arm processes for --all (1-32)")
+    factor.add_argument("--router", default=None,
+                        help="contribution study report: order --all attempts by the learned router")
     contribution = sub.add_parser("contribution",
                                   help="Measure when each factor strategy wins and save routing priors")
     contribution.add_argument("--output", default=None, help="write the full study report JSON here")
@@ -171,6 +173,11 @@ def main():
                 parser.error("workers must be from 1 through 32")
             import time
             strategies = list(strategies_for("integer_factorization"))
+            route = None
+            if args.router:
+                from .strategy_router import load_router, route_strategies
+                strategies = route_strategies(args.n, load_router(args.router))
+                route = strategies
             compare = not args.no_baseline
             receipts = None
             used_parallel = False
@@ -203,7 +210,8 @@ def main():
                              "elapsed_ms": cost.get("elapsed_ms"),
                              "errors": receipt["errors"]})
             output({"n": args.n, "wall_ms": (time.perf_counter() - wall) * 1000,
-                    "workers_used": args.workers if used_parallel else 1, "runs": rows})
+                    "workers_used": args.workers if used_parallel else 1,
+                    "route": route, "runs": rows})
         else:
             output(dispatch(job, strategy=args.strategy, compare_baseline=not args.no_baseline))
         return

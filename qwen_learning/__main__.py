@@ -275,12 +275,12 @@ def main():
                                 max_evaluations=args.max_evaluations,
                                 timeout_ms=args.timeout_ms)
         chain_selection = None
-        chains_table = {"buckets": {}}
+        chains_table = {}
         if evolved["champion"] is not None:
             best_chain = evolved["champion"]["chain"]
             chain_selection = {"strategy": best_chain[0][0]}
             combo_state["layers"]["chain"][bucket] = [best_chain[0][0]]
-            chains_table["buckets"][bucket] = {
+            chains_table[bucket] = {
                 "chain": best_chain, "evaluations": evolved["champion"]["evaluations"],
                 "generations": evolved["generations"]}
             save_chains(str(state_path / "chains.json"), chains_table)

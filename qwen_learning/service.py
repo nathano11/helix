@@ -19,7 +19,8 @@ POST_PATHS = {"/api/job", "/api/solve", "/api/auto", "/api/chat", "/api/rollback
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
               "/api/agent/goals", "/api/agent/action",
-              "/api/neverending", "/api/autopilot", "/api/converse"}
+              "/api/neverending", "/api/autopilot", "/api/converse",
+              "/api/backup", "/api/restore", "/api/schedule", "/api/game-study"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -69,6 +70,9 @@ class ServiceApp:
             return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
         if not hmac.compare_digest(headers.get("x-qwen-token", ""), self.token):
             return self._json(403, {"error": "Missing or invalid session token"})
+        if method == "GET" and path == "/metrics":
+            from .ops import Metrics
+            return 200, "text/plain; version=0.0.4; charset=utf-8", Metrics(self).render().encode()
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -127,7 +131,11 @@ class ServiceApp:
                    "/api/agent/action": {"action", "args"},
                    "/api/neverending": {"op", "cycle_seconds"},
                    "/api/autopilot": {"op", "objective", "job", "cycle_seconds"},
-                   "/api/converse": {"peer_url", "peer_token", "seed_message", "max_turns"}}[path]
+                   "/api/converse": {"peer_url", "peer_token", "seed_message", "max_turns"},
+                   "/api/backup": set(),
+                   "/api/restore": {"archive"},
+                   "/api/schedule": {"op", "name", "job", "mode", "seconds", "at_hhmm"},
+                   "/api/game-study": set()}[path]
         if set(payload) - allowed:
             raise ValueError("Unexpected request fields")
         for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
@@ -212,6 +220,18 @@ class ServiceApp:
             return self._autopilot(payload)
         if path == "/api/converse":
             return self._converse(payload)
+        if path == "/api/backup":
+            from .ops import backup_state
+            return backup_state(Path(self.workflow.state_dir))
+        if path == "/api/restore":
+            from .ops import restore_state
+            return restore_state(Path(self.workflow.state_dir),
+                                 str(payload.get("archive", "")))
+        if path == "/api/schedule":
+            return self._schedule(payload)
+        if path == "/api/game-study":
+            from .game import game_study
+            return game_study()
         messages = payload["messages"]
         if not isinstance(messages, list) or not 1 <= len(messages) <= 32:
             raise ValueError("Chat needs 1-32 messages")
@@ -319,6 +339,21 @@ class ServiceApp:
                           on_turn=lambda turn, reply: append_turn(
                               self.workflow.state_dir, "peer", reply[:4000]))
         return result
+
+
+    def _schedule(self, payload):
+        from .ops import JobSchedule
+        schedule = JobSchedule(Path(self.workflow.state_dir))
+        op = payload.get("op", "list")
+        if op == "list":
+            return schedule._load()
+        if op == "add":
+            return schedule.add(str(payload.get("name", "")),
+                                payload.get("job", {}),
+                                mode=str(payload.get("mode", "interval")),
+                                seconds=int(payload.get("seconds", 3600)),
+                                at_hhmm=str(payload.get("at_hhmm", "09:00")))
+        raise ValueError("op must be list or add")
 
 
     def _agent_goals(self, payload):

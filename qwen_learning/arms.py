@@ -91,7 +91,7 @@ _SIQS_TOP_B = 20000
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
-          "inverse_tower", "partial_factor", "sat")
+          "inverse_tower", "partial_factor", "sat", "game_episode")
 _VERIFIER_PRIMES: tuple[int, ...] | None = None
 _VERIFIER_PRIMES_LIMIT = 0
 _STRATEGIES = {
@@ -104,6 +104,7 @@ _STRATEGIES = {
     "inverse_tower": ("bitsliced", "bitsliced_ooo"),
     "partial_factor": ("coppersmith",),
     "sat": ("dpll", "multipath"),
+    "game_episode": ("midpoint", "ascending", "golden", "descending"),
 }
 
 
@@ -131,6 +132,9 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
     if kind == "sat":
         return {"work_unit": "sat_propagation_step",
                 "verified_work_unit": "sat_clause_recheck"}
+    if kind == "game_episode":
+        return {"work_unit": "game_guess_proposal",
+                "verified_work_unit": "game_score_recheck"}
     if kind == _KINDS[0]:
         return {"work_unit": "integer_objective_evaluation",
                 "verified_work_unit": "integer_objective_evaluation"}
@@ -184,6 +188,13 @@ def validate_job(job: Any) -> dict[str, Any]:
     _keys(job["budget"], {"max_evaluations", "timeout_ms"}, "budget")
     _integer(job["budget"]["max_evaluations"], 1, MAX_EVALUATIONS, "max_evaluations")
     _integer(job["budget"]["timeout_ms"], 1, MAX_TIMEOUT_MS, "timeout_ms")
+    if job["kind"] == "game_episode":
+        if job["verify"] != "independent_score_check":
+            raise InvalidJob("unsupported verifier for game_episode")
+        _keys(job["problem"], {"n", "max_value"}, "problem")
+        _integer(job["problem"]["n"], 1, 32, "n")
+        _integer(job["problem"]["max_value"], 2, 4096, "max_value")
+        return job
     if job["kind"] == "sat":
         if job["verify"] != "independent_sat_check":
             raise InvalidJob("unsupported verifier for sat")
@@ -1659,6 +1670,22 @@ def _solve_sat(job: dict, strategy: str, budget: _Budget) -> dict:
     return {"assignments": result["solutions"], "complete": result["complete"]}
 
 
+def _solve_game(job: dict, strategy: str, budget: _Budget) -> dict:
+    """One game episode: the strategy proposes guesses, the score is
+    exact and the verifier recomputes it independently."""
+    try:
+        from .game import hidden_targets, play
+    except ImportError:
+        raise ValueError("the pinned game module is unavailable")
+    problem = job["problem"]
+    budget.tick()
+    targets = hidden_targets(problem["n"], problem["max_value"])
+    result = play(strategy, problem["n"], problem["max_value"])
+    budget.tick()
+    return {"guesses": result["guesses"], "score": result["score"],
+            "strategy": strategy}
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
@@ -1687,6 +1714,20 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
                 return False, "assignment violates a clause"
         return True, ("every returned assignment satisfies every clause, "
                        "re-evaluated independently of the solver")
+    if job["kind"] == "game_episode":
+        from .game import hidden_targets, score
+        guesses = candidate.get("guesses")
+        if type(guesses) is not list or len(guesses) != job["problem"]["n"]:
+            return False, "candidate must guess exactly one value per target"
+        for guess in guesses:
+            budget.tick()
+            if type(guess) is not int or not 1 <= guess <= job["problem"]["max_value"]:
+                return False, "guess out of range"
+        targets = hidden_targets(job["problem"]["n"], job["problem"]["max_value"])
+        exact = score(guesses, targets)
+        if candidate.get("score") != exact:
+            return False, f"score mismatch: candidate claims {candidate.get('score')}, exact is {exact}"
+        return True, "the score was recomputed independently from the deterministic targets"
     if job["kind"] == "inverse_tower":
         from .vendor.homonculus_tower import eval_parity_bit
         pairs = candidate.get("pairs")
@@ -1854,7 +1895,8 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
     solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern,
               "inverse_tower": _solve_tower,
               "partial_factor": _solve_partial,
-              "sat": _solve_sat}[kind]
+              "sat": _solve_sat,
+              "game_episode": _solve_game}[kind]
     try:
         receipt["candidate"] = solver(job, strategy, budget)
     except BudgetExhausted as exc:
@@ -2011,7 +2053,16 @@ def registry_schema() -> dict:
                                                         "items": {"type": "array",
                                                                   "minItems": 1,
                                                                   "items": {"type": "integer"}}}}}}}
-    return {"oneOf": [minimize, factor, pattern_schema(), tower, partial, sat]}
+    game = {"type": "object", "additionalProperties": False,
+            "required": ["kind", "problem", "budget", "verify"], "properties": {
+                "kind": {"const": "game_episode", "type": "string"}, "budget": budget,
+                "verify": {"type": "string", "const": "independent_score_check"},
+                "problem": {"type": "object", "additionalProperties": False,
+                            "required": ["n", "max_value"],
+                            "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 32},
+                                           "max_value": {"type": "integer", "minimum": 2,
+                                                          "maximum": 4096}}}}}
+    return {"oneOf": [minimize, factor, pattern_schema(), tower, partial, sat, game]}
 
 
 def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
@@ -2036,6 +2087,9 @@ def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
         "sat": ("Bounded deterministic SAT solving with independent clause re-checking: "
                  "every returned assignment is re-evaluated against every clause. "
                  "No code or commands accepted."),
+        "game_episode": ("Play one bounded deterministic game episode: propose one guess per "
+                          "hidden target and receive the exact, independently recomputed score. "
+                          "No code or commands accepted."),
     }
     return {"type": "function", "function": {
         "name": "solve_" + kind,

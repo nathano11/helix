@@ -206,10 +206,14 @@ rollback. Nothing deploys automatically and the model has no mutation tool; a
 rejected gate is a recorded result that permits no activation.
 `scripts/adapter_lifecycle.sh` drives it, `GET /api/adapters` and the dashboard
 Adapters card are read-only, and the full contract is in
-[docs/ADAPTERS.md](docs/ADAPTERS.md). The real 20-step routing adapter was
-converted, registered and measured live; its first frozen-suite gate was
-**rejected** (equal quality, median cost ratio 1.027) and no activation was
-recorded - exactly the honest outcome the gate exists to produce.
+[docs/ADAPTERS.md](docs/ADAPTERS.md). Two real adapters were measured live and
+both were **rejected** by the gate, so no activation was recorded: the 20-step
+routing adapter tied quality with a median wall-time ratio of 1.027, and the
+80-step response-style adapter was 2.54x faster at scale 1.0 but failed a
+frozen exact-answer case (a quality regression is unreleasable), while scale
+0.25 preserved every answer but showed no cost gain. That is the gate working:
+faster-but-wrong and correct-but-no-gain both stay undeployed, and the server
+was returned to base behaviour.
 
 **Every switch is toggleable at runtime.** A central registry
 ([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (47 entries,
@@ -328,7 +332,18 @@ python -B -m qwen_learning.adapter_trial evaluate --adapter-id 0 --experiment-la
 
 Use the server's actual adapter ID. A new file needs staged loading or a planned restart; per-request scale changes do not hot-load files. Confirm checkpoint identity, actual gate attachment, CUDA off/on/off restoration on identical fresh sequences, and held-out quality/cost retention before activation. `router.analyze_routing_probe()` reports membership and mixture-weight changes separately. Candidate header identity is explicitly not a full checkpoint hash; old Qwen2.5 adapters are incompatible with this Qwen4 base.
 
-**A real LoRA run has now completed** on the Spark (see [docs/FINETUNE_PLAN.md](docs/FINETUNE_PLAN.md)): 20/20 steps on the verified dataset, train_loss 5.812, eval_loss 3.729, 1.02M trainable params, the adapter saved to `~/helix/finetune-out/adapter_model.safetensors`, peak process RSS 4.8 GiB. The enabling fix was a targeted loader patch (`scripts/ngram_loader.py`): stream the fused PLE n-gram embedding straight to the GPU, disable transformers' throw-away warmup allocation, and force the safetensors reader to `pread` because the mmap backend accounted checkpoint pages as host anonymous memory while the GPU copy grew. That adapter is now converted (pinned llama.cpp converter, a 2,051,360-byte f16 GGUF), sha-pinned in the adapter registry, staged at scale 0.0 and measured live with the paired frozen-suite protocol: equal quality and a median wall-time ratio of 1.027, so the PromotionGate **rejected** it (`no_repeatable_quality_or_cost_gain`) and no activation was recorded - the serving model is unchanged, which is the gate working as intended. The conversion -> staged evaluation -> gate -> instant activation/rollback chain itself is implemented, operator-run and documented in [docs/ADAPTERS.md](docs/ADAPTERS.md).
+**A real LoRA run has now completed** on the Spark (see [docs/FINETUNE_PLAN.md](docs/FINETUNE_PLAN.md)): 20/20 steps on the verified dataset, train_loss 5.812, eval_loss 3.729, 1.02M trainable params, the adapter saved to `~/helix/finetune-out/adapter_model.safetensors`, peak process RSS 4.8 GiB. The enabling fix was a targeted loader patch (`scripts/ngram_loader.py`): stream the fused PLE n-gram embedding straight to the GPU, disable transformers' throw-away warmup allocation, and force the safetensors reader to `pread` because the mmap backend accounted checkpoint pages as host anonymous memory while the GPU copy grew. That adapter is now converted (pinned llama.cpp converter, a 2,051,360-byte f16
+GGUF), sha-pinned in the adapter registry, staged at scale 0.0 and measured live
+with the paired frozen-suite protocol: equal quality and a median wall-time
+ratio of 1.027, so the PromotionGate **rejected** it and no activation was
+recorded. A second, response-style adapter trained on 96 exact Python-computed
+direct-answer records (80 steps, train_loss 7.981, eval_loss 7.635) was also
+measured: 2.54x faster at scale 1.0 but it failed a frozen exact-answer case;
+at scale 0.25 every answer was preserved but there was no cost gain - both
+rejected. The serving model is unchanged, which is the gate working as
+intended. The conversion -> staged evaluation -> gate -> instant
+activation/rollback chain itself is implemented, operator-run and documented
+in [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
 ## Validation and current limits
 

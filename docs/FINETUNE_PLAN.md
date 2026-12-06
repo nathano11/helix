@@ -187,7 +187,28 @@ coefficient set or range is generated), so its holdout interpretation stands.
 Dataset: `~/helix-state/dataset-responses.jsonl`, 51,984 bytes, sha256
 `55474ca3cad8fdccaad86adbc619c4fec80ba88040584ddc823bedfb8573c19b`,
 96 records; it trains the model to answer directly in the same task formats
-instead of a long chain of thought. Training uses the same guarded pipeline
+instead of a long chain of thought. Training used the same guarded pipeline
 (`FINETUNE_DATASET` + `FINETUNE_OUT_DIR=finetune-responses`), so the routing
-adapter in `finetune-out/` is untouched. The result of that run and its gate
-are recorded below once measured - no claim is made before then.
+adapter in `finetune-out/` is untouched.
+
+**Measured result (80 steps, 2026-12-06 15:43-15:56):** 77 train / 19 val
+records, 1,024,000 trainable params, train_loss 7.981, eval_loss **7.635**,
+80/80 steps in 562 s, peak process RSS 4.8 GiB, services restored
+(SERVICES_RESTORED_OK). Converted to a GGUF (artifact
+`lora-e8795ea4c1344918`) and staged at scale 0.0 on the live server.
+
+The gate found a real frontier:
+
+| scale | frozen quality vs baseline | median wall-time ratio | gate |
+|---|---|---|---|
+| 1.0 | fails `frozen_short_arithmetic` (baseline passes) | **0.394 (2.54x faster)** | **rejected**: previous_pass_regression, quality_regression |
+| 0.25 | identical (all pass/fail unchanged) | 1.02 | **rejected**: no_repeatable_quality_or_cost_gain |
+| 0.5 | calibration trials not complete/eligible | - | rejected without a gate |
+
+So the direct-answer style did make the model much faster at full scale, but it
+changed exact answers; at a scale that preserved the answers it showed no
+speed gain. No activation was recorded and the serving model was returned to
+base behaviour (unstaged; `/lora-adapters` empty). The next training target is
+explicit: preserve every frozen/protected case while winning the paired
+wall-time majority. Six evaluation reports (both adapters) are stored under
+`<state>/adapters/reports/`; docs/ADAPTERS.md has the full live evidence.

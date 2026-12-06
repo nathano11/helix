@@ -426,6 +426,25 @@ unbounded backoff.
   snapshot, not the boss's. Only the completion reply crosses back into the
   shared company mailbox.
 
+### Verified live (2026-12-06, Spark)
+
+* Deploy installed the template; `helix-worker@spark-worker.service` ran under
+  systemd (`active`, User=nollspark, literal working/state paths after the
+  system-unit `%h` pitfall was fixed).
+* `scripts/company_reconcile.py --dry-run` and the real reconcile both reported
+  `desired=[helix-worker@spark-worker.service]`, `active=[...]`, no errors; the
+  autonomy driver's own cycle log now carries
+  `company_workers: {desired:1, active:1, ok:true}`.
+* The demo assignment `74bd4598910b45e1` was claimed by the worker, worked in
+  two bounded harness-tool rounds (it used `harness_learned`), replied to the
+  boss inbox as `[74bd4598910b45e1] done: ...`, and `company tick` reported
+  `completed=1, delivered=1` with the assignment status `completed` and the
+  bounded reply stored.
+* Honest notes from that run: the worker's own fresh instance state directory
+  made its ledger snapshot report 16 artifacts absent (it said so), and its
+  memory note-back returned "memory unavailable" (also reported in the
+  summary); neither blocked the bounded completion or its tagged evidence.
+
 ---
 
 ## 6. What full autonomy actually gives the model, and its limits

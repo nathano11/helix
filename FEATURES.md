@@ -271,7 +271,10 @@ Every feature a serious harness needs, with its status.
       activation=not_activated in summary.json.
 - [x] Learned ledger now inventories adapter registry report envelopes and
       finetune-<variant> summaries (new layout, bounded reads).
-- [x] Live evidence: the real 20-step routing adapter was converted,
-      registered, staged and measured on the Spark; the frozen-suite gate
-      rejected it (equal quality, median cost ratio 1.027) and no activation
-      was recorded; docs/ADAPTERS.md and docs/HANDOFF.md carry the details.
+- [x] Live evidence: two real adapters were converted, registered, staged and
+      measured on the Spark; both were rejected by the gate, so no activation
+      was recorded. Routing adapter: quality tie, median cost ratio 1.027.
+      Response adapter (96 exact records, 80 steps, eval_loss 7.635): 2.54x
+      faster at scale 1.0 but failed a frozen exact-answer case; scale 0.25
+      preserved answers with no cost gain. The server was returned to base
+      behaviour; docs/ADAPTERS.md and docs/HANDOFF.md carry the details.

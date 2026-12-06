@@ -222,3 +222,57 @@ benchmark for evidence.
 - corrupt: true in "adapter status": a registry/activation JSON file could not
   be parsed. The read-only status still works; mutations refuse rather than
   overwrite evidence. Inspect <state>/adapters before repairing by hand.
+
+## 8. Live evidence (2026-12-06, Spark)
+
+Two real adapters went through the live lifecycle; both were **rejected by the
+gate**, so no activation metadata exists and the serving model stayed at base
+behaviour (`/lora-adapters` empty after the final unstage; n_ctx 1048576).
+
+### Routing adapter (the original 20-step fine-tune)
+
+- Converted: 2,051,360-byte f16 LoRA GGUF, sha256
+  `ea45be5d565f93721692d3bf0b08abcef2c332b114fa895a287a76be1115ced4`,
+  artifact `lora-ea45be5d565f9372`.
+- Staged at scale 0.0 via `--lora-scaled <gguf>:0.0`; registry
+  `[{"id":0,"path":"...","scale":0.0}]`, health 200, n_ctx 1048576.
+- Evaluated (`--full-scale`, repeats 3, autonomy and workers paused):
+  calibration selected scale 1.0 (quality 1.0 both candidates); frozen quality
+  identical `[1.0, 0.0, 1.0]` for baseline and candidate, median wall-time
+  ratio **1.027**, gate reasons `no_repeatable_quality_or_cost_gain` ->
+  **rejected**. Latest report `1796592626186187139-57c531f288116596`.
+
+### Response-style adapter (96 verified direct-answer records, 80 steps)
+
+- Dataset: 96 exact Python-computed records (frozen benchmark suite held
+  out), sha256 `55474ca3cad8fdccaad86adbc619c4fec80ba88040584ddc823bedfb8573c19b`;
+  train 77 / val 19, train_loss 7.981, eval_loss **7.635**, 80/80 steps in
+  562 s, 1,024,000 trainable params. Artifact `lora-e8795ea4c1344918`.
+- The gate found a real speed/correctness frontier: at scale **1.0** the
+  candidate was **2.54x faster** (median wall-time ratio 0.394) but failed
+  `frozen_short_arithmetic` while the baseline passed ->
+  `previous_pass_regression, quality_regression` (rejected); at scale **0.25**
+  quality was identical but there was no cost gain (ratio 1.02 ->
+  `no_repeatable_quality_or_cost_gain`, rejected); at scale 0.5 the calibration
+  trials did not produce a complete eligible candidate (rejected without a
+  gate). All six evaluation reports are stored under
+  `<state>/adapters/reports/` and are visible in GET /api/adapters and the
+  learned ledger.
+- This is the gate doing its job: a much faster adapter that changes exact
+  answers is not deployable, and a correctness-preserving scale showed no
+  measured gain on this suite. A future adapter (different data/rank/lr) has a
+  concrete target: preserve every frozen/protected case AND win the paired
+  wall-time majority.
+
+### What that proves, and what it does not
+
+- Proven live: conversion with the pinned converter, registration/identity,
+  staged scale-0.0 preload, paired evaluation on the real server, PromotionGate
+  decisions, report storage, the read-only surfaces, the operator unstage, and
+  the model server returning to base behaviour.
+- Not exercised live: `mark-activated` and the instant POST /lora-adapters
+  apply/rollback, because no candidate passed. Those paths are covered by the
+  registry's refusal rules and by the CLI end-to-end test against a fake
+  llama.cpp server (register -> candidate report -> mark-activated -> status
+  active -> mark-rolledback -> status inactive); a passing candidate on this
+  box is the remaining live step.

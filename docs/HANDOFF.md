@@ -1,211 +1,226 @@
-# HANDOFF — session state (2026-12-06 ~13:40 America/Chicago)
+# HANDOFF — session state (2026-12-06 ~16:25 America/Chicago)
 
-Wave 1 (zero-caveat Spark ops, wallet operator surface, self-extension for
-tools/skills/UI panels, real 20-step LoRA run) is committed and deployed as
-described below. Wave 2 adds local accounts + saved chats, named raw instances,
-company-mode coordination, full self-directed autonomy, a central settings
-registry and a learned tool-selection policy. Everything here is committed,
-pushed, deployed and verified live unless explicitly marked as a next step.
+Wave 3 closes the fine-tune adapter loop's missing middle (convert -> register ->
+staged evaluate -> measured gate -> instant activation/rollback with recorded
+evidence) and makes company workers real supervised processes. It builds on the
+deployed wave 2 (accounts/saved chats, company mode, full autonomy, settings,
+learned tool selection). Everything below is committed, pushed, deployed and
+verified live unless explicitly marked as a next step.
 
-## Wave 2 — what landed (commit b61ab17 + this handoff commit)
+## Wave 3 — what landed (commit f8671b4 + fixes ed50172, 9a85361, 3814355)
 
-### Local accounts and per-user saved chats
-- `qwen_learning/users.py`: PBKDF2-HMAC-SHA256 (240k iterations, per-account
-  salt; only the digest is stored), operator/member roles, last-operator
-  protection, idempotent `ensure_operator` bootstrap, 64-account cap; opaque
-  session tokens stored as sha256 only (12 h TTL, prune-on-access, 8/user +
-  64 global, revoked on password change/delete). Passwords never stored,
-  logged, audited or echoed; failed logins are generic.
-- Saved chats: bounded per-chat JSON files under `<state>/users/<name>/chats/`
-  (200 chats, 200 turns, 32 KiB/turn), 60-char title, a per-user state dir so
-  `commands.load_context/append_turn` and /clear etc. work per user.
-- Service: `POST /api/user/login|logout`, `GET /api/user/me`, `GET /api/chats`,
-  `POST /api/chats` (list/new/get/delete); `/api/chat` and
-  `/api/chat-stream` accept `chat_id` and persist the turn to the calling
-  user's history (SSE start/stats carry chat_id/user). 401 when a login is
-  required (accounts exist + multiuser on), 403 for member mutations; the
-  legacy shared-token "operator" path keeps working until accounts exist.
-- CLI: `python -m qwen_learning users add|list|passwd|delete` (hidden prompt
-  or `--password-stdin`; operator add is create-or-keep).
-- Dashboard: login card (session token in sessionStorage; X-Qwen-User/
-  X-Qwen-Session added by the existing api() helper and stream fetch),
-  identity + Logout, saved-chats side list (new/open/delete, textContent only),
-  Settings tab, Company tab, optional project name with an auto-name hint.
-- `docs/USERS.md` documents the local-only threat model: this is per-user
-  attribution and chat storage, NOT internet auth; the serve session token
-  still gates transport; TLS notes in docs/TLS.md.
+### Adapter lifecycle R4-R6
+- `qwen_learning/adapters.py`: persistent sha-pinned GGUF LoRA registry
+  (`<state>/adapters/registry.json`, 64 artifacts), bounded evaluation-report
+  envelopes (`reports/<artifact>/<id>.json`, deployed=false enforced, 16 per
+  artifact), activation/rollback history (`activation.json`, last 16 records).
+  Activation refuses unless the latest stored report is
+  candidate_for_staged_retest with a promoted gate, identity/path/digest match,
+  the supplied report id matches and the applied scale was selected by a stored
+  evaluation. Atomic writes, tolerant reads, policy-audit events.
+- `adapter_trial.py` full-scale staged-activation mode: per-request baseline
+  scale 0.0 vs candidate scales (default 0.5 and 1.0; explicit --scales wins),
+  two-case calibration selects one scale, one frozen benchmark suite is gated
+  once by PromotionGate. Evaluation-only; blocked/rejected outcomes recorded.
+- `client.py`: per-request native adapter scale bound widened to [-1.0, 1.0]
+  including the 0.0 baseline; global adapter changes (POST /lora-adapters)
+  remain refused by the harness client (the operator shell script owns them).
+- Operator CLI: `python -m qwen_learning --state DIR adapter
+  list|status|register|record-report|evaluate|mark-activated|mark-rolledback`.
+  Read-only surface: GET /api/adapters, `harness_adapters` model tool, dashboard
+  Adapters card. No mutation API/tool exists for the model. docs/ADAPTERS.md.
+- `scripts/adapter_lifecycle.sh`: operator-run convert (pinned
+  llama.cpp-b12994 convert_lora_to_gguf.py, f16), stage (writes
+  `~/qwen4-spark/preload-lora.txt`; serve script launches with
+  `--lora-scaled <gguf>:0.0`, base behaviour), evaluate (paired live suite),
+  activate (POST /lora-adapters with the measured scale - instant, no restart,
+  then a post-activation confirmation at that same scale), rollback (scale 0.0
+  + frozen benchmark evidence + recorded rollback), unstage (base server),
+  apply (boot re-apply), status. sudo path is `sudo -n` (NOPASSWD drop-in); it
+  never reads a password from stdin.
+- `deploy/serve-1m-vision.sh` preloads `preload-lora.txt` at scale 0.0; a
+  missing/unsafe file falls back to the base model (no crash-loop).
+  `deploy/llama.service` gained ExecStartPost ->
+  `scripts/apply_activated_lora.sh` (best effort, re-applies the recorded scale,
+  never fails the unit).
+- Live measurements (details in docs/ADAPTERS.md): routing adapter rejected
+  (quality tie, median cost ratio 1.027); response-style adapter 80 steps
+  (train_loss 7.981, eval_loss 7.635) rejected at scale 1.0 (2.54x faster but
+  failed frozen_short_arithmetic) and scale 0.25 (identical quality, no cost
+  gain). No activation was recorded; server returned to base (unstage).
 
-### Named raw instances, company structure, full autonomy
-- `instances.py`: `create_instance(name=None, ...)` auto-generates unique
-  readable names (adjective-noun-NN, 64 random attempts then a deterministic
-  sweep), marks `raw`/`parent`/`tier`/`created_by`, keeps the old registry
-  format readable; `name_suggestion()` for the UI; the operator API/CLI and
-  the agent (`harness_instance_create`) share the same naming option.
-- `qwen_learning/company.py`: togglable company mode (default ON; off forces
-  flat peers), boss + bounded distributed hierarchy (<=3 tiers, <=8 members),
-  `configure`, `spawn_worker` (named raw worker), `assign` (bounded task
-  delivered through the instance mailbox), `tick` (delivery/completion
-  evidence, never raises), `status`; atomic `state/company.json` + audits;
-  `company_mode` setting is the precedence switch.
-- `scripts/night_autonomy.py` rewritten: every cycle applies settings, then
-  **full self-directed mode by default** (the model decides the most useful
-  next action with the whole harness, may delegate through company tools when
-  company mode is on, keeps working; company contract in the prompt); cycles 0
-  = unlimited, sleep bounded 10-3600 s; crash-proof per-cycle JSONL with
-  `mode`, `harness_rounds`, `receipt_status`, `company_action`; old rotating
-  `menu` mode remains selectable. Managed by `helix-autonomy.service`.
+### Real company workers
+- `qwen_learning/worker.py`: named worker driver
+  (`python -m qwen_learning.worker --state DIR --instance NAME [--once|--loop]`):
+  claim one assignment per cycle, bounded model + harness-tool rounds
+  (company_worker_rounds 1..12, default 4), tagged mailbox reply
+  `[assignment-id] done: ...`, completion only from that evidence, retryable
+  failures (no done reply, claim released), crash-safe JSONL in
+  `<state>/workers/<instance>/actions.jsonl` (512-line cap), SIGTERM clean.
+- `company.py`: claim_work / complete_assignment / release_claim /
+  worker_status / worker_members / desired_worker_units; claimed status +
+  audits; completion requires the tagged reply.
+- `scripts/company_reconcile.py`: roster -> systemd `helix-worker@<name>.service`
+  units (bounded, dry-run, injectable runner, no shell, honest sudo/systemd
+  errors). `deploy/helix-worker@.service` template unit (literal paths; deploy
+  installs, never auto-enables/start-all). NOPASSWD rules for worker units.
+- `scripts/night_autonomy.py`: reconciles workers each cycle (subprocess, 30 s
+  hard timeout, never fatal) and logs a bounded `company_workers` summary in
+  every cycle entry.
+- Settings: company_workers, company_worker_rounds, company_worker_sleep,
+  company_worker_max_cycles (registry now 47 entries).
+- Live: template installed; `helix-worker@spark-worker.service` active;
+  reconcile desired=active=1, no errors; assignment `74bd4598910b45e1` claimed,
+  worked in 2 harness rounds (used `harness_learned`), tagged reply delivered to
+  the boss inbox, company tick completed=1 delivered=1, assignment status
+  completed with bounded reply. Autonomy cycle log carries
+  company_workers {desired:1, active:1, ok:true}.
 
-### Central settings registry (every switch toggleable)
-- `qwen_learning/settings.py`: 39 entries covering every HELIX_* read in
-  qwen_learning/, scripts/ and the units; kinds/bounds/choices validated;
-  secrets persistable=False and only reported set/unset. Effective value =
-  `<state>/settings.json` override > environment > registry default;
-  `set/reset/toggle` are atomic + audited and call `apply_to_environ` (which
-  remembers pre-override values so reset restores them, and removes the
-  variable for presence-read gates when set off). Applied at CLI/serve startup
-  and on each mutation. Surfaces: `settings list|set|reset|toggle` CLI,
-  `GET/POST /api/settings`, dashboard Settings tab. `docs/SETTINGS.md` is the
-  single table (company_mode, autonomy_enabled/mode/cycles/sleep, tool_policy,
-  multiuser, extensions, and every pre-existing gate).
+### Response-capability fine-tune path
+- `scripts/export_verified_responses.py`: 96 records whose answers are computed
+  by Python (arithmetic, exhaustive minimization, literal squares), rendered as
+  chat messages; the frozen benchmark suite is explicitly held out.
+- `scripts/finetune_pipeline.py`: chat-template rendering for `messages` records,
+  `FINETUNE_OUT_DIR` support, dataset sha256/record counts and
+  activation=not_activated in summary.json; `_self_tuned()` now honors
+  FINETUNE_MAX_STEPS (it silently used 20 steps before the fix).
+- `scripts/spark_finetune_run.sh`: FINETUNE_DATASET / FINETUNE_OUT_DIR
+  overrides; `unit_active` matches the exact sudoers argument list (the
+  `--quiet` variant made a live llama.service look inactive and killed it
+  mid-training once; fixed).
 
-### Learned tool selection + self-tune evidence feed
-- `qwen_learning/tool_policy.py`: deterministic prompt-intent buckets
-  (search_web, memory, tuning, grading, quantum, goals, exec, http/browse,
-  docs, learned, extensions, math_factor, vision, none); per-(bucket, tool)
-  evidence `{observations, score}` with decay, updated only from measured
-  outcomes (verified +2, useful +1, error -0.5, denied/refused 0); `choose`
-  requires >=4 observations and a clear margin; a bounded one-line measured
-  preference rides the harness loop's own system message; advisory, never a
-  gate; `tool_policy` setting / HELIX_TOOL_POLICY toggles it; summary/health/
-  reset + `GET/POST /api/tool-policy` + `tool-policy summary|reset` CLI.
-  `docs/TOOL_POLICY.md` documents evidence rules and honest limits.
-- Self-tune feed: verified 133-144-bit factorization receipts observe the knob
-  values actually used (`arms.py` seals them as bounded `receipt["tuned"]`
-  inside the receipt MAC) into `SelfTune.observe(..., values=...)`, so the
-  strict value-sensitive apply gate has real per-candidate measurements.
-  Unverified/holdout/disarmed runs are never observed.
+### Other fixes
+- Learned ledger: inventories the new adapter registry envelopes and
+  finetune-<variant> summaries; tolerates decayed float observation counts in
+  the live tool-policy store (previously made the entry unreadable). Live ledger
+  now reports adapter_reports present (6 reports), finetune_output present
+  (finetune-responses, 77 train records) and tool_selection_policy present.
+- test_adapter_lifecycle_scripts.py static contracts for shell/unit/deploy glue.
 
-### Other fixes this wave
-- Learned-artifact ledger reports the tool-selection policy (16 artifacts).
-- Mailbox ordering fix: newest-first inside whole-second timestamp ties (the
-  old stable sort could drop the newest messages under the limit) + regression
-  tests.
-- CLI additions: company, instances, tool-policy, autonomy; API.md rows for
-  every new endpoint; README/FEATURES/DEPLOY updated.
+## Live Spark state (verified 2026-12-06 ~16:20 after deploy of 3814355)
+- Units: llama.service, helix.service, helix-autonomy.service,
+  helix-worker@spark-worker.service all active (Restart=always; NOPASSWD
+  drop-in for the three base units + helix-worker@*).
+- HELIX 8094 /health 200; llama 8091 /health 200, n_ctx 1048576;
+  /lora-adapters [] (base behaviour, unstaged).
+- Adapter registry: 2 artifacts (routing `lora-ea45be5d565f9372`, responses
+  `lora-e8795ea4c1344918`), 6 reports, 0 candidates, 0 active.
+- Learned ledger: 6 adapter reports, finetune_output finetune-responses
+  (77 train records), tool_selection_policy present.
+- Settings registry: 47 entries; toggle/reset verified in wave 2.
+- Autonomy cycle 3 log: company_action status, company_workers reconcile
+  {desired:1, active:1, ok:true}, harness_rounds present.
+- Fine-tune artifacts: finetune-out (routing 20-step, eval_loss 3.729)
+  untouched; finetune-responses (80-step, eval_loss 7.635) present.
+- Worker evidence: actions.jsonl claimed+completed, mailbox tagged reply,
+  tick completed=1.
 
-## Live Spark state (verified 2026-12-06 ~13:30 after deploy of b61ab17)
-- Units: `llama.service`, `helix.service`, `helix-autonomy.service` all active
-  (all `Restart=always`, enabled at boot; HELIX after llama; NOPASSWD drop-in
-  for stop/start/restart/is-active of the three).
-- HELIX 8094 /health 200; llama 8091 /health 200, n_ctx 1048576.
-- Settings registry: 39 entries, 0 overrides. Toggle/reset verified live
-  (source "override" then back to default).
-- Company: mode company, boss helix. A demo raw worker **spark-worker**
-  (tier 1) was spawned through the CLI and given the assignment
-  "Review the learned-artifact ledger and report one artifact"; `tick`
-  reports assignment=1, delivered=1.
-- Autonomy: new full-mode driver verified in the log — cycle 1
-  `mode=full, status=tool_driven, tools=6` (it already ran harness tools on its
-  own). Old cycles 12/13 (pre-deploy) had no mode field.
-- Tool policy: already has live evidence from the autonomy cycles
-  (observations 6, 1 bucket) — the learning loop is wired into production.
-- Accounts/chat flow proven end-to-end against the deployed code on a
-  **temporary state dir** (so the live state keeps the legacy operator path
-  until the owner registers): operator login -> me -> member settings 403,
-  operator 200, real model chat persisted with chat_id, saved chat listed with
-  2 turns and the title from the first message. The temporary state was
-  removed; the live `users.json` is absent, so chat works without a login
-  until the owner creates accounts.
-- Deployed page: login card (10 matches), saved-chat mounts (7), Company tab
-  (12), no `__TOKEN__` placeholder left.
-- Fine-tune artifacts still present: `~/helix/finetune-out/summary.json`
-  (20-step run, eval_loss 3.729) and `adapter_model.safetensors`; NOT activated.
-- Transport/llama measurements from wave 1 still hold: HTTP/1.1 keep-alive +
-  TCP_NODELAY (reused-connection /api/status 0.18 ms vs 1.20 ms), llama
-  `-b 4096 -ub 1024` (2638 vs 2501 prompt t/s).
-
-## Wave 1 recap (still current)
-- Wallet bech32/BIP350 fixed + `docs/WALLET.md`; wallet operator API/CLI.
-- Computer-use activity indicator wired end-to-end (status, exec bridge,
-  agent actions, dashboard row).
-- Weight-write gate real (decision-invariance + persist + rollback); self-tune
-  apply gate value-sensitive; learned-artifact ledger + `/api/learned`.
-- Agent self-extension: tools composed of gated calls, skills, dashboard
-  panels (`docs/EXTENSIONS.md`), one demo `ops` panel seeded in live state.
-- Real 20-step LoRA fine-tune (train_loss 5.812, eval_loss 3.729, 1.02M params,
-  peak RSS 4.8 GiB); root cause fixed: safetensors' mmap reader leaked
-  checkpoint pages as host anon on H2D copy -> forced pread backend + streaming
-  fused embedding + warmup disabled (`docs/FINETUNE_PLAN.md`).
-- One-command deploy `scripts/spark_deploy.sh` / `spark_deploy.ps1`.
+## Wave 2 recap (still current)
+- Local accounts + saved chats (PBKDF2-HMAC-SHA256 240k, operator/member,
+  session tokens stored as digests, per-user chat files; dashboard login +
+  saved-chat list). Creating any account turns the login requirement on;
+  bootstrap with `python -m qwen_learning --state ~/helix-state users add NAME
+  --role operator`.
+- Named raw instances; company mode default on (togglable flat); full
+  self-directed autonomy default (autonomy_enabled/mode/cycles/sleep);
+  central settings registry (override > env > default); learned tool-selection
+  policy (advisory hint only); self-tune evidence feed.
+- Weight-write gate persists + decision-invariance gated + rollback; learned
+  artifact ledger + /api/learned; agent self-extension (tools/skills/panels).
 
 ## Operations
 - Update/deploy: `bash ~/helix/scripts/spark_deploy.sh` (or
-  `./scripts/spark_deploy.ps1`); `--model` also reinstalls/restarts llama.
-  sudo password via `HELIX_SUDO_PASS` or the prompt; never stored in the repo.
-- Accounts: `python -m qwen_learning --state ~/helix-state users add NAME --role
-  operator` (then the dashboard login is required for chat); `users list`.
-- Switches: `settings list|set|reset|toggle`; autonomy: `autonomy status|set`.
-- Company: `company status|spawn|assign|tick|set-mode|configure`;
-  instances: `instances create|list`; tool policy: `tool-policy summary|reset`.
-- Fine-tune: `bash ~/helix/scripts/spark_finetune_run.sh` (stops both units,
-  trains, restores both on every exit; FINETUNE_PHASE/limits env).
-- Health: `systemctl status llama.service helix.service helix-autonomy.service`;
-  `curl 127.0.0.1:8094/health`; `curl 127.0.0.1:8091/health`.
+  `./scripts/spark_deploy.ps1`); `--model` reinstalls/restarts the model
+  server. Non-interactive from Windows: pipe the sudo password to
+  `ssh nathanPC 'cd ~/helix && git pull --ff-only && bash scripts/spark_deploy.sh'`
+  (the PowerShell wrapper's stdin path has failed intermittently; the direct
+  pipe is reliable).
+- Adapter lifecycle: `bash scripts/adapter_lifecycle.sh
+  convert|stage|evaluate|activate|rollback|unstage|apply|status` (operator only).
+- Workers: `python -m qwen_learning.worker --state ~/helix-state --instance NAME
+  --once` for one debug cycle; `python scripts/company_reconcile.py --state
+  ~/helix-state [--dry-run]`; `journalctl -u helix-worker@NAME -n 50`.
+- Fine-tune: `FINETUNE_DATASET=... FINETUNE_OUT_DIR=... FINETUNE_MAX_STEPS=...
+  bash scripts/spark_finetune_run.sh` (stops both memory-heavy units, restores
+  on every exit path).
+- Accounts/settings/company/autonomy/tool-policy: as in wave 2 (CLI + HTTP +
+  dashboard).
+- Health: `systemctl status llama.service helix.service helix-autonomy.service
+  'helix-worker@*'`; curl 8094/health and 8091/health.
 
 ## Next steps (priority, honest)
-1. **Adapter conversion/activation (R4-R6).** The trained peft adapter exists;
-   convert it to a llama.cpp LoRA GGUF, register it, evaluate it behind the
-   existing PromotionGate, stage activation and keep rollback. Nothing changes
-   the serving model until this gate passes.
-2. **Workers that actually work.** Company assignments are delivered and
-   tick-verified, but workers are not yet autonomous processes. Next: a
-   systemd template unit (or per-instance driver) that runs an autonomy loop for
-   a named worker instance, pulls its mailbox, works, and replies tagged with
-   the assignment id so `tick` can observe completion; then boss planning can
-   be model-driven end to end.
-3. **Multi-user hardening.** Per-user rate limits/quotas on chat, login audit
-   surfacing in the UI, optional per-user settings scopes, and a documented
-   password-reset path (the CLI is the current one). TLS remains docs/TLS.md.
-4. **Tool-policy measurement.** The hint is advisory; measure whether it
-   changes tool choice/receipts on the same prompts (A/B the hint on/off), and
-   feed the outcome back as evidence. Consider per-user or per-model policy
-   scoping and a UI card.
-5. **Learning wiring, remaining consumers (R7-R9).** Quantization/distillation/
-   pruning experiment on the frozen weights; learned router directions from
-   verified evidence; dead-module triage (calibration/curriculum/options).
-   Broaden the self-tune feed beyond the 133-144-bit siqs band (e.g. ecm/finer
-   bands) once those knobs are read through the same receipt attribution.
-6. **Extensions polish.** Curated default skills/panels, a UI editor for agent
-   panels, and pulling relevant skills into prompt context (text, never
-   evidence).
-7. **Optimization follow-ups.** A/B the llama prompt hint and cache settings on
-   a repetitive multi-turn workload; a systemd timer for company `tick` so
-   completion evidence advances without the service; keep the full suite fast.
+1. **A candidate that passes the gate.** Target: preserve every frozen/protected
+   case while winning the paired wall-time majority. The response adapter proves
+   the speed signal is reachable (2.54x) but changes exact answers at scale 1.0;
+   try lower-rank / lower-LR / fewer-step adapters, or a loss that includes the
+   frozen answer format, and evaluate with `--scales`.
+2. **Exercise live mark-activated + rollback** once a candidate passes:
+   stage -> evaluate (candidate) -> activate (post-activation confirmation at
+   the same scale) -> mark-activated -> rollback -> mark-rolledback -> base
+   verification. The code and CLI e2e (fake server) already cover it; only the
+   live pass is missing because no candidate qualified.
+3. **Worker isolation polish.** The demo worker's per-instance state directory
+   is fresh, so its ledger/memory views are empty and its memory note-back
+   reported unavailable; decide whether worker tools should read a shared
+   read-only view or stay strictly instance-local (currently strictly local and
+   honestly reported).
+4. **Multi-user hardening.** Per-user rate limits/quotas, login audit surfacing,
+   per-user settings scopes, documented password reset (CLI is current).
+5. **Tool-policy measurement.** A/B the advisory hint on/off on the same
+   prompts and feed the outcome back as evidence; optional per-user scoping/UI.
+6. **Learning wiring R7-R9.** One measured frozen-weight efficiency experiment
+   (quantization or a passing adapter), learned router directions from verified
+   evidence, dead-module triage (calibration/curriculum/options).
+7. **Extensions polish.** Curated default skills/panels, panel editor, pulling
+   relevant skills into prompt context (text, never evidence).
+8. **Optimization follow-ups.** A/B llama prompt hint/cache settings on a
+   repetitive workload; a systemd timer for company tick so completion evidence
+   advances without a newer-code restart; keep the suite fast.
 
 ## Environment gotchas (hard-won)
-- **Multi-user is local-only.** Creating any account turns on the login
-  requirement for chat (multiuser default on): the legacy token-only operator
-  path ends. Verify auth flows on a TEMP state dir, or create the first operator
-  deliberately; the CLI is the bootstrap.
-- settings "off" removes the env var for presence-read expert gates
-  (harness_tools/guided_budgets/prompt_ab) because any non-empty value arms
-  them; `reset` restores the remembered pre-override value.
-- The autonomy driver applies settings each cycle; its systemd command line is
-  only a fallback (cycles/sleep come from settings, 0 = unlimited).
-- **safetensors mmap on this GB10 leaks host anon on H2D copy** - use
-  `backend="pread"` for big checkpoint loads (fixed in scripts/ngram_loader.py).
-- `systemctl start` on an active unit is a no-op - the deploy restarts.
-- Run python/pytest ONLY via tools.pwsh on the Windows box; shell scripts for
-  the Spark MUST be LF (base64 push, bash -n); scp stalls when DNS flaps.
-- Never commit the sudo password; pass via `HELIX_SUDO_PASS` or stdin.
-- NEVER touch psychbot/hermes; nathan-llm stays disabled; one model at a time
-  (fine-tune pauses llama + autonomy).
-- `instances-dir/`, `runs/`, `finetune-out/` are gitignored working artifacts.
+- **System-unit %h is /root, not the service user's home.** Use literal
+  /home/nollspark/... in unit files (the worker template restart-looped 35
+  times with CHDIR permission denied before this was fixed).
+- **sudoers matches the exact argument list.** `systemctl is-active --quiet
+  llama.service` is NOT covered by an `is-active llama.service` rule; the
+  fine-tune runner silently treated the live model as inactive and killed it
+  mid-training. Use the exact args, and test with `sudo -n -l`.
+- **Never read a password from stdin in an SSH-invoked script** unless you know
+  stdin closes; it blocked a lifecycle stage forever. Use `sudo -n` on the
+  Spark (NOPASSWD drop-in) or HELIX_SUDO_PASS.
+- Port 8092 on the Spark belongs to an unrelated local app (psychbot/hermes
+  surface): never use it for model experiments; pick an unused port and verify
+  the `Server: llama.cpp` header.
+- One model at a time: the HF fine-tune needs llama.service paused; the runner
+  does that through systemd and restores on every exit path.
+- safetensors mmap on this GB10 leaks host anon on H2D copy - always
+  backend="pread" for big checkpoint loads (scripts/ngram_loader.py).
+- The lifecycle lock (`<state>/adapters/.lifecycle.lock`) can be left behind by
+  a killed process; remove it only when no lifecycle command is running.
+- Creating any local account turns on the login requirement for chat
+  (multiuser default on): verify auth flows on a TEMP state dir, or create the
+  first operator deliberately.
+- settings "off" removes the env var for presence-read gates; reset restores
+  the remembered pre-override value. Autonomy cycles/sleep come from settings
+  (0 cycles = unlimited).
+- Never touch psychbot/hermes; nathan-llm stays disabled.
+- Run python/pytest ONLY via tools.pwsh on the Windows box; Spark shell
+  scripts must be LF (base64 push, bash -n); scp can stall on DNS flaps.
+- Never commit the sudo password; pass via HELIX_SUDO_PASS or stdin.
+- `instances-dir/`, `runs/`, `finetune-out/`, `finetune-responses/` are
+  gitignored working artifacts.
 
 ## Live endpoints
 - LAN http://192.168.68.63:8094/ - Tailscale http://100.75.213.125:8094/
   (token spark-helix-token embedded in the served page; login tab for accounts)
 - llama 8091 (qwen4-35b-a3b, 1M ctx, vision) - SearXNG 8888 - whisper 18030.
-- Seeded live artifacts: `ops` demo dashboard panel, `spark-worker` company
-  member, tool-policy evidence from autonomy cycles, learned-artifact ledger
-  including the fine-tune output and the tool-selection policy.
+- Live artifacts: 2 rejected adapter artifacts + 6 reports in
+  ~/helix-state/adapters, worker spark-worker with completed assignment,
+  tool-policy evidence, learned ledger with adapter reports/finetune output.
+
+## Tests
+- Full suite at the wave-3 commit: **1110 passed, 11 skipped, 2148 subtests**
+  (`python -m pytest -q`, 537 s). Static shell/unit/deploy contract tests are in
+  `tests/test_adapter_lifecycle_scripts.py`; worker/company/settings suites are
+  deterministic with injected fake clients and runners (no network, no real
+  systemd/sudo).

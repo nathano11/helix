@@ -85,7 +85,9 @@ def test_llama_unit_reapplies_activation_after_restart():
 def test_worker_template_and_sudoers_are_wired():
     unit = _text(WORKER_UNIT)
     assert "--instance %i" in unit
-    assert "--state %h/helix-state" in unit
+    # system-unit %h is /root, not the service user's home; literal paths only.
+    assert "--state /home/nollspark/helix-state" in unit
+    assert "WorkingDirectory=/home/nollspark/helix" in unit
     assert "Restart=always" in unit
     assert "User=nollspark" in unit
     sudoers = _text(SUDOERS)

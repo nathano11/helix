@@ -252,9 +252,12 @@ cmd_activate() {
   [ "$scale" = "$activate_scale" ] || { post_scale 0.0 >/dev/null 2>&1 || true; fail "server did not report scale $activate_scale (got $scale)"; }
   note "post-activation paired frozen-suite confirmation"
   local vout vstatus vreport
+  # Confirm exactly the configuration that was just applied, not a fresh scale
+  # search (a re-selected scale would not be the activated configuration).
   vout=$(adapter_cli evaluate --artifact "$id" --base-url "http://127.0.0.1:$PORT" \
         --model "$MODEL_ALIAS" --experiment-label "post-activation-$(date +%Y%m%d-%H%M%S)" \
-        --decoding-mode "native-f16-lora-active" --full-scale --repeats "$EVAL_REPEATS") || true
+        --decoding-mode "native-f16-lora-active" --full-scale --scales "$activate_scale" \
+        --repeats "$EVAL_REPEATS") || true
   vstatus=$(printf '%s' "$vout" | json_get status)
   vreport=$(printf '%s' "$vout" | json_get report_path)
   local nctx registry_json serve_sha record

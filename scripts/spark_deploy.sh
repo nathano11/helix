@@ -113,11 +113,10 @@ else
 fi
 
 # --- autonomy driver ----------------------------------------------------
-if [ "$MODEL" = 1 ] || [ "$model_started" = 1 ]; then
-  sudo_run systemctl restart helix-autonomy.service || true
-else
-  sudo_run systemctl start helix-autonomy.service 2>/dev/null || sudo_run systemctl restart helix-autonomy.service || true
-fi
+# Always restart: it has no durable in-flight work, and "start" on an
+# already-active unit is a no-op that would keep OLD code running.
+sudo_run systemctl restart helix-autonomy.service 2>/dev/null \
+  || sudo_run systemctl start helix-autonomy.service 2>/dev/null || true
 
 # --- verify -------------------------------------------------------------
 hok=0

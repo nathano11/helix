@@ -12,3 +12,5 @@ __pycache__/
 
 # literal tilde dir: this python resolves site-packages relative to cwd
 /~
+finetune-out/
+

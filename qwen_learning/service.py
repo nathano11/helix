@@ -18,7 +18,8 @@ MAX_BODY_BYTES = 4194304
 POST_PATHS = {"/api/job", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
-              "/api/agent/goals", "/api/agent/action"}
+              "/api/agent/goals", "/api/agent/action",
+              "/api/neverending", "/api/autopilot", "/api/converse"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -123,7 +124,10 @@ class ServiceApp:
                    "/api/compact": {"keep"},
                    "/api/policy": {"layer", "delta", "verify_jobs"},
                    "/api/agent/goals": {"op", "objective", "goal_id", "max_rounds", "note"},
-                   "/api/agent/action": {"action", "args"}}[path]
+                   "/api/agent/action": {"action", "args"},
+                   "/api/neverending": {"op", "cycle_seconds"},
+                   "/api/autopilot": {"op", "objective", "job", "cycle_seconds"},
+                   "/api/converse": {"peer_url", "peer_token", "seed_message", "max_turns"}}[path]
         if set(payload) - allowed:
             raise ValueError("Unexpected request fields")
         for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
@@ -202,6 +206,12 @@ class ServiceApp:
             return self._agent_goals(payload)
         if path == "/api/agent/action":
             return self._agent_action(payload)
+        if path == "/api/neverending":
+            return self._neverending(payload)
+        if path == "/api/autopilot":
+            return self._autopilot(payload)
+        if path == "/api/converse":
+            return self._converse(payload)
         messages = payload["messages"]
         if not isinstance(messages, list) or not 1 <= len(messages) <= 32:
             raise ValueError("Chat needs 1-32 messages")
@@ -249,6 +259,67 @@ class ServiceApp:
         response["tokens_per_second"] = round(estimated_tokens / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
         return response
+
+    def _sentinel(self):
+        if getattr(self, "_sentinel_instance", None) is None:
+            from .sentinel import Sentinel
+            self._sentinel_instance = Sentinel(
+                self.workflow.state_dir, self.workflow.client.chat,
+                self._get_memory().remember)
+        return self._sentinel_instance
+
+
+    def _neverending(self, payload):
+        sentinel = self._sentinel()
+        op = payload.get("op", "status")
+        if op == "on":
+            if payload.get("cycle_seconds"):
+                sentinel.cycle_seconds = max(1, min(int(payload["cycle_seconds"]), 3600))
+            sentinel.start()
+            return {"op": op, **sentinel.status()}
+        if op == "off":
+            sentinel.stop()
+            return {"op": op, **sentinel.status()}
+        if op == "step":
+            return {"op": op, **sentinel.step()}
+        return {"op": op, **sentinel.status()}
+
+
+    def _autopilot(self, payload):
+        from .agent import GoalStore
+        from .sentinel import Autopilot
+        op = payload.get("op", "status")
+        if op == "start":
+            objective = str(payload.get("objective", ""))
+            if not objective.strip():
+                raise ValueError("autopilot needs an objective")
+            goal = GoalStore(Path(self.workflow.state_dir)).create(objective)
+            autopilot = Autopilot(self.workflow.state_dir, self.workflow.client.chat,
+                                  self._get_memory().remember, goal=goal,
+                                  job=payload.get("job"),
+                                  cycle_seconds=int(payload.get("cycle_seconds", 60)))
+            self._sentinel_instance = autopilot
+            autopilot.start()
+            return {"op": op, **autopilot.status()}
+        sentinel = getattr(self, "_sentinel_instance", None)
+        if sentinel is not None and isinstance(sentinel, Autopilot):
+            if op == "stop":
+                sentinel.stop()
+            return {"op": op, **sentinel.status()}
+        return {"op": op, "error": "no autopilot running"}
+
+
+    def _converse(self, payload):
+        from .commands import append_turn
+        from .peer import converse
+        result = converse(str(payload.get("peer_url", "")),
+                          str(payload.get("peer_token", "")),
+                          str(payload.get("seed_message", "")),
+                          max_turns=int(payload.get("max_turns", 8)),
+                          on_turn=lambda turn, reply: append_turn(
+                              self.workflow.state_dir, "peer", reply[:4000]))
+        return result
+
 
     def _agent_goals(self, payload):
         from .agent import GoalStore

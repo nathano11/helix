@@ -11,7 +11,7 @@ class HarnessToolsTests(unittest.TestCase):
         schemas = harness_tools.harness_tools_schema()
         names = {s["function"]["name"] for s in schemas}
         self.assertEqual(names, {"harness_" + k for k in harness_tools.SAFE_KINDS})
-        self.assertEqual(len(schemas), 17)
+        self.assertEqual(len(schemas), len(harness_tools.SAFE_KINDS))
 
     def test_dispatch_unknown_and_bad_arguments_are_honest(self):
         with tempfile.TemporaryDirectory() as tmp:

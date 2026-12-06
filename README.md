@@ -61,7 +61,7 @@ Direct `job` and `organism` commands do not need model access. `auto --no-memory
 ## Chat commands
 
 Usable by you or the model inside the chat (intercepted before any upstream call):
-/clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /tools · /tool KIND · /memory policy | pick ID | propose {...} · /quantum cost N | shor N [A] | lattice {...} · /prompt propose DELTA | list | baseline W JOBS | promote ID · /help.
+/clear · /compact · /learn · /policy LAYER DELTA | rollback · /brain · /status · /bench · /dataset · /goals · /act · /search · /tools · /tool KIND · /memory policy | pick ID | propose {...} · /quantum cost N | shor N [A] | lattice {...} · /prompt propose DELTA | list | baseline W JOBS | promote ID · /help.
 Tool docs stay one line by default - /tools lists the catalog and /tool KIND pulls the deep dive only when a job needs it, keeping context free.
 
 ## Environment switches (all OFF by default)
@@ -84,6 +84,7 @@ Every switch below is a measured experiment: unset means the classic behavior, b
 | HELIX_MEMORY_EMBEDDINGS_URL / _MODEL / _DIMENSIONS | Neural memory embeddings provider |
 | HELIX_SEARXNG_URL / HELIX_VOICE_STT_URL / HELIX_VOICE_TTS_CMD | Search / STT / TTS endpoints |
 | HELIX_RATE_LIMIT_PER_MIN / _BURST | Per-token rate limits (0 disables) |
+| HELIX_REMOTE_EXEC_AUTO | Unattended exec: model auto-mode requests stay auto (set to on; otherwise ask) |
 
 ## Deploy (the Spark, live)
 
@@ -93,6 +94,32 @@ HELIX runs under systemd on the DGX Spark (port 8094, model qwen4-35b-a3b at the
 - Tailscale (encrypted, anywhere): http://100.75.213.125:8094/
 
 The page embeds the session token automatically - open the URL and it works, desktop or mobile. See docs/DEPLOY.md for the update cycle and the honest environment notes.
+
+## Operator terminal bridge (exec)
+
+The harness does not run `target=ui` terminal commands itself. When the model requests one for the operator's machine (`harness_exec` with `target=ui`), the request waits in a queue until the operator-side bridge - a small stdlib-only Python process (`scripts/ui_exec_agent.py`) on the machine that should run it - picks it up, executes it there in the operator's session, and posts the exit code, stdout and stderr back. Run the bridge on this Windows box for commands in your own session; run it on the Spark only if you want Spark-side execution:
+
+```powershell
+# local harness (bridge and serve on the same machine)
+python scripts/ui_exec_agent.py --url http://127.0.0.1:8092 --token SESSION_TOKEN
+
+# Spark harness over the LAN (the Tailscale URL works too)
+python scripts/ui_exec_agent.py --url http://192.168.68.63:8094 --token spark-helix-token
+```
+
+`serve` must already be running (see Start and Deploy above) and the URL must be reachable from the bridge. `SESSION_TOKEN` is the harness session token: start `serve --token ...` to choose it, or read it from the served dashboard page (`const TOKEN=...`). The bridge polls `GET /api/exec/poll?target=ui` (30 s request timeout, 3 s pause between empty polls), prints the request, runs it through the platform shell in the operator's session, and posts the result to `POST /api/exec/result`; outcomes are appended to `<state>/exec-results.jsonl` under the harness state directory (default `state/`; change it with the global `--state`). Stop the bridge with Ctrl-C.
+
+Security model:
+
+- Every bridge call carries the session token in the `X-Qwen-Token` header; the harness answers 403 without it. Treat the token as a password.
+- ask mode is the default. The bridge prints `approve? y/N:`; anything except `y` runs nothing and reports `denied by operator` (exit code -1) back to the harness.
+- `--auto` skips that prompt for ask-mode requests. It is an explicit choice for unattended operation, not a convenience: use it only when you mean to let the model's commands run unsupervised. Requests queued with `mode=auto` also run without a prompt regardless of the bridge flag; only the model's tool downgrades them (to ask) unless the serve has `HELIX_REMOTE_EXEC_AUTO=on`.
+- The bridge is the consent boundary for operator-machine commands: the harness never opens a connection to the operator machine for exec requests, and a `target=ui` request does nothing until a bridge polls for it and runs it. Nothing executes while the bridge is stopped.
+- Commands run with the operator account's own permissions through the platform shell (`cmd.exe` on Windows, `/bin/sh` elsewhere). ask mode is a per-command y/N gate, not a sandbox: an approved command can do anything that account can do.
+
+Limits: the bridge serves `target=ui` only - `harness_exec` with `target=local` instead runs on the harness host through `bash -c` and never reaches the bridge. One request per poll, oldest first; queue entries older than one hour are pruned when the next request is queued, the queue is capped at 16 entries, commands are capped at 2,000 characters, each run times out after 300 s, and both output streams are capped at 32,000 characters. The results log keeps the last 64 records.
+
+Honest gaps: the bridge prints the command line (first 120 characters) and the approval prompt but not the captured output; the posted outcome is recorded in `<state>/exec-results.jsonl`. The harness does feed the computer-use activity ledger (`qwen_learning/computer.py`): the dashboard's **computer** status row turns to `active · exec_bridge` when the bridge takes a request and back to `idle` when the result lands, and a request whose bridge dies mid-command is recorded `expired` after ten minutes rather than leaving the indicator on. The model's `harness_exec` call still returns the queued request item rather than waiting for the outcome - read `<state>/exec-results.jsonl` for the exit code and output.
 
 ## What executes and learns
 
@@ -120,7 +147,7 @@ A GNFS project lives in `qwen_learning/nfs_scaffold.py` with the `nfs` CLI comma
 
 `contribution` measures when each strategy wins: every registered arm runs through the normal verified dispatch on a deterministic corpus (small factors, perfect powers, Fermat-close pairs, p-1/p+1-smooth semiprimes, generic semiprimes from 16 to 80 bits) and the report attributes each verified win to its strategy, per bucket of runtime-detectable features (bit length, perfect-power form, Fermat closeness). On the reference machine the full study takes about a minute: fermat_wheel leads with 7/28 wins, wheel_trial and pminus1 take 5 each, compact_gcd 4, rho_wheel and pplus1 2 each; ecm, mpqs and siqs win zero cases on this corpus because their niches (80+ bits with matching structure) sit outside it - the table records that honestly instead of inventing wins. The report also writes a priors map (bucket -> winning strategy); organism --priors REPORT reorders the unseen-strategy preference toward the measured winner for the current job bucket, factor --all --router REPORT orders the parallel arm batch by the same learned table (every row still carries its own verified receipt), and organism --episode-priors makes the organism self-improving: every verified node counts as a measured win for its bucket, the counts persist (bounded, least-won entries drop first), and later episodes prefer the strategies the organism itself has verified winning - merged under the study priors, so experience refines measurement but never overrides a receipt. Priors and routes are ordering hints only: they never bypass receipts, budgets, or the exact checker. Re-run the study after any arm change - the router is only as honest as its last measurement. See WILD_IDEAS.md for the full campaign record: what was thrown, what stuck, what is parked, and what was rejected with reasons.
 
-`omni JOB.json` is the single coherent learner harness - one invocation runs every layer: measured constants, measured strategy contributions, evolved chains, organism episodes with episode priors, the gene policy, the meta weight rebalance, and the int8-quantized brain file (decision-invariance gated), and writes one brain.json that the organism, the router and the chains all consume. The model hook records whether weight writes are enabled; proposals only ever pass through the verified weight gate. `tiered_compact` is the 16th registered arm: the round6 zero-Huffman constant-depth engine (1-byte SPF + 101^3 > 10^6 prime isolator) vendored and hash-pinned, measured by the study alongside every other arm.
+`omni JOB.json` is the single coherent learner harness - one invocation runs every layer: measured constants, measured strategy contributions, evolved chains, organism episodes with episode priors, the gene policy, the meta weight rebalance, and the int8-quantized copy of the four combo weights (decision-invariance gated: it refuses to write when any stored bucket's ordering would flip). It writes `combo-policy.json` (the merged policy the next omni/combo run seeds from, `/brain` shows, and the `/policy` weight gate persists into), plus two report artifacts: a `brain.json` aggregate and the `combo-policy.json.int8.json` sibling. Nothing loads `brain.json` or the int8 artifact to choose a strategy or a weight, so those two are reports rather than a weight store the organism, router or chains consume: the router is fitted in the same run from the contribution report, chains persist in `chains.json` (read by `export-dataset`), and the combo policy only orders the organism's own exploration inside omni/combo runs. The model hook records only whether weight writes are enabled in the report; `omni` itself proposes no weight change - the proposal door is `/policy` and `POST /api/policy`, and it goes through the verified weight gate. `tiered_compact` is the 16th registered arm: the round6 zero-Huffman constant-depth engine (1-byte SPF + 101^3 > 10^6 prime isolator) vendored and hash-pinned, measured by the study alongside every other arm.
 
 A sixth tool kind, `sat`, solves bounded CNF instances with a deterministic budget-ticked DPLL (unit propagation, pure literals, most-occurring branching) and re-checks every returned assignment against every clause independently. The smoothness scheduler computes Dickman's rho exactly and can drive the SIQS band parameters from real smoothness probabilities (adopted only if the constants study measures it better than the fixed bands).
 
@@ -196,9 +223,9 @@ Use the server's actual adapter ID. A new file needs staged loading or a planned
 
 The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark now runs the harness live (see Deploy above); the old launch scripts were superseded by the systemd unit and ~/qwen4-spark/serve-1m.sh.
 
-See [HARNESS_REPORT.md](HARNESS_REPORT.md) and [runs/acceptance/report.json](runs/acceptance/report.json) for the final executed checks, measurements, skipped live probes and remaining limitations. The `test-all` example probes the reachable Qwen endpoint; add `--offline` only to intentionally skip model/GPU checks. Use a fresh output directory on every run: evaluation creates isolated learner/routing states inside it and refuses an existing directory. Optional `--probe`, `--adapter-id` and `--decoding-mode` supply explicit runtime evidence. Full test discovery is `python -B -m unittest discover -s tests -v`.
+See [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md) for the final executed checks, measurements, skipped live probes and remaining limitations; the raw artifacts it cites live under a local, git-ignored `runs/` directory, so they are not part of the checkout. The older README linked HARNESS_REPORT.md and runs/acceptance/report.json - neither file exists here. The `test-all` example probes the reachable Qwen endpoint; add `--offline` only to intentionally skip model/GPU checks. Use a fresh output directory on every run: evaluation creates isolated learner/routing states inside it and refuses an existing directory. Optional `--probe`, `--adapter-id` and `--decoding-mode` supply explicit runtime evidence. Full test discovery is `python -B -m unittest discover -s tests -v`.
 
-Arms execute installed code under strict schemas; they do not run generated shell commands, arbitrary programs or network operations. Candidate, baseline, checker, challenger, memory and persistence costs have distinct scopes. Saved JSON success flags cannot authenticate a training receipt in a new process. Frozen replay is a finite test, not a universal guarantee. The UI binds loopback with Host/Origin and session-token checks and has no shell-execution endpoint.
+Arms execute installed code under strict schemas; they do not run generated shell commands, arbitrary programs or network operations. Candidate, baseline, checker, challenger, memory and persistence costs have distinct scopes. Saved JSON success flags cannot authenticate a training receipt in a new process. Frozen replay is a finite test, not a universal guarantee. The UI binds loopback with Host/Origin and session-token checks and has no shell-execution control; terminal requests for the operator's machine wait for the operator-run bridge (see Operator terminal bridge above).
 
 ## Sources and design lineage
 

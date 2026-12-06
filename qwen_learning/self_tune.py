@@ -10,9 +10,10 @@ The house contract applies at every layer:
 - OFF by default (HELIX_SELF_TUNE=on arms it);
 - per-scenario values apply only after the bucket has >= MIN_EVIDENCE
   graded records;
-- a proposal is APPLIED only when it strictly beats the current value
-  on the replay of those graded records (ties and regressions never
-  apply);
+- a proposal is APPLIED only when the current and candidate values each
+  have at least MIN_EVIDENCE measurements taken AT that value and the
+  candidate strictly beats the current one (ties and regressions never
+  apply; a value-blind replay is never used as an improvement test);
 - the grading weights move only on strict improvement over the labeled
   feedback set.
 
@@ -80,6 +81,14 @@ DEFAULT_GRADE_WEIGHTS = {"verified": 1.0, "cost": -0.25, "latency": -0.1}
 def _clamp_step(value, low, high, step):
     steps = round((value - low) / step)
     return max(low, min(high, low + steps * step))
+
+
+def value_key(value) -> str:
+    """A stable string key for one bounded value (steps can be fractional)."""
+    number = float(value)
+    if number == int(number):
+        return str(int(number))
+    return format(number, ".10g")
 
 
 def _state_path(state_dir) -> Path:
@@ -166,52 +175,130 @@ class SelfTune:
             candidate = _clamp_step(current + delta, spec["low"], spec["high"], spec["step"])
             if candidate != current:
                 candidates.append(candidate)
+        measured = {}
+        evidence = bucket.get("evidence") if isinstance(bucket, dict) else None
+        slots = evidence.get(name) if isinstance(evidence, dict) else None
+        if isinstance(slots, dict):
+            measured = {str(key): len(samples) if isinstance(samples, list) else 0
+                        for key, samples in slots.items()}
         return {"name": name, "kind": kind, "band": band,
                 "current": current, "candidates": candidates,
-                "records": len(records)}
+                "records": len(records), "measured": measured}
 
-    def observe(self, kind, band, receipt):
-        """Record one graded outcome for a scenario bucket."""
+    def observe(self, kind, band, receipt, values=None):
+        """Record one graded outcome for a scenario bucket.
+
+        values maps setting name -> the knob value that was in effect for
+        this outcome; each supplied value gains one measurement in that
+        setting's per-value evidence slot (the only evidence replay_grade
+        will compare)."""
         if not isinstance(receipt, dict):
             raise ValueError("observe needs a receipt dict")
         bucket = self.buckets.setdefault(self._key(kind, band), {})
         records = bucket.setdefault("records", [])
-        records.append({"grade": self.grade(receipt, self.grade_weights),
-                        "verified": receipt.get("status") == "verified",
-                        "at": round(time.time())})
+        entry = {"grade": self.grade(receipt, self.grade_weights),
+                 "verified": receipt.get("status") == "verified",
+                 "at": round(time.time())}
+        records.append(entry)
         bucket["records"] = records[-MAX_RECORDS:]
+        if isinstance(values, dict):
+            for name, raw in values.items():
+                spec = SETTINGS.get(name)
+                if spec is None:
+                    continue
+                try:
+                    value = _clamp_step(float(raw), spec["low"], spec["high"], spec["step"])
+                except (TypeError, ValueError):
+                    continue
+                slots = bucket.setdefault("evidence", {}).setdefault(name, {})
+                key = value_key(value)
+                samples = slots.setdefault(key, [])
+                samples.append({"grade": entry["grade"], "at": entry["at"]})
+                slots[key] = samples[-MAX_RECORDS:]
         self._save()
 
+    def record_measurement(self, name, kind, band, value, grade):
+        """Record one measured outcome at an explicit knob value.
+
+        This is the measured-study hook: a sweep, a benchmark, or an
+        operator trial records a grade for each candidate value it really
+        measured, and apply() later compares those measurements."""
+        spec = SETTINGS[name]
+        value = _clamp_step(float(value), spec["low"], spec["high"], spec["step"])
+        score = float(grade)
+        if not math.isfinite(score):
+            raise ValueError("grade must be a finite number")
+        score = max(-10.0, min(10.0, score))
+        bucket = self.buckets.setdefault(self._key(kind, band), {})
+        slots = bucket.setdefault("evidence", {}).setdefault(name, {})
+        key = value_key(value)
+        samples = slots.setdefault(key, [])
+        samples.append({"grade": round(score, 6), "at": round(time.time()),
+                        "source": "measurement"})
+        slots[key] = samples[-MAX_RECORDS:]
+        self._save()
+        return {"recorded": True, "name": name, "value": value,
+                "samples": len(slots[key])}
+
     def replay_grade(self, name, kind, band, value):
-        """Re-grade the bucket's stored records under a candidate value.
-        Only cost-shaped settings can re-grade faithfully; for the rest
-        the stored grade is used as-is (the proposal only flips values,
-        so grading remains comparable - labeled honestly in the report)."""
+        """The mean measured grade AT one candidate value, or None when
+        fewer than MIN_EVIDENCE measurements exist for that exact value.
+
+        Value-sensitive by construction: a measurement counts only for the
+        knob value it was taken at (record_measurement, or observe with
+        values={name: value}). Records without that attribution are never
+        used to claim an improvement for a different value."""
         spec = SETTINGS[name]
         bucket = self.buckets.get(self._key(kind, band), {})
-        records = bucket.get("records", [])
-        if len(records) < MIN_EVIDENCE:
+        evidence = bucket.get("evidence") if isinstance(bucket, dict) else None
+        slots = evidence.get(name) if isinstance(evidence, dict) else None
+        if not isinstance(slots, dict):
             return None
-        total = sum(max(-10.0, min(10.0, float(record.get("grade", 0.0)))) for record in records)
-        return round(total / len(records), 6)
+        try:
+            key = value_key(_clamp_step(float(value), spec["low"],
+                                        spec["high"], spec["step"]))
+        except (TypeError, ValueError):
+            return None
+        samples = slots.get(key)
+        if not isinstance(samples, list) or len(samples) < MIN_EVIDENCE:
+            return None
+        total = sum(max(-10.0, min(10.0, float(record.get("grade", 0.0))))
+                    for record in samples if isinstance(record, dict))
+        return round(total / len(samples), 6)
 
     def apply(self, name, kind, band, value):
-        """Apply a candidate value ONLY on strict improvement over the
-        current one on the bucket replay. Ties and regressions never
-        apply."""
+        """Apply a candidate value ONLY on strict improvement between
+        measurements taken at the current and candidate values. Missing
+        evidence, ties and regressions never apply."""
         spec = SETTINGS[name]
         value = _clamp_step(float(value), spec["low"], spec["high"], spec["step"])
         key = self._key(kind, band)
         current = self.current(name, kind, band)
         before = self.replay_grade(name, kind, band, current)
         if before is None:
-            return {"applied": False, "reason": "insufficient graded evidence"}
+            return {"applied": False,
+                    "reason": f"insufficient measured evidence at the current "
+                              f"value {current}",
+                    "current": current, "candidate": value}
         after = self.replay_grade(name, kind, band, value)
-        if after is None or after <= before:
+        if after is None:
+            return {"applied": False,
+                    "reason": f"no measured evidence at candidate value {value}",
+                    "grade_before": before, "current": current,
+                    "candidate": value}
+        if after <= before:
             return {"applied": False, "reason": "no strict measured improvement",
                     "grade_before": before, "grade_after": after}
         self.buckets.setdefault(key, {})[name] = value
         self._save()
+        try:
+            from .audit import append_audit
+            append_audit(Path(self.path).parent, "self_tune_applied",
+                         {"name": name, "kind": kind, "band": band,
+                          "value": value, "grade_before": before,
+                          "grade_after": after})
+        except ImportError:
+            pass  # the audit trail is optional for the tuning store
         return {"applied": True, "name": name, "kind": kind, "band": band,
                 "value": value, "grade_before": before, "grade_after": after}
 

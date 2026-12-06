@@ -76,24 +76,97 @@ class QuantizeGateTests(unittest.TestCase):
         self.assertFalse(result["accepted"])
         self.assertEqual(result["reason"], "model weight writes disabled")
 
-    def test_gate_enabled_accepts_only_verified(self):
+    def test_gate_accepts_a_decision_invariant_delta(self):
+        # chain +0.1 cannot flip any stored bucket ordering: admitted.
+        result = propose_weight_update(POLICY, "chain", 0.1, [],
+                                       allow_writes=True)
+        self.assertTrue(result["accepted"])
+        self.assertTrue(result["decision_invariant"])
+        self.assertAlmostEqual(result["weights"]["chain"], 0.5)
+        self.assertFalse(result["persisted"])
+
+    def test_gate_rejects_a_decision_flipping_delta(self):
+        # gene +0.2 does flip the stored bucket ordering: refused before
+        # anything is persisted or audited, with the bucket named.
+        result = propose_weight_update(POLICY, "gene", 0.2, [],
+                                       allow_writes=True)
+        self.assertFalse(result["accepted"])
+        self.assertIn("ordering", result["reason"])
+        self.assertEqual(result["changed_buckets"], ["32|p0|f1"])
+        self.assertFalse(result["decision_invariant"])
+
+    def test_gate_still_requires_supplied_jobs_to_verify(self):
         result = propose_weight_update(POLICY, "chain", 0.1, [JOB],
                                        allow_writes=True)
         self.assertTrue(result["accepted"])
-        self.assertAlmostEqual(result["weights"]["chain"], 0.5)
+        self.assertEqual(result["verify_jobs"], 1)
         bad_job = dict(JOB, budget={"max_evaluations": 10, "timeout_ms": 1000})
         result = propose_weight_update(POLICY, "chain", 0.1, [bad_job],
                                        allow_writes=True)
         self.assertFalse(result["accepted"])
         self.assertIn("verification", result["reason"])
 
-    def test_gate_validates_bounds(self):
-        result = propose_weight_update(POLICY, "study", 5.0, [JOB],
+    def test_gate_validates_bounds_and_layers(self):
+        self.assertFalse(propose_weight_update(POLICY, "study", 5.0, [JOB],
+                                               allow_writes=True)["accepted"])
+        self.assertFalse(propose_weight_update(POLICY, "bogus", 0.1, [],
+                                               allow_writes=True)["accepted"])
+        self.assertFalse(propose_weight_update(POLICY, "study", "0.1", [],
+                                               allow_writes=True)["accepted"])
+        self.assertFalse(propose_weight_update(POLICY, "study", True, [],
+                                               allow_writes=True)["accepted"])
+        self.assertFalse(propose_weight_update(POLICY, "study", 0.1,
+                                               [JOB] * 9,
+                                               allow_writes=True)["accepted"])
+
+    def test_gate_rejects_a_clamped_no_op(self):
+        policy = json.loads(json.dumps(POLICY))
+        policy["weights"]["chain"] = 10.0
+        result = propose_weight_update(policy, "chain", 0.5, [],
                                        allow_writes=True)
         self.assertFalse(result["accepted"])
-        result = propose_weight_update(POLICY, "study", 0.1, [],
-                                       allow_writes=True)
-        self.assertFalse(result["accepted"])
+        self.assertIn("clamped", result["reason"])
+
+    def test_gate_persists_atomically_with_history_and_audit(self):
+        from qwen_learning.audit import read_audit
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "combo-policy.json"
+            path.write_text(json.dumps(POLICY), encoding="utf-8")
+            result = propose_weight_update(POLICY, "chain", 0.1, [],
+                                           allow_writes=True, state_dir=tmp)
+            self.assertTrue(result["accepted"])
+            self.assertTrue(result["persisted"])
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(on_disk["weights"]["chain"], 0.5)
+            self.assertEqual(len(on_disk["weight_history"]), 1)
+            self.assertEqual(on_disk["weight_history"][0]["layer"], "chain")
+            previous = json.loads((Path(tmp) / "combo-policy.json.prev")
+                                  .read_text(encoding="utf-8"))
+            self.assertAlmostEqual(previous["weights"]["chain"], 0.4)
+            events = [entry["event"] for entry in read_audit(tmp)]
+            self.assertIn("weight_update_accepted", events)
+            # A second, now-stale proposal for the same base is refused.
+            stale = propose_weight_update(POLICY, "chain", 0.1, [],
+                                          allow_writes=True, state_dir=tmp)
+            self.assertFalse(stale["accepted"])
+            self.assertIn("changed on disk", stale["reason"])
+
+    def test_rollback_restores_the_previous_weights(self):
+        from qwen_learning.audit import read_audit
+        from qwen_learning.weight_gate import rollback_weights
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "combo-policy.json"
+            path.write_text(json.dumps(POLICY), encoding="utf-8")
+            propose_weight_update(POLICY, "chain", 0.1, [],
+                                  allow_writes=True, state_dir=tmp)
+            report = rollback_weights(tmp)
+            self.assertTrue(report["rolled_back"])
+            restored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(restored["weights"]["chain"], 0.4)
+            events = [entry["event"] for entry in read_audit(tmp)]
+            self.assertIn("weight_update_rolled_back", events)
+            # No previous file anymore on a fresh state.
+            self.assertFalse(rollback_weights(tmp + "-missing")["rolled_back"])
 
 
 if __name__ == "__main__":

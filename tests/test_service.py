@@ -324,6 +324,36 @@ class ServiceTests(unittest.TestCase):
         self.assertIn("accepted", result)
         self.assertFalse(result["accepted"])  # writes disabled by default
 
+    def test_policy_endpoint_persists_and_rolls_back_when_writes_enabled(self):
+        import json as _json
+        from pathlib import Path as _Path
+        policy = {"version": "combo-v2",
+                  "weights": {"study": 1.0, "episode": 1.0, "gene": 1.0, "chain": 1.0},
+                  "hits": {}, "layers": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.workflow.state_dir = tmp
+            path = _Path(tmp) / "combo-policy.json"
+            path.write_text(_json.dumps(policy), encoding="utf-8")
+            app = ServiceApp(self.workflow, token="test-token",
+                             allow_model_weight_writes=True)
+            code, _mime, raw = app.handle(
+                "POST", "/api/policy", self.headers,
+                _json.dumps({"layer": "chain", "delta": 0.1}).encode())
+            self.assertEqual(code, 200)
+            result = _json.loads(raw)
+            self.assertTrue(result["accepted"])
+            self.assertTrue(result["persisted"])
+            on_disk = _json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(on_disk["weights"]["chain"], 1.1)
+            code, _mime, raw = app.handle(
+                "POST", "/api/policy", self.headers,
+                _json.dumps({"op": "rollback"}).encode())
+            self.assertEqual(code, 200)
+            result = _json.loads(raw)
+            self.assertTrue(result["rolled_back"])
+            restored = _json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(restored["weights"]["chain"], 1.0)
+
     def test_no_external_bind_or_upstream_port(self):
         # 0.0.0.0 is now the documented remote bind (token required), so
         # it is no longer an error; the port and upstream guards remain.

@@ -15,8 +15,8 @@ COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
-        "/learn - run a bounded learning study; /policy LAYER DELTA - propose a learned-weight "
-        "change through the verified gate; /brain - show the learned policy; /status - harness "
+        "/learn - run a bounded learning study; /policy LAYER DELTA | rollback - propose or undo a "
+        "learned-weight change through the decision-invariant gate; /brain - show the learned policy; /status - harness "
         "status; /bench - quick self benchmark; /dataset - export the verified dataset; "
         "/goals create OBJECTIVE | list | advance ID | complete ID - long-term goals; "
         "/act JSON - run a recorded agent action (http, browse, make_file, env, search, observe); "
@@ -135,6 +135,15 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
                                        for key, value in report["contribution"].items()
                                        if value["wins"]), reverse=True)[:5]}
     if name == "/policy":
+        if len(parts) < 2:
+            return {"command": name,
+                    "error": "usage: /policy LAYER DELTA | /policy rollback"}
+        from .weight_gate import propose_weight_update, rollback_weights
+        if parts[1].lower() == "rollback":
+            if not allow_writes:
+                return {"command": name, "rolled_back": False,
+                        "reason": "model weight writes disabled"}
+            return {"command": name, **rollback_weights(state)}
         if len(parts) < 3:
             return {"command": name, "error": "usage: /policy LAYER DELTA"}
         layer = parts[1]
@@ -145,11 +154,11 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         policy_path = state / "combo-policy.json"
         if not policy_path.is_file():
             return {"command": name, "error": "no combo policy exists yet"}
-        from .weight_gate import propose_weight_update
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
         return {"command": name,
                 **propose_weight_update(policy, layer, delta, [],
-                                        allow_writes=allow_writes)}
+                                        allow_writes=allow_writes,
+                                        state_dir=state)}
     if name == "/brain":
         policy_path = state / "combo-policy.json"
         if not policy_path.is_file():

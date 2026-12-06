@@ -60,7 +60,23 @@ def _b58check_decode(text: str) -> bytes:
     return payload
 
 
-# ---------- bech32 (BIP173) ----------
+# ---------- bech32 (BIP173) and bech32m (BIP350) ----------
+#
+# Two layers:
+#   * _bech32_encode_generic / _bech32_decode_generic implement the raw
+#     BIP173/BIP350 codec over a human-readable part and 5-bit data. The
+#     checksum constant selects the variant: 1 for bech32, 0x2BC830A3 for
+#     bech32m (BIP350). Both tag the returned checksum variant so callers
+#     can enforce the right one.
+#   * bech32_encode / bech32_decode implement native segregated-witness
+#     addresses on top: witness v0 must use bech32 with a 20/32-byte
+#     program (BIP141), v1..v16 must use bech32m with a 2..40-byte program
+#     (BIP350). bech32_decode returns None for anything else, including
+#     the generic BIP173 test strings that are not spendable addresses.
+
+BECH32_CONST = 1
+BECH32M_CONST = 0x2BC830A3
+
 
 def _bech32_polymod(values) -> int:
     chk = 1
@@ -76,64 +92,130 @@ def _bech32_hrp_expand(hrp: str) -> list[int]:
     return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
 
 
-def _bech32_verify(hrp: str, data) -> bool:
-    return _bech32_polymod(_bech32_hrp_expand(hrp) + list(data)) == 1
-
-
-def _bech32_create_checksum(hrp: str, data) -> list[int]:
+def _bech32_create_checksum(hrp: str, data, const: int = BECH32_CONST) -> list[int]:
     values = _bech32_hrp_expand(hrp) + list(data)
-    polymod = _bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ 1
+    polymod = _bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ const
     return [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
 
 
 def _convertbits(data, frombits, tobits, pad=True):
+    """The BIP173 reference conversion. With pad=False it returns None on
+    invalid padding, which is what rejects the "zero padding of more than
+    4 bits" and "non-zero padding" address vectors."""
     acc, bits = 0, 0
     out = []
     maxv = (1 << tobits) - 1
+    max_acc = (1 << (frombits + tobits - 1)) - 1
     for value in data:
-        acc = (acc << frombits) | value
+        if value < 0 or (value >> frombits):
+            return None
+        acc = ((acc << frombits) | value) & max_acc
         bits += frombits
         while bits >= tobits:
             bits -= tobits
             out.append((acc >> bits) & maxv)
-    if pad and bits:
-        out.append((acc << (tobits - bits)) & maxv)
+    if pad:
+        if bits:
+            out.append((acc << (tobits - bits)) & maxv)
+    elif bits >= frombits or ((acc << (tobits - bits)) & maxv):
+        return None
     return out
 
 
+def _bech32_encode_generic(hrp: str, data, const: int = BECH32_CONST) -> str:
+    """Raw BIP173/BIP350 bech32 encoding of 5-bit data (no witness rules)."""
+    if not isinstance(hrp, str) or not 1 <= len(hrp) <= 83:
+        raise ValueError("hrp must be 1-83 characters")
+    if any(not 33 <= ord(c) <= 126 or c.isupper() for c in hrp):
+        raise ValueError("hrp must be lowercase printable US-ASCII")
+    payload = []
+    for value in data:
+        if not isinstance(value, int) or not 0 <= value <= 31:
+            raise ValueError("bech32 data values must be 5-bit integers")
+        payload.append(value)
+    checksum = _bech32_create_checksum(hrp, payload, const)
+    return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in payload + checksum)
+
+
+def _bech32_decode_generic(address: str):
+    """Raw BIP173/BIP350 decode -> (hrp, data5, const) or None.
+
+    Follows the reference implementation: mixed case is rejected, the
+    lowercased form is checksummed, the HRP must be printable US-ASCII,
+    the whole string is at most 90 characters, and exactly the last six
+    data symbols are the checksum."""
+    if not isinstance(address, str) or not address:
+        return None
+    if address != address.lower() and address != address.upper():
+        return None
+    text = address.lower()
+    if len(text) > 90:
+        return None
+    separator = text.rfind("1")
+    if separator < 1 or separator + 7 > len(text):
+        return None
+    hrp = text[:separator]
+    if any(not 33 <= ord(c) <= 126 for c in hrp):
+        return None
+    data = []
+    for char in text[separator + 1:]:
+        index = _BECH32_CHARSET.find(char)
+        if index < 0:
+            return None
+        data.append(index)
+    for const in (BECH32_CONST, BECH32M_CONST):
+        if _bech32_polymod(_bech32_hrp_expand(hrp) + data) == const:
+            return hrp, data[:-6], const
+    return None
+
+
 def bech32_encode(hrp: str, witver: int, witprog: bytes) -> str:
+    """Encode a native segwit address: bech32 for v0 (20/32-byte
+    programs), bech32m for v1..v16 (2..40-byte programs)."""
     if not 0 <= witver <= 16:
         raise ValueError("witness version out of range")
-    if witver == 0 and len(witprog) not in (20, 32):
-        raise ValueError("witness v0 programs are 20 or 32 bytes")
-    data = [witver] + _convertbits(witprog, 8, 5, pad=True)
-    checksum = _bech32_create_checksum(hrp, data)
-    return hrp + "1" + "".join(_BECH32_CHARSET[d] for d in data + checksum)
+    if witver == 0:
+        if len(witprog) not in (20, 32):
+            raise ValueError("witness v0 programs are 20 or 32 bytes")
+        const = BECH32_CONST
+    else:
+        if not 2 <= len(witprog) <= 40:
+            raise ValueError("witness v1-v16 programs are 2-40 bytes")
+        const = BECH32M_CONST
+    groups = _convertbits(list(witprog), 8, 5, pad=True)
+    if groups is None:  # unreachable for bytes, kept for symmetry
+        raise ValueError("witness program is not convertible to 5-bit groups")
+    return _bech32_encode_generic(hrp, [witver] + groups, const)
 
 
 def bech32_decode(address: str):
-    if address != address.lower() and address != address.upper():
+    """Decode a native segwit address -> (hrp, witver, witprog) or None.
+
+    bech32_decode is the wallet's gate: it only accepts spendable native
+    segwit addresses. The generic BIP173/BIP350 bech32 test strings are
+    correctly rejected here (they carry no witness program), which is why
+    the raw codec exposes _bech32_decode_generic separately."""
+    decoded = _bech32_decode_generic(address)
+    if decoded is None:
         return None
-    address = address.lower()
-    if not 1 < len(address) <= 90:
+    hrp, data, const = decoded
+    # Bitcoin native segwit only: mainnet (bc) and testnet/signet (tb).
+    # Test vectors on other HRPs (e.g. the tc1... vector) are not
+    # spendable Bitcoin addresses.
+    if hrp not in ("bc", "tb"):
         return None
-    separator = address.rfind("1")
-    if separator < 1 or separator + 7 > len(address):
+    if not data:
         return None
-    hrp = address[:separator]
-    data = [_BECH32_CHARSET.find(c) for c in address[separator + 1:]]
-    if any(d < 0 for d in data):
-        return None
-    if not _bech32_verify(hrp, data):
-        return None
-    payload = data[:-6]
-    if not payload:
-        return None
-    witver = payload[0]
+    witver = data[0]
     if witver > 16:
         return None
-    witprog = _convertbits(payload[1:], 5, 8, pad=False)
-    if len(witprog) < 2 or len(witprog) > 40:
+    witprog = _convertbits(data[1:], 5, 8, pad=False)
+    if witprog is None or not 2 <= len(witprog) <= 40:
+        return None
+    if witver == 0:
+        if const != BECH32_CONST or len(witprog) not in (20, 32):
+            return None
+    elif const != BECH32M_CONST:
         return None
     return hrp, witver, bytes(witprog)
 
@@ -288,9 +370,14 @@ class Wallet:
         if not self.enabled:
             return {"enabled": False, "reason": "HELIX_WALLET_ENABLED is not on"}
         try:
-            if type(satoshis) is not int or not DUST_SATOSHIS <= satoshis <= self.max_satoshis:
-                raise ValueError(f"satoshis must be an integer from {DUST_SATOSHIS} "
-                                 f"to the cap {self.max_satoshis}")
+            if type(satoshis) is not int:
+                raise ValueError("satoshis must be an integer")
+            if satoshis < DUST_SATOSHIS:
+                raise ValueError(f"satoshis {satoshis} is below the dust threshold "
+                                 f"({DUST_SATOSHIS} satoshis)")
+            if satoshis > self.max_satoshis:
+                raise ValueError(f"satoshis {satoshis} is above the spend cap "
+                                 f"({self.max_satoshis} satoshis)")
             self._validate_destination(to_address)
             if len(str(memo)) > 200:
                 raise ValueError("memo is capped at 200 characters")

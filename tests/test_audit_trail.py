@@ -38,10 +38,15 @@ class AuditTrailTests(unittest.TestCase):
             self.assertFalse(append_audit(str(blocker / "sub"), "x", {}))
 
     def test_weight_gate_accept_writes_audit(self):
+        import json
+        from pathlib import Path
         from qwen_learning.weight_gate import propose_weight_update
-        from qwen_learning import arms
         with tempfile.TemporaryDirectory() as tmp:
-            policy = {"weights": {"study": 1.0}, "hits": {}, "version": 1}
+            policy = {"weights": {"study": 1.0, "episode": 1.0,
+                                  "gene": 1.0, "chain": 1.0},
+                      "hits": {}, "layers": {}, "version": "combo-v2"}
+            (Path(tmp) / "combo-policy.json").write_text(json.dumps(policy),
+                                                         encoding="utf-8")
             jobs = [{"kind": "bounded_integer_minimization",
                      "problem": {"objective": "sum_squared_distance", "targets": [2]},
                      "domain": {"x_min": 0, "x_max": 2},
@@ -49,9 +54,9 @@ class AuditTrailTests(unittest.TestCase):
                      "verify": "independent_integer_enumeration"}]
             result = propose_weight_update(policy, "study", 0.1, jobs,
                                            allow_writes=True, state_dir=tmp)
-            if result.get("accepted"):
-                entries = read_audit(tmp)
-                self.assertTrue(any(e["event"] == "weight_update_accepted" for e in entries))
+            self.assertTrue(result["accepted"])
+            entries = read_audit(tmp)
+            self.assertTrue(any(e["event"] == "weight_update_accepted" for e in entries))
 
     def test_memory_gate_accept_writes_audit(self):
         from qwen_learning.memory import MemoryStore

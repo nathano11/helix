@@ -17,11 +17,16 @@ import time
 import uuid
 from pathlib import Path
 
+from .computer import current as activity_current, mark_active, mark_idle
+
 MAX_QUEUE = 16
 MAX_RESULTS = 64
 MAX_COMMAND_CHARS = 2000
 MAX_OUTPUT_CHARS = 32000
 TTL_SECONDS = 3600
+# The bridge's own command timeout is 300 s; an in-flight request older
+# than this means the bridge died mid-command (or never returned).
+IN_FLIGHT_TIMEOUT = 600
 
 
 def _queue_path(state_dir) -> Path:
@@ -79,24 +84,52 @@ def request_exec(state_dir, command, target="ui", mode="ask", shell="cmd") -> di
 
 def poll(state_dir, target="ui") -> dict:
     """The bridge polls: the oldest pending request for its target is
-    marked in-flight and returned."""
+    marked in-flight and returned. The computer-use indicator turns on at
+    that handoff and off when the result lands (or when a dead bridge's
+    in-flight request expires) - the dashboard can never show busy with
+    nothing running."""
     payload = _load(state_dir)
+    now = time.time()
     for item in payload["queue"]:
         if item.get("target") == target and item.get("status") == "pending":
             item["status"] = "in_flight"
+            item["started_at"] = round(now)
             _save(state_dir, payload)
+            mark_active(state_dir, "exec_bridge", item.get("command", ""))
             return {"request": item}
+    # Nothing to hand out. Never leave the indicator on without a live
+    # in-flight request: a bridge that died mid-command leaves an in-flight
+    # entry behind, and after IN_FLIGHT_TIMEOUT it is recorded as expired
+    # (the honest status: the outcome is unknown) and the indicator clears.
+    expired = False
+    for item in payload["queue"]:
+        if (item.get("status") == "in_flight"
+                and now - item.get("started_at", item.get("at", 0)) > IN_FLIGHT_TIMEOUT):
+            item["status"] = "expired"
+            expired = True
+    if expired:
+        _save(state_dir, payload)
+    if expired or not any(item.get("status") == "in_flight" for item in payload["queue"]):
+        if activity_current(state_dir).get("active"):
+            mark_idle(state_dir, "exec_bridge")
     return {"request": None}
 
 
 def submit_result(state_dir, request_id, result) -> dict:
-    """The bridge posts the command's honest outcome."""
+    """The bridge posts the command's honest outcome; the indicator clears
+    once no in-flight request remains."""
     payload = _load(state_dir)
+    found = False
     for item in payload["queue"]:
         if item.get("id") == request_id:
             item["status"] = "done"
-            _save(state_dir, payload)
+            found = True
             break
+    if found:
+        _save(state_dir, payload)
+    if not any(item.get("status") == "in_flight" for item in payload["queue"]):
+        if activity_current(state_dir).get("active"):
+            mark_idle(state_dir, "exec_bridge")
     record = {"id": str(request_id), "at": round(time.time()),
               "result": {key: str(value)[:MAX_OUTPUT_CHARS]
                          for key, value in (result if isinstance(result, dict) else {}).items()

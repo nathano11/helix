@@ -35,19 +35,62 @@ class SelfTuneTests(unittest.TestCase):
             # A full step up from the 6000 cap is impossible - bounded.
             self.assertEqual(tune.current("siqs.max_a", "integer_factorization", "bits:133-144"), 4000)
 
-    def test_apply_is_strict(self):
+    def test_apply_requires_measurements_at_both_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             tune = SelfTune(tmp)
-            # Crafted: verified receipts grade better than failures, so any
-            # value replays identically (the stored grade is value-free for
-            # this setting) -> ties -> never applied. Honest no-op.
+            band = "bits:133-144"
+            # Value-free records are never used as an improvement test.
             for i in range(8):
-                tune.observe("integer_factorization", "bits:133-144",
+                tune.observe("integer_factorization", band,
                              {"status": "verified", "cost": {"verified_evaluations": 100}})
-            report = tune.apply("siqs.max_a", "integer_factorization", "bits:133-144", 4500)
+            report = tune.apply("siqs.max_a", "integer_factorization", band, 4500)
             self.assertFalse(report["applied"])
-            self.assertIn("strict", report["reason"])
-            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", "bits:133-144"), 4000)
+            self.assertIn("insufficient measured evidence", report["reason"])
+            # Measurements at the current value only: the candidate is unmeasured.
+            for i in range(8):
+                tune.record_measurement("siqs.max_a", "integer_factorization", band, 4000, 0.5)
+            report = tune.apply("siqs.max_a", "integer_factorization", band, 4500)
+            self.assertFalse(report["applied"])
+            self.assertIn("candidate", report["reason"])
+            # A genuinely better measured candidate applies.
+            for i in range(8):
+                tune.record_measurement("siqs.max_a", "integer_factorization", band, 4500, 0.7)
+            report = tune.apply("siqs.max_a", "integer_factorization", band, 4500)
+            self.assertTrue(report["applied"])
+            self.assertEqual(report["value"], 4500)
+            self.assertLess(report["grade_before"], report["grade_after"])
+            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", band), 4500)
+            from qwen_learning.audit import read_audit
+            self.assertIn("self_tune_applied",
+                          [entry["event"] for entry in read_audit(tmp)])
+            # A measured regression never applies.
+            for i in range(8):
+                tune.record_measurement("siqs.max_a", "integer_factorization", band, 3500, 0.2)
+            report = tune.apply("siqs.max_a", "integer_factorization", band, 3500)
+            self.assertFalse(report["applied"])
+            self.assertEqual(report["reason"], "no strict measured improvement")
+            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", band), 4500)
+
+    def test_observe_with_values_records_per_value_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            band = "bits:133-144"
+            receipt = {"status": "verified", "cost": {"verified_evaluations": 100}}
+            for i in range(8):
+                tune.observe("integer_factorization", band, receipt,
+                             values={"siqs.max_a": 4000})
+            proposal = tune.propose("siqs.max_a", "integer_factorization", band)
+            self.assertEqual(proposal["measured"], {"4000": 8})
+            self.assertEqual(
+                tune.replay_grade("siqs.max_a", "integer_factorization", band, 4000),
+                tune.grade(receipt))
+            self.assertIsNone(
+                tune.replay_grade("siqs.max_a", "integer_factorization", band, 4500))
+            # Out-of-lattice measurement values snap onto the bounded grid.
+            recorded = tune.record_measurement("siqs.max_a", "integer_factorization",
+                                               band, 4123, 0.4)
+            self.assertEqual(recorded["value"], 4000)
+            self.assertEqual(recorded["samples"], 9)
 
     def test_apply_clamps_and_persists_on_improvement(self):
         with tempfile.TemporaryDirectory() as tmp:

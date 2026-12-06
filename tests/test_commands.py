@@ -46,6 +46,30 @@ class CommandTests(unittest.TestCase):
             self.assertIn("command", result)
             self.assertIn("error", result)  # no policy file - honest
 
+    def test_policy_command_persists_and_rolls_back_with_writes(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = {"version": "combo-v2",
+                      "weights": {"study": 1.0, "episode": 1.0,
+                                  "gene": 1.0, "chain": 1.0},
+                      "hits": {}, "layers": {}}
+            path = Path(tmp) / "combo-policy.json"
+            path.write_text(json.dumps(policy), encoding="utf-8")
+            accepted = handle_command("/policy chain 0.1", tmp, allow_writes=True)
+            self.assertTrue(accepted["accepted"])
+            self.assertTrue(accepted["persisted"])
+            on_disk = json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(on_disk["weights"]["chain"], 1.1)
+            refused = handle_command("/policy chain -0.1", tmp)
+            self.assertFalse(refused["accepted"])
+            self.assertEqual(refused["reason"], "model weight writes disabled")
+            rolled = handle_command("/policy rollback", tmp, allow_writes=True)
+            self.assertTrue(rolled["rolled_back"])
+            restored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(restored["weights"]["chain"], 1.0)
+            blocked_rollback = handle_command("/policy rollback", tmp)
+            self.assertFalse(blocked_rollback["rolled_back"])
+
     def test_unknown_command_reports_help(self):
         result = handle_command("/frobnicate", "unused")
         self.assertEqual(result["error"], "unknown command")

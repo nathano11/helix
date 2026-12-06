@@ -13,7 +13,7 @@ import json
 SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "memory_pick", "memory_propose", "tune_current", "tune_propose",
               "tune_apply", "grade", "quantum", "goals_list", "goals_create",
-              "doc", "http", "browse", "exec")
+              "doc", "http", "browse", "exec", "learned")
 
 
 def harness_tools_schema() -> list[dict]:
@@ -64,6 +64,8 @@ def harness_tools_schema() -> list[dict]:
         tool("harness_goals_create", "Create a long-term goal with a bounded round cap.",
              {"objective": {"type": "string"}, "max_rounds": {"type": "integer", "minimum": 1, "maximum": 100}},
              ["objective"]),
+        tool("harness_learned", "Read the learned-artifact ledger: what this harness has actually learned in its state directory, with each artifact's gate.",
+             {}, []),
     ]
 
 
@@ -172,6 +174,9 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
                     state_dir, "harness_browse", str(arguments.get("url", ""))[:120]):
                 return browse(str(arguments.get("url", "")))
+        if short == "learned":
+            from .learned import ledger
+            return ledger(state_dir)
         if short in ("goals_list", "goals_create"):
             from .agent import GoalStore
             from pathlib import Path

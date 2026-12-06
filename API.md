@@ -25,8 +25,12 @@ X-Qwen-Token header.
 | POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
 | POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |
 | POST | /api/voice/speak | {text} | Text-to-speech via HELIX_VOICE_TTS_CMD (espeak-ng default); returns wav base64. |
+| GET | /api/exec/poll?target=ui | — | Operator bridge poll: the oldest pending target=ui request (marked in-flight), or null when the queue is empty. |
+| POST | /api/exec/request | {command, target, mode} | Queue one command for the operator bridge (1-2000 chars; target ui or local; mode ask or auto, default ask). The harness never executes it. |
+| POST | /api/exec/result | {id, result} | The bridge posts {exit_code, stdout, stderr}; recorded in exec-results.jsonl (32k per stream). |
 | GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
 | GET | /api/tools | — | One-line catalog of all seven tool kinds (the context-free default). |
+| GET | /api/learned | — | The learned-artifact ledger: every policy/evidence/dataset/adapter artifact in the state directory with status, gate, bounded summary and counts. Read-only and tolerant (absent/corrupt files are reported, never raised). |
 | POST | /api/job-stream | {job, learn, explore, meta} | SSE progress around a job: start/heartbeats, then the full receipt as a receipt event (the busy lock is held for the whole stream). |
 | GET | /api/audit?tail=N | — | The policy audit trail (weight updates, memory policy accepts, router validation); 1-1000 events, honest empty when absent. |
 | POST | /api/tool-doc | {kind} | The deep documentation for one tool kind; 400 on unknown kinds. |
@@ -36,7 +40,7 @@ X-Qwen-Token header.
 | POST | /api/memory/forget | {id} | Remove a note. |
 | POST | /api/geometry | {n, moduli, rotation, projection, run, ...} | The geometry lab expansion. |
 | POST | /api/compact | {keep} | Archive the oldest notes into one summary (verified records untouched). |
-| POST | /api/policy | {layer, delta, verify_jobs} | Model-proposed learned-weight change through the verified gate (serve --allow-model-weight-writes to enable). |
+| POST | /api/policy | {op?, layer, delta, verify_jobs?} | Model-proposed learned-weight change through the decision-invariant verified gate. Accepted changes are persisted to combo-policy.json (previous copy kept), audited, and can be undone with {op:"rollback"}. Requires serve --allow-model-weight-writes; deltas that would change a stored per-bucket strategy ordering are refused. |
 | POST | /api/agent/goals | {op, objective, goal_id, max_rounds, note} | Long-term goals: list, create, advance, complete. |
 | POST | /api/agent/action | {action, args} | Recorded agent action: http, browse, make_file, env, search, observe. |
 | POST | /api/neverending | {op, cycle_seconds} | The neverending conversation loop: on, off, step, status. |
@@ -47,6 +51,8 @@ X-Qwen-Token header.
 | POST | /api/schedule | {op, name, job, mode, seconds, at_hhmm} | Scheduled jobs: list, add. |
 | POST | /api/game-study | {} | Replay the game learner strategies with exact verified scores. |
 | GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
+
+The exec trio drives scripts/ui_exec_agent.py, the operator-side terminal bridge: it runs on the operator's machine, polls /api/exec/poll?target=ui, runs each ask-mode request only after the operator's y/N (mode=auto requests run without a prompt, and the bridge's --auto flag skips the prompt for ask requests), and posts the outcome to /api/exec/result. The harness itself never runs target=ui commands and never connects to the operator machine. Model-issued auto requests are downgraded to ask unless the serve has HELIX_REMOTE_EXEC_AUTO=on; direct API callers are not downgraded.
 
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
@@ -154,3 +160,5 @@ dashboard shows them live.
 - MCP tools/call runs the same verified dispatch as the HTTP API — a
   receipt through MCP is the same receipt, sealed and independently
   checked.
+- The exec endpoints only queue work for the operator-run bridge; the
+  harness will not run a target=ui command on its own.

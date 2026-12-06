@@ -2,12 +2,16 @@
 
 Layers stitched into a single coherent loop: measured constants (L1),
 measured strategy contributions (L2), organism episode wins (L3), the
-gene policy (L4), evolved chains (L5), the meta weight rebalance, the
-int8-quantized brain file (decision-invariance gated), and the model
-hook - pattern-fit proposals pass through the weight gate only when
-allow_model_weight_writes is on. One brain.json per state directory
-holds every learned weight; the organism, the router, and the chains all
-consume it.
+gene policy (L4), evolved chains (L5), the meta weight rebalance, and an
+int8-quantized copy of the four combo weights (decision-invariance gated,
+report-only). The model hook only records whether model weight writes are
+enabled - run_omni itself never proposes a weight change.
+
+The consumed artifact is combo-policy.json (read by the next omni/combo
+run and by /brain; it orders exploration inside omni/combo runs only,
+never ordinary dispatch). brain.json is an aggregate report of the run and
+the .int8.json sibling is a quantized report copy; nothing loads either to
+make a dispatch or weight decision.
 """
 from __future__ import annotations
 
@@ -142,4 +146,6 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
     quant_report = write_quantized_combo(str(combo_path), combo_state)
     return {"brain": brain, "episodes": episode_reports,
             "quantization": quant_report,
-            "next": "one brain.json: organism, router, chains, constants, and the gated model hook"}
+            "next": "report artifacts written (brain.json, combo-policy.json, "
+                    "combo-policy.json.int8.json); the consumed policy is combo-policy.json"},
+

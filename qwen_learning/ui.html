@@ -78,6 +78,13 @@ pre.receipt{background:var(--panel2);border:1px solid var(--line);border-radius:
 .hint{font-size:11px;color:var(--faint);margin-top:8px}
 .kv{display:flex;gap:10px}
 .kv .k{color:var(--faint);font-family:var(--mono);font-size:11px;min-width:110px}
+/* Projects tab */
+.inst{align-items:flex-start;border:1px solid transparent}
+.inst.active{border-color:rgba(212,169,78,.4)}
+.inst .title{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.inst .meta{font-size:11px;color:var(--dim);margin-top:3px;word-break:break-word}
+.inst .state{font:10.5px/1.4 var(--mono);color:var(--faint);margin-top:3px;word-break:break-all}
+.inst button{margin-top:0;padding:5px 12px;font-size:12px;flex-shrink:0}
 footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-top:1px solid var(--line)}
 </style>
 </head>
@@ -96,10 +103,13 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div class="stat"><span>upstream</span><b id="stUpstream">—</b></div>
       <div class="stat"><span>episodes</span><b id="stEpisodes">—</b></div>
       <div class="stat"><span>native weights</span><b id="stWeights">—</b></div>
+    <div class="stat"><span>computer</span><b id="stActivity">idle</b></div>
     </div>
     <div class="card"><h2>Capabilities</h2><div id="caps" class="hint">—</div><div id="serviceCaps" class="hint" style="margin-top:6px">—</div></div>
     <div class="card"><h2>Learning</h2><div id="learning" class="hint">—</div></div>
     <div class="card"><h2>Memory</h2><div id="memoryStats" class="hint">—</div></div>
+    <div class="card"><h2>Learned artifacts</h2><div id="learnedList" class="hint">—</div>
+      <button id="learnedRefresh" style="margin-top:8px">Refresh ledger</button></div>
   </section>
 
   <section class="card">
@@ -109,6 +119,7 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <button class="tab" data-panel="chat">Chat</button>
       <button class="tab" data-panel="memory">Memory</button>
       <button class="tab" data-panel="geometry">Geometry</button>
+      <button class="tab" data-panel="projects">Projects</button>
     </div>
     <div class="panel on" id="panel-run">
       <label>Job JSON — an exact factor, pattern, tower, sat, or partial job</label>
@@ -161,6 +172,32 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <button class="primary" id="runGeometry">Expand</button>
       <div id="geoResult" class="hint">No expansion yet.</div>
     </div>
+    <div class="panel" id="panel-projects">
+      <div class="kv">
+        <div style="flex:1">
+          <label style="margin-top:0">Active instance</label>
+          <b id="projActive" style="font-family:var(--mono)">—</b>
+          <span id="projActiveMeta" class="hint" style="margin-left:8px"></span>
+        </div>
+        <button id="projRefresh" style="margin-top:0">Refresh</button>
+      </div>
+      <div id="projectsHint" class="hint">Loading instances…</div>
+      <label>Instances</label>
+      <div class="rows" id="projectList"></div>
+      <label>Create instance</label>
+      <input type="text" id="projName" placeholder="mason" spellcheck="false">
+      <div class="hint">2–32 chars: lowercase letters, digits, dashes — must start with a letter; “helix” is reserved.</div>
+      <label>Folder scopes <span style="text-transform:none;letter-spacing:0;color:var(--faint)">· one absolute path per line, optional</span></label>
+      <textarea id="projScopes" spellcheck="false" style="min-height:72px" placeholder="C:\code\project-a&#10;C:\code\project-b"></textarea>
+      <label>Access mode</label>
+      <select id="projAccess">
+        <option value="ask" selected>ask — approval required per use</option>
+        <option value="full">full — declared scopes freely accessible</option>
+      </select>
+      <div class="kv"><button class="primary" id="projCreate">Create</button></div>
+      <div id="projFormHint" class="hint">Creating registers a fresh blank instance with its own state directory.</div>
+      <div class="hint" id="projNote">Selecting an instance is advisory for the boot workflow; state resolution for agent/memory/audit endpoints follows the selected instance. Fresh instances start blank.</div>
+    </div>
   </section>
 </main>
 <footer>HELIX · every receipt independently verified · nothing probabilistic · the organism learns from what it proves</footer>
@@ -197,6 +234,11 @@ async function refresh(){
     $('stUpstream').textContent=s.upstream||'—';
     $('stEpisodes').textContent=(s.learning&&s.learning.episodes!==undefined)?s.learning.episodes:'—';
     $('stWeights').textContent=s.native_weights_changed===false?'verified':'changed';
+    const act=s.activity||{};
+    const busy=!!act.active;
+    $('stActivity').textContent=busy?('active · '+(act.action||'working')):'idle';
+    $('stActivity').className=busy?'gold-text':'';
+    $('stActivity').title=busy?(act.detail||''):(act.last&&act.last.action?('last: '+act.last.action):'nothing running');
     $('caps').textContent=(s.capabilities||[]).join(' · ');
     const sv=s.service;
     $('serviceCaps').textContent=sv?(['streaming','vision','voice','mcp'].filter(k=>sv[k]).join(' · ')+' · context '+sv.max_context_tokens+' tok · '+sv.rate_limit_per_min+' req/min'):'—';
@@ -212,6 +254,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tab').forEach(x=>x.classList.remove('on'));
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   t.classList.add('on');$('panel-'+t.dataset.panel).classList.add('on');
+  if(t.dataset.panel==='projects')loadProjects();
 });
 $('runJob').onclick=async()=>{try{
   let job;try{job=JSON.parse($('jobJson').value)}catch{return notify('jobResult','Invalid job JSON','bad-text')}
@@ -317,7 +360,106 @@ $('runGeometry').onclick=async()=>{try{
   const r=await api('/api/geometry',{n:parseInt($('geoN').value)||7,moduli:[],rotation:'golden',projection:'cube',run:true,max_positions:64,max_evaluations:200000,timeout_ms:30000,learn:true});
   renderReceipt('geoResult',r);
 }catch(e){notify('geoResult',e.message,'bad-text')}};
-refresh();setInterval(refresh,30000);
+function projectRow(inst,active){
+  const row=document.createElement('div');
+  row.className='row inst'+(inst.name===active?' active':'');
+  const info=document.createElement('div');info.style.flex='1';info.style.minWidth='0';
+  const title=document.createElement('div');title.className='title';
+  const nameNode=document.createElement('b');nameNode.textContent=inst.name||'(unnamed)';title.appendChild(nameNode);
+  if(inst.builtin){const badge=document.createElement('span');badge.className='tag';badge.textContent='builtin';title.appendChild(badge)}
+  if(inst.name===active){const badge=document.createElement('span');badge.className='tag green';badge.textContent='active';title.appendChild(badge)}
+  info.appendChild(title);
+  const scopes=Array.isArray(inst.folder_scopes)?inst.folder_scopes:[];
+  const meta=document.createElement('div');meta.className='meta';
+  meta.textContent='access: '+(inst.access_mode||'ask')+' · folder scopes: '+(scopes.length?scopes.join(', '):'none');
+  info.appendChild(meta);
+  const state=document.createElement('div');state.className='state';
+  state.textContent='state: '+(inst.state_dir||'—');
+  info.appendChild(state);
+  row.appendChild(info);
+  const use=document.createElement('button');
+  use.textContent=inst.name===active?'Active':'Use';
+  use.disabled=inst.name===active;
+  use.onclick=()=>selectProject(inst.name);
+  row.appendChild(use);
+  return row;
+}
+async function loadProjects(){
+  const list=$('projectList');
+  notify('projectsHint','Loading instances…');
+  $('projActive').textContent='—';$('projActiveMeta').textContent='';
+  try{
+    const data=await api('/api/projects');
+    const instances=Array.isArray(data.instances)?data.instances:[];
+    const active=data.active||'helix';
+    $('projActive').textContent=active;
+    const activeEntry=instances.find(item=>item.name===active);
+    $('projActiveMeta').textContent=activeEntry&&activeEntry.state_dir?activeEntry.state_dir:'';
+    list.replaceChildren();
+    for(const inst of instances)list.appendChild(projectRow(inst,active));
+    if(!instances.length){const empty=document.createElement('div');empty.className='hint';empty.textContent='No instances registered.';list.appendChild(empty)}
+    notify('projectsHint',instances.length+' instance(s) · fresh instances start blank');
+  }catch(e){
+    list.replaceChildren();
+    $('projActive').textContent='unavailable';
+    notify('projectsHint','Instances unavailable: '+e.message,'bad-text');
+  }
+}
+async function selectProject(name){
+  try{
+    const r=await api('/api/projects',{op:'select',name:name});
+    await loadProjects();
+    notify('projectsHint','Selected '+name+' · state dir: '+(r.state_dir||'—'),'ok-text');
+  }catch(e){notify('projectsHint','Select failed: '+e.message,'bad-text')}
+}
+$('projRefresh').onclick=()=>loadProjects();
+$('projCreate').onclick=async()=>{
+  const name=$('projName').value.trim();
+  const mode=$('projAccess').value;
+  const scopes=$('projScopes').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+  if(!/^[a-z][a-z0-9-]{1,31}$/.test(name)){
+    return notify('projFormHint','Name must be 2–32 chars: lowercase letters, digits, dashes, starting with a letter.','bad-text');
+  }
+  if(scopes.length>16){return notify('projFormHint','At most 16 folder scopes.','bad-text')}
+  const body={op:'create',name:name,access_mode:mode};
+  if(scopes.length)body.folder_scopes=scopes;
+  $('projCreate').disabled=true;
+  try{
+    const r=await api('/api/projects',body);
+    $('projName').value='';$('projScopes').value='';
+    await loadProjects();
+    notify('projFormHint','Created '+(r.instance&&r.instance.name||name)+' — a fresh blank instance with its own state directory.','ok-text');
+  }catch(e){
+    notify('projFormHint','Create failed: '+e.message,'bad-text');
+  }finally{$('projCreate').disabled=false}
+};
+$('projName').addEventListener('keydown',e=>{if(e.key==='Enter')$('projCreate').click()});
+async function loadLearned(){
+  const node=$('learnedList');
+  node.textContent='Loading ledger…';
+  try{
+    const data=await api('/api/learned');
+    node.replaceChildren();
+    const head=document.createElement('div');head.className='hint';
+    head.textContent=(data.present||0)+' present · '+(data.absent||0)+' absent';
+    node.appendChild(head);
+    const artifacts=Array.isArray(data.artifacts)?data.artifacts:[];
+    for(const art of artifacts){
+      if(art.status!=='present')continue;
+      const row=document.createElement('div');row.className='stat';
+      const name=document.createElement('span');name.textContent=art.name||'artifact';
+      const gate=document.createElement('b');gate.textContent=art.gate||art.kind||'learned';
+      row.appendChild(name);row.appendChild(gate);node.appendChild(row);
+    }
+    if(!artifacts.some(a=>a.status==='present')){
+      const empty=document.createElement('div');empty.className='hint';
+      empty.textContent='Nothing learned in this state directory yet.';
+      node.appendChild(empty);
+    }
+  }catch(e){node.textContent='Learned ledger unavailable: '+e.message;}
+}
+$('learnedRefresh').onclick=()=>loadLearned();
+refresh();loadProjects();loadLearned();setInterval(refresh,30000);
 </script>
 </body>
 </html>

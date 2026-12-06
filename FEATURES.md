@@ -22,12 +22,33 @@ Every feature a serious harness needs, with its status.
 
 ## The organism's learning
 - [x] Constants study, contribution study, router, episode priors
-- [x] Gene memory, chain evolution, combo/omni with meta-weights
-- [x] Cross-validation gate, int8 decision-invariant quantization
-- [x] Weight-write gate for model proposals
-- [x] Learn from agent actions (action-priors.json from verified outcomes)
-- [x] Live A/B of policies on incoming jobs (ab.py engine + service
-      routing via HELIX_AB_EXPERIMENT; verified receipts score 1.0)
+- [x] Gene memory, chain evolution, combo/omni with meta-weights (the
+      combo policy orders the organism's exploration inside combo/omni
+      runs; ordinary job dispatch never reads it)
+- [x] Cross-validation gate (the router is adopted only when the held-out
+      fifth is no worse than always picking odd_trial) and int8
+      decision-invariant quantization of the four combo weights - the
+      .int8.json artifact is write-only report data (no dispatch reader;
+      absent from state-live)
+- [x] Weight-write gate for model proposals: a bounded delta (|delta| <=
+      0.5) to one existing combo layer is accepted only when the four layer
+      weights keep every stored per-bucket strategy ordering identical (the
+      same decision-invariance contract quantize.py uses) and every
+      caller-supplied verify job still verifies; an accepted change is
+      persisted atomically to combo-policy.json (previous copy kept as
+      combo-policy.json.prev), audited, and undone by /policy rollback or
+      POST /api/policy {op: rollback}. OFF unless serve
+      --allow-model-weight-writes is set; it proves decision invariance,
+      not an improvement it cannot measure
+- [ ] Learn from agent actions: action_learning.py folds
+      agent-actions.jsonl into an action-priors.json summary, but nothing
+      outside its test calls it and live state has no action-priors.json -
+      library code, not a runtime learning loop
+- [x] Live A/B engine (ab.py) and service routing under
+      HELIX_AB_EXPERIMENT: a policy label is assigned per job, recorded on
+      the result and scored (a verified receipt scores 1.0), but the label
+      changes no model/prompt/arm behavior, so the win rates cannot
+      attribute outcomes to a policy; live ab-policy.json has "policies": {}
 
 ## Agent capabilities
 - [x] Long-term goals (create/list/advance/complete)
@@ -90,7 +111,9 @@ Every feature a serious harness needs, with its status.
 - [x] Auto-flow commands: /api/auto executes the safe learning/inspection
       commands the model emits; world-mutating ones refused
 - [x] Fine-tune pipeline: guarded LoRA script + honest FINETUNE_PLAN.md
-      (nothing trained on this box; the Spark path is documented)
+      - operator-manual only (spark_finetune_run.sh calls it; nothing in
+      the service/UI/auto flow does), nothing trained on this box and no
+      finetune-out artifact in the checkout, the Spark path is documented
 - [x] pyproject.toml (helix-qwen-harness 2.1.0, pip installable, gmpy2/
       pycosat as optional extras) + GitHub Actions CI (Windows + Linux)
 - [x] Service metrics counters (requests, streams, failures, receipts,
@@ -106,10 +129,19 @@ Every feature a serious harness needs, with its status.
 - [x] Failure-adaptive SIQS params, proposal-budget guidance, prompt A/B, neverending note-policy learner
 - [x] The quantum wing (/quantum): honest Shor cost model, exact classical period factoring, LLL-verified small SIS attacks
 - [x] GPU ECM integration (fused kernel, env-gated hook, exact checker unchanged)
-- [x] Self-proposed prompt deltas through the measured gate (/prompt)
+- [x] Self-proposed prompt deltas through the measured gate (/prompt) -
+      candidates are recorded and a "promoted" status is stored, but
+      nothing applies a promoted delta to the live system prompt
 - [x] Job-progress SSE (/api/job-stream) + /api/audit
 - [x] The organism with eyes (observe action -> camera frame -> vision)
-- [x] Options, curriculum study, calibration learner, meta-router, portfolio - measured gates, off by default
+- [x] Meta-router observation and portfolio budget split - env-gated
+      (HELIX_META_ROUTER_STATE), OFF by default; the router only observes
+      verified receipts, the portfolio split dispatches trained strategies
+      when at least two exist
+- [ ] Options, curriculum study, calibration learner - scaffolding only:
+      options.py and calibration.py are imported by their tests only,
+      curriculum.py is a simulation-only study, and none is wired into
+      dispatch or a chat/CLI command
 - [x] PyPI packaging verified (build + twine + venv smoke; upload = owner token, docs/PYPI.md)
 
 ## Self-tuning wave (2026-12-06)
@@ -120,9 +152,20 @@ Every feature a serious harness needs, with its status.
 - [x] Its own grading learns too: /grade labels outcomes, learn_grades()
       coordinate-ascends the grade weights (verified/cost/latency) on
       strict improvement only
+- [x] /tune apply is a real measured gate: replay_grade is
+      value-sensitive (it compares only measurements taken AT the exact
+      current and candidate values, at least 8 each) and a candidate is
+      applied only on a strictly better mean grade - missing evidence,
+      ties and regressions never apply, and an applied value appends a
+      self_tune_applied audit event. The evidence feed is an explicit
+      hook (record_measurement(...) or observe(..., values={...})), not an
+      automatic loop: arms only read current(), so a sweep or operator
+      trial has to record the measurements
 - [x] Wired env-gated into arms (SIQS band), workflow (prompt guidance),
       the fine-tune pipeline, and /tune /grade chat commands - OFF by
-      default, ties never apply, bounded lattice steps
+      default, bounded lattice steps; /tune apply and the tune_apply
+      harness tool now fail honestly when the evidence is missing instead
+      of comparing a value against itself
 - [x] Vision projector LIVE on the Spark (serve-1m-vision.sh): red test
       image answered "Red."; the camera chain described the live wyze
       frame end-to-end
@@ -131,11 +174,15 @@ Every feature a serious harness needs, with its status.
 - [x] Five new bounded knobs in the self-tuning registry:
       finetune.grad_accum (1-8), finetune.seq_len (64-1024, step 64),
       torch.threads (1-32), cuda.matmul_precision (1-3),
-      cuda.cudnn_benchmark (0/1) - per-(kind, band) learned values,
-      strict-replay application, OFF by default
+      cuda.cudnn_benchmark (0/1) - per-(kind, band) learned values, applied
+      only through the measured, value-sensitive gate above; OFF by
+      default and fed only by explicit measurements
 - [x] qwen_learning/torch_bench.py: a measured matmul sweep (512-4096,
       float32/bfloat16/float16, eager vs torch.compile) - real timed
-      numbers only, feeding the same strict self-tuning gate
+      numbers only. Measurement scaffolding: nothing in production calls
+      it (only its test imports it), and apply_measured_winner writes the
+      benchmark winner straight into the self-tuning store with the replay
+      gate explicitly skipped ("measurement, not proposal")
 - [x] Verified available: torch 2.7.1+cu128 cp312 aarch64 wheels
       (2.83 GB) for the Spark
 - [ ] Honest note: the HF LFS CDN is unresolvable from both networks;

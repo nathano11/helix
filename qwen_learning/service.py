@@ -142,6 +142,12 @@ class ServiceApp:
                                         "note": "fresh instances start blank; selection affects state resolution for agent/memory/audit endpoints"})
             except (OSError, ValueError):
                 return self._json(503, {"error": "Instance registry could not be read."})
+        if method == "GET" and path == "/api/learned":
+            from .learned import ledger
+            try:
+                return self._json(200, ledger(self.workflow.state_dir))
+            except (OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Learned ledger could not be read."})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -157,7 +163,7 @@ class ServiceApp:
                                                    "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
                                                    "max_context_tokens": _env_context_tokens(),
                                                    "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
-                                        "activity": (lambda: (__import__("qwen_learning.computer", fromlist=["current"]).current(Path(self.workflow.state_dir))))() if "activity" in dir() else {"active": False},
+                                        "activity": self._activity_snapshot(),
                                        "native_weights_changed": False})
             except (OSError, ValueError, TimeoutError, sqlite3.Error):
                 return self._json(503, {"error": "Learning state could not be read. Check the state files and permissions."})
@@ -216,7 +222,7 @@ class ServiceApp:
                    "/api/geometry": {"n", "moduli", "rotation", "projection", "run", "max_positions",
                                      "max_evaluations", "timeout_ms", "learn"},
                    "/api/compact": {"keep"},
-                   "/api/policy": {"layer", "delta", "verify_jobs"},
+                   "/api/policy": {"op", "layer", "delta", "verify_jobs"},
                    "/api/agent/goals": {"op", "objective", "goal_id", "max_rounds", "note"},
                    "/api/agent/action": {"action", "args"},
                    "/api/neverending": {"op", "cycle_seconds"},
@@ -810,6 +816,15 @@ class ServiceApp:
                 executed.append({"command": command, "error": str(exc)[:200]})
         return executed
 
+    def _activity_snapshot(self):
+        """The computer-use indicator for /api/status. Never raises: a
+        missing/odd state dir or a corrupt ledger reads as idle."""
+        try:
+            from .computer import current
+            return current(Path(self.workflow.state_dir))
+        except (TypeError, OSError, ValueError):
+            return {"active": False}
+
     def _projects(self, payload):
         """Create or select a named instance. Strictly additive: the
         existing endpoints keep working against the active instance."""
@@ -938,6 +953,11 @@ class ServiceApp:
         args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
         log = ActionLog(Path(self.workflow.state_dir))
         started = time.perf_counter()
+        # The computer-use indicator is on for the whole action; mark_idle
+        # runs in finally so the dashboard can never show a stale "active".
+        from .computer import mark_active, mark_idle
+        detail = (str(args.get("url") or args.get("command") or args.get("query") or ""))[:200]
+        mark_active(self.workflow.state_dir, "agent_" + str(action), detail)
         try:
             if action == "http":
                 result = http_request(str(args.get("url", "")),
@@ -970,6 +990,8 @@ class ServiceApp:
                 raise ValueError("action must be http, browse, make_file, env, search or observe")
         except (ValueError, TypeError, OSError) as exc:
             outcome, result = "error", {"error": str(exc)[:300]}
+        finally:
+            mark_idle(self.workflow.state_dir, "agent_" + str(action))
         record = log.record(action, args, outcome, json.dumps(result)[:2000],
                             (time.perf_counter() - started) * 1000)
         return {"record": record, "result": result}
@@ -977,20 +999,25 @@ class ServiceApp:
 
     def _policy_proposal(self, payload):
         """The model proposes learned-weight changes; the verified gate
-        decides. Disabled unless the serve flag is on."""
-        from .weight_gate import propose_weight_update
+        decides and persists accepted (decision-invariant) changes.
+        Disabled unless the serve flag is on."""
+        from .weight_gate import propose_weight_update, rollback_weights
         state_dir = Path(self.workflow.state_dir)
+        if not self.allow_model_weight_writes:
+            return {"accepted": False, "reason": "model weight writes disabled"}
+        if payload.get("op") == "rollback":
+            return rollback_weights(state_dir)
         policy_path = state_dir / "combo-policy.json"
         policy = (json.loads(policy_path.read_text(encoding="utf-8"))
                   if policy_path.is_file() else None)
         if policy is None:
             return {"accepted": False, "reason": "no combo policy exists yet"}
-        result = propose_weight_update(policy,
-                                       payload.get("layer"),
-                                       payload.get("delta", 0.0),
-                                       payload.get("verify_jobs", []),
-                                       allow_writes=self.allow_model_weight_writes)
-        return result
+        return propose_weight_update(policy,
+                                     payload.get("layer"),
+                                     payload.get("delta", 0.0),
+                                     payload.get("verify_jobs", []),
+                                     allow_writes=True,
+                                     state_dir=state_dir)
 
 
     def _get_memory(self):

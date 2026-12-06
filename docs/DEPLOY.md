@@ -60,3 +60,17 @@ upstream build bug with this quant; the moment a llama.cpp build serves
 needed. Same verdict for the known-good-config requirement: Qwen4 1M
 takes the memory budget; nathan-llm.service is stopped and disabled
 (the auto-restart culprit) and must stay down for the qwen to fit.
+
+
+## Mobile access
+
+The dashboard serves with the token embedded in the page - open the URL
+and it works, desktop or mobile, no login step:
+
+- LAN (home Wi-Fi): http://192.168.68.63:8094/ (also .71)
+- Tailscale (encrypted, anywhere): http://100.75.213.125:8094/
+
+The Tailscale path is the recommended remote route (WireGuard
+encryption; plain HTTP stays inside the tailnet). Do not raw-port-forward
+8094 to the internet; if a public HTTPS link is ever wanted, use the
+cloudflared quick-tunnel notes in docs/TLS.md.

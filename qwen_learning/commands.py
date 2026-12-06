@@ -19,7 +19,7 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "change through the verified gate; /brain - show the learned policy; /status - harness "
         "status; /bench - quick self benchmark; /dataset - export the verified dataset; "
         "/goals create OBJECTIVE | list | advance ID | complete ID - long-term goals; "
-        "/act JSON - run a recorded agent action (http, browse, make_file, env, search); "
+        "/act JSON - run a recorded agent action (http, browse, make_file, env, search, observe); "
         "/search QUERY - search the web through the SearXNG engine; "
         "/tools - one-line catalog of every tool; /tool KIND - deep doc for one tool; "
         "/memory policy | pick ID | propose {'overlap': w, 'recency': w} - inspect or "
@@ -229,7 +229,7 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
     if name == "/memory":
         return _memory_command(parts, stripped, memory)
     if name == "/act":
-        from .agent import ActionLog, browse, env_command, http_request, make_file, search
+        from .agent import ActionLog, browse, env_command, http_request, make_file, observe, search
         import time as _time
         from pathlib import Path as _Path
         try:
@@ -255,8 +255,10 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
                 result = env_command(str(params.get("command", "")))
             elif action == "search":
                 result = search(str(params.get("query", "")))
+            elif action == "observe":
+                result = observe(str(params.get("source", "")) or None)
             else:
-                raise ValueError("action must be http, browse, make_file, env or search")
+                raise ValueError("action must be http, browse, make_file, env, search or observe")
         except (ValueError, TypeError, OSError) as exc:
             result = {"error": str(exc)[:300]}
         record = log.record(str(action), params,

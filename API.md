@@ -21,7 +21,7 @@ X-Qwen-Token header.
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
 | POST | /api/chat | {messages} | Chat through the upstream model; rollback on divergence. | An optional model field routes the chat when HELIX_MODEL_ROUTES is armed. |
 | POST | /api/chat-stream | {messages} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate). |
-| POST | /api/vision | {prompt, images} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The upstream must support image_url parts. |
+| POST | /api/vision | {prompt, images, source} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The optional source URL fetches one live camera frame through the observe action (http, local/LAN hosts, 8 MiB cap) and chains it into the call automatically - observe -> vision in one command; the response carries vision_source. |
 | POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
 | POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |
 | POST | /api/voice/speak | {text} | Text-to-speech via HELIX_VOICE_TTS_CMD (espeak-ng default); returns wav base64. |
@@ -37,6 +37,15 @@ X-Qwen-Token header.
 | POST | /api/geometry | {n, moduli, rotation, projection, run, ...} | The geometry lab expansion. |
 | POST | /api/compact | {keep} | Archive the oldest notes into one summary (verified records untouched). |
 | POST | /api/policy | {layer, delta, verify_jobs} | Model-proposed learned-weight change through the verified gate (serve --allow-model-weight-writes to enable). |
+| POST | /api/agent/goals | {op, objective, goal_id, max_rounds, note} | Long-term goals: list, create, advance, complete. |
+| POST | /api/agent/action | {action, args} | Recorded agent action: http, browse, make_file, env, search, observe. |
+| POST | /api/neverending | {op, cycle_seconds} | The neverending conversation loop: on, off, step, status. |
+| POST | /api/autopilot | {op, objective, job, cycle_seconds} | Goal-driven autonomous pilot: start, stop, status. |
+| POST | /api/converse | {peer_url, peer_token, seed_message, max_turns} | Instance-to-instance conversation. |
+| POST | /api/backup | {} | Zip the state dir with a pre-restore keeper. |
+| POST | /api/restore | {archive} | Restore a backup archive. |
+| POST | /api/schedule | {op, name, job, mode, seconds, at_hhmm} | Scheduled jobs: list, add. |
+| POST | /api/game-study | {} | Replay the game learner strategies with exact verified scores. |
 | GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
 
 The chat accepts commands that either the user or the model can emit

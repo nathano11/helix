@@ -11,8 +11,8 @@ labels travel with the numbers: suggestion is provisional, the replay
 gate is the ONLY mechanism that can ever flip an option on - strict
 measured improvement or nothing.
 
-OFF by default: nothing here applies options to dispatch. The lead
-wires execution only after replay_gate reports a strict win.
+OFF by default: nothing here applies options to dispatch. Execution
+wiring ships only after replay_gate reports a strict win.
 """
 from __future__ import annotations
 

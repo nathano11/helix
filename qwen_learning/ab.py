@@ -9,7 +9,7 @@ and thread-safe.
 
 Honest note: this module is the engine only - live A/B only becomes
 meaningful once service.py routes incoming jobs through assign/score;
-the lead owns that wiring.
+service.py routes incoming jobs through assign/score when the experiment is armed.
 """
 from __future__ import annotations
 

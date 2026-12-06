@@ -1,6 +1,6 @@
 """Thread-safe service metrics: namespaced counters with snapshots.
 
-The lead wires these into the serve; this module stays stdlib-only and
+Wired into the serve (requests/streams/failures/receipts counters); this module stays stdlib-only and
 dependency-free so it can never drag the service down.
 """
 from __future__ import annotations

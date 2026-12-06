@@ -6,7 +6,7 @@ payload line prefixed with "data:", terminated by a blank line).
 stream_reply is a synchronous generator over an iterable of text chunks:
 each chunk emits a "delta" event, heartbeats ("comment" lines) go out
 without burning tokens, and a final "stats" event reports total tokens,
-elapsed seconds, and tokens per second. The lead wires this generator
+elapsed seconds, and tokens per second. The service layer feeds this generator
 into the async HTTP layer.
 """
 from __future__ import annotations

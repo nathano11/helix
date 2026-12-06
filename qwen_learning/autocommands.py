@@ -15,13 +15,14 @@ from __future__ import annotations
 
 try:
     from .commands import COMMANDS as _REGISTRY_COMMANDS, handle_command
-except ImportError:  # the lead may restructure commands.py
+except ImportError:  # if commands.py is ever restructured
     _REGISTRY_COMMANDS = None
     handle_command = None
 
 LOCAL_COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain",
                   "/status", "/bench", "/dataset", "/goals", "/act",
-                  "/search", "/tools", "/tool", "/memory", "/help")
+                  "/search", "/tools", "/tool", "/memory", "/quantum",
+                  "/prompt", "/help")
 
 AUTO_SAFE = {"/learn", "/status", "/brain", "/policy", "/dataset", "/bench",
              "/tools", "/tool", "/memory"}

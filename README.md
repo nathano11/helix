@@ -58,6 +58,42 @@ python -B -m qwen_learning test-all --output runs/my-acceptance
 
 Direct `job` and `organism` commands do not need model access. `auto --no-memory` disables recall; `job --strategy baseline` forces the simple installed baseline. `--explore` on `job`, `solve`, or `auto` requests explicit strategy exploration. Resume the same organism job and settings with `organism ... --resume`; restored champions are rechecked before certification.
 
+## Chat commands
+
+Usable by you or the model inside the chat (intercepted before any upstream call):
+/clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /tools · /tool KIND · /memory policy | pick ID | propose {...} · /quantum cost N | shor N [A] | lattice {...} · /prompt propose DELTA | list | baseline W JOBS | promote ID · /help.
+Tool docs stay one line by default - /tools lists the catalog and /tool KIND pulls the deep dive only when a job needs it, keeping context free.
+
+## Environment switches (all OFF by default)
+
+Every switch below is a measured experiment: unset means the classic behavior, byte for byte.
+
+| Env var | Door |
+| --- | --- |
+| HELIX_MODEL_MAX_CONTEXT_TOKENS | 1M-context budget (chat caps + neverending window) |
+| HELIX_MODEL_ROUTES | Multi-model routing rules (JSON file) |
+| HELIX_WEBHOOK_URLS | Sanitized webhook fan-out on receipts/goals/startup |
+| HELIX_META_ROUTER_STATE | Online cost/win meta-router observation |
+| HELIX_AB_EXPERIMENT | Live A/B on incoming jobs |
+| HELIX_PROMPT_AB | Prompt variant A/B in the auto flow |
+| HELIX_GPU_ECM | Fused batch-ECM GPU kernel (measured 3.4-7.9x Blackwell) |
+| HELIX_ADAPTIVE_PARAMS + HELIX_ADAPTIVE_STATE | Failure-adaptive SIQS band parameters |
+| HELIX_GUIDED_BUDGETS | Measured proposal-budget guidance |
+| HELIX_NOTE_POLICY | Neverending note-policy pruning |
+| HELIX_VISION_SOURCE_URL | The organism's camera source (observe action) |
+| HELIX_MEMORY_EMBEDDINGS_URL / _MODEL / _DIMENSIONS | Neural memory embeddings provider |
+| HELIX_SEARXNG_URL / HELIX_VOICE_STT_URL / HELIX_VOICE_TTS_CMD | Search / STT / TTS endpoints |
+| HELIX_RATE_LIMIT_PER_MIN / _BURST | Per-token rate limits (0 disables) |
+
+## Deploy (the Spark, live)
+
+HELIX runs under systemd on the DGX Spark (port 8094, model qwen4-35b-a3b at the full 1M context on 8091, SearXNG on 8888, whisper on 18030). The dashboard serves at:
+
+- LAN (home Wi-Fi): http://192.168.68.63:8094/
+- Tailscale (encrypted, anywhere): http://100.75.213.125:8094/
+
+The page embeds the session token automatically - open the URL and it works, desktop or mobile. See docs/DEPLOY.md for the update cycle and the honest environment notes.
+
 ## What executes and learns
 
 | Job | Installed approaches | Independent evidence |
@@ -158,7 +194,7 @@ Use the server's actual adapter ID. A new file needs staged loading or a planned
 
 ## Validation and current limits
 
-The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark remains paused, and existing model shards and launch scripts were untouched.
+The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark now runs the harness live (see Deploy above); the old launch scripts were superseded by the systemd unit and ~/qwen4-spark/serve-1m.sh.
 
 See [HARNESS_REPORT.md](HARNESS_REPORT.md) and [runs/acceptance/report.json](runs/acceptance/report.json) for the final executed checks, measurements, skipped live probes and remaining limitations. The `test-all` example probes the reachable Qwen endpoint; add `--offline` only to intentionally skip model/GPU checks. Use a fresh output directory on every run: evaluation creates isolated learner/routing states inside it and refuses an existing directory. Optional `--probe`, `--adapter-id` and `--decoding-mode` supply explicit runtime evidence. Full test discovery is `python -B -m unittest discover -s tests -v`.
 

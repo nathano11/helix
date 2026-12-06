@@ -105,6 +105,44 @@ class ServiceIntegrationTests(unittest.TestCase):
         status, _, _ = self.call("/api/vision", {"prompt": "x", "images": []})
         self.assertEqual(status, 400)
 
+    def test_vision_source_chains_observe_into_the_call(self):
+        import base64
+        from unittest.mock import patch
+        png = _tiny_png()
+        encoded = base64.b64encode(png).decode()
+        captured = {}
+
+        def fake_chat(messages, **kwargs):
+            captured["messages"] = messages
+            return {"choices": [{"message": {"content": "a camera frame"}}]}
+
+        self.workflow.client.chat = Mock(side_effect=fake_chat)
+        with patch("qwen_learning.agent.observe",
+                   return_value={"status": 200, "source": "http://127.0.0.1:18050/snapshot",
+                                 "base64": encoded}) as observe:
+            status, ctype, raw = self.call(
+                "/api/vision", {"prompt": "what is happening", "source": "http://127.0.0.1:18050/snapshot"})
+        self.assertEqual(status, 200)
+        result = json.loads(raw)
+        self.assertTrue(result["vision"])
+        self.assertEqual(result["vision_source"], "http://127.0.0.1:18050/snapshot")
+        observe.assert_called_once_with("http://127.0.0.1:18050/snapshot")
+        parts = captured["messages"][0]["content"]
+        self.assertEqual(parts[0]["type"], "image_url")
+        self.assertTrue(parts[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertEqual(parts[-1], {"type": "text", "text": "what is happening"})
+
+    def test_vision_source_failures_are_honest_400s(self):
+        from unittest.mock import patch
+        with patch("qwen_learning.agent.observe",
+                   return_value={"status": 0, "error": "vision source unreachable: boom"}):
+            status, _, raw = self.call(
+                "/api/vision", {"prompt": "x", "source": "http://127.0.0.1:1/snapshot"})
+        self.assertEqual(status, 400)
+        self.assertIn("vision source", json.loads(raw)["error"])
+        status, _, _ = self.call("/api/vision", {"prompt": "x", "source": 12345})
+        self.assertEqual(status, 400)
+
     def test_mcp_bridge_lists_seven_tools_and_reports_jsonrpc_errors(self):
         status, ctype, raw = self.call(
             "/api/mcp", {"request": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}})

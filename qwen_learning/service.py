@@ -187,7 +187,7 @@ class ServiceApp:
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
                    "/api/chat": {"messages", "model"}, "/api/chat-stream": {"messages", "model"},
-                   "/api/vision": {"prompt", "images"}, "/api/mcp": {"request"},
+                   "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
                    "/api/tool-doc": {"kind"},
                    "/api/rollback": set(),
@@ -535,14 +535,29 @@ class ServiceApp:
 
     def _vision(self, payload):
         """Vision chat: base64 images plus a prompt, sent as OpenAI-style
-        multimodal content parts. The upstream must support image_url
-        parts; if it does not, its own error surfaces honestly."""
+        multimodal content parts. The optional source field fetches one
+        live camera frame through the agent's observe action (same
+        validation: http, local/LAN hosts, no credentials, 8 MiB cap)
+        and chains it into the vision call automatically - the
+        observe -> vision one-command chain. The upstream must support
+        image_url parts; if it does not, its own error surfaces
+        honestly."""
         import base64
         from .vision import image_payload
         prompt = self._text(payload.get("prompt"), "prompt", 4000)
-        images = payload.get("images")
+        images = payload.get("images") or []
+        observed = None
+        source = payload.get("source")
+        if source is not None:
+            if not isinstance(source, str) or not 1 <= len(source) <= 500:
+                raise ValueError("vision source must be a URL string under 500 characters")
+            from .agent import observe
+            observed = observe(source)
+            if observed.get("status") != 200:
+                raise ValueError("vision source: " + str(observed.get("error", "unreachable"))[:300])
+            images = list(images) + [observed["base64"]]
         if not isinstance(images, list) or not 1 <= len(images) <= 4:
-            raise ValueError("vision needs 1-4 images")
+            raise ValueError("vision needs 1-4 images (a source frame counts as one)")
         parts = []
         for index, image in enumerate(images):
             if not isinstance(image, str) or not image:
@@ -568,6 +583,8 @@ class ServiceApp:
             message = choices[0].get("message") or {}
             reply = message.get("content") if isinstance(message, dict) else ""
         response["vision"] = True
+        if observed is not None:
+            response["vision_source"] = observed.get("source")
         response["tokens_per_second"] = round(max(1, len(reply) // 4) / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
         return response

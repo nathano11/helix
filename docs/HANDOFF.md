@@ -111,17 +111,35 @@ the previous handoff (git 7b124c9) is superseded by this one.
   modifications in scripts/ only, so the next `git pull --ff-only` needs
   `git checkout -- scripts/` first (or commit the same changes, which this
   commit does).
-- HELIX 8094 was NOT restarted for this commit yet: do the documented update
-  cycle once `~/helix` is clean:
-  `cd ~/helix && git checkout -- . && git pull --ff-only && sudo cp
-  helix.service /etc/systemd/system/helix.service && sudo systemctl
-  daemon-reload && sudo systemctl restart helix.service`.
+- **UPDATE APPLIED (2026-12-06 ~10:56):** `~/helix` is at
+  `cd46db9` (fast-forward from the old `fa9cf97`) and HELIX 8094 is
+  running the new code. Verified live over the LAN/tailnet token:
+  `/health` 200; `/api/status` returns `activity: {"active": false}`
+  (the fixed computer-use indicator), correct model/upstream and 7
+  capabilities; `/api/projects` works; `/api/learned` returns 15
+  artifacts (4 present: strategy policy, self-tune store, dataset,
+  receipts; 11 absent); llama 8091 health 200 with n_ctx 1048576.
+  **Caveat:** sudo needs a password on the Spark, so the systemd unit could
+  not be restarted normally. Stopping its process via SIGTERM did NOT
+  trigger `Restart=on-failure` (systemd treats its own stop signal as a
+  clean exit), so HELIX is currently a manual `setsid nohup` process
+  (log `~/helix-manual.log`) and the unit shows `inactive`. To hand it
+  back to systemd next time an operator with sudo is on the box:
+  `pkill -f "qwen_learning.*8094"` then
+  `sudo systemctl start helix.service` (or reboot, which starts the unit
+  normally).
+- Night autonomy: driver pid in `helix-state/night-autonomy.pid` is on
+  cycles ~102/118; some cycles errored with connection-refused during the
+  fine-tune attempts (llama paused), and right after the llama restart one
+  long request occupied the single model slot, so the first chat calls can
+  queue for a while. That is live state, not a deployment failure.
 - NEVER touch psychbot/hermes; nathan-llm.service stays disabled.
 
 ## Open items (priority order)
 
-1. **Spark pull + HELIX restart** for this commit (deferred only because the
-   Spark was mid-experiment; llama is healthy now).
+1. ~~Spark pull + HELIX restart~~ **DONE** (see Spark: `cd46db9` deployed,
+   HELIX reloaded with the new code; hand the manual process back to
+   systemd when sudo is available).
 2. **Fine-tune: finish the loader** (above): remove the host-anon shadow so
    the 105.8 GiB model loads device-side, then `FINETUNE_PHASE=load` ->
    `step` -> `full` -> dataset hash/eval_loss summary -> adapter

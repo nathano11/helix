@@ -1,102 +1,72 @@
-# HANDOFF — session state for the next context
+# HANDOFF — session state (2026-12-06 ~09:30 America/Chicago)
 
-Written 2026-12-06 ~01:45 America/Chicago. Everything below is the durable
-truth; verify against the live systems rather than assuming.
+The previous handoff (docs/HANDOFF.md) still stands for the pre-dawn
+state; THIS file is the current delta and the immediate next steps.
 
-## Mission (armed goal)
-goal-62ce67c5 active (shelf clean + night optimization). Principles:
-measured first, gated, strict-improvement (ties never switch), OFF by
-default (env-gated), everything model-editable through the gates,
-no fabricated claims, full suite green before push.
+## Immediate status
+- Git: remote github.com/nathano11/helix, branch main, HEAD f78bd37
+  ("Full autonomy kit..."). Push identity:
+  git -c user.name=nathano11 -c user.email=nathano11@users.noreply.github.com
+  commit/push; credential helper: -c credential.helper=
+  -c credential.helper='!gh auth git-credential'.
+- Full suite was green (696 passed / 9 skipped / 1490 subtests) before the
+  autonomy-kit wave; the new files (instances, mailbox, wallet, computer,
+  remote_exec, harness doc/http/browse/exec, service exec endpoints) have
+  their own green subsets. RERUN THE FULL SUITE before the next push.
 
-## Git
-- Remote: github.com/nathano11/helix, branch main.
-- Latest: 0b2fca9 "Night mission: model-driven autonomy driver...".
-- Push: git -c credential.helper= -c credential.helper='!gh auth git-credential' push origin main
-  with -c user.name=nathano11 -c user.email=nathano11@users.noreply.github.com (no local config).
-- Last full suite: 669 passed + 1462 subtests (before the torch-bench cap
-  changes; rerun the full suite before the next push).
+## Spark (ssh nathanPC, or nollspark@192.168.68.63 when DNS flaps)
+- llama vision server on 8091 (serve-1m-vision.sh); HELIX systemd 8094
+  (token spark-helix-token); SearXNG 8888; whisper 18030; ts-personal
+  tailscale (100.114.103.3).
+- FINETUNE IS RUNNING: ~/helix/scripts/spark_finetune_run.sh launched
+  (log ~/finetune-launch.log). Pipeline fixed and pushed: configs split
+  (LORA_CONFIG vs TINY_CONFIG), manual tokenize for the tiktoken-backed
+  Qwen4 tokenizer, datasets.Dataset wrapping, TRITON_CACHE_DIR=~/ft-triton-cache,
+  official model.safetensors.index.json fetched from hf-mirror and pushed.
+  Weights: ~/models/Qwen4-35B-A3B-HF (33 shards, 116GB) + tokenizer files
+  (tokenization_qwen4.py, qwen4_detector.py, processor configs,
+  tiktoken.model) + tiktoken/xgrammar installed in ~/ft-venv
+  (torch 2.11.0+cu128 CUDA, peft, transformers 5.26.0, accelerate, datasets).
+  NEXT: watch ~/finetune-launch.log for the training steps and
+  finetune-out/summary.json; on success llama auto-resumes (the runner
+  does it). On failure, restore llama manually: cd ~/qwen4-spark &&
+  setsid nohup bash ./serve-1m-vision.sh > server-vision.log 2>&1 &
+- Night autonomy: driver pid file ~/helix-state/night-autonomy.pid,
+  log ~/helix-state/night-autonomy.jsonl (73+ cycles; some cycles show
+  tools: >0 after the required-tool + thinking-off fixes).
+- NEVER touch psychbot/hermes; nathan-llm.service stays disabled.
 
-## Spark (192.168.68.63 / tailnet 100.114.103.3, ssh nathanPC)
-- Model: llama.cpp serve-1m-vision.sh ON 8091 (Qwen4-35B-A3B UD-Q8_K_XL +
-  mmproj-BF16.gguf, n_ctx=1048576, --embeddings CRASHES this build -
-  reverted; vision VERIFIED live: red image -> "Red.", camera chain works).
-- HELIX: systemd helix.service ON 8094, token spark-helix-token, env
-  HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576, SEARXNG=127.0.0.1:8888,
-  VOICE_STT=127.0.0.1:18030/transcribe.
-- SearXNG docker :8888 (settings in deploy/searxng-settings.yml).
-- nathan-llm.service STOPPED+DISABLED (it was the auto-restart saboteur);
-  restore script ~/restart-nathan-llm.sh. Do NOT touch psychbot/hermes.
-- Second Tailscale: ts-personal + ts-forward containers (socat 8094 ->
-  172.17.0.1:8094), joined the user's tailnet as spark-nathan
-  (100.114.103.3). Mobile: http://100.114.103.3:8094/ (token embedded).
-- Night jobs ON the Spark: night_autonomy.py (pid file
-  ~/helix-state/night-autonomy.pid, log ~/helix-state/night-autonomy.log,
-  jsonl ~/helix-state/night-autonomy.jsonl; cycles = model drives
-  harness_tune_current/search/observe/memory/quantum/goals FIRST then
-  answers); neverending mode ON (180s).
-- Training stack READY: ~/ft-venv torch 2.11.0+cu128 (CUDA True), peft,
-  transformers 5.26.0, accelerate. Runner: scripts/spark_finetune_run.sh
-  (pauses llama, FINETUNE_BASE_MODEL=~/models/Qwen4-35B-A3B-HF,
-  FINETUNE_DTYPE=bfloat16, GRAD_CHECKPOINT=1, MAX_STEPS=20,
-  FINETUNE_DATASET=~/helix-state/dataset.jsonl (30 records staged)).
-- Spark sudo works via the user's password (ask the user again rather
-  than storing it). Update cycle: git pull; sudo cp ~/helix/helix.service
-  /etc/systemd/system/; systemctl daemon-reload; restart helix.service.
+## Pending fixes (by priority)
+1. qwen_learning/wallet.py bech32_decode has a REAL BUG: the abcdef
+   BIP173 vector returns wrong program bytes and A12UEL5L (empty program)
+   is rejected. The convertbits round trip is CORRECT; the bug is in
+   bech32_decode (the len(witprog) < 2 guard rejects valid empty programs
+   for v0, and something around the payload slice mis-returns the raw
+   5-bit groups as bytes for the abcdef case - fix and re-run
+   tests/test_wallet.py, 6 tests currently fail). docs/WALLET.md still
+   missing - write it.
+2. Forge-wallet ran out of context mid-build; wallet.py is ~95% there.
+3. The wallet/instances/mailbox/computer/remote_exec wave needs a full
+   suite run + commit + Spark pull + restart.
 
-## Weights grind (the ONE remaining hard blocker)
-- BOTH networks cannot resolve cdn-lfs.huggingface.co -> HF LFS downloads
-  stall. hf-mirror.com resolves and serves /resolve/ (~316KB/s measured).
-- Durable Windows job: pwsh-b32be332a9d2457a running runs/_grind.cmd
-  (curl resume loop over 33 safetensors shards + config/tokenizer files
-  into runs/ft-weights). Progress was ~8.6GB / ~70GB.
-- When complete: scp runs/ft-weights/* to ~/models/Qwen4-35B-A3B-HF on
-  the Spark, then run scripts/spark_finetune_run.sh, record
-  finetune-out/summary.json honestly, resume serve-1m-vision.sh.
+## Environment gotchas (from docs/HANDOFF.md, still true)
+- run python/pytest ONLY via tools.pwsh (node-spawned pythons break).
+- PowerShell mangles native stderr; capture via cmd /c "python ... 1> o 2> e".
+- Repo worktree is CRLF; shell scripts for the Spark MUST be LF (a CRLF
+  runner broke bash's set -o pipefail).
+- Push files to the Spark via: Get-Content -Raw <file> | ssh nathanPC
+  'cat > <remote>' (scp stalls when DNS flaps).
+- Forks are flaky: unique names on retry; do critical paths yourself.
+- /~ is gitignored; never commit it.
 
-## New-wave file map (all tested, env-gated unless noted)
-- self_tune.py: 23 bounded knobs + expert_gate (learned activation for
-  portfolio/prompt_ab/guided_budgets/gpu_ecm/adaptive_params/note_policy/
-  harness_tools/live_ab) + grade + learn_grades (feedback coordinate
-  ascent) + /tune /grade commands.
-- harness_tools.py: 13 harness_* OpenAI tools the model loop calls in
-  run_auto (gated by expert.harness_tools / HELIX_HARNESS_TOOLS); results
-  ride into the math flow as untrusted context.
-- torch_bench.py: measured matmul sweep + knob_winners +
-  apply_measured_winner (benchmark IS the gate for torch/CUDA knobs).
-- quantum.py (/quantum), gpu_ecm.py (HELIX_GPU_ECM=on), portfolio.py,
-  meta_router.py (HELIX_META_ROUTER_STATE=<dir>), options.py,
-  curriculum.py, calibration.py, prompt_gate.py (/prompt), audit.py
-  (/api/audit), model_router.py (HELIX_MODEL_ROUTES), webhooks.py
-  (HELIX_WEBHOOK_URLS), neural_embeddings.py (provider; Spark blocked by
-  the llama --embeddings crash), adaptive_params.py.
-- commands: /clear /compact /learn /policy /brain /status /bench /dataset
-  /goals /act /search /tools /tool /memory /quantum /prompt /tune /grade
-  /help. AUTO_SAFE includes the learning/inspection/gated set.
-- service.py: SSE chat-stream, /api/job-stream, vision (source chain),
-  MCP bridge, voice, audit, tools/tool-doc, rate limit, metrics, busy
-  lock held for streams.
-
-## Environment gotchas (hard-won)
-- run_code Node spawns python with an EMPTY env -> user-site resolves to
-  a literal ~ dir relative to cwd. ALWAYS run python/pytest via the
-  tools.pwsh tool.
-- PowerShell mangles native stderr; capture via cmd /c "python ... 1> out
-  2> err".
-- Repo files are CRLF in the worktree; use tools.edit (preserves) or
-  normalize when scripting; test scripts written with LF.
-- Forks are flaky at scale (mass failures, name collisions on retry) -
-  retry with fresh unique names; critical paths: do it yourself.
-- torch aarch64 cu128 wheels: torch-2.7.1%2Bcu128-cp312-cp312-manylinux_2_28_aarch64.whl
-  verified (2.83GB); Spark ended with torch 2.11.0+cu128 instead (fine).
-- /~ is gitignored; never commit the tilde dir. GPU tests run in
-  subprocesses and skip honestly when CUDA is unstable.
-
-## Next steps (priority order)
-1. Monitor the grind (job pwsh-b32be332a9d2457a / runs/ft-weights bytes).
-2. Verify night autonomy cycles show tools: > 0 (sharpened prompts
-   shipped; restart happened ~01:45).
-3. Rerun the FULL local suite after the torch-bench cap changes; fix,
-   commit, push, Spark pull+restart.
-4. When weights land: scp -> spark_finetune_run.sh -> record -> resume.
-5. Keep slicing per FEATURES.md / IDEAS_BEYOND.md (the gap map).
+## What the user wants next (their words)
+- Fix any inefficiencies or bugs found in the audit; use the live
+  organism/model to help (it can read docs via harness_doc and deploy
+  arms via the solve_* tools).
+- Fully autonomous mode exists and works (night_autonomy + neverending +
+  harness tools); keep improving it.
+- Projects tab UI (instances API exists; ui.html tab NOT built yet -
+  forge-ui was never launched).
+- The agent can run terminal commands on the operator's machine via
+  scripts/ui_exec_agent.py (bridge), with ask-mode approval; document
+  how to start it in README.

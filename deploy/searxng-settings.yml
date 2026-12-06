@@ -1,0 +1,11 @@
+# SearXNG settings as deployed on the Spark (container searxng on :8888).
+# Mount: -v /home/nollspark/searxng/settings.yml:/etc/searxng/settings.yml:ro
+use_default_settings: true
+server:
+  secret_key: 'change-me-on-deploy'
+  bind_address: '0.0.0.0'
+  port: 8080
+search:
+  formats:
+    - html
+    - json

@@ -32,8 +32,10 @@ Every feature a serious harness needs, with its status.
 ## Agent capabilities
 - [x] Long-term goals (create/list/advance/complete)
 - [x] Actions: http, browse, make_file (xlsx/pdf/docx), env (WSL/bash)
-- [x] Search through the local SearXNG (agent action + /search command;
-      verified live on the Spark: HTTP 200)
+- [x] Search through SearXNG (agent action + /search command; a real
+      searxng/searxng container now runs on the Spark at :8888 with
+      formats html+json — end-to-end verified through /api/agent/action;
+      the earlier "8080 is SearXNG" note was open-webui, corrected)
 - [x] Scheduled jobs (interval/daily/weekly, exact due stamps)
 - [x] Game episodes: the learners play bounded deterministic games with
       exact verified scores (the learn-to-play path)
@@ -58,7 +60,9 @@ Every feature a serious harness needs, with its status.
 ## New this wave
 - [x] 1M-context budget: HELIX_MODEL_MAX_CONTEXT_TOKENS widens chat caps
       (64 messages, tokens*3.5 chars) and the neverending rolling window
-      (budget-aware: fill first, archive only when full)
+      (budget-aware: fill first, archive only when full). LIVE on the
+      Spark: Qwen4-35B-A3B (llama.cpp, n_ctx=1048576) on :8091, HELIX
+      systemd on :8094, measured budget reports slot_tokens 1048576
 - [x] Voice: STT through the Spark's whisper (verified live,
       0.0.0.0:18030, raw-audio POST) + TTS via env command
 - [x] MCP server (stdlib stdio JSON-RPC, all 7 verified tool kinds) plus

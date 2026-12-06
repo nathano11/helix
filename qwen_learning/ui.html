@@ -97,7 +97,7 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div class="stat"><span>episodes</span><b id="stEpisodes">—</b></div>
       <div class="stat"><span>native weights</span><b id="stWeights">—</b></div>
     </div>
-    <div class="card"><h2>Capabilities</h2><div id="caps" class="hint">—</div></div>
+    <div class="card"><h2>Capabilities</h2><div id="caps" class="hint">—</div><div id="serviceCaps" class="hint" style="margin-top:6px">—</div></div>
     <div class="card"><h2>Learning</h2><div id="learning" class="hint">—</div></div>
     <div class="card"><h2>Memory</h2><div id="memoryStats" class="hint">—</div></div>
   </section>
@@ -138,6 +138,12 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
         <label style="margin-left:14px;display:inline-block"><input type="checkbox" id="chatStream" checked style="width:auto"> stream · live tok/s</label>
       </div>
       <div class="hint" id="chatTps">—</div>
+      <div class="kv">
+        <input type="text" id="searchQuery" placeholder="Search the web..." style="flex:1">
+        <button id="searchWeb">Search</button>
+        <label style="margin-left:14px;display:inline-block"><input type="file" id="transcribeFile" accept="audio/*,.wav,.mp3,.m4a,.ogg" style="width:auto;font-size:11px"> transcribe → chat</label>
+      </div>
+      <div class="rows" id="searchResults"></div>
       <div class="hint">Commands (you or the model): /clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /help</div>
     </div>
     <div class="panel" id="panel-memory">
@@ -192,6 +198,8 @@ async function refresh(){
     $('stEpisodes').textContent=(s.learning&&s.learning.episodes!==undefined)?s.learning.episodes:'—';
     $('stWeights').textContent=s.native_weights_changed===false?'verified':'changed';
     $('caps').textContent=(s.capabilities||[]).join(' · ');
+    const sv=s.service;
+    $('serviceCaps').textContent=sv?(['streaming','vision','voice','mcp'].filter(k=>sv[k]).join(' · ')+' · context '+sv.max_context_tokens+' tok · '+sv.rate_limit_per_min+' req/min'):'—';
     $('learning').textContent=JSON.stringify(s.learning||{});
     const m=await api('/api/memory/stats');
     $('memoryStats').textContent=JSON.stringify(m);
@@ -216,9 +224,20 @@ $('startOrganism').onclick=async()=>{try{
     branching:parseInt($('orgBranch').value)||2,max_nodes:parseInt($('orgNodes').value)||16,seed:0,timeout_ms:300000});
   renderReceipt('orgResult',r);
 }catch(e){notify('orgResult',e.message,'bad-text')}};
+function makeSpeakButton(content){
+  const b=document.createElement('button');
+  b.textContent='▶ speak';b.style.cssText='margin-top:4px;padding:3px 10px;font-size:11px';
+  b.onclick=async()=>{try{
+    const r=await api('/api/voice/speak',{text:content.slice(0,1800)});
+    const bytes=Uint8Array.from(atob(r.audio_base64),c=>c.charCodeAt(0));
+    new Audio(URL.createObjectURL(new Blob([bytes],{type:'audio/wav'}))).play();
+  }catch(e){notify('chatTps','TTS: '+e.message,'bad-text')}};
+  return b;
+}
 function addMessage(role,content,meta){
   const card=document.createElement('div');card.className='msg '+role;
-  card.textContent=content;
+  const span=document.createElement('span');span.textContent=content;card.appendChild(span);
+  if(role==='model')card.appendChild(makeSpeakButton(content));
   if(meta){const m=document.createElement('div');m.className='meta';m.textContent=meta;card.appendChild(m)}
   $('chatlog').appendChild(card);$('chatlog').scrollTop=$('chatlog').scrollHeight;
 }
@@ -234,6 +253,7 @@ async function chatStream(value){
   const text=document.createElement('span');card.appendChild(text);
   const meta=document.createElement('div');meta.className='meta';meta.textContent='streaming…';
   card.appendChild(meta);$('chatlog').appendChild(card);$('chatlog').scrollTop=$('chatlog').scrollHeight;
+  let speakButton=null;
   while(true){
     const {value,done}=await reader.read();
     if(done)break;
@@ -245,6 +265,7 @@ async function chatStream(value){
       const event=(lines.find(l=>l.startsWith('event: '))||'event: message').slice(7);
       const data=lines.filter(l=>l.startsWith('data: ')).map(l=>l.slice(6)).join('\n');
       if(event==='delta'){text.textContent+=data}
+      else if(event==='stats'&&!speakButton){speakButton=makeSpeakButton(text.textContent);card.appendChild(speakButton)}
       else if(event==='stats'){try{
           const s=JSON.parse(data);
           meta.textContent='verified · '+s.tokens+' tok · '+s.elapsed_seconds+'s · '+s.tokens_per_second+' tok/s'+(s.stream_used?'':' · single-reply fallback');
@@ -256,6 +277,22 @@ async function chatStream(value){
     $('chatlog').scrollTop=$('chatlog').scrollHeight;
   }
 }
+$('searchWeb').onclick=async()=>{const q=$('searchQuery').value.trim();if(!q)return;
+  try{const r=await api('/api/agent/action',{action:'search',args:{query:q}});
+    const box=$('searchResults');box.replaceChildren();
+    const rows=(r.result&&r.result.results)||[];
+    if(!rows.length){const h=document.createElement('div');h.className='hint';h.textContent=(r.result&&r.result.note)||'no results';box.appendChild(h)}
+    for(const x of rows){const row=document.createElement('div');row.className='row';
+      const a=document.createElement('a');a.href=x.url;a.textContent=x.title;a.target='_blank';a.rel='noopener';
+      const span=document.createElement('span');span.textContent=x.snippet||'';
+      row.appendChild(a);row.appendChild(span);box.appendChild(row)}
+  }catch(e){notify('searchResults',e.message,'bad-text')}};
+$('transcribeFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;
+  try{const b64=await new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(String(rd.result).split(',')[1]);rd.onerror=rej;rd.readAsDataURL(f)});
+    const r=await api('/api/voice/transcribe',{audio_base64:b64});
+    if(r.ok&&r.text)$('chatInput').value=r.text;
+    notify('chatTps',r.ok?('heard: '+(r.text||'(silence)')):'transcribe failed: '+(r.error||'unknown'),r.ok?'ok-text':'bad-text');
+  }catch(err){notify('chatTps','transcribe: '+err.message,'bad-text')}};
 $('chatSend').onclick=async()=>{const value=$('chatInput').value.trim();if(!value)return;
   $('chatInput').value='';addMessage('user',value);
   try{

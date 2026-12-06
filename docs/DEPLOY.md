@@ -1,0 +1,43 @@
+# Spark deployment (live, verified 2026-12-05)
+
+One model only: Qwen4-35B-A3B. The Intel/Qwen3.5-122B vLLM was stopped
+per owner decision ("we only need the qwen"); its restore command is
+kept in ~/restart-nathan-llm.sh on the Spark.
+
+## What runs
+
+| Port | Process | Notes |
+|---|---|---|
+| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | ~/qwen4-spark/serve-1m.sh: -c 1048576, KV q8_0, alias qwen4-35b-a3b |
+| 8094 | HELIX organism harness (systemd helix.service) | token spark-helix-token, 0.0.0.0 |
+| 8888 | searxng/searxng container | formats html+json, settings in ~/searxng/settings.yml (repo: deploy/searxng-settings.yml) |
+| 18030 | whisper_server (faster-whisper uvicorn) | raw-audio POST /transcribe |
+| 8080 | open-webui (owner's) | NOT SearXNG — do not point HELIX_SEARXNG_URL here |
+
+HELIX environment (in /etc/systemd/system/helix.service, source:
+helix.service in this repo):
+HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
+HELIX_SEARXNG_URL=http://127.0.0.1:8888
+HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
+
+## Update cycle
+
+    cd ~/helix && git pull --ff-only
+    sudo cp ~/helix/helix.service /etc/systemd/system/helix.service
+    sudo systemctl daemon-reload && sudo systemctl restart helix.service
+
+## Model server
+
+    cd ~/qwen4-spark && nohup bash ./serve-1m.sh > server-1m.log 2>&1 &
+
+Memory reality: the Q8 model + 1M KV (q8_0) takes most of the 121 GiB;
+the 122B vLLM cannot coexist (it OOMs). One model at a time.
+
+## Verified live
+
+- /props n_ctx = 1048576; smoke test 17+25 -> 42 (model qwen4-35b-a3b)
+- /api/chat-stream: real SSE deltas, stats event, budget event with
+  mode "measured", slot_tokens 1048576
+- /api/agent/action search: status 200, 16 results, engine 127.0.0.1:8888
+- /api/voice/transcribe: 1s silent wav -> {"ok": true, "text": "", ...}
+- /api/mcp tools/list: all 7 solve_* tools

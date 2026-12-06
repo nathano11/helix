@@ -43,6 +43,10 @@ the complexity. Rejected = measured or reasoned away.
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+38. **138-bit honest boundary**: the sieve SPLITS 138-bit semiprimes (50.9 s direct), but the bounded receipt contract (16M evaluations) exhausts in the frozen GF(2) kernel enumeration before the dependency hit - the verified-receipt frontier stands at 136 bits and the kernel is the documented cost wall at 138.
+39. **Tower out-of-order strategy (Theorem I)**: LANDED - bitsliced_ooo joins the inverse_tower kind with the same independent parity verifier.
+40. **Combo cross-validation**: LANDED - the router is learned on 80% of the study rows and adopted only when the held-out 20% is no worse than no learning at all; the gate report rides in brain.json.
+
 37. **136-bit frontier**: LANDED - two 69-bit factors, both beyond Miller-Rabin, verified in 29.5 s (verify_receipt True). New measured knobs: _ECM_B1_DIVISOR (measured best 32, default kept on the margin rule) and _SIQS_TOP_B (measured best 16000, default kept) - the study records them and adoption stays gated.
 
 34. **134-bit frontier**: LANDED - two 67-bit factors, both beyond the Miller-Rabin bound, fully verified in 27.3 s via the double-large-prime sieve and the exact certification ladder.

@@ -16,7 +16,8 @@ JOB = {"kind": "inverse_tower",
 
 class TowerKindTests(unittest.TestCase):
     def test_strategies_and_schema_registered(self):
-        self.assertEqual(strategies_for("inverse_tower"), ("bitsliced",))
+        self.assertEqual(strategies_for("inverse_tower"),
+                         ("bitsliced", "bitsliced_ooo"))
         schema = registry_schema()
         kinds = [entry["properties"]["kind"]["const"] for entry in schema["oneOf"]]
         self.assertIn("inverse_tower", kinds)
@@ -41,6 +42,19 @@ class TowerKindTests(unittest.TestCase):
         receipt = dispatch(job, strategy="bitsliced", compare_baseline=False)
         self.assertEqual(receipt["status"], "verified", receipt["errors"])
         self.assertEqual(len(receipt["candidate"]["pairs"]), 64)  # the cap
+        self.assertTrue(verify_receipt(receipt))
+
+    def test_out_of_order_strategy_verifies(self):
+        from qwen_learning.vendor.homonculus_tower import eval_parity_bit
+        u64, v64 = (1 << 10) | 37, (1 << 10) | 63
+        s64 = (u64 + v64) & ((1 << 11) - 1)
+        obs = [[1 << k, eval_parity_bit(1 << k, u64, v64, s64)] for k in range(11)]
+        job = {"kind": "inverse_tower",
+               "problem": {"n": 11, "target_sum": s64, "observations": obs},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 60_000},
+               "verify": "independent_parity_check"}
+        receipt = dispatch(job, strategy="bitsliced_ooo", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
         self.assertTrue(verify_receipt(receipt))
 
     def test_bad_observations_rejected(self):

@@ -101,7 +101,7 @@ _STRATEGIES = {
                 "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman",
                 "tiered_compact"),
     PATTERN_KIND: pattern_strategies(),
-    "inverse_tower": ("bitsliced",),
+    "inverse_tower": ("bitsliced", "bitsliced_ooo"),
     "partial_factor": ("coppersmith",),
     "sat": ("dpll", "multipath"),
 }
@@ -1586,18 +1586,28 @@ def _morrison_certify(value: int, budget: _Budget, trial_limit: int) -> bool | N
 
 
 def _solve_tower(job: dict, strategy: str, budget: _Budget) -> dict:
-    """Bit-sliced inverse-tower solver (homonculus Theorems A-H): exact
+    """Bit-sliced inverse-tower solvers (homonculus Theorems A-I): exact
     recovery of the canonical corner pairs matching every 4-strand parity
-    observation, bounded by the budget as the engine's node budget."""
+    observation, bounded by the budget as the engine's node budget. The
+    out-of-order variant (Theorem I) branches on any constrained bit via
+    global bidirectional carry-chain arc consistency."""
     try:
-        from .vendor.homonculus_tower import solve_inverse_tower
+        from .vendor.homonculus_tower import (solve_inverse_tower,
+                                              solve_inverse_tower_ooo)
     except ImportError:
         raise ValueError("the pinned tower engine is unavailable")
     problem = job["problem"]
-    result = solve_inverse_tower(problem["n"], problem["target_sum"],
-                                 [(item[0], item[1]) for item in problem["observations"]],
-                                 max_solutions=MAX_TOWER_SOLUTIONS,
-                                 node_budget=budget.maximum)
+    observations = [(item[0], item[1]) for item in problem["observations"]]
+    if strategy == "bitsliced_ooo":
+        result = solve_inverse_tower_ooo(problem["n"], problem["target_sum"],
+                                         observations,
+                                         max_solutions=MAX_TOWER_SOLUTIONS,
+                                         node_budget=budget.maximum)
+    else:
+        result = solve_inverse_tower(problem["n"], problem["target_sum"],
+                                     observations,
+                                     max_solutions=MAX_TOWER_SOLUTIONS,
+                                     node_budget=budget.maximum)
     for _ in range(min(int(result["nodes"]) + int(result["word_ops"]),
                         budget.maximum)):
         budget.tick()

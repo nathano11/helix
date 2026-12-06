@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import random
+
 from .chains import evolve_chains, save_chains
 from .combo import (fresh_combo, load_combo, merge_order, observe_bucket,
                     save_combo, update_weights)
@@ -42,7 +44,27 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
                              timeout_ms=timeout_ms,
                              output=str(state_path / "contribution.json"),
                              workers=workers)
-    table = learn_router(contribution["rows"])
+    rows = contribution["rows"]
+    # Cross-validation gate: learn the router on 80% of the rows and adopt
+    # it only when the held-out 20% is no worse than no learning at all.
+    rng = random.Random(20261205)
+    indices = list(range(len(rows)))
+    rng.shuffle(indices)
+    holdout = set(indices[: max(1, len(indices) // 5)])
+    train_rows = [row for i, row in enumerate(rows) if i not in holdout]
+    table = learn_router(train_rows)
+    learned_wins, default_wins = 0, 0
+    for i in sorted(holdout):
+        row = rows[i]
+        learned_top = table.get(row["bucket"], [None])[0]
+        learned_wins += 1 if learned_top == row["winner"] else 0
+        default_wins += 1 if row["winner"] == "odd_trial" else 0
+    cv_report = {"holdout_size": len(holdout),
+                 "learned_holdout_wins": learned_wins,
+                 "default_holdout_wins": default_wins,
+                 "adopted": learned_wins >= default_wins}
+    if not cv_report["adopted"]:
+        table = {}
     for bucket, order in table.items():
         combo_state["layers"]["study"][bucket] = order
     bucket = bucket_key(detect_features(job["problem"]["n"]))
@@ -99,6 +121,7 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
         ecpp_order = []
     brain = {"version": VERSION, "combo": combo_state,
              "chain_champions": chains_table,
+             "cross_validation": cv_report,
              "ecpp_discriminant_order": ecpp_order,
              "constants": {name: entry["measured_best"]
                            for name, entry in constants["constants"].items()},

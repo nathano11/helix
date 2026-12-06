@@ -26,6 +26,8 @@ class OmniTests(unittest.TestCase):
             self.assertEqual(report["brain"]["version"], omni.VERSION)
             self.assertIn("combo", report["brain"])
             self.assertIn("chain_champions", report["brain"])
+            self.assertIn("cross_validation", report["brain"])
+            self.assertIn("adopted", report["brain"]["cross_validation"])
             self.assertEqual(report["brain"]["model_hook"]["weight_writes"],
                              "disabled")
             self.assertEqual(report["brain"]["model_hook"]["gate"],

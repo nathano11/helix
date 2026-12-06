@@ -8,7 +8,7 @@ kept in ~/restart-nathan-llm.sh on the Spark.
 
 | Port | Process | Notes |
 |---|---|---|
-| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | ~/qwen4-spark/serve-1m.sh: -c 1048576, KV q8_0, alias qwen4-35b-a3b |
+| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, --cache-reuse 256, alias qwen4-35b-a3b |
 | 8094 | HELIX organism harness (systemd helix.service) | token spark-helix-token, 0.0.0.0 |
 | 8888 | searxng/searxng container | formats html+json, settings in ~/searxng/settings.yml (repo: deploy/searxng-settings.yml) |
 | 18030 | whisper_server (faster-whisper uvicorn) | raw-audio POST /transcribe |
@@ -20,7 +20,25 @@ HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
 HELIX_SEARXNG_URL=http://127.0.0.1:8888
 HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
 
-## Update cycle
+## One-command update (recommended)
+
+    bash ~/helix/scripts/spark_deploy.sh           # pull + unit install + restart + verify
+    bash ~/helix/scripts/spark_deploy.sh --model   # ... and restart the model server too
+    bash ~/helix/scripts/spark_deploy.sh --no-pull # deploy the checkout as-is
+
+The script pulls a fast-forward, installs `helix.service` from the repo when
+it changed, `daemon-reload`s, restarts HELIX under systemd, waits for
+`/health`, and prints the health/learned/llama status lines (a final
+`DEPLOY_OK` / `DEPLOY_FAIL`). It reads the sudo password from
+`HELIX_SUDO_PASS` if set (never stored in the repo) or lets sudo prompt.
+
+The unit uses `Restart=always`, so a plain `kill` of the HELIX process is
+recovered automatically without sudo - that is the deliberate reload path
+for boxes where the operator does not have the password to hand. A manual
+process left behind by an older fallback is killed by the deploy script
+before the unit starts.
+
+Manual equivalent (still valid):
 
     cd ~/helix && git pull --ff-only
     sudo cp ~/helix/helix.service /etc/systemd/system/helix.service
@@ -28,7 +46,17 @@ HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
 
 ## Model server
 
-    cd ~/qwen4-spark && nohup bash ./serve-1m.sh > server-1m.log 2>&1 &
+The launch script is versioned (`deploy/serve-1m-vision.sh`) and installed
+by `scripts/spark_deploy.sh --model`, which restarts llama and waits for
+health 200:
+
+    cd ~/helix && bash scripts/spark_deploy.sh --model
+
+Manual equivalent:
+
+    install -m 700 ~/helix/deploy/serve-1m-vision.sh ~/qwen4-spark/serve-1m-vision.sh
+    cd ~/qwen4-spark && umask 077 && setsid nohup bash ./serve-1m-vision.sh > server-vision.log 2>&1 </dev/null &
+    echo $! > server.pid
 
 Memory reality: the Q8 model + 1M KV (q8_0) takes most of the 121 GiB;
 the 122B vLLM cannot coexist (it OOMs). One model at a time.

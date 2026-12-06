@@ -37,7 +37,13 @@ WAVE_DEFAULTS = {
     "tool_policy": True,
     "multiuser": True,
     "extensions": True,
+    "company_workers": True,
+    "company_worker_rounds": 4,
+    "company_worker_sleep": 30,
+    "company_worker_max_cycles": 0,
 }
+WAVE_INT_NAMES = {"autonomy_cycles", "autonomy_sleep", "company_worker_rounds",
+                  "company_worker_sleep", "company_worker_max_cycles"}
 
 
 class SettingsCase(unittest.TestCase):
@@ -127,7 +133,7 @@ class RegistryShapeTests(unittest.TestCase):
                 self.assertEqual(by_name[name]["default"], default)
                 if name == "autonomy_mode":
                     expected_kind = "str"
-                elif name in ("autonomy_cycles", "autonomy_sleep"):
+                elif name in WAVE_INT_NAMES:
                     expected_kind = "int"
                 else:
                     expected_kind = "bool"
@@ -250,6 +256,16 @@ class ResolutionTests(SettingsCase):
             next(row for row in list_settings(self.root)
                  if row["name"] == "autonomy_cycles")["source"], "default")
 
+    def test_operator_shell_switches_resolve_by_environment(self):
+        self.assertEqual(get("llama_port", self.root), 8091)
+        self.assertEqual(get("model_alias", self.root), "qwen4-35b-a3b")
+        os.environ["HELIX_LLAMA_PORT"] = "8123"
+        os.environ["HELIX_MODEL_ALIAS"] = "alias-y"
+        self.assertEqual(get("llama_port", self.root), 8123)
+        self.assertEqual(get("model_alias", self.root), "alias-y")
+        os.environ["HELIX_LLAMA_PORT"] = "garbage"
+        self.assertEqual(get("llama_port", self.root), 8091)
+
     def test_state_override_beats_environment(self):
         os.environ["HELIX_COMPANY_MODE"] = "off"
         set_setting("company_mode", "on", self.root)
@@ -350,6 +366,11 @@ class MutationTests(SettingsCase):
         cases = (("autonomy_cycles", -1), ("autonomy_sleep", 5),
                  ("rate_limit_per_min", -1), ("wallet_max_satoshis", 0),
                  ("memory_embeddings_dimensions", 0),
+                 ("company_worker_rounds", 0), ("company_worker_rounds", 13),
+                 ("company_worker_sleep", 4), ("company_worker_sleep", 3601),
+                 ("company_worker_max_cycles", -1),
+                 ("company_worker_max_cycles", 10001),
+                 ("llama_port", 0), ("llama_port", 65536),
                  ("autonomy_mode", "bogus"), ("wallet_network", "signet"))
         for name, value in cases:
             with self.subTest(name=name, value=value):
@@ -416,6 +437,42 @@ class MutationTests(SettingsCase):
         self.assertIs(second["value"], True)
         with self.assertRaises(ValueError):
             toggle("autonomy_cycles", self.root)
+
+    def test_company_worker_switches_resolve_and_persist(self):
+        # Environment fallback first, then the persisted override wins.
+        os.environ["HELIX_COMPANY_WORKERS"] = "off"
+        os.environ["HELIX_COMPANY_WORKER_ROUNDS"] = "7"
+        self.assertIs(enabled("company_workers", self.root), False)
+        self.assertEqual(get("company_worker_rounds", self.root), 7)
+        self.assertEqual(get("company_worker_sleep", self.root), 30)
+        self.assertEqual(get("company_worker_max_cycles", self.root), 0)
+        set_setting("company_workers", "on", self.root)
+        set_setting("company_worker_rounds", 9, self.root)
+        set_setting("company_worker_sleep", 45, self.root)
+        set_setting("company_worker_max_cycles", 12, self.root)
+        self.assertIs(enabled("company_workers", self.root), True)
+        self.assertEqual(get("company_worker_rounds", self.root), 9)
+        self.assertEqual(get("company_worker_sleep", self.root), 45)
+        self.assertEqual(get("company_worker_max_cycles", self.root), 12)
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertEqual(payload["overrides"],
+                         {"company_workers": True,
+                          "company_worker_rounds": 9,
+                          "company_worker_sleep": 45,
+                          "company_worker_max_cycles": 12})
+        reset("company_workers", self.root)
+        reset("company_worker_rounds", self.root)
+        self.assertIs(enabled("company_workers", self.root), False)  # env again
+        self.assertEqual(get("company_worker_rounds", self.root), 7)
+        # The documented bounds are exactly enforced at the edges.
+        for name, low, high in (("company_worker_rounds", 1, 12),
+                                ("company_worker_sleep", 5, 3600),
+                                ("company_worker_max_cycles", 0, 10000)):
+            with self.subTest(name=name):
+                set_setting(name, low, self.root)
+                self.assertEqual(get(name, self.root), low)
+                set_setting(name, high, self.root)
+                self.assertEqual(get(name, self.root), high)
 
     def test_set_into_a_missing_state_dir_creates_it(self):
         nested = Path(self.root) / "nested" / "state"

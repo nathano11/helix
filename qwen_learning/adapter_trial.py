@@ -1,9 +1,17 @@
-"""Evaluate small scales of an existing native router LoRA; never deploy it.
+"""Evaluate an existing preloaded native LoRA scale; never deploy it.
 
 The calibration set selects one scale. A separate fixed holdout is then used
 once, with a locked scale, for the promotion gate. Repeatedly adapting to this
 public holdout invalidates its holdout interpretation; use a newly reserved set
 before another tuning round. No ordinary chat examples enter this experiment.
+
+Two modes share one paired protocol: the baseline request always uses scale
+0.0 and candidate requests use the tested scale, alternating order. The default
+mode is bounded to small scales (abs <= 0.03). allow_full_scale=True is the
+staged-activation evaluation: unique finite nonzero candidate scales with
+abs <= 1.0 (activation_scale, default 1.0). Every report is evaluation-only:
+deployed=false, global_adapter_settings_changed=false and, in full-scale mode,
+scale_policy={"kind": "full_scale_activation", "max_abs_scale": 1.0}.
 """
 from __future__ import annotations
 
@@ -26,6 +34,8 @@ CALIBRATION = (
 )
 FROZEN = tuple(dict(case, id="frozen_" + case["id"]) for case in CASES)
 DEFAULT_SCALES = (-0.03, -0.01, 0.01, 0.03)
+DEFAULT_ACTIVATION_SCALES = (0.5, 1.0)
+"""Full-scale candidates tried by default for a staged-activation evaluation."""
 
 
 def _digest(value):
@@ -106,11 +116,19 @@ def _aggregate(rows, cases, repeats):
     return result
 
 
-def evaluate_adapter(client, *, adapter_id, experiment_label, decoding_mode, scales=DEFAULT_SCALES, repeats=3, clock=time.perf_counter):
+def evaluate_adapter(client, *, adapter_id, experiment_label, decoding_mode, scales=None,
+                     repeats=3, clock=time.perf_counter, allow_full_scale=False,
+                     activation_scale=1.0):
     """Read registered LoRA identity; select on calibration; gate one holdout.
 
-    ``decoding_mode`` and ``experiment_label`` are operator declarations, not
-    verified launch state. A positive gate result requires staged confirmation.
+    Bounded mode (default) tries small native scales with abs <= 0.03.
+    Full-scale mode (allow_full_scale=True) is the staged-activation evaluation:
+    the candidate scale is activation_scale (default 1.0, abs <= 1.0) and every
+    trial still pairs it against the baseline scale 0.0 in alternating order. A
+    pass only makes staged operator activation possible; nothing is deployed.
+
+    decoding_mode and experiment_label are operator declarations, not verified
+    launch state. A positive gate result requires staged confirmation.
     LocalClient must disable KV prompt reuse for all adapter requests.
     """
     if type(adapter_id) is not int or adapter_id < 0:
@@ -120,11 +138,37 @@ def evaluate_adapter(client, *, adapter_id, experiment_label, decoding_mode, sca
             raise ValueError("Provide nonempty experiment and decoding-mode labels up to 128 characters")
     if type(repeats) is not int or not 3 <= repeats <= 10:
         raise ValueError("repeats must be an integer from 3 through 10")
+    if type(allow_full_scale) is not bool:
+        raise ValueError("allow_full_scale must be a boolean")
+    max_abs_scale = 1.0 if allow_full_scale else 0.03
+    if allow_full_scale and (type(activation_scale) not in (int, float)
+                             or not math.isfinite(activation_scale)
+                             or not 0 < abs(activation_scale) <= 1.0):
+        raise ValueError("activation_scale must be a finite nonzero number with absolute value at most 1.0")
+    if scales is None:
+        scales = (tuple(sorted({0.5, float(activation_scale)}))
+                  if allow_full_scale else DEFAULT_SCALES)
     if type(scales) not in (tuple, list) or not 1 <= len(scales) <= 4:
         raise ValueError("Provide one through four bounded experimental scales")
-    if any(type(s) not in (int, float) or not math.isfinite(s) or not 0 < abs(s) <= 0.03 for s in scales) or len(set(scales)) != len(scales):
-        raise ValueError("Scales must be unique finite nonzero numbers with absolute value at most 0.03")
-    report = {"schema_version": 1, "experiment_label": experiment_label, "decoding_mode": decoding_mode, "decoding_mode_verified": False, "model": client.model, "adapter_id": adapter_id, "calibration_manifest_sha256": _digest(CALIBRATION), "frozen_manifest_sha256": _digest(FROZEN), "repeats": repeats, "calibration_trials": [], "selected_scale": None, "holdout": None, "deployed": False, "global_adapter_settings_changed": False, "native_effect": "Per-request native LoRA scale only; no new adapter tensors trained", "holdout_limitation": "One fixed scale is evaluated on this frozen suite; repeated tuning against its results invalidates holdout status."}
+    if any(type(s) not in (int, float) or not math.isfinite(s)
+           or not 0 < abs(s) <= max_abs_scale for s in scales) or len(set(scales)) != len(scales):
+        raise ValueError("Scales must be unique finite nonzero numbers with absolute "
+                         f"value at most {max_abs_scale}")
+    scale_policy = ({"kind": "full_scale_activation", "max_abs_scale": 1.0}
+                    if allow_full_scale else
+                    {"kind": "bounded_native_scale", "max_abs_scale": 0.03})
+    report = {"schema_version": 1, "experiment_label": experiment_label,
+              "decoding_mode": decoding_mode, "decoding_mode_verified": False,
+              "model": client.model, "adapter_id": adapter_id,
+              "calibration_manifest_sha256": _digest(CALIBRATION),
+              "frozen_manifest_sha256": _digest(FROZEN), "repeats": repeats,
+              "calibration_trials": [], "selected_scale": None, "holdout": None,
+              "deployed": False, "global_adapter_settings_changed": False,
+              "evaluation_only": True, "scale_policy": scale_policy,
+              "native_effect": "Per-request native LoRA scale only; no new adapter tensors trained",
+              "holdout_limitation": ("One fixed scale is evaluated on this tiny "
+                                     "frozen suite; repeated tuning against its "
+                                     "results invalidates holdout status.")}
     try:
         identity = _registered(client, adapter_id)
         report["adapter_identity"] = identity
@@ -169,7 +213,16 @@ def evaluate_adapter(client, *, adapter_id, experiment_label, decoding_mode, sca
         gate = PromotionGate().evaluate(base_rows, cand_rows, protected_ids=[c["id"] for c in FROZEN], frozen_ids=[c["id"] for c in FROZEN], training_ids=[c["id"] for c in CALIBRATION], candidate_version=version, baseline_version="native-zero-scale", cost_unit="wall_ms")
         report["gate"] = gate
         report["status"] = "candidate_for_staged_retest" if gate["promote"] else "rejected"
-        report["recommendation"] = "Verify mode, actual GPU routing effects, and a fresh representative held-out set before deployment." if gate["promote"] else "Retain the current base configuration."
+        if gate["promote"]:
+            report["recommendation"] = ("A pass permits, but never performs, staged operator "
+                                        "activation: after verifying the decoding mode, actual GPU "
+                                        "routing and a fresh representative held-out set, an "
+                                        "operator may restart llama.cpp with --lora and record the "
+                                        "previous launch for rollback. Nothing is deployed automatically.")
+        else:
+            report["recommendation"] = ("Retain the current base configuration; a rejected or "
+                                        "blocked gate permits no activation, staged or otherwise. "
+                                        "Nothing is deployed automatically.")
     except Exception as exc:
         report.update(status="rejected", error=f"{type(exc).__name__}: {exc}")
     return report
@@ -183,11 +236,22 @@ def main(argv=None):
     parser.add_argument("--adapter-id", type=int, required=True)
     parser.add_argument("--experiment-label", required=True)
     parser.add_argument("--decoding-mode", required=True)
-    parser.add_argument("--scales", type=float, nargs="+", default=list(DEFAULT_SCALES))
+    parser.add_argument("--scales", type=float, nargs="+", default=None,
+                        help="Candidate scales; default bounded scales, or (0.5, 1.0) with --full-scale")
+    parser.add_argument("--full-scale", action="store_true",
+                        help="Staged-activation evaluation: candidates with abs <= 1.0, baseline 0.0")
+    parser.add_argument("--activation-scale", type=float, default=1.0,
+                        help="Extra full-scale candidate included with --full-scale (default 1.0)")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
-    report = evaluate_adapter(LocalClient(args.base_url, args.model), adapter_id=args.adapter_id, experiment_label=args.experiment_label, decoding_mode=args.decoding_mode, scales=args.scales, repeats=args.repeats)
+    report = evaluate_adapter(LocalClient(args.base_url, args.model),
+                              adapter_id=args.adapter_id,
+                              experiment_label=args.experiment_label,
+                              decoding_mode=args.decoding_mode,
+                              scales=args.scales, repeats=args.repeats,
+                              allow_full_scale=args.full_scale,
+                              activation_scale=args.activation_scale)
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")

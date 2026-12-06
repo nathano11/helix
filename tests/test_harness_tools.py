@@ -90,5 +90,23 @@ class HarnessToolsTests(unittest.TestCase):
             self.assertIsInstance(search, dict)  # honest dict, network or not
 
 
+    def test_adapters_tool_is_read_only_and_reports_the_registry(self):
+        from pathlib import Path
+        from qwen_learning import adapters
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = harness_tools.execute_harness_tool(
+                "harness_adapters", {}, state_dir=tmp, memory=None)
+            self.assertTrue(empty["ok"])
+            self.assertEqual(empty["artifacts"], [])
+            self.assertFalse(empty["deployed"])
+            self.assertIn("activation", empty)
+            gguf = Path(tmp) / "adapter.gguf"
+            gguf.write_bytes(b"GGUF" + bytes(2044))
+            artifact = adapters.register_artifact(tmp, gguf, "spark-lora")
+            loaded = harness_tools.execute_harness_tool(
+                "harness_adapters", {}, state_dir=tmp, memory=None)
+            self.assertEqual(loaded["artifacts"][0]["id"], artifact["id"])
+            self.assertFalse(loaded["artifacts"][0]["deployed"])
+
 if __name__ == "__main__":
     unittest.main()

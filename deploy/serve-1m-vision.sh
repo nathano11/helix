@@ -11,9 +11,34 @@
 # a repeated prompt is served from the KV cache in ~0.25 s both ways.
 set -euo pipefail
 cd "$HOME/qwen4-spark"
+
+# Optional staged-adapter overlay (R6): scripts/adapter_lifecycle.sh stage
+# writes preload-lora.txt with one validated GGUF LoRA adapter path. The
+# adapter is PRELOADED at scale 0.0 (base behavior) so evaluation and instant
+# activation/rollback can happen through /lora-adapters without another
+# restart; scripts/apply_activated_lora.sh (ExecStartPost) re-applies a
+# recorded active scale after a restart. Launch is unchanged when the file is
+# absent, empty, or points at a missing file, so a wiped adapter state can
+# never crash-loop the model server.
+lora=()
+if [ -f "$HOME/qwen4-spark/preload-lora.txt" ]; then
+  candidate=$(head -c 4096 "$HOME/qwen4-spark/preload-lora.txt" | tr -d '\r\n')
+  case "$candidate" in
+    /*.gguf)
+      if [ -f "$candidate" ]; then
+        lora=(--lora-scaled "$candidate:0.0")
+        echo "serve-1m-vision: preloading staged LoRA $candidate at scale 0.0" >&2
+      else
+        echo "serve-1m-vision: WARNING preload-lora.txt points at a missing file; serving base model" >&2
+      fi
+      ;;
+    *) echo "serve-1m-vision: WARNING preload-lora.txt is not an absolute .gguf path; serving base model" >&2 ;;
+  esac
+fi
+
 exec "$HOME/qwen4-spark/build/bin/llama-server" \
   --host 127.0.0.1 --port 8091 --alias qwen4-35b-a3b \
   -m models/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
   -c 1048576 -np 1 -ngl 99 -fa on -b 4096 -ub 1024 \
   --mmproj models/vision/mmproj-BF16.gguf \
-  -ctk q8_0 -ctv q8_0
+  -ctk q8_0 -ctv q8_0 "${lora[@]}"

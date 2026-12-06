@@ -216,7 +216,7 @@ Every feature a serious harness needs, with its status.
       delegate through company tools when company mode is on, cycles 0 =
       unlimited; autonomy_enabled/mode/cycles/sleep are runtime settings; the
       old rotating-menu mode remains selectable (autonomy_mode=menu).
-- [x] Central settings registry: 39 switches (every HELIX_* env read) with
+- [x] Central settings registry: 47 switches (every HELIX_* env read) with
       override > env > default precedence, validated/atomic/audited runtime
       toggles, redacted secrets, in-process apply, CLI + /api/settings + Settings
       tab. docs/SETTINGS.md is the single table.

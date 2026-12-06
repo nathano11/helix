@@ -357,6 +357,43 @@ class LearnedLedgerTests(unittest.TestCase):
         self.assertEqual(by["prompt_gate_candidates"]["status"], "absent")
         self.assertEqual(by["self_tune_store"]["status"], "absent")
 
+    def test_adapter_registry_report_envelopes_are_inventoried(self):
+        envelope = {"schema_version": 1, "artifact_id": "lora-0123456789abcdef",
+                    "kind": "evaluation", "recorded_at": 123,
+                    "artifact_sha256": "a" * 64,
+                    "report": {"status": "candidate_for_staged_retest",
+                               "selected_scale": 1.0, "deployed": False}}
+        _write_json(self.root / "adapters" / "reports" /
+                    "lora-0123456789abcdef" / "report-abc.json", envelope)
+        by = _by_name(ledger(self.root))
+        item = by["adapter_reports"]
+        self.assertEqual(item["status"], "present")
+        summary = item["summary"]
+        self.assertEqual(summary["reports"], 1)
+        self.assertEqual(summary["items"][0]["status"],
+                         "candidate_for_staged_retest")
+        self.assertEqual(summary["items"][0]["artifact_id"],
+                         "lora-0123456789abcdef")
+        self.assertEqual(summary["items"][0]["selected_scale"], 1.0)
+        # A malformed envelope is skipped, not fatal.
+        _write_json(self.root / "adapters" / "reports" /
+                    "lora-0123456789abcdef" / "broken.json", {"report": []})
+        by = _by_name(ledger(self.root))
+        self.assertEqual(by["adapter_reports"]["summary"]["reports"], 1)
+        self.assertEqual(by["adapter_reports"]["summary"]["invalid"], 1)
+
+    def test_newest_finetune_variant_is_reported_when_primary_absent(self):
+        _write_json(self.root / "finetune-responses" / "summary.json",
+                    {"base_model": "Qwen4-35B-A3B-HF", "train_records": 64,
+                     "val_records": 16, "eval_loss": 1.25,
+                     "output_dir": "finetune-responses",
+                     "activation": "not_activated"})
+        item = _by_name(ledger(self.root))["finetune_output"]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual(item["path"], "finetune-responses/summary.json")
+        self.assertEqual(item["summary"]["train_records"], 64)
+        self.assertEqual(item["summary"]["eval_loss"], 1.25)
+
 
 if __name__ == "__main__":
     unittest.main()

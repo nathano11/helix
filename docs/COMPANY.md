@@ -253,19 +253,182 @@ Intended workflow:
 4. The worker instance's own harness reads the message
    (`mailbox.read_messages(worker_state_dir, to_instance=worker)`), does the
    work under the normal gates, and replies with a mailbox message addressed
-   to the assigning member whose text starts with `[<assignment-id>]`.
+   to the assigning member whose text starts with `[<assignment-id>]`. The
+   `qwen_learning.worker` driver (section 5, supervised by
+   `deploy/helix-worker@.service`) does exactly this for a real worker
+   process.
 5. Anyone (usually the boss or the dashboard) calls `tick(state_dir)` to record
    delivery/completion evidence, and `status(state_dir)` for the full picture.
 
 The mailbox lives per instance state directory: the assignment message is
 written into the **worker's** state dir, and the reply is written wherever the
 worker's harness runs (tick scans the company dir and every member state dir,
-bounded). Nothing in `company.py` starts a worker's model loop by itself - see
-the limits.
+bounded). Nothing in `company.py` starts a worker's model loop by itself: the
+worker driver process does that, and the autonomy driver's reconcile step
+keeps one supervised worker unit alive per roster member (section 5).
 
 ---
 
-## 5. What full autonomy actually gives the model, and its limits
+## 5. Workers that work
+
+Wave-2 workers are no longer a convention: a worker is a real supervised
+process that claims assignments from its own mailbox, does bounded model work
+with the harness control tools, and replies with the tagged evidence the
+company already observed. The pieces:
+
+```
+company.assign(to=worker, task="...")          # boss writes the assignment
+        |
+        v
+python -m qwen_learning.worker --loop          # one process per worker
+  company.claim_work()  -> assignment "claimed" (oldest first, one per cycle)
+  bounded model + harness-tools loop (1..12 rounds, default 4)
+  mailbox reply to the assigner: "[<id>] done: <summary>"
+  company.complete_assignment()  -> "completed" ONLY with that evidence
+        |
+        v
+company.tick() / company.status()              # observes the same mailbox
+```
+
+### systemd supervision
+
+`deploy/helix-worker@.service` is a template unit: `%i` is the worker's
+instance name, so `helix-worker@quiet-island-78.service` runs
+`python -m qwen_learning.worker --state ~/helix-state --instance
+quiet-island-78 --loop` against the shared company state. It restarts on
+failure (`Restart=always`, `RestartSec=5`) and the driver's loop sleeps
+`company_worker_sleep` seconds (5..3600, default 30) between mailbox checks.
+It is deliberately **not** enabled by the deploy script: the roster decides
+which workers exist, and the reconcile step starts/stops units to match.
+
+### Claim -> bounded work -> tagged reply -> completion
+
+The library surface (in `qwen_learning/company.py`, JSON-safe and bounded):
+
+* `claim_work(state_dir, instance, limit=1)` - takes the oldest
+  `assigned` assignments for that member, marks them `claimed` with
+  `claimed_at`, marks their messages read (a missing inbox is tolerated) and
+  audits `company_assignment_claimed`.
+* `complete_assignment(state_dir, assignment_id, instance, summary=..., actor=...)`
+  - requires the assignment to belong to `instance` and to be
+  `assigned`/`claimed`, and **refuses without mailbox evidence**: a message
+  addressed to the assigning member whose text contains
+  `[<assignment-id>]`. It stores `completed`/`completed_at`, a bounded
+  `reply` snippet, audits `company_assignment_completed`, and returns the
+  stored assignment. No evidence means `ValueError`, never a fabricated
+  completion.
+* `release_claim(state_dir, assignment_id, instance)` - returns a claimed
+  assignment to `assigned` so the next cycle can retry it (audited
+  `company_assignment_released`). A worker that stops or whose model is
+  unavailable always releases its claim; stale claims older than the TTL are
+  also released at the start of a cycle, so a killed process cannot strand
+  work forever.
+* `worker_status(state_dir, instance=None)` - read-only snapshot: member
+  role/tier/parent, resolved state dir, assignment counts and up to eight
+  pending assignment briefs. Corrupt state reports `corrupt: true`, never
+  raises.
+* `worker_members(state_dir)` / `desired_worker_units(state_dir)` - the
+  worker-role roster with resolved state dirs, and the sorted
+  `helix-worker@<name>.service` desired-unit list (names validated against
+  the mailbox name rule, so a hostile state file cannot inject a unit).
+
+Persisted worker evidence is `<state>/workers/<instance>/actions.jsonl`: one
+bounded JSON line per claim/outcome (model unavailable, incomplete, completed,
+reply failed, stale claim released), atomically rewritten and capped at the
+newest 512 lines. The model's prompt and full answer are never stored there -
+only a bounded completion summary is (that summary is also what the assigner
+receives).
+
+### Reconcile each autonomy cycle
+
+After every cycle, `scripts/night_autonomy.py` runs a bounded reconcile step
+(subprocess, hard 30s timeout, no shell). It computes the desired worker units
+from the roster, observes reality with `systemctl list-units` /
+`systemctl is-active` (5s bounds), and starts/stops only the delta through
+`sudo -n systemctl start|stop <unit>` (10s bounds, captured output). The
+per-cycle log gains a small `company_workers` field:
+
+```json
+"company_workers": {"ok": true, "skipped": false, "dry_run": false,
+                    "desired": 2, "active": 1, "started": 1, "stopped": 0,
+                    "errors": 0}
+```
+
+Reconcile is skipped (with an honest reason) while the autonomy driver is
+paused, when `company_mode` is off, or when `company_workers` is off. A
+denied sudo, a missing unit or a missing systemctl becomes an error count plus
+an `error_sample`, and the cycle continues - reconcile can never raise or
+change the model cycle's own status.
+
+`scripts/company_reconcile.py --state DIR [--dry-run] [--json]` is the same
+logic for operators: it always prints one JSON summary
+`{desired, active, started, stopped, errors, dry_run, ok}`, never raises,
+and `--dry-run` only plans. `--dry-run`'s `started`/`stopped` are the
+planned actions, not claims that they happened.
+
+### Operator commands
+
+```
+# one honest cycle (claim at most one assignment, or exit idle/refused)
+python -m qwen_learning.worker --state ~/helix-state --instance NAME --once
+
+# debug a loop for two cycles with a shorter sleep and fewer rounds
+python -m qwen_learning.worker --state ~/helix-state --instance NAME --loop \
+    --max-cycles 2 --sleep 5 --max-rounds 2 --json
+
+# converge systemd to the roster; inspect the plan first
+python scripts/company_reconcile.py --state ~/helix-state --dry-run
+python scripts/company_reconcile.py --state ~/helix-state
+
+# enable/disable the whole worker layer, or tune one worker's bounds
+python -m qwen_learning --state ~/helix-state settings set company_workers off
+python -m qwen_learning --state ~/helix-state settings set company_worker_rounds 6
+python -m qwen_learning --state ~/helix-state settings set company_worker_sleep 60
+python -m qwen_learning --state ~/helix-state settings set company_worker_max_cycles 0
+```
+
+The worker CLI refuses honestly (exit 0, one JSON object with
+`refused: true`) when the instance is not a company member, when
+`company_mode`/`company_workers` are off, or when the company state is
+corrupt. The client is `LocalClient(base_url, model)` from `--base-url` /
+`--model`; when those are omitted the registered `llama_port` /
+`model_alias` switches (settings override > environment > default
+`http://127.0.0.1:8091` / `qwen4-35b-a3b`) decide, so one operator override
+retargets the workers too. The model call is always bounded: no retries, no
+unbounded backoff.
+
+### Honest limits of the worker layer
+
+* **Shared model, bounded spending.** Every worker calls the same local model
+  endpoint the boss uses. Each cycle is one claim, at most 12 (default 4)
+  model tool rounds plus at most one final summary request - never an
+  unbounded loop, never a retry storm.
+* **One assignment per cycle.** A worker claims exactly one assignment per
+  check and handles a missing inbox / empty queue as an idle cycle. The loop
+  sleep is 5..3600 s and the whole run is capped at 0..10000 cycles
+  (`company_worker_max_cycles`; 0 = until stopped).
+* **Failures are logged and retryable.** A model outage, malformed response
+  or truncated answer produces `unavailable`/`incomplete` in
+  `actions.jsonl`, sends **no** done reply, does not complete the assignment,
+  and releases the claim so a later cycle retries it. Completion without the
+  tagged mailbox reply is impossible by construction.
+* **Models can be wrong; the gates still decide.** A worker's completion
+  summary is prose - the evidence that matters is the tool receipts it
+  actually ran under the same validated gates as the daytime surfaces.
+  Company completion proves *reported*, not *correct*; re-run work with a
+  checked tool when correctness matters.
+* **Supervision is bounded too.** Reconcile runs once per autonomy cycle with
+  hard timeouts and at most 32 units; a denied sudo is reported, not
+  escalated. The deploy script deliberately does not start every worker.
+* **The worker's tool state is its own.** Harness tools run against the
+  worker's raw instance state directory (memory, tuning, learning stay
+  isolated); company/instance tools inside the worker read that worker-local
+  snapshot, not the boss's. Only the completion reply crosses back into the
+  shared company mailbox.
+
+---
+
+## 6. What full autonomy actually gives the model, and its limits
 
 What it gives: the model chooses its own next action from its available tool
 catalog, can keep cycling without a human prompt, and can coordinate through
@@ -289,11 +452,13 @@ Honest limits:
 * **No fabricated evidence is accepted.** The prompt forbids fabrication, but
   more importantly the gates do not trust model text: only checked receipts,
   measured improvements and read files count.
-* **One driver process, one model loop.** `night_autonomy.py` runs *the
-  current* workflow's model. Spawning workers coordinates other raw
-  instances, but nothing here starts their model loops automatically; a
-  worker acts only when a harness/instance loop (service, UI or another
-  process) is running for it. `tick` is evidence collection, not a scheduler.
+* **One model loop per process.** `night_autonomy.py` runs *the current*
+  workflow's model; each `helix-worker@<name>.service` runs one worker's
+  model loop, one assignment per cycle. Spawning a worker only adds a roster
+  member - the reconcile step starts (or stops) its unit to match the roster,
+  and an operator can run one cycle by hand with `python -m
+  qwen_learning.worker --once`. Nothing in `company.py` starts a model loop,
+  and `tick` is still evidence collection, not a scheduler.
 * **Completion is by convention.** A worker task is "completed" only when the
   worker sends a reply tagged with the assignment id; unread messages are
   delivery evidence, not proof of work. The id tag is documented here because
@@ -316,11 +481,16 @@ Honest limits:
 ## Tests
 
 ```
-python -m pytest tests/test_company.py tests/test_instances.py tests/test_mailbox.py -q
+python -m pytest tests/test_worker.py tests/test_company.py tests/test_instances.py \
+    tests/test_mailbox.py tests/test_settings.py -q
 ```
 
 `tests/test_company.py` covers auto/explicit naming and back-compat, the company
 configure/spawn/assign/tick/status bounds and audit events, settings precedence
-and flat mode, corrupt-state tolerance, and the autonomy prompt selection,
+and flat mode, corrupt-state tolerance, the autonomy prompt selection,
 cycle=0 unlimited behavior, paused-without-model-calls behavior, company
-context, and bounded log lines.
+context, and bounded log lines. `tests/test_worker.py` covers the worker
+claim/evidence/completion rules, the one-shot and unavailable-model paths with
+an injected fake client (no network), loop bounds and settings-off refusals,
+the bounded actions log, and the reconcile plan/dry-run logic with a fake
+runner (no real systemd or sudo).

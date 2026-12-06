@@ -56,6 +56,11 @@ install_unit() {
 install_unit "$ROOT/helix.service" helix.service
 install_unit "$ROOT/deploy/llama.service" llama.service
 install_unit "$ROOT/deploy/helix-autonomy.service" helix-autonomy.service
+# Company worker template unit (one instance per named worker). It is not
+# enabled/started by deploy: scripts/company_reconcile.py (called by the
+# autonomy driver each cycle) or an operator starts helix-worker@<name>.service
+# only for the current company roster.
+install_unit "$ROOT/deploy/helix-worker@.service" "helix-worker@.service"
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
 for unit in helix.service llama.service helix-autonomy.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
@@ -138,6 +143,10 @@ echo "=== units ==="
 for unit in llama.service helix.service helix-autonomy.service; do
   printf '%-24s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"
 done
+if [ -f "$SYSTEMD/helix-worker@.service" ]; then
+  printf '%-24s %s\n' "helix-worker@ (template)" "installed"
+  systemctl list-units --type=service --all --no-legend 'helix-worker@*.service' 2>/dev/null | head -8 || true
+fi
 echo "=== health ==="
 echo "helix=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8094/health)"
 echo "llama=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8091/health)"

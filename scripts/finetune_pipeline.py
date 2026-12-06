@@ -34,6 +34,7 @@ FINETUNE_PHASE=full  -> load + Trainer run (20 steps) + eval + finetune-out/summ
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -70,7 +71,7 @@ def _self_tuned():
         return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
 
 
-OUT_DIR = Path("finetune-out")
+OUT_DIR = Path(os.environ.get("FINETUNE_OUT_DIR", "finetune-out"))
 LORA_CONFIG = {"r": 8, "lora_alpha": 16, "lora_dropout": 0.05,
                 "target_modules": ["q_proj", "v_proj"]}
 TINY_CONFIG = {"num_train_epochs": 1, "per_device_train_batch_size": 1,
@@ -93,7 +94,24 @@ def _load_records() -> list[dict]:
     return records
 
 
-def _training_text(record: dict) -> str:
+def _training_text(record: dict, tokenizer=None) -> str:
+    """Render one supervised example.
+
+    Records carrying an explicit chat "messages" list are rendered through the
+    base model's own chat template (when a tokenizer is available) so the
+    adapter is trained on the same format inference uses; otherwise fall back
+    to the documented Task/Input/Verified-target text. Never guesses: the
+    caller's record is used verbatim.
+    """
+    messages = record.get("messages")
+    if tokenizer is not None and isinstance(messages, list) and messages:
+        try:
+            rendered = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=False)
+            if isinstance(rendered, str) and rendered.strip():
+                return rendered
+        except (TypeError, ValueError, RuntimeError, AttributeError):
+            pass
     return ("Task: " + record.get("task", "") +
             "\nInput: " + json.dumps(record.get("input", {}), sort_keys=True) +
             "\nVerified target: " + json.dumps(record["target"], sort_keys=True))
@@ -380,8 +398,8 @@ def main() -> int:
     print(f"fine-tune pipeline: LoRA adapter attached, "
           f"{trainable_params} trainable parameters", flush=True)
     _mem_report("after-peft")
-    train_texts = [_training_text(record) for record in train_records]
-    val_texts = [_training_text(record) for record in val_records]
+    train_texts = [_training_text(record, tokenizer) for record in train_records]
+    val_texts = [_training_text(record, tokenizer) for record in val_records]
     train_set = _tokenize(tokenizer, train_texts)
     val_set = _tokenize(tokenizer, val_texts)
     tuned_steps, tuned_lr = _self_tuned()
@@ -422,11 +440,21 @@ def main() -> int:
     model.save_pretrained(OUT_DIR)
     tokenizer.save_pretrained(OUT_DIR)
     info = _meminfo()
+    dataset_path = Path(DATASET)
+    dataset_sha = None
+    try:
+        dataset_sha = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    except OSError:
+        dataset_sha = None
     summary = {"base_model": base_model, "train_records": len(train_records),
                "val_records": len(val_records), "eval_loss": eval_loss,
                "config": config, "output_dir": str(OUT_DIR),
                "phase": PHASE, "ngram_streaming_loader": ngram_loader is not None,
                "trainable_parameters": trainable_params,
+               "dataset": {"path": str(dataset_path), "sha256": dataset_sha,
+                           "records": len(records), "trainable_records": len(records) - len(val_records)},
+               "activation": "not_activated",
+               "summary_created_at": round(time.time()),
                "train_history": history,
                "memory": {
                    "host_available_gib": info.get("MemAvailable", 0) / 1048576.0,

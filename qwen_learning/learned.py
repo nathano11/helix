@@ -700,7 +700,26 @@ def _finetune(base, spec):
     path = base / rel
     st = _stat_file(path)
     if st is None:
-        return _absent(spec, rel)
+        # Newer operator runs may write finetune-<variant>/summary.json; report
+        # the newest one instead of claiming the artifact is absent.
+        candidates = []
+        try:
+            for directory in base.glob("finetune-*"):
+                try:
+                    if directory.is_symlink() or not directory.is_dir():
+                        continue
+                except OSError:
+                    continue
+                candidate = directory / "summary.json"
+                candidate_st = _stat_file(candidate)
+                if candidate_st is not None:
+                    candidates.append((_mtime(candidate_st) or 0.0, candidate, candidate_st))
+        except (OSError, ValueError):
+            candidates = []
+        if not candidates:
+            return _absent(spec, rel)
+        _mtime_value, path, st = max(candidates, key=lambda item: item[0])
+        rel = _rel(base, path)
     payload, st = _json_payload(path, rel)
     if not isinstance(payload, dict):
         raise _Unreadable("invalid_shape", path=rel, updated_at=_mtime(st))
@@ -712,11 +731,35 @@ def _finetune(base, spec):
                            "output_dir": _clip(payload.get("output_dir"), 120)})
 
 
+def _adapter_report_files(root):
+    """Legacy <artifact>/report.json plus the registry's reports/<id>/*.json."""
+    reports = _collect_named(root, "report.json")
+    reports_dir = root / "reports"
+    if _is_dir(reports_dir) and len(reports) < MAX_REPORT_FILES:
+        try:
+            with os.scandir(reports_dir) as listing:
+                for item in sorted(listing, key=lambda entry: entry.name):
+                    if len(reports) >= MAX_REPORT_FILES:
+                        break
+                    try:
+                        if item.is_symlink() or not item.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    files, _complete = _list_files(
+                        Path(item.path), suffix=".json",
+                        cap=max(1, MAX_REPORT_FILES - len(reports)))
+                    reports.extend(files)
+        except (OSError, ValueError):
+            pass
+    return reports
+
+
 def _adapter_reports(base, spec):
     root = base / "adapters"
     if not _is_dir(root):
         return _absent(spec, "adapters")
-    reports = _collect_named(root, "report.json")
+    reports = _adapter_report_files(root)
     if not reports:
         return _absent(spec, "adapters")
     items = []
@@ -729,13 +772,25 @@ def _adapter_reports(base, spec):
         except _Unreadable:
             invalid += 1
             continue
+        artifact_id = None
+        if isinstance(payload, dict) and "report" in payload:
+            # registry envelope: {"artifact_id", "report": {...}, "recorded_at"}.
+            inner = payload.get("report")
+            if not isinstance(inner, dict):
+                invalid += 1
+                continue
+            artifact_id = _clip(payload.get("artifact_id"), 64)
+            payload = inner
         if not isinstance(payload, dict):
             invalid += 1
             continue
-        items.append({"report": rel,
-                      "status": _clip(payload.get("status"), 40),
-                      "adapter_id": _count(payload.get("adapter_id")),
-                      "selected_scale": _number(payload.get("selected_scale"))})
+        item = {"report": rel,
+                "status": _clip(payload.get("status"), 40),
+                "adapter_id": _count(payload.get("adapter_id")),
+                "selected_scale": _number(payload.get("selected_scale"))}
+        if artifact_id is not None:
+            item["artifact_id"] = artifact_id
+        items.append(item)
         mtime = _mtime(st)
         if mtime is not None and (latest is None or mtime > latest):
             latest = mtime

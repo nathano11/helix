@@ -1,4 +1,11 @@
-"""Small loopback-only llama.cpp client; no prompt logging or global adapters."""
+"""Small loopback-only llama.cpp client; no prompt logging, no global adapters.
+
+Per-request native LoRA scales are bounded to [-1.0, 1.0] and INCLUDE 0.0 (the
+baseline that disables the adapter for one request), so a paired evaluation can
+alternate baseline and candidate without touching server state. Global adapter
+changes stay disabled: request() refuses any payload on POST /lora-adapters, and
+no method here loads, unloads or rescales the server's adapter registry.
+"""
 
 import json
 from urllib.parse import urlsplit
@@ -9,6 +16,22 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 MAX_PROMPT_CHARS = 600_000
 MAX_OUTPUT_TOKENS = 32768
 CONTEXT_HEADROOM = 32
+MIN_ADAPTER_SCALE = -1.0
+MAX_ADAPTER_SCALE = 1.0
+
+
+def _checked_adapter(adapter):
+    """Validate one per-request native adapter selection.
+
+    The scale may be any finite number in [-1.0, 1.0]; 0.0 is the baseline.
+    Global adapter settings (POST /lora-adapters) are never modified here.
+    """
+    if (not isinstance(adapter, dict) or set(adapter) != {"id", "scale"}
+            or type(adapter["id"]) is not int or adapter["id"] < 0
+            or type(adapter["scale"]) not in (int, float)
+            or not MIN_ADAPTER_SCALE <= adapter["scale"] <= MAX_ADAPTER_SCALE):
+        raise ValueError("Adapter needs a preloaded integer ID and a per-request scale in [-1.0, 1.0]")
+    return adapter
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -85,11 +108,7 @@ class LocalClient:
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
         if adapter is not None:
-            if (set(adapter) != {"id", "scale"} or type(adapter["id"]) is not int
-                    or adapter["id"] < 0 or type(adapter["scale"]) not in (int, float)
-                    or not -0.1 <= adapter["scale"] <= 0.1):
-                raise ValueError("Adapter needs a preloaded integer ID and bounded scale")
-            payload["lora"] = [adapter]
+            payload["lora"] = [_checked_adapter(adapter)]
         budget = None
         if max_tokens is None:
             budget = self.context_budget(payload)
@@ -118,11 +137,7 @@ class LocalClient:
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
         if adapter is not None:
-            if (set(adapter) != {"id", "scale"} or type(adapter["id"]) is not int
-                    or adapter["id"] < 0 or type(adapter["scale"]) not in (int, float)
-                    or not -0.1 <= adapter["scale"] <= 0.1):
-                raise ValueError("Adapter needs a preloaded integer ID and bounded scale")
-            payload["lora"] = [adapter]
+            payload["lora"] = [_checked_adapter(adapter)]
         budget = None
         if max_tokens is None:
             budget = self.context_budget(payload)

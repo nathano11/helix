@@ -124,8 +124,17 @@ for i in $(seq 1 60); do
   sleep 3
 done
 echo "=== training ($(date '+%H:%M:%S'), MemAvailable $(awk '/^MemAvailable:/{printf "%.1fGiB", $2/1048576}' /proc/meminfo)) ==="
-export FINETUNE_BASE_MODEL="$HOME/models/Qwen4-35B-A3B-HF"
-export FINETUNE_DATASET="$HOME/helix-state/dataset.jsonl"
+export FINETUNE_BASE_MODEL="${FINETUNE_BASE_MODEL:-$HOME/models/Qwen4-35B-A3B-HF}"
+# FINETUNE_DATASET / FINETUNE_OUT_DIR let an operator train on a specific
+# verified dataset (e.g. state/dataset-responses.jsonl) without overwriting the
+# routing dataset adapter in finetune-out/. Defaults preserve the old behaviour.
+export FINETUNE_DATASET="${FINETUNE_DATASET:-$HOME/helix-state/dataset.jsonl}"
+export FINETUNE_OUT_DIR="${FINETUNE_OUT_DIR:-finetune-out}"
+echo "dataset: $FINETUNE_DATASET"
+if [ -f "$FINETUNE_DATASET" ]; then
+  echo "dataset_sha256: $(sha256sum "$FINETUNE_DATASET" | awk '{print $1}')"
+fi
+echo "output_dir: $FINETUNE_OUT_DIR"
 export FINETUNE_DTYPE="bfloat16"
 export FINETUNE_GRAD_CHECKPOINT="1"
 export FINETUNE_MAX_STEPS="${FINETUNE_MAX_STEPS:-20}"

@@ -1,0 +1,34 @@
+[Unit]
+Description=HELIX company worker (%i): claims one bounded assignment from its own mailbox per cycle
+After=network-online.target llama.service helix.service
+Wants=network-online.target llama.service helix.service
+
+[Service]
+User=nollspark
+# %h is the service user's home (/home/nollspark); the repo checkout and the
+# shared company state root are the same paths the other HELIX units use.
+WorkingDirectory=%h/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
+Environment=HELIX_HARNESS_TOOLS=on
+Environment=HELIX_SELF_TUNE=on
+Environment=HELIX_SELF_TUNE_STATE=/home/nollspark/helix-state
+Environment=HELIX_COMPANY_MODE=on
+Environment=HELIX_COMPANY_WORKERS=on
+# One instance per named company worker: %i is the worker's instance name from
+# company.json. Instances are NOT enabled/started by deploy: an operator (or the
+# autonomy driver's reconcile step, scripts/company_reconcile.py) starts/stops
+# helix-worker@<name>.service to match the roster, and
+#   python -m qwen_learning.worker --state ... --instance NAME --once
+# runs one honest cycle by hand for debugging.
+ExecStart=/home/nollspark/helix/.venv/bin/python -B -m qwen_learning.worker --state %h/helix-state --instance %i --loop --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b
+# Restart=always covers a crash, an OOM kill or a plain "kill" of the process:
+# the driver exits 0 on an honest refusal (settings off / not a member) and the
+# unit simply comes back and re-checks; systemctl stop still stops it.
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

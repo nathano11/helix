@@ -7,3 +7,8 @@ nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl stop helix-autonomy.service, /
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop llama.service, /bin/systemctl start llama.service, /bin/systemctl restart llama.service, /bin/systemctl is-active llama.service
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop helix.service, /bin/systemctl start helix.service, /bin/systemctl restart helix.service, /bin/systemctl is-active helix.service
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop helix-autonomy.service, /bin/systemctl start helix-autonomy.service, /bin/systemctl restart helix-autonomy.service, /bin/systemctl is-active helix-autonomy.service
+# Company worker template units: scripts/company_reconcile.py converges the
+# systemd roster to company.json (one helix-worker@<instance>.service per
+# worker member) without a password. Unit installation/enable stays manual.
+nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl start helix-worker@*, /usr/bin/systemctl stop helix-worker@*, /usr/bin/systemctl restart helix-worker@*, /usr/bin/systemctl is-active helix-worker@*
+nollspark ALL=(root) NOPASSWD: /bin/systemctl start helix-worker@*, /bin/systemctl stop helix-worker@*, /bin/systemctl restart helix-worker@*, /bin/systemctl is-active helix-worker@*

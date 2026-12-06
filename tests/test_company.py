@@ -10,6 +10,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -389,6 +391,230 @@ class CompanyTests(unittest.TestCase):
         with settings_stub({"company_mode": False}):
             self.assertEqual(company.mode(self.state), "flat")
 
+    # -- worker surface: claim -> evidence -> completion -------------------
+    def _worker(self, tiers=1, fanout=1):
+        configured = self._configured(tiers=tiers, fanout=fanout)
+        workers = [member["instance"] for member in configured["members"]
+                   if member["role"] == "worker"]
+        return workers
+
+    def _reply(self, assignment_id, text=None):
+        text = text if text is not None else (
+            "[" + assignment_id + "] done: verified by the test")
+        mailbox.send_message(self.state, "helix", "main", text)
+        return text
+
+    def test_claim_work_marks_claimed_and_read_oldest_first(self):
+        worker = self._worker()[0]
+        first = company.assign(self.state, to=worker, task="first task")
+        second = company.assign(self.state, to=worker, task="second task")
+        claimed = company.claim_work(self.state, worker, limit=2)
+        self.assertEqual([item["id"] for item in claimed],
+                         [first["id"], second["id"]])
+        stored = self._state_payload()["assignments"]
+        self.assertEqual([item["status"] for item in stored],
+                         ["claimed", "claimed"])
+        for item in stored:
+            self.assertIs(type(item.get("claimed_at")), int)
+        # The claim marked the assignment messages read, and a second claim
+        # finds nothing pending.
+        unread = mailbox.read_messages(Path(first["inbox"]),
+                                       to_instance=worker, unread_only=True,
+                                       limit=10)
+        self.assertEqual(unread, [])
+        self.assertEqual(company.claim_work(self.state, worker), [])
+        self.assertIn("company_assignment_claimed", self._audit_events())
+        # Default limit=1 claims exactly one.
+        third = company.assign(self.state, to=worker, task="third task")
+        only = company.claim_work(self.state, worker)
+        self.assertEqual([item["id"] for item in only], [third["id"]])
+        # tick treats a claimed assignment as delivered, not completed.
+        progress = company.tick(self.state)
+        self.assertEqual(progress["completed"], 0)
+        self.assertEqual(progress["delivered"], 3)
+
+    def test_claim_work_bounds_unknown_members_and_corrupt_state(self):
+        worker = self._worker()[0]
+        company.assign(self.state, to=worker, task="bounded")
+        self.assertEqual(len(company.claim_work(self.state, worker,
+                                                limit=company.MAX_CLAIM_BATCH)), 1)
+        for bad in (0, -1, 65, "1", 1.5, True):
+            with self.subTest(limit=bad):
+                with self.assertRaises(ValueError):
+                    company.claim_work(self.state, worker, limit=bad)
+        with self.assertRaises(ValueError):
+            company.claim_work(self.state, "ghost-01")
+        with self.assertRaises(ValueError):
+            company.claim_work(self.state, "BAD NAME!")
+        (self.state / "company.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            company.claim_work(self.state, worker)
+
+    def test_claim_work_tolerates_a_missing_inbox(self):
+        worker = self._worker()[0]
+        assignment = company.assign(self.state, to=worker, task="inbox gone")
+        shutil.rmtree(Path(assignment["inbox"]))
+        claimed = company.claim_work(self.state, worker)
+        self.assertEqual([item["id"] for item in claimed], [assignment["id"]])
+        self.assertEqual(self._state_payload()["assignments"][0]["status"],
+                         "claimed")
+
+    def test_complete_assignment_requires_tagged_mailbox_evidence(self):
+        worker = self._worker()[0]
+        assignment = company.assign(self.state, to=worker, task="prove it")
+        company.claim_work(self.state, worker)
+        tag = "[" + assignment["id"] + "]"
+        # No evidence at all -> honest refusal, nothing changes.
+        with self.assertRaises(ValueError) as raised:
+            company.complete_assignment(self.state, assignment["id"], worker,
+                                        summary="done")
+        self.assertIn("no mailbox evidence", str(raised.exception))
+        # An untagged reply and a differently-tagged reply are not evidence.
+        self._reply(assignment["id"], "done: no tag anywhere")
+        self._reply(assignment["id"], "[" + "0" * 16 + "] done: wrong id")
+        with self.assertRaises(ValueError):
+            company.complete_assignment(self.state, assignment["id"], worker,
+                                        summary="done")
+        self.assertEqual(self._state_payload()["assignments"][0]["status"],
+                         "claimed")
+        # The tagged reply completes it, stores bounded evidence, audits.
+        reply = self._reply(assignment["id"])
+        result = company.complete_assignment(self.state, assignment["id"],
+                                             worker, summary="verified 101*103")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["summary"], "verified 101*103")
+        self.assertIn("completed_at", result)
+        self.assertIsNotNone(result["evidence_message_id"])
+        self.assertEqual(result["reply"], reply[:company.MAX_REPLY_CHARS])
+        stored = self._state_payload()["assignments"][0]
+        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["reply"], reply[:company.MAX_REPLY_CHARS])
+        self.assertIn("company_assignment_completed", self._audit_events())
+        # Completing twice is refused honestly.
+        with self.assertRaises(ValueError):
+            company.complete_assignment(self.state, assignment["id"], worker,
+                                        summary="again")
+        self.assertEqual(company.tick(self.state)["updated"], 0)
+
+    def test_complete_assignment_validates_owner_id_status_and_summary(self):
+        workers = self._worker(fanout=2)
+        first, second = workers[0], workers[1]
+        assignment = company.assign(self.state, to=first, task="owned work")
+        company.claim_work(self.state, first)
+        self._reply(assignment["id"])
+        for bad in ({"assignment_id": "nope-nope", "instance": first,
+                     "summary": "x"},
+                    {"assignment_id": assignment["id"], "instance": second,
+                     "summary": "x"},
+                    {"assignment_id": assignment["id"], "instance": first,
+                     "summary": ""},
+                    {"assignment_id": assignment["id"], "instance": first,
+                     "summary": "x" * (company.MAX_WORK_SUMMARY + 1)},
+                    {"assignment_id": 42, "instance": first, "summary": "x"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    company.complete_assignment(self.state, **bad)
+        with self.assertRaises(ValueError):
+            company.complete_assignment(self.state, assignment["id"], first,
+                                        summary="x", actor="")
+        # An assigned-but-not-yet-claimed assignment may complete with the
+        # same evidence (the tick-observed path).
+        other = company.assign(self.state, to=first, task="tick path")
+        self._reply(other["id"])
+        result = company.complete_assignment(self.state, other["id"], first,
+                                             summary="done via tick path")
+        self.assertEqual(result["status"], "completed")
+        (self.state / "company.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            company.complete_assignment(self.state, "any", first, summary="x")
+
+    def test_release_claim_makes_work_retryable(self):
+        worker = self._worker()[0]
+        assignment = company.assign(self.state, to=worker, task="retry me")
+        company.claim_work(self.state, worker)
+        released = company.release_claim(self.state, assignment["id"], worker,
+                                         actor="test")
+        self.assertEqual(released["status"], "assigned")
+        self.assertNotIn("claimed_at",
+                         self._state_payload()["assignments"][0])
+        self.assertIn("company_assignment_released", self._audit_events())
+        # The released assignment is claimable again.
+        reclaimed = company.claim_work(self.state, worker)
+        self.assertEqual([item["id"] for item in reclaimed],
+                         [assignment["id"]])
+        # Only the owning member, and only a claimed assignment, can release.
+        with self.assertRaises(ValueError):
+            company.release_claim(self.state, assignment["id"], "ghost-01")
+        fresh = company.assign(self.state, to=worker, task="never claimed")
+        with self.assertRaises(ValueError):
+            company.release_claim(self.state, fresh["id"], worker)
+        with self.assertRaises(ValueError):
+            company.release_claim(self.state, "nope", worker)
+
+    def test_worker_status_and_members_are_read_only_and_tolerant(self):
+        empty = company.worker_status(self.state)
+        self.assertTrue(empty["ok"])
+        self.assertEqual(empty["worker_count"], 0)
+        json.dumps(empty, allow_nan=False)
+        workers = self._worker(fanout=2)
+        assignment = company.assign(self.state, to=workers[0], task="status probe")
+        company.claim_work(self.state, workers[0])
+        stamp = (self.state / "company.json").stat().st_mtime_ns
+        status = company.worker_status(self.state, workers[0])
+        self.assertTrue(status["ok"])
+        self.assertTrue(status["member"])
+        self.assertEqual(status["worker_count"], 1)
+        snapshot = status["workers"][0]
+        self.assertEqual(snapshot["instance"], workers[0])
+        self.assertEqual(snapshot["role"], "worker")
+        self.assertEqual(snapshot["assignments"]["claimed"], 1)
+        self.assertEqual(snapshot["pending"], 1)
+        self.assertEqual(snapshot["pending_assignments"][0]["id"],
+                         assignment["id"])
+        self.assertEqual(snapshot["unit"],
+                         company.worker_unit(workers[0]))
+        self.assertTrue(snapshot["instance_exists"])
+        json.dumps(status, allow_nan=False)
+        self.assertEqual((self.state / "company.json").stat().st_mtime_ns,
+                         stamp)
+        everyone = company.worker_status(self.state)
+        self.assertEqual(everyone["worker_count"], 2)
+        self.assertEqual(everyone["assignments"]["claimed"], 1)
+        ghost = company.worker_status(self.state, "ghost-01")
+        self.assertFalse(ghost["member"])
+        self.assertTrue(ghost["ok"])
+        members = company.worker_members(self.state)
+        self.assertEqual([item["instance"] for item in members], workers)
+        for item in members:
+            self.assertEqual(item["role"], "worker")
+            self.assertTrue(item["instance_exists"])
+            self.assertTrue(item["state_dir"])
+        units = company.desired_worker_units(self.state)
+        self.assertEqual(units, sorted(company.worker_unit(name)
+                                       for name in workers))
+        # Corrupt state degrades to honest empty read-only reports.
+        (self.state / "company.json").write_text("{broken", encoding="utf-8")
+        corrupt = company.worker_status(self.state)
+        self.assertTrue(corrupt["corrupt"])
+        self.assertTrue(corrupt["ok"])
+        self.assertEqual(corrupt["workers"], [])
+        self.assertEqual(company.worker_members(self.state), [])
+        self.assertEqual(company.desired_worker_units(self.state), [])
+
+    def test_desired_worker_units_refuse_hostile_roster_names(self):
+        worker = self._worker()[0]
+        payload = self._state_payload()
+        payload["members"].append({"instance": "../../etc/passwd", "tier": 1,
+                                   "parent": "helix", "role": "worker",
+                                   "created_at": 1, "raw": True})
+        (self.state / "company.json").write_text(json.dumps(payload),
+                                                 encoding="utf-8")
+        units = company.desired_worker_units(self.state)
+        self.assertEqual(units, [company.worker_unit(worker)])
+        members = company.worker_members(self.state)
+        self.assertEqual(len(members), 2)  # the read view is not a sanitizer
+        self.assertEqual(company.worker_status(self.state)["worker_count"], 2)
+
 
 class RealSettingsIntegrationTests(unittest.TestCase):
     """The real registry module (when present) drives company mode and the
@@ -661,6 +887,114 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual([line["status"] for line in lines], ["error"] * 3)
         self.assertIn("model endpoint offline", lines[0]["error"])
         self.assertEqual(lines[0]["mode"], "menu")
+
+    def test_cycle_log_carries_a_bounded_company_workers_field(self):
+        work = mock.Mock()
+        work.run_auto.return_value = {"status": "answered", "answer": "ok"}
+        reconcile_summary = {"desired": ["helix-worker@a.service"], "active": [],
+                             "started": ["helix-worker@a.service"],
+                             "stopped": [], "errors": ["sudo denied"],
+                             "dry_run": False, "ok": False}
+        with settings_stub({"autonomy_enabled": True, "company_mode": True,
+                            "company_workers": True},
+                           {"autonomy_mode": "full", "autonomy_cycles": 0,
+                            "autonomy_sleep": 180}):
+            with mock.patch.object(night, "_make_work", return_value=work), \
+                    mock.patch.object(night, "_run_company_reconcile",
+                                      return_value=reconcile_summary) as reconcile_mock:
+                night.run(self.state, "http://127.0.0.1:1", "m", cycles=1)
+        reconcile_mock.assert_called_once()
+        line = self._log_lines()[0]
+        workers = line["company_workers"]
+        self.assertFalse(workers["ok"])
+        self.assertEqual(workers["desired"], 1)
+        self.assertEqual(workers["started"], 1)
+        self.assertEqual(workers["stopped"], 0)
+        self.assertEqual(workers["errors"], 1)
+        self.assertEqual(workers["error_sample"], ["sudo denied"])
+        self.assertFalse(workers["dry_run"])
+        json.dumps(line, allow_nan=False)
+        raw = (self.state / "night-autonomy.jsonl").read_text(encoding="utf-8")
+        self.assertLessEqual(len(raw.strip().splitlines()[0]), 12000)
+
+    def test_reconcile_failure_never_changes_the_cycle_status(self):
+        work = mock.Mock()
+        work.run_auto.return_value = {"status": "answered", "answer": "ok"}
+        with settings_stub({"autonomy_enabled": True, "company_mode": True,
+                            "company_workers": True},
+                           {"autonomy_mode": "full", "autonomy_cycles": 0,
+                            "autonomy_sleep": 180}):
+            with mock.patch.object(night, "_make_work", return_value=work), \
+                    mock.patch.object(night, "_run_company_reconcile",
+                                      side_effect=RuntimeError("reconcile exploded")):
+                night.run(self.state, "http://127.0.0.1:1", "m", cycles=1)
+        line = self._log_lines()[0]
+        self.assertEqual(line["status"], "answered")
+        self.assertFalse(line["company_workers"]["ok"])
+        self.assertIn("reconcile exploded", line["company_workers"]["error"])
+
+    def test_paused_cycle_skips_reconcile(self):
+        with settings_stub({"autonomy_enabled": False},
+                           {"autonomy_mode": "full", "autonomy_cycles": 0,
+                            "autonomy_sleep": 180}):
+            with mock.patch.object(night, "_run_company_reconcile") as reconcile_mock:
+                night.run(self.state, "http://127.0.0.1:1", "m", cycles=1)
+        reconcile_mock.assert_not_called()
+        line = self._log_lines()[0]
+        self.assertTrue(line["paused"])
+        self.assertTrue(line["company_workers"]["skipped"])
+        self.assertEqual(line["company_workers"]["reason"], "autonomy paused")
+
+    def test_reconcile_skips_without_touching_systemd_when_switches_off(self):
+        with mock.patch.object(night.subprocess, "run") as run_mock:
+            flat = night._run_company_reconcile(
+                self.state, {"company_mode": False, "company_workers": True})
+            workers_off = night._run_company_reconcile(
+                self.state, {"company_mode": True, "company_workers": False})
+        run_mock.assert_not_called()
+        self.assertTrue(flat["skipped"])
+        self.assertEqual(flat["reason"], "company_mode off")
+        self.assertTrue(workers_off["skipped"])
+        self.assertEqual(workers_off["reason"], "company_workers off")
+
+    def test_reconcile_subprocess_is_bounded_no_shell_and_parses_json(self):
+        completed = types.SimpleNamespace(
+            returncode=0, stdout=json.dumps(
+                {"desired": ["u"], "active": [], "started": [], "stopped": [],
+                 "errors": [], "dry_run": False, "ok": True}) + "\n",
+            stderr="")
+        with mock.patch.object(night.subprocess, "run",
+                               return_value=completed) as run_mock:
+            summary = night._run_company_reconcile(
+                self.state, {"company_mode": True, "company_workers": True})
+        self.assertEqual(summary["desired"], ["u"])
+        argv = run_mock.call_args[0][0]
+        kwargs = run_mock.call_args[1]
+        self.assertEqual(argv[0], night.sys.executable)
+        self.assertIn("--json", argv)
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["timeout"], night.RECONCILE_TIMEOUT)
+
+    def test_reconcile_timeout_and_bad_output_degrade_honestly(self):
+        with mock.patch.object(night.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("x", 30)):
+            timed_out = night._run_company_reconcile(
+                self.state, {"company_mode": True, "company_workers": True})
+        self.assertFalse(timed_out["ok"])
+        self.assertIn("timed out", timed_out["error"])
+        bad = types.SimpleNamespace(returncode=0, stdout="not json", stderr="")
+        with mock.patch.object(night.subprocess, "run", return_value=bad):
+            bad_output = night._run_company_reconcile(
+                self.state, {"company_mode": True, "company_workers": True})
+        self.assertFalse(bad_output["ok"])
+        self.assertIn("JSON summary", bad_output["error"])
+        failed = types.SimpleNamespace(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(night.subprocess, "run", return_value=failed):
+            failed_summary = night._run_company_reconcile(
+                self.state, {"company_mode": True, "company_workers": True})
+        self.assertFalse(failed_summary["ok"])
+        self.assertIn("exited 1", failed_summary["error"])
+        self.assertIn("boom", failed_summary["error"])
 
 
 if __name__ == "__main__":

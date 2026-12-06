@@ -13,7 +13,7 @@ import json
 SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "memory_pick", "memory_propose", "tune_current", "tune_propose",
               "tune_apply", "grade", "quantum", "goals_list", "goals_create",
-              "doc", "http", "browse", "exec", "learned", "tool_define",
+              "doc", "http", "browse", "exec", "learned", "adapters", "tool_define",
               "tool_remove", "tool_list", "skill_save", "skill_list",
               "skill_get", "ui_panel_define", "ui_panel_remove",
               "ui_panel_list", "setting_list", "setting_set", "setting_toggle",
@@ -71,6 +71,8 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"objective": {"type": "string"}, "max_rounds": {"type": "integer", "minimum": 1, "maximum": 100}},
              ["objective"]),
         tool("harness_learned", "Read the learned-artifact ledger: what this harness has actually learned in its state directory, with each artifact's gate.",
+             {}, []),
+        tool("harness_adapters", "Read the LoRA adapter registry: registered GGUF artifacts with their latest evaluation-gate verdict, deployed=false, and the recorded active artifact. Read-only: it cannot register, evaluate, activate or roll back an adapter.",
              {}, []),
         tool("harness_setting_list", "List every runtime feature switch with its effective value and source.",
              {}, []),
@@ -273,6 +275,9 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
         if short == "learned":
             from .learned import ledger
             return ledger(state_dir)
+        if short == "adapters":
+            from .adapters import status as adapter_status
+            return adapter_status(state_dir)
         if short in ("goals_list", "goals_create"):
             from .agent import GoalStore
             from pathlib import Path

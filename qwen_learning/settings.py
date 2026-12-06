@@ -69,6 +69,10 @@ _BOUNDS = {
     "memory_embeddings_dimensions": (1, 1 << 16),
     "model_max_context_tokens": (0, 10 ** 9),
     "wallet_max_satoshis": (1, 21_000_000 * 100_000_000),
+    "company_worker_rounds": (1, 12),
+    "company_worker_sleep": (5, 3600),
+    "company_worker_max_cycles": (0, 10000),
+    "llama_port": (1, 65535),
 }
 
 # Enumerated strings: anything else is refused at set() time.
@@ -114,6 +118,23 @@ REGISTRY = (
     {"name": "extensions", "env": "HELIX_EXTENSIONS", "kind": "bool",
      "default": True,
      "description": "agent self-extension registry (declarative tools, skills, UI panels)",
+     "scope": "feature", "persistable": True},
+    # -- autonomous company workers ----------------------------------------
+    {"name": "company_workers", "env": "HELIX_COMPANY_WORKERS", "kind": "bool",
+     "default": True,
+     "description": "autonomous worker processes claim company assignments (off = no worker driver)",
+     "scope": "feature", "persistable": True},
+    {"name": "company_worker_rounds", "env": "HELIX_COMPANY_WORKER_ROUNDS",
+     "kind": "int", "default": 4,
+     "description": "bounded model+harness-tool rounds per worker assignment (1-12)",
+     "scope": "feature", "persistable": True},
+    {"name": "company_worker_sleep", "env": "HELIX_COMPANY_WORKER_SLEEP",
+     "kind": "int", "default": 30,
+     "description": "seconds a company worker sleeps between mailbox checks (5-3600)",
+     "scope": "feature", "persistable": True},
+    {"name": "company_worker_max_cycles", "env": "HELIX_COMPANY_WORKER_MAX_CYCLES",
+     "kind": "int", "default": 0,
+     "description": "company worker cycles per run; 0 = run until stopped (0-10000)",
      "scope": "feature", "persistable": True},
     # -- existing feature gates --------------------------------------------
     {"name": "harness_tools", "env": "HELIX_HARNESS_TOOLS", "kind": "bool",
@@ -238,6 +259,24 @@ REGISTRY = (
      "default": "",
      "description": "wallet private key, read from the env only; never persisted or echoed",
      "scope": "secret", "persistable": False},
+    # -- operator shell scripts -------------------------------------------
+    # The adapter lifecycle scripts (scripts/*.sh) run on the Spark with bash
+    # and read these optional overrides. They are registered here for the same
+    # reason HELIX_SUDO_PASS is: every HELIX_* switch the repo reads lives in
+    # one honest table, even when the reader is a shell script.
+    {"name": "state", "env": "HELIX_STATE", "kind": "str", "default": "",
+     "description": "state directory override for the operator shell scripts (unset = ~/helix-state)",
+     "scope": "feature", "persistable": True},
+    {"name": "python", "env": "HELIX_PYTHON", "kind": "str", "default": "",
+     "description": "python interpreter override for the operator shell scripts (unset = the repo .venv)",
+     "scope": "feature", "persistable": True},
+    {"name": "llama_port", "env": "HELIX_LLAMA_PORT", "kind": "int", "default": 8091,
+     "description": "llama.cpp server port used by the operator shell scripts and the company worker client",
+     "scope": "feature", "persistable": True},
+    {"name": "model_alias", "env": "HELIX_MODEL_ALIAS", "kind": "str",
+     "default": "qwen4-35b-a3b",
+     "description": "model alias sent to the llama.cpp server by the operator shell scripts and the company worker client",
+     "scope": "feature", "persistable": True},
     # -- deploy ------------------------------------------------------------
     {"name": "sudo_pass", "env": "HELIX_SUDO_PASS", "kind": "str",
      "default": "",

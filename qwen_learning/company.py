@@ -42,13 +42,21 @@ MAX_TASK = 500
 MAX_ASSIGNMENTS = 64
 MAX_ACTOR = 64
 MAX_REPLY_CHARS = 200
+MAX_WORK_SUMMARY = 1000
+MAX_CLAIM_BATCH = MAX_ASSIGNMENTS
 MODES = ("company", "flat")
 SCOPES = ("boss", "lead", "worker")
+# The deployment handle for one worker member; scripts/company_reconcile.py
+# turns desired_worker_units() into systemctl start/stop calls. The instance
+# placeholder is %i in deploy/helix-worker@.service.
+WORKER_UNIT_TEMPLATE = "helix-worker@{instance}.service"
 
 EVENT_MODE_CHANGED = "company_mode_changed"
 EVENT_CONFIGURED = "company_configured"
 EVENT_MEMBER_ADDED = "company_member_added"
 EVENT_TASK_ASSIGNED = "company_task_assigned"
+EVENT_ASSIGNMENT_CLAIMED = "company_assignment_claimed"
+EVENT_ASSIGNMENT_RELEASED = "company_assignment_released"
 EVENT_ASSIGNMENT_COMPLETED = "company_assignment_completed"
 
 _TRUTHY = {"1", "true", "on", "yes", "enabled"}
@@ -143,12 +151,14 @@ def _normalize_assignment(item) -> dict | None:
     status = item.get("status")
     result = {"id": item["id"][:64], "from": item["from"][:64], "to": item["to"][:64],
               "task": item["task"][:MAX_TASK], "at": at if type(at) is int else 0,
-              "status": status if status in ("assigned", "completed") else "assigned"}
+              "status": (status if status in ("assigned", "claimed", "completed")
+                         else "assigned")}
     for key in ("message_id", "inbox", "reply", "created_by"):
         if isinstance(item.get(key), str):
             result[key] = item[key][:MAX_REPLY_CHARS if key == "reply" else 512]
-    if type(item.get("completed_at")) is int:
-        result["completed_at"] = item["completed_at"]
+    for key in ("claimed_at", "completed_at"):
+        if type(item.get(key)) is int:
+            result[key] = item[key]
     return result
 
 
@@ -615,6 +625,325 @@ def status(state_dir) -> dict:
     except Exception:  # noqa: BLE001 - status is read-only and never raises
         result["ok"] = False
     return result
+
+
+# ---------------------------------------------------------------------------
+# Workers: claim bounded work, prove it with a tagged reply, report health
+#
+# A company worker is a real process (deploy/helix-worker@.service) that reads
+# its own inbox, claims ONE assignment per cycle, does bounded model work with
+# the harness control tools, and replies through the mailbox with the
+# assignment id in brackets. tick() then records the completion from that
+# evidence; complete_assignment() refuses to write "completed" without it, so
+# a worker can never claim work it did not report.
+# ---------------------------------------------------------------------------
+def _find_assignment(state, assignment_id):
+    for item in state["assignments"]:
+        if item.get("id") == assignment_id:
+            return item
+    return None
+
+
+def _assignment_inbox(state_dir, assignment) -> str:
+    """The inbox holding an assignment's message; a missing or stale recorded
+    path degrades to the target member's resolved inbox."""
+    inbox = assignment.get("inbox")
+    if isinstance(inbox, str) and inbox:
+        return inbox
+    return str(_inbox_dir(state_dir, assignment.get("to", "")))
+
+
+def _validate_assignment_id(value) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 64:
+        raise ValueError("assignment_id must be 1-64 characters")
+    return value.strip()
+
+
+def claim_work(state_dir, instance, *, limit=1) -> list:
+    """Claim up to limit pending assignments for one member, oldest first.
+
+    Only assignments in status "assigned" targeting this member are
+    candidates. Each claimed assignment is stamped "claimed" + claimed_at, its
+    message id is marked read in the target inbox when that inbox exists (a
+    missing inbox is tolerated: the claim is still recorded honestly), and one
+    audit event covers the batch. Returns the claimed assignment dicts; corrupt
+    state refuses with ValueError instead of guessing."""
+    from . import mailbox
+    instance = _validate_instance_name(instance, "instance")
+    if type(limit) is not int or not 1 <= limit <= MAX_CLAIM_BATCH:
+        raise ValueError(f"limit must be an integer from 1 through {MAX_CLAIM_BATCH}")
+    state = _require_state(state_dir)
+    if instance not in _member_names(state):
+        raise ValueError(f"{instance!r} is not a company member")
+    now = round(time.time())
+    claimed = []
+    for assignment in state["assignments"]:
+        if len(claimed) >= limit:
+            break
+        if assignment.get("status") != "assigned" or assignment.get("to") != instance:
+            continue
+        assignment["status"] = "claimed"
+        assignment["claimed_at"] = now
+        claimed.append(dict(assignment))
+    if not claimed:
+        return []
+    _save_state(state_dir, state)
+    marked = 0
+    for item in claimed:
+        message_id = item.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            continue
+        try:
+            marked += int(mailbox.mark_read(
+                _assignment_inbox(state_dir, item), [message_id]))
+        except (OSError, TypeError, ValueError):
+            continue  # a missing/locked inbox never blocks the claim
+    _audit(state_dir, EVENT_ASSIGNMENT_CLAIMED,
+           {"instance": instance, "count": len(claimed),
+            "ids": [item["id"] for item in claimed], "marked_read": marked})
+    return claimed
+
+
+def complete_assignment(state_dir, assignment_id, instance, *, summary,
+                        actor="worker") -> dict:
+    """Mark one assignment completed, but only with real mailbox evidence.
+
+    Required evidence: a message addressed to the assigning member whose text
+    contains "[<assignment-id>]" (the same rule tick() observes). The reply is
+    stored bounded, the transition audited, and the stored assignment returned.
+    Raises ValueError for a corrupt state, an unknown/misrouted/already-finished
+    assignment, or missing evidence - never a fabricated completion."""
+    from . import mailbox
+    assignment_id = _validate_assignment_id(assignment_id)
+    instance = _validate_instance_name(instance, "instance")
+    actor = _validate_actor(actor)
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError("summary must be a non-empty string")
+    summary = summary.strip()
+    if len(summary) > MAX_WORK_SUMMARY:
+        raise ValueError(f"summary must be at most {MAX_WORK_SUMMARY} characters")
+    state = _require_state(state_dir)
+    assignment = _find_assignment(state, assignment_id)
+    if assignment is None:
+        raise ValueError(f"no assignment {assignment_id!r}")
+    if assignment.get("to") != instance:
+        raise ValueError(f"assignment {assignment_id!r} belongs to "
+                         f"{assignment.get('to')!r}, not {instance!r}")
+    status = assignment.get("status")
+    if status not in ("assigned", "claimed"):
+        raise ValueError(f"assignment {assignment_id!r} is {status!r}; only "
+                         "assigned or claimed assignments can be completed")
+    tag = "[" + assignment_id + "]"
+    assigner = assignment.get("from", "")
+    inbox = str(_inbox_dir(state_dir, assigner))
+    reply_text = None
+    reply_id = None
+    reply_at = None
+    try:
+        for entry in mailbox.read_messages(inbox, to_instance=assigner, limit=100):
+            text = entry.get("text")
+            if isinstance(text, str) and tag in text:
+                reply_text = text
+                reply_id = entry.get("id")
+                reply_at = entry.get("at")
+                break
+    except (OSError, TypeError, ValueError):
+        reply_text = None
+    if reply_text is None:
+        raise ValueError(
+            f"no mailbox evidence for assignment {assignment_id!r}: send a "
+            f"message to {assigner!r} whose text contains {tag!r} first")
+    now = round(time.time())
+    assignment["status"] = "completed"
+    assignment["completed_at"] = now
+    assignment["reply"] = reply_text[:MAX_REPLY_CHARS]
+    _save_state(state_dir, state)
+    _audit(state_dir, EVENT_ASSIGNMENT_COMPLETED,
+           {"id": assignment_id, "from": assigner, "to": instance,
+            "reply": reply_text[:MAX_REPLY_CHARS], "actor": actor,
+            "evidence": reply_id, "source": "complete_assignment"})
+    result = dict(assignment)
+    result["summary"] = summary
+    result["evidence_message_id"] = reply_id if isinstance(reply_id, str) else None
+    result["evidence_at"] = reply_at if type(reply_at) is int else None
+    result["actor"] = actor
+    return result
+
+
+def release_claim(state_dir, assignment_id, instance, *, actor="worker") -> dict:
+    """Return a claimed assignment to the retryable "assigned" status.
+
+    The path for an honest failure: a worker whose model was unavailable (or
+    which stopped mid-work) releases its claim so the next cycle can retry the
+    same task. Only a claim owned by this instance can be released, and the
+    release is audited."""
+    assignment_id = _validate_assignment_id(assignment_id)
+    instance = _validate_instance_name(instance, "instance")
+    actor = _validate_actor(actor)
+    state = _require_state(state_dir)
+    assignment = _find_assignment(state, assignment_id)
+    if assignment is None:
+        raise ValueError(f"no assignment {assignment_id!r}")
+    if assignment.get("to") != instance:
+        raise ValueError(f"assignment {assignment_id!r} belongs to "
+                         f"{assignment.get('to')!r}, not {instance!r}")
+    if assignment.get("status") != "claimed":
+        raise ValueError(f"assignment {assignment_id!r} is "
+                         f"{assignment.get('status')!r}; only claimed assignments "
+                         "can be released")
+    assignment["status"] = "assigned"
+    assignment.pop("claimed_at", None)
+    _save_state(state_dir, state)
+    _audit(state_dir, EVENT_ASSIGNMENT_RELEASED,
+           {"id": assignment_id, "instance": instance, "actor": actor})
+    return dict(assignment)
+
+
+def worker_unit(instance) -> str:
+    """The systemd template unit name for one worker instance (pure)."""
+    return WORKER_UNIT_TEMPLATE.format(instance=instance)
+
+
+def _safe_worker_unit(instance):
+    """worker_unit() only for a mailbox-valid instance name, else None.
+
+    Keeps read-only reports from echoing a hostile roster name as a unit."""
+    from . import mailbox
+    if isinstance(instance, str) and mailbox.NAME_RE.match(instance):
+        return worker_unit(instance)
+    return None
+
+
+def _assignment_counts(assignments, name) -> dict:
+    counts = {"assigned": 0, "claimed": 0, "completed": 0, "other": 0}
+    for assignment in assignments:
+        if assignment.get("to") != name:
+            continue
+        status = assignment.get("status")
+        counts[status if status in ("assigned", "claimed", "completed") else "other"] += 1
+    return counts
+
+
+def _worker_snapshot(state_dir, member, assignments) -> dict:
+    """One bounded, JSON-safe view of a roster member and its work queue."""
+    name = member.get("instance")
+    resolved, builtin, exists = _resolve_instance(state_dir, name)
+    counts = _assignment_counts(assignments, name)
+    pending = []
+    for assignment in assignments:
+        if len(pending) >= 8:
+            break
+        if assignment.get("to") != name:
+            continue
+        if assignment.get("status") not in ("assigned", "claimed"):
+            continue
+        pending.append({"id": assignment.get("id"),
+                        "from": assignment.get("from"),
+                        "status": assignment.get("status"),
+                        "task": str(assignment.get("task", ""))[:200],
+                        "at": assignment.get("at") if type(assignment.get("at")) is int else 0,
+                        "claimed_at": (assignment.get("claimed_at")
+                                       if type(assignment.get("claimed_at")) is int else None)})
+    return {"instance": name,
+            "tier": member.get("tier", 0),
+            "parent": member.get("parent"),
+            "role": member.get("role"),
+            "raw": bool(member.get("raw")),
+            "builtin": bool(builtin),
+            "instance_exists": bool(exists),
+            "state_dir": resolved,
+            "unit": (_safe_worker_unit(name)
+                     if member.get("role") == "worker" else None),
+            "assignments": counts,
+            "pending": counts["assigned"] + counts["claimed"],
+            "pending_assignments": pending}
+
+
+def worker_status(state_dir, instance=None) -> dict:
+    """Read-only, JSON-safe worker view; corrupt state degrades honestly.
+
+    With instance given: that member's snapshot (member=False when the name is
+    not a company member, never an exception). Without: every worker-role
+    member. Never writes and never raises."""
+    result = {"ok": True, "corrupt": False, "mode": "company",
+              "instance": instance if isinstance(instance, str) and instance else None,
+              "member": None, "workers": [], "worker_count": 0,
+              "assignments": {"assigned": 0, "claimed": 0, "completed": 0,
+                              "other": 0}}
+    try:
+        result["mode"] = _mode_now(state_dir)
+        state, corrupt = _load_state(state_dir)
+        if corrupt or state is None:
+            result["corrupt"] = True
+            return result
+        members = state["members"]
+        assignments = state["assignments"]
+        wanted = result["instance"]
+        if wanted:
+            member = next((item for item in members
+                           if item.get("instance") == wanted), None)
+            if member is None:
+                result["member"] = False
+                return result
+            snapshot = _worker_snapshot(state_dir, member, assignments)
+            result["member"] = True
+            result["workers"] = [snapshot]
+            result["worker_count"] = 1
+            result["assignments"] = dict(snapshot["assignments"])
+            return result
+        workers = [_worker_snapshot(state_dir, member, assignments)
+                   for member in members if member.get("role") == "worker"]
+        result["workers"] = workers
+        result["worker_count"] = len(workers)
+        for snapshot in workers:
+            for key in result["assignments"]:
+                result["assignments"][key] += snapshot["assignments"].get(key, 0)
+    except Exception:  # noqa: BLE001 - a read-only view never raises
+        result["ok"] = False
+    return result
+
+
+def worker_members(state_dir) -> list:
+    """The worker-role members with resolved state dirs (read-only, tolerant).
+
+    This is the pure input the reconcile step turns into systemd desired
+    units; a corrupt or missing state file is an honest empty list."""
+    members = []
+    try:
+        state, corrupt = _load_state(state_dir)
+        if corrupt or state is None:
+            return []
+        for member in state["members"]:
+            if member.get("role") != "worker":
+                continue
+            resolved, builtin, exists = _resolve_instance(state_dir,
+                                                          member.get("instance"))
+            members.append({"instance": member.get("instance"),
+                            "tier": member.get("tier", 0),
+                            "parent": member.get("parent"),
+                            "role": "worker",
+                            "raw": bool(member.get("raw")),
+                            "builtin": bool(builtin),
+                            "instance_exists": bool(exists),
+                            "state_dir": resolved})
+    except Exception:  # noqa: BLE001 - a read-only view never raises
+        return []
+    return members
+
+
+def desired_worker_units(state_dir) -> list:
+    """Sorted, deduplicated helix-worker@<name>.service units for the roster.
+
+    Only roster names that are valid mailbox identifiers
+    (^[a-z0-9_-]{1,32}$) become units, so a hostile state file cannot inject a
+    systemd unit or a shell metacharacter. Pure read: never writes."""
+    from . import mailbox
+    units = set()
+    for member in worker_members(state_dir):
+        name = member.get("instance")
+        if isinstance(name, str) and mailbox.NAME_RE.match(name):
+            units.add(worker_unit(name))
+    return sorted(units)
 
 
 # ---------------------------------------------------------------------------

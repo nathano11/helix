@@ -373,6 +373,26 @@ class ServiceTests(unittest.TestCase):
                 "GET", "/api/learned", {"Host": "127.0.0.1:8092"})
             self.assertEqual(code2, 403)
 
+    def test_adapters_endpoint_is_read_only_and_requires_the_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.workflow.state_dir = tmp
+            code, mime, raw = self.app.handle("GET", "/api/adapters", self.headers)
+            self.assertEqual(code, 200)
+            self.assertIn("application/json", mime)
+            payload = json.loads(raw)
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["deployed"])
+            self.assertEqual(payload["artifacts"], [])
+            self.assertIn("active_artifact", payload["activation"])
+            self.assertIn("scale", payload["activation"])
+            code2, _mime2, _raw2 = self.app.handle(
+                "GET", "/api/adapters", {"Host": "127.0.0.1:8092"})
+            self.assertEqual(code2, 403)
+            # Read-only by design: activation/evaluation are operator CLI actions.
+            code3, _mime3, _raw3 = self.app.handle(
+                "POST", "/api/adapters", self.headers, b"{}")
+            self.assertEqual(code3, 404)
+
     def test_no_external_bind_or_upstream_port(self):
         # 0.0.0.0 is now the documented remote bind (token required), so
         # it is no longer an error; the port and upstream guards remain.

@@ -181,6 +181,17 @@ class ServiceApp:
                 return self._json(200, ledger(self.workflow.state_dir))
             except (OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Learned ledger could not be read."})
+        if method == "GET" and path == "/api/adapters":
+            # Read-only on purpose: evaluation needs a live server with the GGUF
+            # preloaded, and activation/rollback are operator-run llama.cpp
+            # restarts with observed launch/health evidence. There is no
+            # activation/evaluate POST here, and this endpoint never touches
+            # global adapter settings or the model process.
+            from .adapters import status as adapter_status
+            try:
+                return self._json(200, adapter_status(self.workflow.state_dir))
+            except (OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Adapter registry could not be read."})
         if method == "GET" and path == "/api/ui-extensions":
             try:
                 from . import extensions

@@ -273,6 +273,45 @@ def build_parser():
     autonomy_set.add_argument("--mode", choices=["full", "menu"])
     autonomy_set.add_argument("--cycles", type=int)
     autonomy_set.add_argument("--sleep", type=int)
+    adapter = sub.add_parser("adapter",
+                              help="LoRA adapter lifecycle: register a GGUF, evaluate behind the measured PromotionGate, record operator activation/rollback (never deploys)")
+    adapter_sub = adapter.add_subparsers(dest="adapter_op", required=True)
+    adapter_sub.add_parser("list", help="Registered adapter artifacts (bounded; never contacts the model)")
+    adapter_sub.add_parser("status", help="Registry + latest evaluation gate + activation record")
+    adapter_register = adapter_sub.add_parser("register",
+                                              help="Register a converted llama.cpp LoRA GGUF (real file, sha256)")
+    adapter_register.add_argument("--gguf", required=True)
+    adapter_register.add_argument("--label", required=True)
+    adapter_register.add_argument("--source", help="provenance: training output directory")
+    adapter_register.add_argument("--base-model", help="provenance: base model directory")
+    adapter_register.add_argument("--training-summary", type=Path,
+                                  help="provenance: finetune summary JSON copied (bounded)")
+    adapter_record = adapter_sub.add_parser("record-report",
+                                            help="File one bounded evaluation report JSON against an artifact")
+    adapter_record.add_argument("--artifact", required=True)
+    adapter_record.add_argument("--file", type=Path, required=True)
+    adapter_evaluate = adapter_sub.add_parser("evaluate",
+                                              help="Run the paired baseline(0.0)/candidate evaluation, record the report; never deploys")
+    adapter_evaluate.add_argument("--artifact", required=True)
+    adapter_evaluate.add_argument("--base-url", default=argparse.SUPPRESS)
+    adapter_evaluate.add_argument("--model", default=argparse.SUPPRESS)
+    adapter_evaluate.add_argument("--experiment-label", default=None)
+    adapter_evaluate.add_argument("--decoding-mode", default=None)
+    adapter_evaluate.add_argument("--full-scale", action="store_true",
+                                  help="Staged-activation scale band: candidates with abs <= 1.0 (baseline 0.0)")
+    adapter_evaluate.add_argument("--scales", type=float, nargs="+", default=None,
+                                  help="Explicit candidate scales; wins over the mode defaults")
+    adapter_evaluate.add_argument("--repeats", type=int, default=3)
+    adapter_evaluate.add_argument("--output", type=Path, default=None,
+                                  help="also write the full report JSON here")
+    adapter_activated = adapter_sub.add_parser("mark-activated",
+                                               help="Record an operator-run activation (refuses without a candidate_for_staged_retest latest report)")
+    adapter_activated.add_argument("--artifact", required=True)
+    adapter_activated.add_argument("--record", type=Path, required=True)
+    adapter_rolled = adapter_sub.add_parser("mark-rolledback",
+                                            help="Record an operator-run rollback of the active artifact")
+    adapter_rolled.add_argument("--artifact", required=True)
+    adapter_rolled.add_argument("--record", type=Path, required=True)
     return parser
 
 
@@ -398,6 +437,152 @@ def autonomy_command(state, op, *, enabled=None, mode=None, cycles=None, sleep=N
     return {"updated": changed, "settings": summary(state)["settings"] and None} if False else {"updated": changed}
 
 
+def _read_operator_json(path, what, max_bytes=4_194_304):
+    """Read one bounded, strict JSON object for an adapter CLI record file."""
+    try:
+        target = Path(path)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} path is invalid") from None
+    try:
+        if not target.is_file():
+            raise ValueError(f"{what} file not found: {target}")
+        if target.stat().st_size > max_bytes:
+            raise ValueError(f"{what} file exceeds the bounded size")
+        raw = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"{what} file cannot be read: {exc}") from None
+
+    def reject(value):
+        raise ValueError("non-finite JSON numbers are not supported")
+
+    try:
+        payload = json.loads(raw, parse_constant=reject)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{what} is not valid JSON: {exc}") from None
+    if not isinstance(payload, dict):
+        raise ValueError(f"{what} must be a JSON object")
+    return payload
+
+
+def _write_operator_json(path, payload):
+    """Atomically write the operator-facing report copy (mkstemp + os.replace)."""
+    import os
+    import tempfile
+    target = Path(path)
+    try:
+        encoded = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"output is not JSON-safe: {exc}") from None
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(prefix="." + target.name + "-",
+                                         suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(encoded)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def adapter_command(state, op, *, gguf=None, label=None, source=None,
+                    base_model=None, training_summary=None, artifact=None,
+                    report_file=None, record_file=None, base_url=None,
+                    model=None, experiment_label=None, decoding_mode=None,
+                    full_scale=False, scales=None, repeats=3, output_path=None,
+                    client=None, clock=None):
+    """Operator adapter lifecycle. Returns (json_result, exit_code).
+
+    Evaluation and registration never deploy or change global adapter
+    settings; activation/rollback only *record* an operator-run restart after
+    its stored evidence is checked. Nothing here touches the model process.
+    """
+    from . import adapters
+    if op == "list":
+        data = adapters.list_artifacts(state)
+        return {"ok": bool(data.get("ok", True)),
+                "artifacts": data["artifacts"], "count": data["count"],
+                "corrupt": data["corrupt"], "deployed": False}, 0
+    if op == "status":
+        return adapters.status(state), 0
+    if op == "register":
+        summary = None
+        if training_summary is not None:
+            summary = _read_operator_json(Path(training_summary),
+                                          "training summary", max_bytes=262_144)
+        entry = adapters.register_artifact(
+            state, gguf, label, source_dir=source, base_model=base_model,
+            training_summary=summary, created_by="operator")
+        duplicate = bool(entry.pop("duplicate", False))
+        return {"ok": True, "artifact": entry, "duplicate": duplicate}, 0
+    if op == "record-report":
+        report = _read_operator_json(report_file, "evaluation report")
+        summary = adapters.record_report(state, artifact, report, kind="evaluation")
+        return {"ok": True, "artifact_id": artifact,
+                "report_path": str(Path(summary["path"]).resolve()),
+                "report_id": summary["report_id"], "status": summary["status"],
+                "deployed": False,
+                "gate": {"promote": summary["gate"]["promote"]}}, 0
+    if op == "evaluate":
+        art = adapters.get_artifact(state, artifact)
+        if art is None:
+            raise ValueError(f"unknown adapter artifact {artifact!r}; register it first")
+        if client is None:
+            from .client import LocalClient
+            base_url = base_url or "http://127.0.0.1:8091"
+            client = LocalClient(base_url, model or "qwen4-35b-a3b")
+        server_id = adapters.find_preloaded(client.request("/lora-adapters"), art)
+        from .adapter_trial import evaluate_adapter
+        timer = {} if clock is None else {"clock": clock}
+        report = evaluate_adapter(
+            client, adapter_id=server_id,
+            experiment_label=experiment_label or "adapter-evaluation",
+            decoding_mode=decoding_mode or "stock", scales=scales,
+            repeats=repeats, allow_full_scale=full_scale, **timer)
+        report["artifact"] = {"id": art["id"], "label": art["label"],
+                              "gguf_path": art["gguf_path"],
+                              "gguf_sha256": art["gguf_sha256"],
+                              "size_bytes": art["size_bytes"],
+                              "path_match": True}
+        summary = adapters.record_report(state, art["id"], report)
+        if output_path is not None:
+            _write_operator_json(output_path, report)
+        result = {"ok": True, "artifact_id": art["id"],
+                  "report_path": str(Path(summary["path"]).resolve()),
+                  "report_id": summary["report_id"],
+                  "status": report["status"], "deployed": False,
+                  "gate": {"promote": summary["gate"]["promote"]}}
+        if output_path is not None:
+            result["output"] = str(Path(output_path).resolve())
+        return result, (2 if report["status"] == "blocked" else 0)
+    if op in ("mark-activated", "mark-rolledback"):
+        bundle = _read_operator_json(
+            record_file,
+            "activation record" if op == "mark-activated" else "rollback record")
+        reported_artifact = bundle.get("artifact_id")
+        if reported_artifact is not None and reported_artifact != artifact:
+            raise ValueError("record file artifact_id does not match --artifact")
+        bundle["artifact_id"] = artifact
+        if op == "mark-activated":
+            record = adapters.record_activation(state, bundle, actor="operator")
+            return {"ok": True,
+                    "activation": {"active_artifact": record["artifact_id"],
+                                   "scale": record.get("scale"),
+                                   "at": record["at"], "record": record}}, 0
+        record = adapters.record_rollback(state, bundle, actor="operator")
+        return {"ok": True,
+                "activation": {"active_artifact": record.get("restored_artifact"),
+                               "at": record["at"],
+                               "report_id": record.get("report_id"),
+                               "record": record}}, 0
+    raise ValueError("adapter op must be list, status, register, record-report, "
+                     "evaluate, mark-activated or mark-rolledback")
+
+
 def _read_password(stdin_flag):
     """Password input for the CLI: stdin in automation, hidden prompt otherwise."""
     import sys
@@ -423,6 +608,36 @@ def _apply_settings_to_environment(state):
 def main():
     args = build_parser().parse_args()
     _apply_settings_to_environment(args.state)
+    if args.command == "adapter":
+        import sys
+        try:
+            result, code = adapter_command(
+                args.state, args.adapter_op,
+                gguf=getattr(args, "gguf", None),
+                label=getattr(args, "label", None),
+                source=getattr(args, "source", None),
+                base_model=getattr(args, "base_model", None),
+                training_summary=getattr(args, "training_summary", None),
+                artifact=getattr(args, "artifact", None),
+                report_file=getattr(args, "file", None),
+                record_file=getattr(args, "record", None),
+                base_url=getattr(args, "base_url", None),
+                model=getattr(args, "model", None),
+                experiment_label=getattr(args, "experiment_label", None),
+                decoding_mode=getattr(args, "decoding_mode", None),
+                full_scale=getattr(args, "full_scale", False),
+                scales=getattr(args, "scales", None),
+                repeats=getattr(args, "repeats", 3),
+                output_path=getattr(args, "output", None))
+        except (ValueError, OSError, TypeError) as exc:
+            print(f"adapter {args.adapter_op}: {exc}", file=sys.stderr)
+            output({"ok": False, "error": str(exc),
+                    "command": "adapter " + str(args.adapter_op)})
+            raise SystemExit(1) from None
+        output(result)
+        if code:
+            raise SystemExit(code)
+        return
     if args.command == "settings":
         try:
             output(settings_command(args.state, args.settings_op,

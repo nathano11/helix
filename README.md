@@ -185,7 +185,7 @@ unlimited) and `autonomy_sleep` are runtime toggles. See
 [docs/COMPANY.md](docs/COMPANY.md).
 
 **Every switch is toggleable at runtime.** A central registry
-([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (39 entries,
+([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (47 entries,
 including the new company/autonomy/tool-policy/multiuser/extensions gates) with
 kind, default and description. Effective value = state override
 (`<state>/settings.json`) > environment > default; operator mutations are

@@ -9,6 +9,9 @@ WorkingDirectory=/home/nollspark/qwen4-spark
 Environment=HOME=/home/nollspark
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/env bash ./serve-1m-vision.sh
+# Re-apply a recorded adapter activation after (re)start; safe no-op when the
+# registry has no active adapter. Never fails the unit.
+ExecStartPost=-/usr/bin/env bash /home/nollspark/helix/scripts/apply_activated_lora.sh
 Restart=always
 RestartSec=5
 TimeoutStartSec=600

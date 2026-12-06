@@ -142,6 +142,8 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
     <div class="card"><h2>Memory</h2><div id="memoryStats" class="hint">—</div></div>
     <div class="card"><h2>Learned artifacts</h2><div id="learnedList" class="hint">—</div>
       <button id="learnedRefresh" style="margin-top:8px">Refresh ledger</button></div>
+    <div class="card"><h2>Adapters</h2><div id="adapterList" class="hint">—</div>
+      <button id="adapterRefresh" style="margin-top:8px">Refresh adapters</button></div>
   </section>
 
   <section class="card" id="loginCard">
@@ -720,6 +722,41 @@ async function loadLearned(){
   }catch(e){node.textContent='Learned ledger unavailable: '+e.message;}
 }
 $('learnedRefresh').onclick=()=>loadLearned();
+/* LoRA adapter registry: read-only. Every value is rendered through
+   textContent (never markup); the harness never deploys, so the card labels
+   deployed=false and shows the operator-recorded active artifact - activation
+   is an operator-run llama.cpp restart recorded through the CLI. */
+const MAX_ADAPTER_ROWS=8;
+async function loadAdapters(){
+  const node=$('adapterList');
+  node.textContent='Loading adapter registry…';
+  try{
+    const data=await api('/api/adapters');
+    node.replaceChildren();
+    const artifacts=Array.isArray(data.artifacts)?data.artifacts:[];
+    const active=(data.activation&&data.activation.active_artifact)||null;
+    const head=document.createElement('div');head.className='hint';
+    head.textContent=artifacts.length+' artifact(s) · deployed=false · active: '+(active||'none');
+    node.appendChild(head);
+    for(const art of artifacts.slice(0,MAX_ADAPTER_ROWS)){
+      const row=document.createElement('div');row.className='stat';
+      const name=document.createElement('span');
+      name.textContent=(art.label||art.id||'adapter')+' ('+(art.id||'?')+')';
+      const latest=art.latest_report||null;
+      const state=latest&&latest.status?latest.status:'no report';
+      const promote=latest&&latest.gate&&latest.gate.promote?'promoted':'not promoted';
+      const gate=document.createElement('b');
+      gate.textContent=state+' · '+promote+' · deployed=false';
+      row.appendChild(name);row.appendChild(gate);node.appendChild(row);
+    }
+    if(!artifacts.length){
+      const empty=document.createElement('div');empty.className='hint';
+      empty.textContent='No adapter artifacts registered in this state directory.';
+      node.appendChild(empty);
+    }
+  }catch(e){node.textContent='Adapters unavailable: '+e.message}
+}
+$('adapterRefresh').onclick=()=>loadAdapters();
 /* Saved chats, Settings and Company. Every value below is rendered through
    textContent; account controls are only enabled for the operator role (or the
    shared-token operator), and rendering is bounded (50 chats, 200 messages,
@@ -1222,7 +1259,7 @@ async function tickAgentExtensions(){
   await refreshDueExtensionPanels();
 }
 $('extensionsRefresh').onclick=()=>{extManifestDue=0;if(!extLoading)loadAgentExtensions();};
-refresh();loadProjects();loadLearned();loadAgentExtensions();bootAccount();setInterval(refresh,30000);setInterval(tickAgentExtensions,2000);
+refresh();loadProjects();loadLearned();loadAdapters();loadAgentExtensions();bootAccount();setInterval(refresh,30000);setInterval(tickAgentExtensions,2000);
 </script>
 </body>
 </html>

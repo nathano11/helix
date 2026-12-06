@@ -18,12 +18,16 @@ unavailable):
   company_mode      when on, the prompt carries the company contract: the
                     model is the boss of a small distributed hierarchy and
                     may delegate through the instance/company harness tools
+  company_workers   on by default; off skips the bounded systemd worker
+                    reconcile step (the worker driver itself also refuses when
+                    it is off)
 
 Every cycle appends one honest JSON line: at, mode, status, answer excerpt,
-the bounded harness_rounds from the workflow result, the receipt status, and
-whether any company/instance tool ran. Nothing here fabricates anything; the
-log is the record. The per-cycle block is crash-proof: a cycle failure is
-logged and the driver keeps going.
+the bounded harness_rounds from the workflow result, the receipt status,
+whether any company/instance tool ran, and the bounded company_workers
+reconcile summary (desired/active/started/stopped counts and honest errors).
+Nothing here fabricates anything; the log is the record. The per-cycle block
+is crash-proof: a cycle failure is logged and the driver keeps going.
 """
 from __future__ import annotations
 
@@ -31,6 +35,7 @@ import importlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -59,6 +64,7 @@ PROMPT_LOG_CHARS = 1200
 ROUND_CHARS = 600
 MAX_ROUNDS = 8
 ERROR_CHARS = 300
+RECONCILE_TIMEOUT = 30
 COMPANY_TOOL_RE = re.compile(r"(instance|company|project)", re.IGNORECASE)
 
 FULL_DIRECTIVE = (
@@ -182,13 +188,15 @@ def settings_snapshot(state_dir) -> dict:
     cycles_value = _setting_value(module, "autonomy_cycles", state_dir, 0)
     sleep_value = _setting_value(module, "autonomy_sleep", state_dir, DEFAULT_SLEEP)
     company_mode = _setting_enabled(module, "company_mode", True, state_dir)
+    company_workers = _setting_enabled(module, "company_workers", True, state_dir)
     mode_name = str(mode_value).strip().lower()
     if mode_name not in ("full", "menu"):
         mode_name = "full"
     return {"enabled": enabled, "mode": mode_name,
             "cycles": _as_int(cycles_value, 0, 0, MAX_CYCLES),
             "sleep": _as_int(sleep_value, DEFAULT_SLEEP, MIN_SLEEP, MAX_SLEEP),
-            "company_mode": company_mode}
+            "company_mode": company_mode,
+            "company_workers": company_workers}
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +291,95 @@ def _make_work(state_dir, base_url, model):
     return Workflow(str(state_dir), client=LocalClient(base_url, model))
 
 
+# ---------------------------------------------------------------------------
+# Company workers: reconcile systemd to the roster, bounded and never fatal
+#
+# The roster in company.json says which worker processes SHOULD exist. The
+# reconcile helper below runs scripts/company_reconcile.py in a subprocess
+# with a hard 30s timeout (no shell) and folds its one JSON summary into a
+# small, bounded field for the cycle log. Reconcile failure is recorded
+# honestly and can never raise, block, or change the cycle's own status.
+# ---------------------------------------------------------------------------
+def _bounded_company_workers(summary) -> dict:
+    """A small JSON-safe view of the reconcile summary for the cycle log."""
+    if not isinstance(summary, dict):
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0, "error": "reconcile returned no summary"}
+    bounded = {"ok": bool(summary.get("ok")),
+               "skipped": bool(summary.get("skipped")),
+               "dry_run": bool(summary.get("dry_run"))}
+    for key in ("desired", "active", "started", "stopped", "errors"):
+        value = summary.get(key)
+        bounded[key] = len(value) if isinstance(value, list) else 0
+    errors = summary.get("errors")
+    if isinstance(errors, list) and errors:
+        bounded["error_sample"] = [str(item)[:160] for item in errors[:2]]
+    if isinstance(summary.get("reason"), str):
+        bounded["reason"] = summary["reason"][:200]
+    if isinstance(summary.get("error"), str):
+        bounded["error"] = summary["error"][:200]
+    return bounded
+
+
+def _skipped_workers(reason) -> dict:
+    return {"ok": True, "skipped": True, "dry_run": False,
+            "desired": 0, "active": 0, "started": 0, "stopped": 0,
+            "errors": 0, "reason": str(reason)[:200]}
+
+
+def _run_company_reconcile(state_dir, snapshot) -> dict:
+    """Bounded one-shot reconcile via subprocess; returns a summary dict.
+
+    Gated by the same switches the worker driver reads: company_mode off is
+    flat coordination (no roster to supervise), company_workers off means the
+    operator disabled the worker layer. Any failure degrades to an honest
+    {"ok": false, "error": ...} and never raises."""
+    if not snapshot.get("company_mode"):
+        return _skipped_workers("company_mode off")
+    if not snapshot.get("company_workers"):
+        return _skipped_workers("company_workers off")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "company_reconcile.py"
+    if not script.is_file():
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0, "error": "scripts/company_reconcile.py is missing"}
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(script), "--state", str(state_dir), "--json"],
+            capture_output=True, text=True, timeout=RECONCILE_TIMEOUT,
+            check=False)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0,
+                "error": "reconcile timed out after " + str(RECONCILE_TIMEOUT) + "s"}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0,
+                "error": type(exc).__name__ + ": " + str(exc)[:200]}
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0,
+                "error": ("reconcile exited " + str(completed.returncode)
+                          + (": " + detail[:200] if detail else ""))}
+    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    parsed = None
+    if lines:
+        try:
+            parsed = json.loads(lines[-1])
+        except ValueError:
+            parsed = None
+    if not isinstance(parsed, dict):
+        return {"ok": False, "skipped": False, "dry_run": False,
+                "desired": 0, "active": 0, "started": 0, "stopped": 0,
+                "errors": 0, "error": "reconcile output was not one JSON summary"}
+    return parsed
+
+
 def _bounded_cycles(value):
     return _as_int(value, 0, 0, MAX_CYCLES)
 
@@ -311,7 +408,8 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
                      "mode": snapshot["mode"], "status": "paused",
                      "paused": True, "answer": "", "harness_rounds": [],
                      "receipt_status": None, "company_action": False,
-                     "company_actions": []}
+                     "company_actions": [],
+                     "company_workers": _skipped_workers("autonomy paused")}
             _append_log(log_path, entry)
             print(json.dumps({"cycle": cycle, "status": "paused",
                               "mode": snapshot["mode"]},
@@ -333,11 +431,23 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
         except Exception as exc:  # noqa: BLE001 - a bad cycle is logged, never fatal
             entry["status"] = "error"
             entry["error"] = str(exc)[:ERROR_CHARS]
+        # After the cycle's company action, converge the supervised worker
+        # processes to the roster. Bounded, gated, and never fatal: a failure
+        # is recorded as an honest field, not a new cycle status.
+        try:
+            reconcile_summary = _run_company_reconcile(state_dir, snapshot)
+        except Exception as exc:  # noqa: BLE001 - reconcile can never kill a cycle
+            reconcile_summary = {"ok": False,
+                                 "error": type(exc).__name__ + ": "
+                                          + str(exc)[:200]}
+        entry["company_workers"] = _bounded_company_workers(reconcile_summary)
         _append_log(log_path, entry)
         print(json.dumps({"cycle": cycle, "status": entry["status"],
                           "mode": entry["mode"],
                           "tools": len(entry["harness_rounds"]),
-                          "company": entry["company_action"]},
+                          "company": entry["company_action"],
+                          "workers": entry["company_workers"]["started"]
+                          + entry["company_workers"]["stopped"]},
                          separators=(",", ":")), flush=True)
         if effective_cycles and cycle >= effective_cycles:
             return

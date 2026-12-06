@@ -111,5 +111,67 @@ class AdapterTrialTests(unittest.TestCase):
             self.assertIsNone(a._response_text(response))
 
 
+    def test_full_scale_default_candidates_include_one_and_report_shape(self):
+        client = FakeClient()
+        report = a.evaluate_adapter(client, adapter_id=0, experiment_label="full",
+                                    decoding_mode="native-f16-lora",
+                                    allow_full_scale=True, clock=client.clock)
+        self.assertEqual(report["scale_policy"],
+                         {"kind": "full_scale_activation", "max_abs_scale": 1.0})
+        self.assertTrue(report["evaluation_only"])
+        self.assertFalse(report["deployed"])
+        self.assertFalse(report["global_adapter_settings_changed"])
+        tested = {scale for _case, scale in client.calls}
+        self.assertTrue({0.0, 0.5, 1.0} <= tested)  # baseline 0.0 and full band
+        self.assertIn(report["selected_scale"], (0.5, 1.0))
+        self.assertEqual(report["status"], "candidate_for_staged_retest")
+        self.assertIn("staged operator activation", report["recommendation"])
+        self.assertIn("Nothing is deployed automatically", report["recommendation"])
+
+    def test_full_scale_candidate_validation_and_activation_scale(self):
+        client = FakeClient()
+        for scales in ([0], [0.0], [1.5], [float("inf")], [0.5, 0.5], []):
+            with self.subTest(scales=scales), self.assertRaises(ValueError):
+                a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                                   decoding_mode="stock", scales=scales,
+                                   allow_full_scale=True)
+        with self.assertRaises(ValueError):
+            a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                               decoding_mode="stock", allow_full_scale=True,
+                               activation_scale=1.5)
+        with self.assertRaises(ValueError):
+            a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                               decoding_mode="stock", allow_full_scale="yes")
+        report = a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                                    decoding_mode="stock", allow_full_scale=True,
+                                    activation_scale=0.25, clock=client.clock)
+        tested = {scale for _case, scale in client.calls}
+        self.assertTrue({0.0, 0.25, 0.5} <= tested)
+        self.assertNotIn(1.0, tested)
+        self.assertEqual(report["scale_policy"]["kind"], "full_scale_activation")
+
+    def test_bounded_mode_still_rejects_full_scale_candidates(self):
+        client = FakeClient()
+        with self.assertRaises(ValueError):
+            a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                               decoding_mode="stock", scales=[1.0])
+        report = a.evaluate_adapter(client, adapter_id=0, experiment_label="x",
+                                    decoding_mode="stock", clock=client.clock)
+        self.assertEqual(report["scale_policy"], {"kind": "bounded_native_scale",
+                                                  "max_abs_scale": 0.03})
+        self.assertIn(report["selected_scale"], a.DEFAULT_SCALES)
+        self.assertEqual(report["status"], "candidate_for_staged_retest")
+
+    def test_full_scale_holdout_failure_rejects_with_honest_wording(self):
+        client = FakeClient()
+        client.corrupt_holdout = True
+        report = a.evaluate_adapter(client, adapter_id=0, experiment_label="full",
+                                    decoding_mode="stock", allow_full_scale=True,
+                                    clock=client.clock)
+        self.assertEqual(report["status"], "rejected")
+        self.assertFalse(report["gate"]["promote"])
+        self.assertIn("permits no activation", report["recommendation"])
+
+
 if __name__ == "__main__":
     unittest.main()

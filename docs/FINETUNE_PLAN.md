@@ -133,3 +133,20 @@ LoRA fine-tune of Qwen4-35B-A3B ran to completion on the Spark.
   sudoers drop-in for memory, trains under a timeout, and restores both
   services on every exit path), or `FINETUNE_PHASE=step` / `load` for a
   bounded check.
+
+## 2026-12-06: the code half of conversion/activation/rollback (R4-R6)
+
+The adapter lifecycle now has a tested code path next to the training run:
+qwen_learning/adapters.py (persistent GGUF registry, evaluation report store,
+activation/rollback history), qwen_learning/adapter_trial.py full-scale mode
+(per-request baseline scale 0.0 vs candidate scale <= 1.0, staged-activation
+report contract), the operator CLI
+`python -m qwen_learning --state DIR adapter register|list|status|record-report|evaluate|mark-activated|mark-rolledback`,
+read-only GET /api/adapters + the harness_adapters tool + a dashboard card, and
+scripts/adapter_lifecycle.sh (operator-run conversion with the pinned
+llama.cpp-b12994 convert_lora_to_gguf.py --base, staging at scale 0.0,
+evaluation, instant /lora-adapters apply, post-activation confirmation, recorded
+rollback). docs/ADAPTERS.md is the full contract. Honest status: nothing was
+converted, activated or claimed in this checkout; the live Spark run is the
+operator's next step and only a stored candidate_for_staged_retest report
+permits it.

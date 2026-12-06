@@ -37,16 +37,21 @@ without editing code or restarting the service (see the environment bridge).
 | tool_policy | on | bool | learned tool-selection policy, armed only by measured outcomes |
 | multiuser | on | bool | local multi-user accounts and per-user saved chats |
 | extensions | on | bool | agent self-extension registry (declarative tools, skills, UI panels) |
+| company_workers | on | bool | autonomous worker processes claim company assignments (off = no worker driver) |
+| company_worker_rounds | 4 | int | bounded model+harness-tool rounds per worker assignment (1-12) |
+| company_worker_sleep | 30 | int | seconds a company worker sleeps between mailbox checks (5-3600) |
+| company_worker_max_cycles | 0 | int | company worker cycles per run; 0 = run until stopped (0-10000) |
 
-The autonomy driver, the company coordinator, users.py, tool_policy.py, and the
-service's fallback readers all consult the registry first and the environment
-only as a fallback, so the registry wins when it is importable.
+The autonomy driver, the company coordinator, users.py, tool_policy.py, the
+company worker driver (qwen_learning/worker.py), and the service's fallback
+readers all consult the registry first and the environment only as a fallback,
+so the registry wins when it is importable.
 
 ---
 
 ## 2. The complete registry
 
-Generated from qwen_learning/settings.py at doc time (39 entries) and
+Generated from qwen_learning/settings.py at doc time (47 entries) and
 hand-checked. "persistable" is whether an operator override may be stored in
 <state_dir>/settings.json; secrets are deliberately not persistable.
 
@@ -60,6 +65,10 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tool_policy | HELIX_TOOL_POLICY | bool | on | feature | yes | learned tool-selection policy, armed only by measured outcomes |
 | multiuser | HELIX_MULTIUSER | bool | on | feature | yes | local multi-user accounts and per-user saved chats |
 | extensions | HELIX_EXTENSIONS | bool | on | feature | yes | agent self-extension registry (declarative tools, skills, UI panels) |
+| company_workers | HELIX_COMPANY_WORKERS | bool | on | feature | yes | autonomous worker processes claim company assignments (off = no worker driver) |
+| company_worker_rounds | HELIX_COMPANY_WORKER_ROUNDS | int | 4 | feature | yes | bounded model+harness-tool rounds per worker assignment (1-12) |
+| company_worker_sleep | HELIX_COMPANY_WORKER_SLEEP | int | 30 | feature | yes | seconds a company worker sleeps between mailbox checks (5-3600) |
+| company_worker_max_cycles | HELIX_COMPANY_WORKER_MAX_CYCLES | int | 0 | feature | yes | company worker cycles per run; 0 = run until stopped (0-10000) |
 | harness_tools | HELIX_HARNESS_TOOLS | bool | off | feature | yes | model-facing harness tool rounds (self-tune learned or this override) |
 | self_tune | HELIX_SELF_TUNE | bool | off | feature | yes | learned self-tuning store; proposals/applies still pass the verified gate |
 | self_tune_state | HELIX_SELF_TUNE_STATE | str | (empty) | feature | yes | state directory of the self-tuning store (unset = self-tune stays inert) |
@@ -90,6 +99,10 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | wallet_max_satoshis | HELIX_WALLET_MAX_SATOSHIS | int | 10000 | feature | yes | hard per-spend cap in satoshis |
 | wallet_auto_spend | HELIX_WALLET_AUTO_SPEND | bool | off | feature | yes | wallet may broadcast signed transactions itself (off = ask mode) |
 | wallet_wif | HELIX_WALLET_WIF | str | (empty) | secret | no | wallet private key, read from the env only; never persisted or echoed |
+| state | HELIX_STATE | str | (empty) | feature | yes | state directory override for the operator shell scripts (unset = ~/helix-state) |
+| python | HELIX_PYTHON | str | (empty) | feature | yes | python interpreter override for the operator shell scripts (unset = the repo .venv) |
+| llama_port | HELIX_LLAMA_PORT | int | 8091 | feature | yes | llama.cpp server port used by the operator shell scripts and the company worker client |
+| model_alias | HELIX_MODEL_ALIAS | str | qwen4-35b-a3b | feature | yes | model alias sent to the llama.cpp server by the operator shell scripts and the company worker client |
 | sudo_pass | HELIX_SUDO_PASS | str | (empty) | secret | no | Spark sudo password for the deploy scripts; never persisted or echoed |
 
 (<empty> means the empty string, which the consuming module reads as "unset".)
@@ -126,6 +139,10 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | memory_embeddings_dimensions | 1 .. 65536 |
 | model_max_context_tokens | 0 .. 10^9 |
 | wallet_max_satoshis | 1 .. 2.1 * 10^15 |
+| company_worker_rounds | 1 .. 12 |
+| company_worker_sleep | 5 .. 3600 |
+| company_worker_max_cycles | 0 .. 10000 |
+| llama_port | 1 .. 65535 |
 | autonomy_mode | full, menu |
 | wallet_network | mainnet, testnet |
 
@@ -297,8 +314,10 @@ forged override files (honest reads, refusing writes, byte-for-byte
 preservation); audit events and audit-failure tolerance; the environment
 bridge including presence-read gates, restoration on reset, and live mutation
 application; JSON-safe summary shapes; CLI parser/helper/main dispatch
-including the honest JSON error path; and docs/SETTINGS.md staying in sync
-with the registry.
+including the honest JSON error path; the company-worker switches
+(company_workers / company_worker_rounds / company_worker_sleep /
+company_worker_max_cycles) through the same resolution, bounds and
+persistence paths; and docs/SETTINGS.md staying in sync with the registry.
 
 Run:
 

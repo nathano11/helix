@@ -5,7 +5,38 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import pytest
+
 from qwen_learning.client import LocalClient
+
+
+def test_adapter_scale_bounds_include_zero_baseline_and_full_range():
+    from qwen_learning.client import (MAX_ADAPTER_SCALE, MIN_ADAPTER_SCALE,
+                                      _checked_adapter)
+    assert MIN_ADAPTER_SCALE == -1.0 and MAX_ADAPTER_SCALE == 1.0
+    for scale in (-1.0, -0.5, -0.01, 0.0, 0.01, 0.5, 1.0):
+        assert _checked_adapter({"id": 0, "scale": scale})["scale"] == scale
+    for bad in (-1.0001, 1.0001, float("nan"), float("inf"), True, "1", 2):
+        with pytest.raises(ValueError):
+            _checked_adapter({"id": 0, "scale": bad})
+    for bad in ({"id": -1, "scale": 0.0}, {"id": True, "scale": 0.0},
+                {"id": 0}, {"id": 0, "scale": 0.0, "extra": 1}, []):
+        with pytest.raises(ValueError):
+            _checked_adapter(bad)
+
+
+def test_chat_payload_carries_zero_baseline_scale():
+    client = LocalClient("http://127.0.0.1:1", model="fake")
+    captured = {}
+
+    def fake_request(path, payload=None):
+        captured["path"] = path
+        captured["payload"] = payload
+        return {"choices": []}
+
+    client.request = fake_request
+    client.chat([], max_tokens=4, adapter={"id": 0, "scale": 0.0})
+    assert captured["payload"]["lora"] == [{"id": 0, "scale": 0.0}]
 
 
 class _FakeUpstream(BaseHTTPRequestHandler):

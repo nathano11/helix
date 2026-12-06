@@ -89,7 +89,7 @@ Local accounts (state-scoped; the serve session token still gates transport):
     python -m qwen_learning --state ~/helix-state users list
     # passwd / delete are the other subcommands; the dashboard has a login card
 
-Runtime switches (every HELIX_* gate, 39 entries; applied live):
+Runtime switches (every HELIX_* gate, 47 entries; applied live):
 
     python -m qwen_learning --state ~/helix-state settings list
     python -m qwen_learning --state ~/helix-state settings toggle company_mode

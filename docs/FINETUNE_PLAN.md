@@ -43,3 +43,18 @@ often, which the partial-factor/pattern gates then verify exactly.
 Never claim a model was trained unless the pipeline actually ran to
 completion with a saved adapter + eval metrics. The harness records
 what it proves; this pipeline records what it trains.
+
+
+## 2026-12-05: the door, measured
+
+Attempted to close this door on the live Spark. Facts:
+- The Spark serves Qwen4-35B-A3B as GGUF shards (UD-Q8_K_XL) through
+  llama.cpp only; the HuggingFace-format weights are NOT on the disk.
+- scripts/finetune_pipeline.py requires transformers+peft+torch, which
+  expect HF safetensors - GGUF cannot be trained directly.
+- Downloading the HF base (~35 GB) onto the Spark is possible but is an
+  owner decision (bandwidth/disk), not something the harness can decide.
+VERDICT: the door stays open ONLY on the download decision. The moment
+the HF weights exist at ~/models/Qwen4-35B-A3B (or HF_HOME points at a
+cache), the guarded pipeline runs as-is: python scripts/finetune_pipeline.py.
+Nothing was trained and nothing was claimed - recorded honestly.

@@ -223,6 +223,70 @@ def search(query: str, searxng_url: str | None = None,
             "count": len(summary), "engine": base}
 
 
+VISION_PROMPT = "What do you see in this frame?"
+DEFAULT_VISION_SOURCE = "http://127.0.0.1:18050/snapshot"
+MAX_FRAME_BYTES = 8 << 20  # 8 MiB
+
+
+def observe(source_url: str | None = None) -> dict:
+    """The organism's eyes: fetch one camera frame and turn it into a
+    vision payload for the /api/vision endpoint.
+
+    Verified live on the Spark (2026-12-05): the ring/attention service
+    is a FastAPI app on 0.0.0.0:18050 whose GET /snapshot returns a
+    JPEG (1280x720, ~62 KB, content-type image/jpeg); /status and
+    /events are JSON. HELIX_VISION_SOURCE_URL overrides the source.
+    Fetch-only by contract: no camera control, no credentials, local or
+    LAN hosts only, hard 8 MiB cap, and every failure is reported
+    honestly in the result (never a crash). The returned base64 feeds
+    /api/vision images directly, so the model answers what it sees."""
+    import base64
+    import os
+    import urllib.parse
+    if source_url is not None and not isinstance(source_url, str):
+        return {"status": 0, "error": "vision source URL must be a string"}
+    url = (source_url or "").strip() or os.environ.get("HELIX_VISION_SOURCE_URL") or DEFAULT_VISION_SOURCE
+    if not isinstance(url, str) or len(url) > 500:
+        return {"status": 0, "error": "vision source URL must be a string under 500 characters"}
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return {"status": 0, "error": "unparseable vision source URL"}
+    if parsed.scheme != "http":
+        return {"status": 0, "error": "vision source must be plain http"}
+    if parsed.username or parsed.password:
+        return {"status": 0, "error": "vision source must not carry credentials"}
+    host = (parsed.hostname or "").lower()
+    private = (host in ("127.0.0.1", "localhost", "::1")
+               or host.startswith(("192.168.", "10."))
+               or (host.startswith("172.") and len(host.split(".")) == 4
+                   and 16 <= int(host.split(".")[1]) <= 31))
+    if not private:
+        return {"status": 0, "error": "vision source must be a local or LAN host"}
+    try:
+        request = urllib.request.Request(url, headers={"Accept": "image/*"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            content_type = response.headers.get("Content-Type", "")
+            if not content_type.startswith("image/"):
+                return {"status": 0, "error": f"vision source returned {content_type or 'no'} content type"}
+            raw = response.read(MAX_FRAME_BYTES + 1)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        return {"status": 0, "error": "vision source unreachable: " + str(exc)[:160],
+                "note": "the observe action stays configurable"}
+    if len(raw) > MAX_FRAME_BYTES:
+        return {"status": 0, "error": "vision frame exceeds the 8 MiB cap"}
+    try:
+        from .vision import image_payload
+        parts = image_payload(raw, VISION_PROMPT)
+    except (ValueError, OSError) as exc:
+        return {"status": 0, "error": "frame is not a readable image: " + str(exc)[:160]}
+    return {"status": 200, "source": url, "bytes": len(raw),
+            "content_type": content_type, "width": None, "height": None,
+            "base64": base64.b64encode(raw).decode(),
+            "parts": parts,
+            "use": "feed base64 into /api/vision images to let the model describe the frame"}
+
+
 def browse(url: str) -> dict:
     """The little browser: fetch a page and extract its links and title."""
     result = http_request(url)

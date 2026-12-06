@@ -123,6 +123,12 @@ def observe_bucket(combo: dict, bucket: str, winner: str) -> dict:
 def save_combo(path: str, combo: dict) -> None:
     Path(path).write_text(json.dumps(combo, indent=2, sort_keys=True),
                           encoding="utf-8")
+    try:
+        from .audit import append_audit
+        append_audit(Path(path).parent, "combo_policy_written",
+                     {"version": combo.get("version")})
+    except ImportError:
+        pass  # the audit trail is optional for the policy writer
 
 
 def load_combo(path: str) -> dict:

@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import secrets
 import time
 from typing import Any
@@ -835,7 +836,7 @@ def _ecm_ladder(x0, z0, exponent, a24, nz):
     return x2, z2
 
 
-def _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=None, b2=0):
+def _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=None, b2=0, stage1=None):
     """ECM on the Suyama curve for one sigma; stage 1 plus an optional
     difference-chain stage 2 over primes in (B1, B2]. Returns a factor or
     None; every prime power and chain step is one bounded step."""
@@ -858,6 +859,11 @@ def _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=None, b2=0):
         return None
     xq, zq = x0, 1
     for prime in range(2, b1 + 1):
+        if stage1 is not None:
+            # Stage 1 was computed elsewhere (the GPU hook); the per-power
+            # walk and its gcd/backtrack machinery are skipped.
+            xq, zq = int(stage1[0]), int(stage1[1])
+            break
         if not flags[prime]:
             continue
         budget.tick()
@@ -947,6 +953,59 @@ def _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=None, b2=0):
     return None
 
 
+def _ecm_curve_gpu(nz, n, sigma, flags, b1, budget, flags2=None, b2=0, prime_count=None):
+    """GPU-accelerated stage-1 candidate generation for one Suyama curve.
+
+    The fused kernel computes the full stage-1 ladder in one launch; the
+    per-prime-power gcd checks and the gcd==n backtrack are CPU machinery,
+    so this path checks gcd only on the FINAL point. That is enough: a
+    factor hit at any intermediate prime power means the curve order
+    divides that prefix product, hence divides the full product K, so the
+    final point catches the same factors. Only the gcd==n backtrack (both
+    factors hit at once) reruns the full CPU curve. Any factor returned
+    is exactly verified; opt-in only.
+
+    The kernel is proven for moduli below 2**24 and B1 <= 1024; outside
+    those bounds this helper falls back to the CPU curve bit-identically,
+    so the hook stays correct at every size (the real 80+ bit band needs
+    a multi-limb kernel before it can reach the GPU - the honest next
+    measurement).
+    """
+    u, v = sigma * sigma - 5, 4 * sigma
+    try:
+        if _GMPY:
+            x0 = (u ** 3) * _gmpy.invert(v ** 3, nz) % nz
+            a = ((v - u) ** 3 * (3 * u + v) * _gmpy.invert(4 * (u ** 3) * v, nz) - 2) % nz
+        else:
+            x0 = (u ** 3) * pow(v ** 3, -1, n) % n
+            a = ((v - u) ** 3 * (3 * u + v) * pow(4 * (u ** 3) * v, -1, n) - 2) % n
+    except (ZeroDivisionError, ValueError):
+        for denominator in (v ** 3, 4 * (u ** 3) * v, 4):
+            divisor = math.gcd(denominator, n)
+            if 1 < divisor < n:
+                return divisor
+        return None
+    ticks = prime_count if type(prime_count) is int else sum(flags)
+    if int(n) >= (1 << 24) or b1 > 1024:
+        return _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
+    try:
+        from .gpu_ecm import batch_ecm_stage1
+        report = batch_ecm_stage1([(int(n), int(a), b1, int(x0))])
+    except (ImportError, ValueError):
+        return _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
+    if report is None or report.get("fallback") is not None:
+        return _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
+    for _ in range(ticks):
+        budget.tick()
+    xq, zq = report["results"][0]
+    divisor = int(_gmpy.gcd(zq, nz)) if _GMPY else math.gcd(zq, n)
+    if 1 < divisor < n:
+        return divisor
+    if divisor == n:
+        return _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
+    return _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2, stage1=(xq, zq))
+
+
 def _ecm_split(n: int, budget: _Budget) -> int | None:
     """Lenstra ECM stage 1 on Montgomery curves with fixed Suyama sigmas.
 
@@ -983,8 +1042,13 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
                 start = divisor_candidate * divisor_candidate
                 flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
     nz = _gmpy.mpz(n) if _GMPY else n
+    gpu_active = os.environ.get("HELIX_GPU_ECM") == "on"
     for sigma in range(_ECM_SIGMA_START, _ECM_SIGMA_START + curves):
-        divisor = _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
+        if gpu_active:
+            divisor = _ecm_curve_gpu(nz, n, sigma, flags, b1, budget,
+                                     flags2=flags2, b2=b2, prime_count=prime_count)
+        else:
+            divisor = _ecm_curve(nz, n, sigma, flags, b1, budget, flags2=flags2, b2=b2)
         if divisor is not None:
             return divisor
     return None
@@ -1077,9 +1141,25 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 3000, 1 << 17
     else:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 4000, 1 << 17
+    # Failure-adaptive parameters (env-gated, OFF by default): the
+    # 133-144 bit band's max_a drifts +1000 on failure (cap 6000, all
+    # measured-proven at 140 bits) and back toward 4000 on success.
+    adaptive_directory = None
+    try:
+        from .adaptive_params import state_dir as _adaptive_dir
+        adaptive_directory = _adaptive_dir()
+    except ImportError:
+        adaptive_directory = None
+    if adaptive_directory is not None and bits >= 133:
+        from .adaptive_params import current_max_a
+        max_a = current_max_a(adaptive_directory)
     divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
-                         threshold=_SIQS_THRESHOLD,
-                         double_lp=_SIQS_DOUBLE_LP and bits > 120)
+                          threshold=_SIQS_THRESHOLD,
+                          double_lp=_SIQS_DOUBLE_LP and bits > 120)
+    if adaptive_directory is not None and bits >= 133:
+        from .adaptive_params import record_attempt
+        record_attempt(adaptive_directory, "siqs_133_144",
+                       type(divisor) is int and 1 < divisor < n and n % divisor == 0)
     if type(divisor) is not int or not 1 < divisor < n or n % divisor:
         return None
     return divisor

@@ -1,3 +1,3 @@
-"""Verified task learning and staged native-router experiments for local Qwen."""
+"""The HELIX harness package: bounded, offline, independently verified."""
 
-__version__ = "0.2.0"
+from .arms import VERSION as __version__  # single source of truth

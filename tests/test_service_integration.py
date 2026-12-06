@@ -285,6 +285,68 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertFalse(self.app.lock.locked())
         self.assertEqual(self.call("/api/rollback", {})[0], 200)
 
+    def test_chat_model_field_requires_an_armed_router(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        # Unarmed: the model field is a strict-protocol 400.
+        status, _, _ = self.call("/api/chat", {"messages": [{"role": "user", "content": "hi"}], "model": "wanted"})
+        self.assertEqual(status, 400)
+        # Armed: the request routes to the resolved upstream client.
+        with tempfile.TemporaryDirectory() as tmp:
+            routes = Path(tmp) / "routes.json"
+            routes.write_text(json.dumps({
+                "rules": [{"match": {"model": "wanted"},
+                           "upstream": {"base_url": None, "model": "other-model"}}],
+                "default": {"base_url": None, "model": None}}))
+            captured = {}
+            class FakeClient:
+                def __init__(self, base, model):
+                    captured["base"], captured["model"] = base, model
+                def chat(self, messages, **kwargs):
+                    return {"choices": [{"message": {"content": "routed reply"}}]}
+            with patch("qwen_learning.client.LocalClient", FakeClient),                  patch.dict(os.environ, {"HELIX_MODEL_ROUTES": str(routes)}):
+                app = ServiceApp(self.workflow, token="test-token")
+                status, ctype, raw = app.handle(
+                    "POST", "/api/chat", self.headers,
+                    json.dumps({"messages": [{"role": "user", "content": "hi"}], "model": "wanted"}).encode())
+                self.assertEqual(status, 200)
+                self.assertEqual(captured["model"], "other-model")
+                self.assertEqual(captured["base"], "http://127.0.0.1:8091")
+                self.assertEqual(json.loads(raw)["choices"][0]["message"]["content"], "routed reply")
+
+    def test_agent_observe_action_routes_through_the_service(self):
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as tmpdir:
+            self.workflow.state_dir = tmpdir
+            self._agent_observe_routing_checks()
+        # Restore the Mock attr for the remaining tests.
+        self.workflow.state_dir = Mock()
+
+    def _agent_observe_routing_checks(self):
+        with patch("qwen_learning.agent.observe",
+                   return_value={"status": 200, "bytes": 10, "base64": "QUJD",
+                                 "parts": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                                           {"type": "text", "text": "What do you see in this frame?"}]}) as obs:
+            status, ctype, raw = self.call(
+                "/api/agent/action", {"action": "observe", "args": {}})
+            self.assertEqual(status, 200)
+            result = json.loads(raw)
+            self.assertEqual(result["record"]["outcome"], "ok")
+            self.assertEqual(result["result"]["status"], 200)
+            obs.assert_called_once_with("")
+        with patch("qwen_learning.agent.observe",
+                   return_value={"status": 0, "error": "vision source unreachable: boom"}) as obs:
+            status, ctype, raw = self.call(
+                "/api/agent/action", {"action": "observe", "args": {"source": "http://127.0.0.1:18050/snapshot"}})
+            self.assertEqual(status, 200)
+            result = json.loads(raw)
+            self.assertEqual(result["record"]["outcome"], "error")
+            self.assertIn("boom", result["result"]["error"])
+            obs.assert_called_once_with("http://127.0.0.1:18050/snapshot")
+
     def test_status_advertises_service_capabilities(self):
         status, ctype, raw = self.app.handle("GET", "/api/status", self.headers)
         self.assertEqual(status, 200)
@@ -293,6 +355,111 @@ class ServiceIntegrationTests(unittest.TestCase):
                         and service["voice"] and service["mcp"])
         self.assertIn("max_context_tokens", service)
 
+
+    def test_armed_router_routes_chat_to_the_resolved_upstream(self):
+        import json as _json
+        import tempfile as _tempfile
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from pathlib import Path as _Path
+        from unittest.mock import patch as _patch
+
+        class _Model(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(size)
+                raw = _json.dumps({"choices": [{"message": {"content": "routed hello"}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Model)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            host, port = server.server_address
+            with _tempfile.TemporaryDirectory() as tmp:
+                routes = _Path(tmp) / "routes.json"
+                routes.write_text(_json.dumps({
+                    "rules": [{"match": {"model": "wanted"},
+                               "upstream": {"base_url": f"http://{host}:{port}",
+                                           "model": "wanted"}}],
+                    "default": {}}))
+                with _patch.dict(os.environ, {"HELIX_MODEL_ROUTES": str(routes)}):
+                    app = ServiceApp(self.workflow, token="test-token")
+                    status, ctype, raw = app.handle(
+                        "POST", "/api/chat", self.headers,
+                        _json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                                     "model": "wanted"}).encode())
+                self.assertEqual(status, 200)
+                body = _json.loads(raw)
+                self.assertEqual(body["choices"][0]["message"]["content"], "routed hello")
+                self.workflow.client.chat.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_webhook_fires_sanitized_receipt_on_job(self):
+        import json as _json
+        import threading as _threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest.mock import patch as _patch
+
+        class _Sink(BaseHTTPRequestHandler):
+            hits = []
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length", "0"))
+                type(self).hits.append(_json.loads(self.rfile.read(size)))
+                raw = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+        _threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            host, port = server.server_address
+            self.workflow.run_job.return_value = {
+                "receipt": {"status": "verified", "kind": "integer_factorization",
+                            "arm": {"strategy": "wheel_trial"},
+                            "cost": {"verified_evaluations": 42}}}
+            with _patch.dict(os.environ, {"HELIX_WEBHOOK_URLS": f"http://{host}:{port}"}):
+                status, ctype, raw = self.call("/api/job", {"job": {"kind": "integer_factorization"}})
+            self.assertEqual(status, 200)
+            self.assertEqual(len(_Sink.hits), 1)
+            body = _Sink.hits[0]
+            self.assertEqual(body["event"], "job_receipt")
+            self.assertEqual(body["payload"]["status"], "verified")
+            self.assertEqual(body["payload"]["strategy"], "wheel_trial")
+            self.assertNotIn("token", body["payload"])
+            self.assertNotIn("receipt", body["payload"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_audit_endpoint_surface(self):
+        from qwen_learning.audit import append_audit
+        from qwen_learning.workflow import Workflow
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Workflow(tmp)
+            app = ServiceApp(work, token="test-token")
+            headers = {"Host": "127.0.0.1:8092", "X-Qwen-Token": "test-token"}
+            append_audit(tmp, "weight_update_accepted", {"layer": "study"})
+            status, ctype, raw = app.handle("GET", "/api/audit", headers)
+            self.assertEqual(status, 200)
+            events = json.loads(raw)["events"]
+            self.assertEqual(events[-1]["event"], "weight_update_accepted")
+            self.assertEqual(app.handle("GET", "/api/audit",
+                                        {"Host": "127.0.0.1:8092"})[0], 403)
 
 if __name__ == "__main__":
     unittest.main()

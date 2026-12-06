@@ -41,3 +41,22 @@ the 122B vLLM cannot coexist (it OOMs). One model at a time.
 - /api/agent/action search: status 200, 16 results, engine 127.0.0.1:8888
 - /api/voice/transcribe: 1s silent wav -> {"ok": true, "text": "", ...}
 - /api/mcp tools/list: all 7 solve_* tools
+
+
+## Neural memory embeddings: honest status (2026-12-05)
+
+Attempted live: llama-server relaunched with --embeddings. The build
+(llama.cpp b12994) crashed during model init with
+GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of
+bounds") inside the warmup decode - reproducible, and the ONLY delta
+from the known-good 1M config. Reverted to the proven configuration
+(n_ctx 1048576, health 200).
+
+Verdict: the neural provider (qwen_learning/neural_embeddings.py) is
+shipped, env-wired (HELIX_MEMORY_EMBEDDINGS_URL/_DIMENSIONS), and falls
+back to lexical retrieval honestly. The Spark door stays blocked by the
+upstream build bug with this quant; the moment a llama.cpp build serves
+/embeddings with UD-Q8_K_XL, set the env and restart - no code change
+needed. Same verdict for the known-good-config requirement: Qwen4 1M
+takes the memory budget; nathan-llm.service is stopped and disabled
+(the auto-restart culprit) and must stay down for the qwen to fit.

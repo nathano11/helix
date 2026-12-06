@@ -7,7 +7,7 @@ Every feature a serious harness needs, with its status.
 - [x] REST API + API.md reference + bench client (local or remote)
 - [x] Remote bind (0.0.0.0 + pre-shared token) - deployed on the Spark
 - [x] Telegram bot (pure-stdlib long-polling, threaded into the serve)
-- [ ] Webhooks for external notification
+- [x] Webhooks (env HELIX_WEBHOOK_URLS; recursively sanitized, one retry, never raises)
 - [x] Streaming (SSE) chat with live tokens-per-second (real upstream
       token stream; /api/chat-stream; honest single-reply fallback flag)
 
@@ -18,7 +18,7 @@ Every feature a serious harness needs, with its status.
 - [x] Backup/restore of the state dir (zip with a pre-restore keeper)
 - [x] Rate limiting per token (token bucket, env-tunable, 429 on
       exhaustion, 0 disables)
-- [ ] Audit trail of policy changes
+- [x] Audit trail of policy changes (policy-audit.jsonl; GET /api/audit)
 
 ## The organism's learning
 - [x] Constants study, contribution study, router, episode priors
@@ -42,7 +42,7 @@ Every feature a serious harness needs, with its status.
 - [x] Vision: images server-side (/api/vision, OpenAI-style parts);
       PDFs extract text honestly via pypdf (limitations reported, never
       faked); upstream vision-model support required
-- [ ] Multi-model routing (the Spark runs several models)
+- [x] Multi-model routing (HELIX_MODEL_ROUTES kind/model rules; strict local validation)
 
 ## The math (done or costed)
 - [x] 136-bit verified receipts, ECPP, BLS75 T1/T2/T3, tower, SAT,
@@ -99,4 +99,15 @@ Every feature a serious harness needs, with its status.
 - [ ] Multi-model routing (the Spark runs several models)
 - [ ] Webhooks for external notification
 - [ ] Audit trail of policy changes
-- [ ] GPU sieving at grid scale (probe exists; kernel engineering open)
+- [x] GPU measured and WON at batch scale: fused ECM kernel 3.4-7.9x Blackwell / 6.5-12.1x RTX 5090, bit-identical, env-gated hook; per-polynomial sieving stays a measured loser
+
+## Close-all-doors wave (2026-12-05)
+- [x] Multi-model routing, webhooks, audit trail - env-gated, audited, off by default
+- [x] Failure-adaptive SIQS params, proposal-budget guidance, prompt A/B, neverending note-policy learner
+- [x] The quantum wing (/quantum): honest Shor cost model, exact classical period factoring, LLL-verified small SIS attacks
+- [x] GPU ECM integration (fused kernel, env-gated hook, exact checker unchanged)
+- [x] Self-proposed prompt deltas through the measured gate (/prompt)
+- [x] Job-progress SSE (/api/job-stream) + /api/audit
+- [x] The organism with eyes (observe action -> camera frame -> vision)
+- [x] Options, curriculum study, calibration learner, meta-router, portfolio - measured gates, off by default
+- [x] PyPI packaging verified (build + twine + venv smoke; upload = owner token, docs/PYPI.md)

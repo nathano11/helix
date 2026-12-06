@@ -310,7 +310,7 @@ def stage_router_candidate(base_paths, output_dir, *, layer=0, seed=0, step_norm
     return manifest
 
 
-def validate_candidate(manifest_path, *, scale=1.0):
+def validate_candidate(manifest_path, *, scale=1.0, state_dir=None):
     """Verify local candidate integrity/bounds; this does not approve activation.
 
     Paths embedded inside the manifest are never followed. The adapter must be
@@ -365,6 +365,15 @@ def validate_candidate(manifest_path, *, scale=1.0):
     if (type(requested) not in (float, int) or not 0 < requested <= MAX_STEP_NORM or
             not 0 < norm <= requested):
         raise RouterError("Encoded candidate exceeds norm bound")
+    if state_dir is not None:
+        # The strongest event this module has: a candidate that passed
+        # every integrity/bound check. Activation stays a separate,
+        # externally approved step - the audit records validation only.
+        from .audit import append_audit
+        append_audit(state_dir, "router_candidate_validated",
+                      {"candidate_id": manifest["candidate_id"],
+                       "layer": manifest.get("layer"),
+                       "activation_approved": False})
     return {"candidate_id": manifest["candidate_id"], "adapter_sha256": digest,
             "integrity_verified": True, "encoded_delta_frobenius_norm": norm,
             "effective_delta_frobenius_norm": abs(scale) * norm, "scale": scale,

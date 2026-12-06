@@ -26,7 +26,7 @@ def _env_context_tokens():
         return max(0, int(os.environ.get("HELIX_MODEL_MAX_CONTEXT_TOKENS", "0")))
     except ValueError:
         return 0
-POST_PATHS = {"/api/job", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
+POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/vision", "/api/mcp",
               "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
@@ -68,6 +68,12 @@ class ServiceApp:
         self._rate_limiter = None
         self._service_metrics = None
         self._live_ab = None
+        try:
+            from .model_router import MultiModelRouter
+            self._router = MultiModelRouter.from_env()
+        except Exception:
+            self._router = None  # routing is an armed-only feature
+        self._routed_clients = {}
 
     def handle(self, method, path, headers, body=b""):
         headers = {key.lower(): value for key, value in headers.items()}
@@ -101,6 +107,22 @@ class ServiceApp:
         if method == "GET" and path == "/api/metrics":
             return self._json(200, (self._service_metrics.snapshot()
                                     if self._service_metrics is not None else {}))
+        if method == "GET" and path.startswith("/api/audit"):
+            from .audit import read_audit
+            tail = 100
+            for part in urlsplit(path).query.split("&"):
+                if part.startswith("tail="):
+                    try:
+                        tail = int(part[len("tail="):])
+                    except ValueError:
+                        return self._json(400, {"error": "tail must be an integer"})
+                    if not 1 <= tail <= 1000:
+                        return self._json(400, {"error": "tail must be 1-1000"})
+            try:
+                events = read_audit(Path(self.workflow.state_dir), tail=tail)
+            except (TypeError, OSError, ValueError):
+                events = []  # no state dir: an honest empty trail
+            return self._json(200, {"tail": tail, "events": events})
         if method == "GET" and path == "/api/tools":
             from .tool_docs import tool_index
             return self._json(200, {"tools": tool_index()})
@@ -161,9 +183,10 @@ class ServiceApp:
 
     def _execute(self, path, payload):
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
+                   "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages"}, "/api/chat-stream": {"messages"},
+                   "/api/chat": {"messages", "model"}, "/api/chat-stream": {"messages", "model"},
                    "/api/vision": {"prompt", "images"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
                    "/api/tool-doc": {"kind"},
@@ -190,6 +213,16 @@ class ServiceApp:
         for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
             if flag in payload and type(payload[flag]) is not bool:
                 raise ValueError(f"{flag} must be a boolean")
+        if "model" in payload:
+            requested = self._text(payload.get("model"), "model", 128)
+            if any(ord(ch) < 32 for ch in requested):
+                raise ValueError("model must not contain control characters")
+            if getattr(self, "_router", None) is None:
+                raise ValueError("model routing is not armed on this serve (set HELIX_MODEL_ROUTES)")
+        if "model" in payload and payload["model"] is not None and (
+                not isinstance(payload["model"], str) or not payload["model"].strip()
+                or len(payload["model"]) > 128):
+            raise ValueError("model must be a string of at most 128 characters")
         if path == "/api/rollback":
             return self.workflow.learner.rollback()
         if path == "/api/job":
@@ -201,21 +234,45 @@ class ServiceApp:
             self._ab_score(ab_policy, result)
             if ab_policy is not None:
                 result["ab_policy"] = ab_policy
+            self._webhook("job_receipt", self._receipt_summary(result))
             return result
+        if path == "/api/job-stream":
+            if not isinstance(payload.get("job"), dict):
+                raise ValueError("job-stream needs a typed job object")
+            return self._job_stream(payload)
         if path == "/api/solve":
             ab_policy = self._ab_assign({"kind": "prompt"})
-            result = self.workflow.run_prompt(payload["prompt"], learn=payload.get("learn", True), explore=payload.get("explore", False), **{k: True for k in ("meta", "cache_prompt") if payload.get(k)})
+            routed = self._client_for(path, payload)
+            original = self.workflow.client
+            swapped = routed is not original
+            try:
+                if swapped:
+                    self.workflow.client = routed
+                result = self.workflow.run_prompt(payload["prompt"], learn=payload.get("learn", True), explore=payload.get("explore", False), **{k: True for k in ("meta", "cache_prompt") if payload.get(k)})
+            finally:
+                if swapped:
+                    self.workflow.client = original
             self._note_result(result)
             self._ab_score(ab_policy, result)
             if ab_policy is not None:
                 result["ab_policy"] = ab_policy
+            self._webhook("job_receipt", self._receipt_summary(result))
             return result
         if path == "/api/auto":
             options = {"learn": payload.get("learn", True), "explore": payload.get("explore", False)}
             options.update({k: True for k in ("meta", "cache_prompt") if payload.get(k)})
             if "use_memory" in payload:
                 options["use_memory"] = payload["use_memory"]
-            result = self.workflow.run_auto(payload["prompt"], **options)
+            routed = self._client_for(path, payload)
+            original = self.workflow.client
+            swapped = routed is not original
+            try:
+                if swapped:
+                    self.workflow.client = routed
+                result = self.workflow.run_auto(payload["prompt"], **options)
+            finally:
+                if swapped:
+                    self.workflow.client = original
             result["auto_commands"] = self._run_auto_commands(result)
             return result
         if path == "/api/memory/search":
@@ -298,7 +355,8 @@ class ServiceApp:
             from .game import game_study
             return game_study()
         if path == "/api/chat-stream":
-            return self._chat_stream(self._validate_messages(payload["messages"]))
+            return self._chat_stream(self._validate_messages(payload["messages"]),
+                                     client=self._client_for(path, payload))
         if path == "/api/vision":
             return self._vision(payload)
         if path == "/api/mcp":
@@ -330,7 +388,7 @@ class ServiceApp:
             pass  # no state dir: the ordinary chat path still works
         # The ordinary chat path never calls the learner or receipt writer.
         started = time.perf_counter()
-        response = self.workflow.client.chat(messages, max_tokens=None)
+        response = self._client_for("/api/chat", payload).chat(messages, max_tokens=None)
         elapsed = max(time.perf_counter() - started, 1e-9)
         choices = response.get("choices")
         reply = ""
@@ -371,7 +429,54 @@ class ServiceApp:
             raise ValueError(f"Chat exceeds {max_chars} characters")
         return messages
 
-    def _chat_stream(self, messages):
+    def _job_stream(self, payload):
+        """SSE progress frames around one synchronous job run: a start
+        event, ~1s heartbeats while a worker thread executes the exact
+        /api/job path, then the full result as a receipt event (or an
+        honest error event). The busy lock stays held for the whole
+        stream via the guarded-stream wrapper in handle()."""
+        from .sse import format_sse
+        holder = {"done": False, "result": None, "error": None}
+
+        def worker():
+            try:
+                ab_policy = self._ab_assign(payload["job"])
+                job_kind = payload["job"].get("kind") if isinstance(payload["job"], dict) else "unknown"
+                self._metric("jobs_" + str(job_kind))
+                result = self.workflow.run_job(
+                    payload["job"], learn=payload.get("learn", True),
+                    explore=payload.get("explore", False),
+                    **({"meta": True} if payload.get("meta") else {}))
+                self._note_result(result)
+                self._ab_score(ab_policy, result)
+                if ab_policy is not None:
+                    result["ab_policy"] = ab_policy
+                self._webhook("job_receipt", self._receipt_summary(result))
+                holder["result"] = result
+            except Exception as exc:
+                holder["error"] = str(exc)[:300]
+            finally:
+                holder["done"] = True
+
+        thread = threading.Thread(target=worker, daemon=True)
+        yield format_sse(event="start", data=json.dumps({"status": "running"}))
+        thread.start()
+        started = time.perf_counter()
+        while not holder["done"]:
+            time.sleep(0.25)
+            yield ": heartbeat\n\n"
+        thread.join(timeout=5)
+        if holder["error"] is not None:
+            yield format_sse(event="error", data=json.dumps({"error": holder["error"]}))
+            return
+        result = holder["result"]
+        if not isinstance(result, dict):
+            result = {"error": "job returned no result"}
+        yield format_sse(event="receipt", data=json.dumps(result))
+        yield format_sse(event="stats", data=json.dumps({
+            "elapsed_seconds": round(time.perf_counter() - started, 3)}))
+
+    def _chat_stream(self, messages, client=None):
         """Server-Sent Events over the real upstream token stream: one
         delta event per content delta, heartbeats, and a final stats
         event with the true wall time and tokens per second. When the
@@ -399,7 +504,7 @@ class ServiceApp:
         heartbeat = 0
         yield format_sse(event="start", data=json.dumps({"status": "streaming"}))
         try:
-            for event in self.workflow.client.chat_stream(messages, max_tokens=None):
+            for event in (client or self.workflow.client).chat_stream(messages, max_tokens=None):
                 if not isinstance(event, dict):
                     continue
                 delta = event.get("delta") or ""
@@ -515,6 +620,54 @@ class ServiceApp:
             raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
+
+    def _client_for(self, path, payload):
+        """A routed client for model-calling endpoints when
+        HELIX_MODEL_ROUTES is armed; otherwise the workflow's client."""
+        router = getattr(self, "_router", None)
+        if router is None:
+            return self.workflow.client
+        kind = None
+        if path in ("/api/job", "/api/solve", "/api/auto") and isinstance(payload, dict):
+            job = payload.get("job")
+            if isinstance(job, dict):
+                kind = job.get("kind")
+        requested_model = None
+        if path in ("/api/chat", "/api/chat-stream") and isinstance(payload, dict):
+            requested_model = payload.get("model")
+        base, model = router.resolve(kind, self.workflow.client.base_url,
+                                     self.workflow.client.model,
+                                     requested_model=requested_model)
+        if base == self.workflow.client.base_url and model == self.workflow.client.model:
+            return self.workflow.client
+        key = (base, model)
+        if key not in self._routed_clients:
+            from .client import LocalClient
+            self._routed_clients[key] = LocalClient(base, model)
+        return self._routed_clients[key]
+
+    def _receipt_summary(self, result):
+        """Compact receipt facts for webhooks: status/kind/strategy/cost.
+        Never the receipt itself, the prompt, or any secret."""
+        if not isinstance(result, dict):
+            return {"status": "unknown"}
+        receipt = result.get("receipt")
+        if not isinstance(receipt, dict):
+            return {"status": result.get("status", "unknown")}
+        arm = receipt.get("arm") if isinstance(receipt.get("arm"), dict) else {}
+        cost = receipt.get("cost") if isinstance(receipt.get("cost"), dict) else {}
+        return {"status": receipt.get("status"), "kind": receipt.get("kind"),
+                "strategy": arm.get("strategy"),
+                "cost": {key: cost.get(key) for key in
+                         ("evaluations", "verified_evaluations", "elapsed_ms")
+                         if key in cost}}
+
+    def _webhook(self, event, payload):
+        try:
+            from .webhooks import notify
+            notify(event, payload)
+        except Exception:
+            pass  # delivery can never break the request
 
     def _guarded_stream(self, generator):
         """Hold the busy lock for the stream's whole lifetime: released in
@@ -698,14 +851,16 @@ class ServiceApp:
             return store.advance(str(payload.get("goal_id", "")),
                                   str(payload.get("note", "")))
         if op == "complete":
-            return store.complete(str(payload.get("goal_id", "")),
-                                   str(payload.get("note", "")))
+            result = store.complete(str(payload.get("goal_id", "")),
+                                    str(payload.get("note", "")))
+            self._webhook("goal_completed", {"goal_id": str(payload.get("goal_id", ""))})
+            return result
         raise ValueError("op must be list, create, advance or complete")
 
 
     def _agent_action(self, payload):
         from .agent import (ActionLog, browse, env_command, http_request,
-                             make_file, search)
+                             make_file, observe, search)
         action = payload.get("action")
         args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
         log = ActionLog(Path(self.workflow.state_dir))
@@ -735,8 +890,11 @@ class ServiceApp:
             elif action == "search":
                 result = search(str(args.get("query", "")))
                 outcome = "ok" if result.get("status") else "error"
+            elif action == "observe":
+                result = observe(str(args.get("source", "") or ""))
+                outcome = "ok" if result.get("status") == 200 else "error"
             else:
-                raise ValueError("action must be http, browse, make_file, env or search")
+                raise ValueError("action must be http, browse, make_file, env, search or observe")
         except (ValueError, TypeError, OSError) as exc:
             outcome, result = "error", {"error": str(exc)[:300]}
         record = log.record(action, args, outcome, json.dumps(result)[:2000],
@@ -890,6 +1048,11 @@ def serve(state_dir, host="127.0.0.1", port=8092, base_url="http://127.0.0.1:809
     workflow = Workflow(state_dir, client=client)
     app = ServiceApp(workflow, port=port, token=token, remote_ok=remote_ok,
                      allow_model_weight_writes=allow_model_weight_writes)
+    try:
+        from .webhooks import notify
+        notify("service_started", {"port": port, "host": host, "upstream": client.base_url})
+    except Exception:
+        pass  # webhook delivery can never block the serve
     server = ThreadingHTTPServer((host, port), make_handler(app))
     server.daemon_threads = True
     reachable = "0.0.0.0" if remote_ok else "127.0.0.1"

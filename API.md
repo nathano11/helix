@@ -19,7 +19,7 @@ X-Qwen-Token header.
 | POST | /api/organism | {job, generations, branching, max_nodes, seed, timeout_ms} | One organism episode; every node carries its own verified receipt. |
 | POST | /api/solve | {prompt, learn, explore, meta} | Model-proposed pattern fit with held-out verification. |
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
-| POST | /api/chat | {messages} | Chat through the upstream model; rollback on divergence. |
+| POST | /api/chat | {messages} | Chat through the upstream model; rollback on divergence. | An optional model field routes the chat when HELIX_MODEL_ROUTES is armed. |
 | POST | /api/chat-stream | {messages} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate). |
 | POST | /api/vision | {prompt, images} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The upstream must support image_url parts. |
 | POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
@@ -27,6 +27,8 @@ X-Qwen-Token header.
 | POST | /api/voice/speak | {text} | Text-to-speech via HELIX_VOICE_TTS_CMD (espeak-ng default); returns wav base64. |
 | GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
 | GET | /api/tools | — | One-line catalog of all seven tool kinds (the context-free default). |
+| POST | /api/job-stream | {job, learn, explore, meta} | SSE progress around a job: start/heartbeats, then the full receipt as a receipt event (the busy lock is held for the whole stream). |
+| GET | /api/audit?tail=N | — | The policy audit trail (weight updates, memory policy accepts, router validation); 1-1000 events, honest empty when absent. |
 | POST | /api/tool-doc | {kind} | The deep documentation for one tool kind; 400 on unknown kinds. |
 | POST | /api/rollback | {} | Roll the model back to the last verified state. |
 | POST | /api/memory/search | {query, k, context} | Search the organism memory. |
@@ -40,7 +42,7 @@ X-Qwen-Token header.
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
 /policy LAYER DELTA, /brain, /status, /bench, /dataset, /goals, /act,
-/search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /help.
+/search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /quantum cost N | shor N [A] | lattice {...}, /prompt propose DELTA | list | baseline W JOBS | promote ID, /help.
 The rolling chat context lives in chat-context.json;
 /clear drops it and /compact archives it into memory.
 
@@ -63,6 +65,24 @@ state-live/ab-policy.json (live-ab-v1 schema) to route incoming
 deterministic hashing during burn-in, then epsilon-greedy with an
 untried-policy floor; verified receipts score 1.0. Each response
 carries ab_policy when the experiment is armed.
+
+## The quantum wing
+
+/quantum cost N - literature-based Shor cost (qubits/gates), labeled an
+estimate, never a run. /quantum shor N [A] - the exact classical
+post-processing of Shor (period via exact order computation, then
+gcd(a^(r/2)+-1, n)); n=15, a=2 returns factors [3,5] with the honest
+"period computed classically" note. /quantum lattice {...} - small SIS
+instances through the pinned LLL, accepted only by exact modular
+re-checking.
+
+## New config envs (all OFF by default)
+
+HELIX_MODEL_ROUTES (file), HELIX_WEBHOOK_URLS, HELIX_ADAPTIVE_PARAMS +
+HELIX_ADAPTIVE_STATE, HELIX_GUIDED_BUDGETS + HELIX_META_ROUTER_STATE,
+HELIX_PROMPT_AB, HELIX_NOTE_POLICY, HELIX_GPU_ECM, HELIX_VISION_SOURCE_URL,
+HELIX_MEMORY_EMBEDDINGS_URL/_MODEL/_DIMENSIONS. Every one is a measured
+experiment: unset means today's behavior, byte for byte.
 
 ## Learnable memory
 

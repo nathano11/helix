@@ -18,8 +18,10 @@ MAX_VERIFY_JOBS = 8
 
 def propose_weight_update(policy: dict, layer: str, delta: float,
                           verify_jobs: list[dict],
-                          allow_writes: bool = False) -> dict:
-    """Bounded, verified model-proposed weight change."""
+                          allow_writes: bool = False,
+                          state_dir=None) -> dict:
+    """Bounded, verified model-proposed weight change. When state_dir is
+    given, accepted changes land in the policy audit trail."""
     if not allow_writes:
         return {"accepted": False, "reason": "model weight writes disabled"}
     weights = policy.get("weights", {})
@@ -42,6 +44,11 @@ def propose_weight_update(policy: dict, layer: str, delta: float,
         if receipt.get("status") != "verified":
             return {"accepted": False,
                     "reason": f"verification job not verified: {receipt.get('status')}"}
+    if state_dir is not None:
+        from .audit import append_audit
+        append_audit(state_dir, "weight_update_accepted",
+                     {"layer": layer, "delta": delta,
+                      "verifications": len(verify_jobs)})
     return {"accepted": True, "weights": proposed["weights"],
             "verifications": len(verify_jobs)}
 

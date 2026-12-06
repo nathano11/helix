@@ -130,8 +130,15 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
                  "weight_writes": "enabled" if allow_model_weight_writes else "disabled",
                  "gate": "proposals pass through the verified weight gate only"}}
     (state_path / "brain.json").write_text(json.dumps(brain, indent=2,
-                                                      sort_keys=True),
-                                           encoding="utf-8")
+                                                       sort_keys=True),
+                                            encoding="utf-8")
+    try:
+        from .audit import append_audit
+        append_audit(state_path, "brain_policy_written",
+                     {"constants": len(brain.get("constants", {})),
+                      "weight_writes": brain.get("model_hook", {}).get("weight_writes")})
+    except ImportError:
+        pass  # the audit trail is optional for the brain writer
     quant_report = write_quantized_combo(str(combo_path), combo_state)
     return {"brain": brain, "episodes": episode_reports,
             "quantization": quant_report,

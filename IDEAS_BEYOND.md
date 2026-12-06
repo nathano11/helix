@@ -161,3 +161,33 @@ GAPS, ranked by expected value:
    sentinel notes.
 7. [OPEN] GPU batched sieving (probe exists), multi-model routing,
    webhooks, audit trail - see FEATURES.md.
+
+
+## GPU ECM verdict (measured 2026-12-05, gpu-curves)
+
+The one GPU door with a real chance: batched ECM stage-1 (Montgomery
+x:z ladder, p~2^22, B1=1024, 1478 ladder bits, bit-identical across all
+implementations, verified against a pure-Python reference).
+
+| batch | CPU numpy | cupy elementwise | cupy FUSED (thread/curve) | fused speedup |
+|---|---|---|---|---|
+| 1 | 13.6 ms | 313.9 ms | 4.0 ms | 3.41x |
+| 16 | 14.5 ms | 312.6 ms | 4.1 ms | 3.56x |
+| 64 | 17.7 ms | 314.6 ms | 4.1 ms | 4.27x |
+| 256 | 33.0 ms | 313.3 ms | 4.2 ms | 7.94x |
+
+(Spark GB10 Blackwell, cupy 14.2.0, ~/cupy-probe venv. Local RTX 5090:
+6.5x at batch 1 up to 12.1x at batch 256, same shape.)
+
+VERDICT: WON at batch >= 16 (criterion: >= 1.5x). The trap that lost
+before was per-operation kernel launches (elementwise: ~0.05x - launch
+overhead). The winning structure: ONE fused kernel, one thread per
+curve, the whole ladder in registers, one launch for the batch.
+Transfers are negligible (tiny arrays).
+
+Integration sketch (next measured wave): HELIX_GPU_ECM=on arms.py
+env-gated path - batch ECM curves through a fused RawKernel with the
+SAME modmul sequence as the CPU path (bit-identical), pure-Python
+fallback when cupy is absent. Candidate factors still go through the
+independent exact checker, so the GPU can never fabricate a result -
+it only accelerates candidate generation.

@@ -302,5 +302,145 @@ class WorkflowTests(unittest.TestCase):
             client.chat([], adapter={"id": 0, "scale": float("nan")})
 
 
+    def test_guided_budgets_replace_fixed_hint_when_armed(self):
+        import os
+        from unittest import mock
+        from qwen_learning.meta_router import MetaRouter, MIN_TRIALS
+        with tempfile.TemporaryDirectory() as root:
+            meta = Path(root) / "meta"
+            router = MetaRouter(str(meta))
+            for _ in range(MIN_TRIALS):
+                router.observe("bounded_integer_minimization:small", "enumerate",
+                               {"status": "verified",
+                                "cost": {"verified_evaluations": 500, "evaluations": 500}})
+            client = FakeClient(make_job([2, 7, 8]))
+            with mock.patch.dict(os.environ, {"HELIX_GUIDED_BUDGETS": "on",
+                                              "HELIX_META_ROUTER_STATE": str(meta)}):
+                Workflow(root, client).run_auto("Find the best integer for those measurements")
+            system = client.calls[0][0][0]["content"]
+            self.assertNotIn("10000 evaluations", system)
+            self.assertIn("1000 evaluations", system)  # median 500 * 2, clamped floor
+
+    def test_prompt_ab_selects_and_scores_on_verified_outcomes(self):
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as root:
+            ab_dir = Path(root) / "prompt-ab"
+            ab_dir.mkdir()
+            (ab_dir / "ab-policy.json").write_text(json.dumps({
+                "version": "live-ab-v1", "experiment": "prompt-ab", "epsilon": 0.0,
+                "burn_in": 0,
+                "policies": {"standard": {"weights": {}, "trials": 0, "wins": 0.0},
+                             "variant": {"weights": {}, "trials": 0, "wins": 0.0}}}))
+            client = FakeClient(make_job([2, 7, 8]))
+            with mock.patch.dict(os.environ, {"HELIX_PROMPT_AB": "on"}):
+                result = Workflow(root, client).run_auto(
+                    "Find the best integer for those measurements")
+            self.assertIn(result["prompt_ab"], {"standard", "variant"})
+            policy = json.loads((ab_dir / "ab-policy.json").read_text())
+            trials = sum(p["trials"] for p in policy["policies"].values())
+            self.assertEqual(trials, 1)
+            wins = sum(p["wins"] for p in policy["policies"].values())
+            self.assertEqual(wins, 1.0)
+
+    def test_prompt_ab_off_by_default(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = FakeClient(make_job([2, 7, 8]))
+            result = Workflow(root, client).run_auto(
+                "Find the best integer for those measurements")
+            self.assertNotIn("prompt_ab", result)
+            self.assertFalse((Path(root) / "prompt-ab").exists())
+
+class GuidedBudgetAndPromptAbTests(unittest.TestCase):
+    def _auto_client(self):
+        return FakeClient({"kind": "integer_factorization",
+                           "problem": {"n": 12}})
+
+    def test_guidance_off_keeps_the_exact_original_instruction(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {}, clear=True):
+                client = FakeClient({"kind": "integer_factorization", "problem": {"n": 10403}})
+                work = Workflow(tmp, client=client)
+                work.run_prompt("Factor 10403", learn=False)
+                system = client.calls[0][0][0]["content"]
+                self.assertIn("Use at most 10000 evaluations and 1000 ms when no budget is supplied.",
+                              system)
+                self.assertIn("HELIX", system)  # the SYSTEM_PROMPT prefix rides along
+
+    def test_guidance_uses_measured_medians_when_armed(self):
+        import os
+        from unittest.mock import patch
+        from qwen_learning.meta_router import MetaRouter, MIN_TRIALS
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = str(Path(tmp) / "meta")
+            router = MetaRouter(meta)
+            for _ in range(MIN_TRIALS):
+                router.observe("integer_factorization:medium", "wheel_trial",
+                               {"status": "verified",
+                                "cost": {"verified_evaluations": 250000}})
+            with patch.dict(os.environ, {"HELIX_GUIDED_BUDGETS": "on",
+                                         "HELIX_META_ROUTER_STATE": meta}):
+                client = FakeClient({"kind": "integer_factorization", "problem": {"n": 10403}})
+                work = Workflow(tmp, client=client)
+                work.run_prompt("Factor 10403", learn=False)
+                system = client.calls[0][0][0]["content"]
+                self.assertIn("500000 evaluations and 1000 ms", system)
+                self.assertNotIn("10000 evaluations and 1000 ms", system)
+
+    def test_guidance_broken_meta_state_keeps_fixed_text_and_clamps(self):
+        import os
+        from unittest.mock import patch
+        from qwen_learning.meta_router import MetaRouter, MIN_TRIALS
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = str(Path(tmp) / "meta")
+            Path(meta).mkdir(parents=True, exist_ok=True)
+            (Path(meta) / "meta-router.json").write_text("{not json")
+            with patch.dict(os.environ, {"HELIX_GUIDED_BUDGETS": "on",
+                                         "HELIX_META_ROUTER_STATE": meta}):
+                client = FakeClient({"kind": "integer_factorization", "problem": {"n": 10403}})
+                work = Workflow(tmp, client=client)
+                work.run_prompt("Factor 10403", learn=False)
+                system = client.calls[0][0][0]["content"]
+                self.assertIn("10000 evaluations and 1000 ms", system)
+            # Clamp bounds measured directly.
+            router = MetaRouter(str(Path(tmp) / "meta2"))
+            for _ in range(MIN_TRIALS):
+                router.observe("c", "s", {"status": "verified",
+                                          "cost": {"verified_evaluations": 2_000_000}})
+            with patch.dict(os.environ, {"HELIX_META_ROUTER_STATE": str(Path(tmp) / "meta2")}):
+                work2 = Workflow(tmp, client=client)
+                self.assertEqual(work2._guided_budget_hint(), 1_000_000)
+
+    def test_prompt_ab_off_leaves_no_trace(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {}, clear=True):
+                work = Workflow(tmp, client=self._auto_client())
+                result = work.run_auto("Factor 12")
+                self.assertNotIn("prompt_ab", result)
+                self.assertFalse((Path(tmp) / "prompt-ab" / "ab-policy.json").exists())
+
+    def test_prompt_ab_on_assigns_scores_and_survives_corrupt_state(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"HELIX_PROMPT_AB": "on"}):
+                work = Workflow(tmp, client=self._auto_client())
+                result = work.run_auto("Factor 12")
+                self.assertIn(result["prompt_ab"], {"standard", "variant"})
+                self.assertTrue((Path(tmp) / "prompt-ab" / "ab-policy.json").is_file())
+                policy = json.loads((Path(tmp) / "prompt-ab" / "ab-policy.json").read_text())
+                self.assertEqual(policy["experiment"], "prompt-ab")
+        with tempfile.TemporaryDirectory() as tmp2:
+            (Path(tmp2) / "prompt-ab").mkdir()
+            (Path(tmp2) / "prompt-ab" / "ab-policy.json").write_text("garbage")
+            with patch.dict(os.environ, {"HELIX_PROMPT_AB": "on"}):
+                work2 = Workflow(tmp2, client=self._auto_client())
+                result2 = work2.run_auto("Factor 12")
+                self.assertIn("prompt_ab", result2)
+
 if __name__ == "__main__":
     unittest.main()

@@ -717,6 +717,14 @@ class MemoryStore:
             except OSError:
                 pass
             raise
+        try:
+            from .audit import append_audit
+            append_audit(self.path.parent, "memory_policy_accepted",
+                         {"overlap": proposed["overlap"], "recency": proposed["recency"],
+                          "old_wins": old_wins, "new_wins": new_wins,
+                          "total": len(picks)})
+        except ImportError:
+            pass  # the audit trail is optional for the memory gate
         return {"accepted": True, "old_wins": old_wins, "new_wins": new_wins,
                 "total": len(picks), "policy": proposed}
 

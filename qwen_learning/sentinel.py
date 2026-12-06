@@ -14,6 +14,7 @@ oldest turns archive.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -112,20 +113,127 @@ class Sentinel:
         turns.append({"role": "assistant", "content": content[:MAX_TURN_CHARS],
                       "at": int(time.time())})
         # The important stuff only: verified events in the reply (commands
-        # the harness itself verified) get notes - never raw text.
+        # the harness itself verified) get notes - never raw text. With
+        # HELIX_NOTE_POLICY=on the note set itself is learned: markers whose
+        # notes are never picked get pruned by measurement, never by taste.
+        note_policy_on = os.environ.get("HELIX_NOTE_POLICY") == "on"
+        active_markers = self._note_policy_active() if note_policy_on else None
         for marker in ("verified", "goal", "learned"):
+            if active_markers is not None and marker not in active_markers:
+                continue
             if marker in content.lower()[:2000] and self.note_fn is not None:
                 note = ("Neverending observation (" + marker + "): "
                         + content[:400])
                 try:
-                    self.note_fn(note)
+                    entry = self.note_fn(note)
                     notes.append(marker)
+                    if note_policy_on:
+                        self._note_recorded(marker, entry)
                 except (ValueError, OSError):
                     pass
+        if note_policy_on:
+            self._note_policy_cycle()
         save_conversation(self.state_dir, turns)
         self.cycles += 1
         return {"cycle": self.cycles, "reply_chars": len(content),
                 "notes": notes, "context_turns": len(turns)}
+
+    NOTE_POLICY_FILE = "note-policy.json"
+    NOTE_MARKERS = ("verified", "goal", "learned")
+
+    def _note_policy_path(self):
+        return Path(self.state_dir) / self.NOTE_POLICY_FILE
+
+    def _note_policy_active(self):
+        path = self._note_policy_path()
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                active = payload.get("active") if isinstance(payload, dict) else None
+                if isinstance(active, list):
+                    return [str(m) for m in active if str(m) in self.NOTE_MARKERS]
+            except (OSError, ValueError):
+                pass
+        return list(self.NOTE_MARKERS)
+
+    def _note_recorded(self, marker, entry):
+        """Count one note; remember which note ids a marker produced."""
+        path = self._note_policy_path()
+        data = {}
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        markers = data.setdefault("markers", {})
+        cell = markers.get(marker)
+        if not isinstance(cell, dict):
+            cell = {}
+        cell["noted"] = int(cell.get("noted", 0)) + 1
+        markers[marker] = cell
+        note_id = entry.get("id") if isinstance(entry, dict) else None
+        if note_id:
+            ids = data.setdefault("note_ids", {}).setdefault(marker, [])
+            if not isinstance(ids, list):
+                ids = []  # hostile state: a non-list ledger is discarded, never trusted
+            ids.append(str(note_id))
+            data["note_ids"][marker] = ids[-64:]
+        try:
+            path.write_text(json.dumps(data), encoding="utf-8")
+        except OSError:
+            pass  # the note policy can never break the loop
+
+    def _note_policy_cycle(self):
+        """Every 8 cycles, prune markers whose notes are never picked -
+        measured usefulness only (memory picks), logged to the audit trail."""
+        if not self.cycles or (self.cycles + 1) % 8:  # prune on the just-completed 8th cycle
+            return
+        path = self._note_policy_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        winners = set()
+        picks_path = Path(self.state_dir) / "memory-picks.jsonl"
+        try:
+            for line in picks_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    pick = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(pick, dict) and pick.get("winner"):
+                    winners.add(str(pick["winner"]))
+        except OSError:
+            pass
+        markers = data.get("markers", {})
+        note_ids = data.get("note_ids", {})
+        active = data.get("active")
+        if not isinstance(active, list):
+            active = list(self.NOTE_MARKERS)
+        pruned = []
+        for marker in list(active):
+            cell = markers.get(marker, {})
+            noted = int(cell.get("noted", 0)) if isinstance(cell, dict) else 0
+            if noted < 8:
+                continue
+            useful = sum(1 for nid in note_ids.get(marker, []) if nid in winners)
+            if useful / noted < 0.1:
+                active.remove(marker)
+                pruned.append({"marker": marker, "noted": noted, "useful": useful})
+        if not pruned:
+            return
+        data["active"] = active
+        try:
+            path.write_text(json.dumps(data), encoding="utf-8")
+            from .audit import append_audit
+            for entry in pruned:
+                append_audit(self.state_dir, "note_policy_pruned", entry)
+        except (OSError, ImportError):
+            pass  # pruning is measurement, never a hard requirement
 
     def start(self) -> None:
         if self.running:

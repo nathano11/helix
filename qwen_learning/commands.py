@@ -11,7 +11,7 @@ from pathlib import Path
 
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
             "/bench", "/dataset", "/goals", "/act", "/search",
-            "/tools", "/tool", "/memory", "/help")
+            "/tools", "/tool", "/memory", "/quantum", "/prompt", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
@@ -23,7 +23,9 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "/search QUERY - search the web through the SearXNG engine; "
         "/tools - one-line catalog of every tool; /tool KIND - deep doc for one tool; "
         "/memory policy | pick ID | propose {'overlap': w, 'recency': w} - inspect or "
-        "improve the memory scoring (measured, gated).")
+        "improve the memory scoring (measured, gated); "
+        "/quantum cost N | shor N [A] | lattice {...} - the honest quantum wing. "
+        "/prompt propose DELTA | list | baseline W JOBS | promote ID [OUTCOMES] - propose a prompt delta through the measured gate.")
 
 
 def _context_path(state_dir) -> Path:
@@ -197,6 +199,33 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         except KeyError:
             return {"command": name, "error": "unknown tool kind: " + kind,
                     "kinds": list(KNOWN_KINDS)}
+    if name == "/prompt":
+        from .prompt_gate import (propose_prompt, list_candidates,
+                                  record_baseline, promote_after_replay)
+        try:
+            sub = parts[1] if len(parts) > 1 else "list"
+            if sub == "list":
+                return {"command": name, "candidates": list_candidates(state)}
+            if sub == "propose":
+                return {"command": name, **propose_prompt(state, " ".join(parts[2:]))}
+            if sub == "baseline" and len(parts) >= 4:
+                return {"command": name, **record_baseline(state, int(parts[2]), int(parts[3]))}
+            if sub == "promote" and len(parts) >= 3:
+                outcomes = None
+                if len(parts) > 3:
+                    outcomes = json.loads(" ".join(parts[3:]))
+                return {"command": name, **promote_after_replay(state, parts[2], outcomes)}
+            return {"command": name, "usage": "/prompt propose DELTA | list | baseline W JOBS | promote ID [OUTCOMES]"}
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            return {"command": name, "error": str(exc)[:200]}
+    if name == "/quantum":
+        from .quantum import quantum_command
+        try:
+            return {"command": name,
+                    **quantum_command(stripped[len(parts[0]):].strip())}
+        except (ValueError, KeyError, TypeError, IndexError, json.JSONDecodeError) as exc:
+            return {"command": name, "error": str(exc)[:200],
+                    "usage": "/quantum cost N | shor N [A] | lattice {'A': [[..]], 't': [..], 'q': N}"}
     if name == "/memory":
         return _memory_command(parts, stripped, memory)
     if name == "/act":

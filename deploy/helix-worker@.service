@@ -5,9 +5,9 @@ Wants=network-online.target llama.service helix.service
 
 [Service]
 User=nollspark
-# %h is the service user's home (/home/nollspark); the repo checkout and the
-# shared company state root are the same paths the other HELIX units use.
-WorkingDirectory=%h/helix
+# Literal paths (not %h): in a system unit %h is the manager's home (/root),
+# not the service user's home, and the other HELIX units use these literals too.
+WorkingDirectory=/home/nollspark/helix
 Environment=HOME=/home/nollspark
 Environment=PYTHONUNBUFFERED=1
 Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
@@ -22,7 +22,7 @@ Environment=HELIX_COMPANY_WORKERS=on
 # helix-worker@<name>.service to match the roster, and
 #   python -m qwen_learning.worker --state ... --instance NAME --once
 # runs one honest cycle by hand for debugging.
-ExecStart=/home/nollspark/helix/.venv/bin/python -B -m qwen_learning.worker --state %h/helix-state --instance %i --loop --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b
+ExecStart=/home/nollspark/helix/.venv/bin/python -B -m qwen_learning.worker --state /home/nollspark/helix-state --instance %i --loop --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b
 # Restart=always covers a crash, an OOM kill or a plain "kill" of the process:
 # the driver exits 0 on an honest refusal (settings off / not a member) and the
 # unit simply comes back and re-checks; systemctl stop still stops it.

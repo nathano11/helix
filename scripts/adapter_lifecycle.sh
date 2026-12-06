@@ -38,10 +38,13 @@ usage() { sed -n '2,26p' "$0"; }
 note() { printf '[adapter] %s\n' "$*" >&2; }
 fail() { printf '[adapter] ERROR: %s\n' "$*" >&2; exit 1; }
 
+# The Spark has a NOPASSWD drop-in for the units this script touches, so the
+# normal path is plain 'sudo -n' and never reads stdin (an SSH-invoked run must
+# not block waiting for a password). Set HELIX_SUDO_PASS only on a box without
+# that drop-in; there is deliberately no stdin password prompt here.
 PW=${HELIX_SUDO_PASS:-}
-if [ -z "$PW" ] && [ ! -t 0 ]; then IFS= read -r PW || true; fi
 sudo_run() {
-  if [ -n "$PW" ]; then printf '%s\n' "$PW" | sudo -S -p '' "$@"; else sudo "$@"; fi
+  if [ -n "$PW" ]; then printf '%s\n' "$PW" | sudo -S -p '' "$@"; else sudo -n "$@"; fi
 }
 adapter_cli() { "$PY" -B -m qwen_learning --state "$STATE" adapter "$@"; }
 json_get() {

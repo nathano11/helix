@@ -9,3 +9,6 @@ __pycache__/
 *.lock
 .DS_Store
 *.egg-info/
+
+# literal tilde dir: this python resolves site-packages relative to cwd
+/~

@@ -9,7 +9,8 @@ def output(value):
     print(json.dumps(value, indent=2, allow_nan=False))
 
 
-def main():
+def build_parser():
+    """The complete CLI parser, testable without executing a command."""
     parser = argparse.ArgumentParser(description="Local Qwen verified learning sidecar")
     parser.add_argument("--state", default="state")
     parser.add_argument("--base-url", default="http://127.0.0.1:8091")
@@ -164,6 +165,10 @@ def main():
     sub.add_parser("preflight", help="Read model health and available capabilities")
     server = sub.add_parser("serve", help="Start optional local UI on a separate port")
     server.add_argument("--port", type=int, default=8092)
+    server.add_argument("--host", default="127.0.0.1",
+                        help="bind address: 127.0.0.1 (default) or 0.0.0.0 for remote access")
+    server.add_argument("--token", default=None,
+                        help="pre-shared session token for remote use (required in practice on 0.0.0.0)")
     inspect = sub.add_parser("router-inspect", help="Inspect source GGUF router shapes without loading weights")
     inspect.add_argument("models", nargs="+", type=Path)
     inspect.add_argument("--layer", type=int, default=0)
@@ -175,7 +180,11 @@ def main():
     stage.add_argument("--step-norm", type=float, default=0.01)
     check = sub.add_parser("router-check", help="Verify candidate bytes and bounded tensor content")
     check.add_argument("manifest", type=Path)
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
     if args.command in ("tune-batches", "batch-policy", "batch-rollback"):
         from .bottleneck_learning import BottleneckTuner
         tuner = BottleneckTuner(Path(args.state) / "bottlenecks")
@@ -440,7 +449,8 @@ def main():
         return
     if args.command == "serve":
         from .service import serve
-        serve(args.state, port=args.port, base_url=args.base_url, model=args.model)
+        serve(args.state, port=args.port, base_url=args.base_url, model=args.model,
+              host=args.host, token=args.token)
         return
     if args.command == "demo":
         from .demo import run_demo

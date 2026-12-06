@@ -216,6 +216,16 @@ class ServiceIntegrationTests(unittest.TestCase):
         status, _, _ = self.call("/api/chat", {"messages": [{"role": "user", "content": "hi"}] * 40})
         self.assertEqual(status, 400)
 
+    def test_serve_cli_accepts_host_and_token(self):
+        from qwen_learning.__main__ import build_parser
+        parser = build_parser()
+        args = parser.parse_args(["serve", "--host", "0.0.0.0",
+                                  "--port", "8094", "--token", "t"])
+        self.assertEqual(args.command, "serve")
+        self.assertEqual(args.host, "0.0.0.0")
+        self.assertEqual(args.port, 8094)
+        self.assertEqual(args.token, "t")
+
     def test_status_advertises_service_capabilities(self):
         status, ctype, raw = self.app.handle("GET", "/api/status", self.headers)
         self.assertEqual(status, 200)

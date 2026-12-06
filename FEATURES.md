@@ -278,3 +278,38 @@ Every feature a serious harness needs, with its status.
       faster at scale 1.0 but failed a frozen exact-answer case; scale 0.25
       preserved answers with no cost gain. The server was returned to base
       behaviour; docs/ADAPTERS.md and docs/HANDOFF.md carry the details.
+
+## Measurement and hardening wave (2026-12-06, wave 4)
+- [x] Tool-selection-policy A/B: `scripts/tool_policy_ab.py` +
+      `python -m qwen_learning tool-policy ab` measures the advisory hint ON vs
+      OFF on a fixed prompt set against one frozen policy snapshot, in isolated
+      scratch runs with the A/B's own observation hooks disabled; bounded
+      artifact, dry-run, blocked/disabled/no_evidence statuses, tests. Live
+      pilot (3 prompts, 600-token cap): artifact completed, hint target
+      harness_exec adoption delta 0.0%; full 10-prompt run supported but slow
+      on this 32k-token-per-call model (honest limit recorded).
+- [x] Multi-user hardening: per-identity token-bucket chat rate limit
+      (chat_rate_limit_per_min 1..600, 429 + Retry-After on /api/chat and
+      /api/chat-stream, legacy per-IP fallback), bounded sign-in audit
+      (0600 JSONL, 1024 newest, no credentials, operator-only
+      GET /api/user/audit + `users audit` CLI + dashboard card), documented
+      password reset; live temp-state HTTP proof (member 403s, operator audit
+      200, chat 200 then 429 with Retry-After).
+- [x] Company tick timer: helix-company-tick.service/.timer (oneshot every
+      5 min, Persistent, no model/sudo/network) + scripts/company_tick.py
+      gated wrapper; deploy installs/enables/restarts the timer; live fire at
+      17:25:03 with a bounded JSON summary and next elapse 17:30.
+- [x] Prompt-masked SFT + tunable LR/rank: FINETUNE_MASK_PROMPTS (prompt labels
+      -100, fallbacks on mismatch), FINETUNE_LEARNING_RATE (1e-6..1e-2),
+      FINETUNE_LORA_RANK (1..64), summary records all three; FINETUNE_MAX_STEPS
+      now honored.
+- [x] Measured adapter frontier: four real GGUF artifacts, nine evaluation
+      reports, zero candidates and zero active - routing tie (ratio 1.027),
+      responses-96 2.54x faster but wrong on a frozen arithmetic case, masked
+      lr 5e-5 correct but 6% slower, masked lr 2e-4 2.54x faster with the same
+      arithmetic regression; server returned to base. The gate refused every
+      faster-but-wrong and correct-but-no-gain candidate, and the next training
+      target (short complete reasoning traces + carry coverage) is documented.
+- [x] Settings registry 48 entries; docs USERS/SETTINGS/TOOL_POLICY/COMPANY/
+      ADAPTERS/FINETUNE_PLAN/HANDOFF updated; full suite 1187 passed,
+      12 skipped, 2202 subtests.

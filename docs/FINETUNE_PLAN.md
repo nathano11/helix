@@ -212,3 +212,23 @@ base behaviour (unstaged; `/lora-adapters` empty). The next training target is
 explicit: preserve every frozen/protected case while winning the paired
 wall-time majority. Six evaluation reports (both adapters) are stored under
 `<state>/adapters/reports/`; docs/ADAPTERS.md has the full live evidence.
+
+## 2026-12-06: prompt-masked candidates (still rejected - the gate is doing its job)
+
+The pipeline now supports prompt-masked SFT (labels -100 on the user prompt, only
+the assistant answer is trained) plus FINETUNE_LEARNING_RATE and
+FINETUNE_LORA_RANK. Two more candidates were trained and measured:
+
+| run | config | train/val | eval_loss | frozen quality at best scale | median cost ratio | gate |
+|---|---|---|---|---|---|---|
+| `finetune-masked-r8-lr5e5` (artifact `lora-15a657ad5529d002`) | 80 steps, masked, lr 5e-5, rank 8 | 77/19 | 0.242 | identical on all frozen cases | 1.061 (slower) | rejected: per_case_cost_regression + no_repeatable_quality_or_cost_gain |
+| `finetune-masked-r8-lr2e4` (artifact `lora-c29e94ad007759f6`) | 80 steps, masked, lr 2e-4, rank 8 | 77/19 | 0.039 | **regressed** frozen_short_arithmetic (`1955` instead of `3955`) | **0.393 (2.54x faster)** | rejected: previous_pass_regression + quality_regression |
+
+Both were returned to base behaviour after evaluation (unstaged); the registry
+now holds four rejected adapter artifacts and nine evaluation reports, zero
+candidates and zero active. The measured frontier is consistent across four
+adapter variants: direct-answer style buys ~2.5x speed but changes exact
+answers; correctness-preserving scales show no repeatable cost gain. The next
+training target is explicit: supervise *short but complete* reasoning traces
+(not answer-only targets) or add arithmetic coverage that preserves carries,
+then re-measure the same frozen suite.

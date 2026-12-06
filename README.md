@@ -95,7 +95,7 @@ HELIX runs under systemd on the DGX Spark (port 8094, model qwen4-35b-a3b at the
 
 The page embeds the session token automatically - open the URL and it works, desktop or mobile. See docs/DEPLOY.md for the update cycle and the honest environment notes.
 
-One-command updates: `bash scripts/spark_deploy.sh` on the Spark (or `./scripts/spark_deploy.ps1` from Windows) pulls, installs the systemd units when they changed (including the `helix-worker@.service` template and the adapter-aware model launch script), restarts `llama.service`, `helix.service` and `helix-autonomy.service`, and verifies health. Add `--model` to also reinstall and restart the model server.
+One-command updates: `bash scripts/spark_deploy.sh` on the Spark (or `./scripts/spark_deploy.ps1` from Windows) pulls, installs the systemd units when they changed (including the `helix-worker@.service` template, the `helix-company-tick.timer` and the adapter-aware model launch script), restarts `llama.service`, `helix.service` and `helix-autonomy.service`, and verifies health. Add `--model` to also reinstall and restart the model server.
 
 ## Operator terminal bridge (exec)
 
@@ -206,17 +206,32 @@ rollback. Nothing deploys automatically and the model has no mutation tool; a
 rejected gate is a recorded result that permits no activation.
 `scripts/adapter_lifecycle.sh` drives it, `GET /api/adapters` and the dashboard
 Adapters card are read-only, and the full contract is in
-[docs/ADAPTERS.md](docs/ADAPTERS.md). Two real adapters were measured live and
-both were **rejected** by the gate, so no activation was recorded: the 20-step
-routing adapter tied quality with a median wall-time ratio of 1.027, and the
-80-step response-style adapter was 2.54x faster at scale 1.0 but failed a
-frozen exact-answer case (a quality regression is unreleasable), while scale
-0.25 preserved every answer but showed no cost gain. That is the gate working:
-faster-but-wrong and correct-but-no-gain both stay undeployed, and the server
-was returned to base behaviour.
+[docs/ADAPTERS.md](docs/ADAPTERS.md). Four real adapters were measured live and
+all were **rejected** by the gate, so no activation was recorded: the 20-step
+routing adapter tied quality (median wall-time ratio 1.027); the 80-step
+response-style adapter was 2.54x faster at scale 1.0 but returned 1955 instead
+of 3955 on a frozen arithmetic case (correctness-preserving scale 0.25 had no
+gain); prompt-masked SFT candidates with labels on the answer only were
+correct but 6% slower at lr 5e-5, and 2.54x faster with the same arithmetic
+regression at lr 2e-4. That is the gate working: faster-but-wrong and
+correct-but-no-gain both stay undeployed, and the server was returned to base
+behaviour.
+
+**Runtime measurement and hardening (wave 4).** The advisory tool-selection
+hint can now be measured: `python -m qwen_learning tool-policy ab` runs a fixed
+prompt set with the hint ON and OFF against one frozen policy snapshot, in
+fresh scratch state, with the A/B's own observations suppressed, and records a
+bounded comparison artifact (docs/TOOL_POLICY.md). Multi-user got per-identity
+chat rate limits (token bucket, `chat_rate_limit_per_min`, 429 + Retry-After on
+chat/chat-stream), a bounded sign-in audit (`GET /api/user/audit`, `users
+audit`, dashboard card; no credentials stored, operator-only), and a documented
+password-reset path (docs/USERS.md). Company completion evidence now advances
+on its own: `helix-company-tick.timer` runs a bounded `company.tick` every five
+minutes (systemd oneshot, no model/sudo) so tagged replies are observed even
+when the autonomy driver restarts (docs/COMPANY.md).
 
 **Every switch is toggleable at runtime.** A central registry
-([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (47 entries,
+([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (48 entries,
 including the new company/autonomy/tool-policy/multiuser/extensions gates) with
 kind, default and description. Effective value = state override
 (`<state>/settings.json`) > environment > default; operator mutations are

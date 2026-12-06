@@ -429,6 +429,24 @@ evidence, and no result is fed back automatically.
   the workflow result that followed, which may have been produced by another tool
   or the main math flow.
 
+### Live pilot (2026-12-06, Spark)
+
+* The full fixed 10-prompt run is impractical on this 1M-context model because
+  one workflow call may generate up to 32,768 tokens (the first attempt rambled
+  more than 10k tokens on a single call and was stopped). A bounded pilot ran a
+  reduced 3-prompt subset (`search_web`, `docs`, `none`) with a 600-token
+  client cap: artifact `status=completed`, `prompt_count=3`, 6 measured rows,
+  written atomically to `<state>/tool-policy-ab.json` (9,222 bytes) with a
+  `tool_policy_ab_written` audit event.
+* Live frozen store: 273 observations, 1 bucket; the only hint target was
+  `search_web -> harness_exec`. Neither arm adopted `harness_exec` (0.0% vs
+  0.0%, delta 0), tool calls 3.00 vs 3.00 per run, verified/useful/error rounds
+  0/0/9 (hint_on) vs 0/3/6 (hint_off). The search tools themselves errored in
+  that window (SearXNG/network), so this pilot proves the measurement pipeline
+  and artifact end-to-end on the live box; it is not evidence about the hint's
+  value. The full run stays supported for a quiet window or a smaller output
+  budget; the A/B never writes its outcome back as evidence.
+
 ---
 
 ## 11. Tests

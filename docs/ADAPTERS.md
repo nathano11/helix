@@ -255,7 +255,7 @@ behaviour (`/lora-adapters` empty after the final unstage; n_ctx 1048576).
   quality was identical but there was no cost gain (ratio 1.02 ->
   `no_repeatable_quality_or_cost_gain`, rejected); at scale 0.5 the calibration
   trials did not produce a complete eligible candidate (rejected without a
-  gate). All six evaluation reports are stored under
+  gate). The evaluation reports are stored under
   `<state>/adapters/reports/` and are visible in GET /api/adapters and the
   learned ledger.
 - This is the gate doing its job: a much faster adapter that changes exact
@@ -276,3 +276,28 @@ behaviour (`/lora-adapters` empty after the final unstage; n_ctx 1048576).
   llama.cpp server (register -> candidate report -> mark-activated -> status
   active -> mark-rolledback -> status inactive); a passing candidate on this
   box is the remaining live step.
+
+### Second-generation candidates (prompt-masked SFT, 2026-12-06 ~17:00)
+
+Two more candidates used the prompt-masked SFT pipeline (labels masked on the
+user prompt; only the assistant answer is trained) so the direct-answer style
+could be learned without corrupting the prompt format. Both were rejected:
+
+| candidate | training | eval_loss | scale 1.0 quality | median cost ratio | verdict |
+|---|---|---|---|---|---|
+| `lora-15a657ad5529d002` (masked, lr 5e-5, rank 8) | 80 steps, 77/19 | 0.242 | identical to baseline on all frozen cases | 1.061 (slower) | rejected: per_case_cost_regression, no_repeatable_quality_or_cost_gain |
+| `lora-c29e94ad007759f6` (masked, lr 2e-4, rank 8) | 80 steps, 77/19 | 0.039 | **regressed** frozen_short_arithmetic: returned `1955` instead of `3955` | **0.393 (2.54x faster)** | rejected: previous_pass_regression, quality_regression |
+
+The second candidate, like the first response-style adapter before it, is a
+clean demonstration of the exact tradeoff the gate exists to catch: suppressing
+the chain of thought makes the model ~2.5x faster but changes a computed exact
+answer (`137*29-18` becomes `1955`). At scale 0.75 its calibration trials did
+not produce a complete eligible candidate (rejected without a gate); at 0.25 the
+earlier response adapter preserved answers but had no cost gain. So across four
+trained adapters and nine stored reports no configuration is both
+correctness-preserving and repeatably faster on this frozen suite. The
+correctness-first next target is explicit: train with *short but complete*
+reasoning traces in the labels (not answer-only targets), or add arithmetic
+coverage that preserves carries, and re-measure. No activation exists; the
+registry shows four rejected artifacts and the server is unstaged back to base
+behaviour.

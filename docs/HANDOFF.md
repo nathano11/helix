@@ -1,11 +1,83 @@
-# HANDOFF — session state (2026-12-06 ~16:25 America/Chicago)
+# HANDOFF — session state (2026-12-06 ~17:45 America/Chicago)
 
-Wave 3 closes the fine-tune adapter loop's missing middle (convert -> register ->
-staged evaluate -> measured gate -> instant activation/rollback with recorded
-evidence) and makes company workers real supervised processes. It builds on the
-deployed wave 2 (accounts/saved chats, company mode, full autonomy, settings,
-learned tool selection). Everything below is committed, pushed, deployed and
+Wave 4 adds measured tool-policy A/B, multi-user hardening (chat rate limit +
+bounded sign-in audit), a company tick systemd timer, prompt-masked SFT support
+and two more measured adapter candidates. Wave 3 closed the fine-tune adapter
+loop's missing middle (convert -> register -> staged evaluate -> measured gate
+-> instant activation/rollback with recorded evidence) and made company workers
+real supervised processes. Everything below is committed, pushed, deployed and
 verified live unless explicitly marked as a next step.
+
+## Wave 4 — what landed (commits 8095ad4, 7af1370 + evidence commits)
+
+### Tool-selection-policy A/B (task-19)
+- `scripts/tool_policy_ab.py` + `python -m qwen_learning tool-policy ab`
+  (`--dry-run`, `--repeats 1..8`): fixed 10-prompt set checked against the live
+  bucket extractor, one frozen policy snapshot (sha256) copied into every
+  scratch run, both arms identical except one hint line, both observation hooks
+  no-op'd (the A/B never feeds itself evidence), bounded artifact
+  `<state>/tool-policy-ab.json` (atomic, <=256 KiB, 160 rows max), statuses
+  completed/dry_run/disabled/no_evidence/blocked/failed with exit 0/2/1.
+  docs/TOOL_POLICY.md section 10 + tests/test_tool_policy_ab.py.
+- Live pilot: the full 10-prompt run is impractical on this 1M-context model
+  because one workflow call may generate up to 32k tokens (the first attempt
+  rambled >10k tokens on one call and was stopped). A bounded pilot
+  (3 prompts: search_web, docs, none; 600-token client cap) produced artifact
+  status=completed, prompt_count=3, runs=6. Hint target for search_web was
+  `harness_exec`; it was adopted in 0.0% of measurable runs in both arms
+  (delta 0.0), tool calls 3.00 vs 3.00 per run, verified/useful/error rounds
+  0/0/9 (hint_on) vs 0/3/6 (hint_off). Honest limit: 1 measurable run is not a
+  causal claim, and the search tools errored during the window; the full run
+  stays supported for a quieter window or a smaller output budget.
+
+### Multi-user hardening (task-20)
+- `users.py`: in-process token-bucket chat rate limiter (capacity = limit,
+  refill limit/60 per second, 512-key LRU-half eviction, per-identity keys with
+  per-IP legacy fallback), settings key `chat_rate_limit_per_min` (int, 1..600,
+  default 30, registry now 48 entries); service returns 429 + Retry-After on
+  `/api/chat` and `/api/chat-stream` only, with a safe allow on internal errors.
+- Bounded sign-in audit: `state/users-login-audit.jsonl` (0600, newest 1024,
+  rows = at/event/login_ok|login_failed/name/remote/role, never credentials),
+  `GET /api/user/audit?limit=N` operator-only, `users audit` CLI, dashboard
+  identity/sign-in card (textContent only), docs/USERS.md password-reset +
+  limits, GET /api/chats auth-exception hardening.
+- Live temp-state HTTP verification: operator/member login -> /api/user/me ok;
+  member /api/user/audit 403, operator 200 with 2 login events; member
+  /api/settings 403; chat request #1 200, #2 429 with `Retry-After: 50`.
+
+### Company tick timer (task-21)
+- `deploy/helix-company-tick.service` (oneshot, no sudo/model/network, 30 s
+  timeout) + `.timer` (every 5 min, Persistent), `scripts/company_tick.py`
+  wrapper gated by company_mode/company_workers with one bounded JSON summary
+  and exit 0 on skip/error; deploy installs both, enables/restarts only the
+  timer; docs/COMPANY.md timer + worker-isolation design notes; tests.
+- Live: timer active and fired at 17:25:03 with
+  `{assignments:1,completed:1,updated:0,corrupt:false,ok:true,...}`, next
+  elapse 17:30; `helix-worker@spark-worker.service` active via reconcile.
+
+### Adapter candidate frontier (part of task-23)
+- Pipeline: prompt-masked SFT (labels -100 on the prompt prefix; fallback on
+  any template/encoding mismatch), `FINETUNE_LEARNING_RATE` (1e-6..1e-2) and
+  `FINETUNE_LORA_RANK` (1..64), summary records mask_prompts/
+  learning_rate_used/lora_rank; `_self_tuned` now honors FINETUNE_MAX_STEPS.
+- Four real artifacts, nine evaluation reports, **zero candidates, zero
+  active**: routing adapter (quality tie, ratio 1.027), responses-96 (2.54x
+  faster at scale 1.0 but froze wrong: `1955` instead of `3955`; scale 0.25
+  correct with no gain), masked lr 5e-5 (correct, ratio 1.061 slower), masked
+  lr 2e-4 (2.54x faster, same `1955` arithmetic regression; scale 0.75 no
+  eligible calibration trial). Honest conclusion: on this frozen suite no
+  candidate is both correctness-preserving and repeatably faster; the next
+  training target is short-but-complete reasoning traces (not answer-only
+  targets) and arithmetic carry coverage, then re-measure.
+- Final server state: unstaged back to base (`/lora-adapters []`, n_ctx
+  1048576); the lifecycle records and docs/ADAPTERS.md section 8 hold every
+  report.
+
+### Docs/tests
+- docs updated: USERS.md, SETTINGS.md (48 entries), TOOL_POLICY.md section 10,
+  COMPANY.md (tick timer + isolation), ADAPTERS.md (four candidates),
+  FINETUNE_PLAN.md (masked runs), INDEX of commits.
+- Full suite at wave-4 code: **1187 passed, 12 skipped, 2202 subtests**.
 
 ## Wave 3 — what landed (commit f8671b4 + fixes ed50172, 9a85361, 3814355)
 

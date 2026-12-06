@@ -13,10 +13,12 @@ from contextlib import contextmanager
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
 import struct
+import tempfile
 import threading
 import time
 import unicodedata
@@ -450,7 +452,44 @@ class MemoryStore:
                 record = self._record(conn, row, epoch)
                 record.update(similarity=similarity, score=similarity * record["decay"])
                 matches.append(record)
-        return sorted(matches, key=lambda row: (-row["score"], row["id"]))[:k]
+        query_tokens = set(re.findall(r"[^\W_]+", _normalize(query)))
+        policy = self.search_policy()
+        if policy["overlap"] == 0.0 and policy["recency"] == 0.0:
+            # Default policy: overlap cannot change the ranking, so rank
+            # first and pay the Jaccard cost only for the returned top-k
+            # (the exact same ordering as the pre-learning behavior).
+            ranked = sorted(matches, key=lambda row: (-(row["similarity"] * row["decay"]), row["id"]))[:k]
+            for record in ranked:
+                overlap = 0.0
+                if query_tokens:
+                    tokens = set(re.findall(r"[^\W_]+", _normalize(str(record.get("text", "")))))
+                    union = query_tokens | tokens
+                    if union:
+                        overlap = len(query_tokens & tokens) / len(union)
+                record.update(overlap=overlap,
+                              score=record["similarity"] * record["decay"])
+        else:
+            # Learned policy: overlap feeds the ranking, so every candidate
+            # pays for its features before the sort.
+            for record in matches:
+                overlap = 0.0
+                if query_tokens:
+                    tokens = set(re.findall(r"[^\W_]+", _normalize(str(record.get("text", "")))))
+                    union = query_tokens | tokens
+                    if union:
+                        overlap = len(query_tokens & tokens) / len(union)
+                decay = record["decay"]
+                record.update(overlap=overlap,
+                              score=record["similarity"] * decay
+                              + policy["overlap"] * overlap + policy["recency"] * decay)
+            ranked = sorted(matches, key=lambda row: (-row["score"], row["id"]))[:k]
+        features = [{"id": row["id"], "similarity": row["similarity"],
+                     "decay": row["decay"], "overlap": row["overlap"]} for row in ranked]
+        try:
+            self._save_search_context(query, features)
+        except OSError:
+            pass  # the search never breaks because its context ledger failed
+        return ranked
 
     def forget(self, identifier):
         if type(identifier) is not str or not re.fullmatch(r"[0-9a-f]{32}", identifier):
@@ -509,6 +548,178 @@ class MemoryStore:
                 "note": "older notes collapsed into one summary; verified records untouched"}
 
 
+    # ---- Learnable search policy (the verified gate) ----
+
+    def _policy_path(self):
+        return self.path.parent / "memory-policy.json"
+
+    def _context_path(self):
+        return self.path.parent / "memory-search-context.json"
+
+    def _picks_path(self):
+        return self.path.parent / "memory-picks.jsonl"
+
+    def search_policy(self) -> dict:
+        """The active scoring policy. Default weights reproduce the
+        historical similarity*decay ranking exactly."""
+        default = {"overlap": 0.0, "recency": 0.0}
+        try:
+            payload = json.loads(self._policy_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return dict(default)
+        if not isinstance(payload, dict):
+            return dict(default)
+        policy = {}
+        for key in default:
+            value = payload.get(key, default[key])
+            if type(value) not in (int, float) or not math.isfinite(value):
+                return dict(default)
+            policy[key] = max(-1.0, min(1.0, float(value)))
+        return policy
+
+    def _save_search_context(self, query, features):
+        target = self._context_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump({"query": query, "candidates": features}, stream,
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _load_picks(self):
+        path = self._picks_path()
+        if not path.is_file():
+            return []
+        try:
+            if path.stat().st_size > 8_000_000:
+                return []  # an oversized ledger is hostile input, never replayed
+        except OSError:
+            return []
+        picks = []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and isinstance(item.get("candidates"), list):
+                picks.append(item)
+        return picks
+
+    def confirm_pick(self, identifier):
+        """Confirm which recalled entry actually answered the last query;
+        this usage ground truth is what the memory policy learns from."""
+        if type(identifier) is not str or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+            raise ValueError("Memory ID must be the returned 32-character identifier")
+        try:
+            context = json.loads(self._context_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"picked": False, "reason": "no search context yet: search first, then pick"}
+        candidates = context.get("candidates")
+        if not isinstance(candidates, list) or not any(
+                isinstance(item, dict) and item.get("id") == identifier for item in candidates):
+            return {"picked": False, "reason": "identifier is not among the last search candidates"}
+        picks = self._load_picks()[-127:]
+        picks.append({"query": str(context.get("query", ""))[:MAX_QUERY],
+                      "candidates": candidates, "winner": identifier,
+                      "at": int(time.time())})
+        path = self._picks_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                for item in picks:
+                    stream.write(json.dumps(item, sort_keys=True,
+                                            separators=(",", ":"), allow_nan=False) + "\n")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return {"picked": True, "total_picks": len(picks)}
+
+    @staticmethod
+    def _rank_score(candidate, policy):
+        similarity = float(candidate.get("similarity") or 0.0)
+        decay = float(candidate.get("decay") or 0.0)
+        overlap = float(candidate.get("overlap") or 0.0)
+        return (similarity * decay + policy["overlap"] * overlap
+                + policy["recency"] * decay)
+
+    def propose_policy(self, overlap, recency):
+        """The verified gate for the memory system: a proposal is applied
+        only when it wins strictly more confirmed picks than the current
+        policy. Ties and regressions are rejected with the numbers."""
+        if type(overlap) not in (int, float) or type(recency) not in (int, float):
+            raise ValueError("overlap and recency must be numbers")
+        if not math.isfinite(overlap) or not math.isfinite(recency):
+            raise ValueError("overlap and recency must be finite")
+        proposed = {"overlap": max(-1.0, min(1.0, float(overlap))),
+                    "recency": max(-1.0, min(1.0, float(recency)))}
+        picks = self._load_picks()
+        if not picks:
+            return {"accepted": False, "reason": "no confirmed picks yet",
+                    "old_wins": 0, "new_wins": 0, "total": 0, "policy": proposed}
+        old = self.search_policy()
+        old_wins = new_wins = 0
+        for pick in picks:
+            raw = pick.get("candidates")
+            if not isinstance(raw, list) or not raw:
+                continue
+            # Hostile ledgers must never crash or inflate the gate: only
+            # finite numeric feature vectors count, and the replay stays
+            # bounded per pick.
+            candidates = [item for item in raw[:64]
+                          if isinstance(item, dict)
+                          and all(type(item.get(key)) in (int, float)
+                                  and math.isfinite(item[key])
+                                  for key in ("similarity", "decay", "overlap"))]
+            if not isinstance(candidates, list) or not candidates:
+                continue
+            winner = pick.get("winner")
+            winner_row = next((item for item in candidates
+                               if isinstance(item, dict) and item.get("id") == winner), None)
+            if winner_row is None:
+                continue
+            old_score = self._rank_score(winner_row, old)
+            new_score = self._rank_score(winner_row, proposed)
+            old_wins += not any(self._rank_score(item, old) > old_score
+                                for item in candidates if isinstance(item, dict))
+            new_wins += not any(self._rank_score(item, proposed) > new_score
+                                for item in candidates if isinstance(item, dict))
+        if new_wins <= old_wins:
+            return {"accepted": False, "reason": "no strict improvement on confirmed picks",
+                    "old_wins": old_wins, "new_wins": new_wins,
+                    "total": len(picks), "policy": old}
+        target = self._policy_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                json.dump(proposed, stream, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False)
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return {"accepted": True, "old_wins": old_wins, "new_wins": new_wins,
+                "total": len(picks), "policy": proposed}
+
     def stats(self):
         with self._connection() as conn:
             counts = dict(conn.execute("SELECT kind,COUNT(*) FROM memories WHERE namespace=? AND model_id=? GROUP BY kind", (self.namespace, self.model_id)))
@@ -520,4 +731,5 @@ class MemoryStore:
                 "rows": sum(counts.values()), "notes": counts.get("note", 0), "verified_skills": counts.get("verified_skill", 0),
                 "database_rows": total, "max_rows": self.max_rows, "evidence_events": evidence_count,
                 "max_evidence_events": self.max_rows * 4, "verified_evidence_half_life_epochs": HALF_LIFE_EPOCHS,
-                "current_epoch": self.current_epoch(), "raw_chat_auto_save": False, "read_refreshes_evidence": False}
+                "current_epoch": self.current_epoch(), "raw_chat_auto_save": False, "read_refreshes_evidence": False,
+                 "search_policy": self.search_policy(), "confirmed_picks": len(self._load_picks())}

@@ -27,6 +27,7 @@ dependencies = [
   "openpyxl",
   "python-docx",
   "Pillow",
+  "pypdf",
 ]
 
 [project.optional-dependencies]

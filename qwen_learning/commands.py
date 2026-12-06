@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
-            "/bench", "/dataset", "/goals", "/act", "/search", "/help")
+            "/bench", "/dataset", "/goals", "/act", "/search",
+            "/tools", "/tool", "/memory", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
@@ -19,7 +20,10 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "status; /bench - quick self benchmark; /dataset - export the verified dataset; "
         "/goals create OBJECTIVE | list | advance ID | complete ID - long-term goals; "
         "/act JSON - run a recorded agent action (http, browse, make_file, env, search); "
-        "/search QUERY - search the web through the SearXNG engine.")
+        "/search QUERY - search the web through the SearXNG engine; "
+        "/tools - one-line catalog of every tool; /tool KIND - deep doc for one tool; "
+        "/memory policy | pick ID | propose {'overlap': w, 'recency': w} - inspect or "
+        "improve the memory scoring (measured, gated).")
 
 
 def _context_path(state_dir) -> Path:
@@ -48,6 +52,39 @@ def append_turn(state_dir, role, content) -> None:
     turns.append({"role": role, "content": content[:4000],
                   "at": round(time.time())})
     save_context(state_dir, turns)
+
+
+def _memory_command(parts, stripped, memory):
+    """Inspect or improve the memory scoring. Every path degrades
+    honestly: no memory store, no scribe API, or a bad proposal is an
+    error dict, never a crash."""
+    name = "/memory"
+    if memory is None:
+        return {"command": name, "error": "memory store is unavailable here"}
+    if len(parts) >= 2 and parts[1] == "policy":
+        if not hasattr(memory, "search_policy"):
+            return {"command": name, "error": "memory policy API is not installed yet"}
+        return {"command": name, "policy": memory.search_policy()}
+    if len(parts) >= 3 and parts[1] == "pick":
+        if not hasattr(memory, "confirm_pick"):
+            return {"command": name, "error": "memory pick API is not installed yet"}
+        return {"command": name, **memory.confirm_pick(parts[2])}
+    if len(parts) >= 2 and parts[1] == "propose":
+        if not hasattr(memory, "propose_policy"):
+            return {"command": name, "error": "memory propose API is not installed yet"}
+        raw = stripped[len(parts[0]) + 1 + len(parts[1]):].strip()
+        try:
+            weights = json.loads(raw)
+            if not isinstance(weights, dict):
+                raise ValueError
+            overlap = float(weights.get("overlap", 0.0))
+            recency = float(weights.get("recency", 0.0))
+        except (ValueError, TypeError):
+            return {"command": name,
+                    "error": "usage: /memory propose {'overlap': w, 'recency': w}"}
+        return {"command": name, **memory.propose_policy(overlap, recency)}
+    return {"command": name,
+            "usage": "/memory policy | pick ID | propose {'overlap': w, 'recency': w}"}
 
 
 def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = False) -> dict | None:
@@ -132,7 +169,7 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         from .agent import GoalStore
         store = GoalStore(state)
         if len(parts) >= 2 and parts[1] == "create":
-            objective = stripped[len(parts[0]) + len(parts[1]):].strip()
+            objective = stripped[len(parts[0]) + 1 + len(parts[1]):].strip()
             return {"command": name, **store.create(objective)}
         if len(parts) >= 2 and parts[1] == "list":
             return {"command": name, **store.list()}
@@ -146,6 +183,22 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
             return {"command": name, "error": "usage: /search QUERY"}
         from .agent import search
         return {"command": name, **search(" ".join(parts[1:])[:500])}
+    if name == "/tools":
+        from .tool_docs import tool_index
+        return {"command": name, "tools": tool_index()}
+    if name == "/tool":
+        from .tool_docs import KNOWN_KINDS, tool_doc
+        if len(parts) < 2:
+            return {"command": name, "error": "usage: /tool KIND",
+                    "kinds": list(KNOWN_KINDS)}
+        kind = parts[1]
+        try:
+            return {"command": name, "kind": kind, "doc": tool_doc(kind)}
+        except KeyError:
+            return {"command": name, "error": "unknown tool kind: " + kind,
+                    "kinds": list(KNOWN_KINDS)}
+    if name == "/memory":
+        return _memory_command(parts, stripped, memory)
     if name == "/act":
         from .agent import ActionLog, browse, env_command, http_request, make_file, search
         import time as _time

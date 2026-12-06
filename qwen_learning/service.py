@@ -28,7 +28,7 @@ def _env_context_tokens():
         return 0
 POST_PATHS = {"/api/job", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/vision", "/api/mcp",
-              "/api/voice/transcribe", "/api/voice/speak",
+              "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
               "/api/agent/goals", "/api/agent/action",
@@ -101,6 +101,9 @@ class ServiceApp:
         if method == "GET" and path == "/api/metrics":
             return self._json(200, (self._service_metrics.snapshot()
                                     if self._service_metrics is not None else {}))
+        if method == "GET" and path == "/api/tools":
+            from .tool_docs import tool_index
+            return self._json(200, {"tools": tool_index()})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -132,6 +135,7 @@ class ServiceApp:
             return self._json(413, {"error": "Request body too large"})
         if not self.lock.acquire(blocking=False):
             return self._json(409, {"error": "A request is already running"})
+        streamed = False
         try:
             payload = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
             if not isinstance(payload, dict):
@@ -139,7 +143,8 @@ class ServiceApp:
             result = self._execute(path, payload)
             if hasattr(result, "__next__"):
                 self._metric("streams_total")
-                return 200, "text/event-stream; charset=utf-8", result
+                streamed = True
+                return 200, "text/event-stream; charset=utf-8", self._guarded_stream(result)
             return self._json(200, result)
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError) as exc:
             self._metric("failures_total")
@@ -151,7 +156,8 @@ class ServiceApp:
             self._metric("failures_total")
             return self._json(500, {"error": "Request failed; previous state remains available for inspection."})
         finally:
-            self.lock.release()
+            if not streamed:
+                self.lock.release()
 
     def _execute(self, path, payload):
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
@@ -160,6 +166,7 @@ class ServiceApp:
                    "/api/chat": {"messages"}, "/api/chat-stream": {"messages"},
                    "/api/vision": {"prompt", "images"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
+                   "/api/tool-doc": {"kind"},
                    "/api/rollback": set(),
                    "/api/organism": {"job", "generations", "branching", "max_nodes", "seed", "timeout_ms"},
                    "/api/memory/search": {"query", "k", "context"},
@@ -300,6 +307,8 @@ class ServiceApp:
             return self._voice_transcribe(payload)
         if path == "/api/voice/speak":
             return self._voice_speak(payload)
+        if path == "/api/tool-doc":
+            return self._tool_doc(payload)
         messages = self._validate_messages(payload["messages"])
         # Commands: /clear, /compact, /learn, /policy, /brain, /status,
         # /bench, /dataset, /goals, /act - intercepted before any upstream
@@ -478,6 +487,14 @@ class ServiceApp:
             raise ValueError("MCP request must be a JSON-RPC object or batch")
         return handle(request)
 
+    def _tool_doc(self, payload):
+        """The deep documentation for one tool kind, on demand only."""
+        from .tool_docs import KNOWN_KINDS, tool_doc
+        kind = self._text(payload.get("kind"), "kind", 64)
+        if kind not in KNOWN_KINDS:
+            raise ValueError("unknown tool kind; known: " + ", ".join(KNOWN_KINDS))
+        return {"kind": kind, "doc": tool_doc(kind)}
+
     def _voice_transcribe(self, payload):
         import base64
         from .voice import transcribe
@@ -498,6 +515,18 @@ class ServiceApp:
             raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
+
+    def _guarded_stream(self, generator):
+        """Hold the busy lock for the stream's whole lifetime: released in
+        the generator's finally (exhaustion, error, or close)."""
+        lock = self.lock
+
+        def guarded():
+            try:
+                yield from generator
+            finally:
+                lock.release()
+        return guarded()
 
     def _rate_limited(self):
         if os.environ.get("HELIX_RATE_LIMIT_PER_MIN") == "0":
@@ -816,6 +845,10 @@ def make_handler(app):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
+                try:
+                    generator.close()  # runs the guarded finally: releases the busy lock
+                except Exception:
+                    pass
                 self.close_connection = True
 
         def do_GET(self):

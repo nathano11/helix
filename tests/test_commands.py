@@ -55,6 +55,71 @@ class CommandTests(unittest.TestCase):
         for name in COMMANDS:
             self.assertTrue(name.startswith("/"))
 
+    def test_tools_and_tool_commands(self):
+        catalog = handle_command("/tools", "unused")
+        self.assertIn("tools", catalog)
+        self.assertEqual(len(catalog["tools"]), 7)
+        self.assertIn("integer_factorization", catalog["tools"])
+        doc = handle_command("/tool integer_factorization", "unused")
+        self.assertEqual(doc["kind"], "integer_factorization")
+        self.assertIn("independently", doc["doc"])
+        self.assertGreater(len(doc["doc"]),
+                           len(catalog["tools"]["integer_factorization"]))
+        unknown = handle_command("/tool not_a_tool", "unused")
+        self.assertIn("unknown", unknown["error"])
+        self.assertIn("kinds", unknown)
+
+    def test_memory_command_degrades_honestly_without_store(self):
+        result = handle_command("/memory", "unused")
+        self.assertEqual(result["command"], "/memory")
+        self.assertIn("error", result)  # no memory object passed - honest
+        bad = handle_command("/memory propose nope", "unused")
+        self.assertIn("error", bad)
+
+    def test_memory_command_usage_surfaces_with_a_store(self):
+        from qwen_learning.memory import MemoryStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "memory.sqlite3", model_id="test")
+            result = handle_command("/memory", tmp, memory=store)
+            self.assertIn("usage", result)  # valid store, no subcommand
+            bad = handle_command("/memory propose nope", tmp, memory=store)
+            self.assertIn("error", bad)  # bad JSON rejected with usage
+
+    def test_memory_commands_light_up_with_the_real_store(self):
+        import json as _json
+        from qwen_learning.memory import MemoryStore
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MemoryStore(Path(tmp) / "memory.sqlite3", model_id="test")
+            # 1. Policy status shows the honest default.
+            policy = handle_command("/memory policy", tmp, memory=store)
+            self.assertEqual(policy["policy"], {"overlap": 0.0, "recency": 0.0})
+            # 2. Pick after a search: the real confirm path.
+            store.remember("the helix harness factors integers exactly", kind="note")
+            matches = store.search("helix harness factors integers")
+            self.assertTrue(matches)
+            picked = handle_command("/memory pick " + matches[0]["id"], tmp, memory=store)
+            self.assertTrue(picked["picked"])
+            self.assertEqual(picked["total_picks"], 1)
+            # 3. A proposal with a single uninformative pick: rejected with numbers.
+            rejected = handle_command('/memory propose {"overlap": 0.2, "recency": 0.0}',
+                                      tmp, memory=store)
+            self.assertFalse(rejected["accepted"])
+            self.assertIn("no strict improvement", rejected["reason"])
+            # 4. A crafted replay where the proposal strictly wins: accepted.
+            picks_path = Path(tmp) / "memory-picks.jsonl"
+            seed = {"query": "q", "winner": "w1", "at": 1,
+                    "candidates": [
+                        {"id": "w1", "similarity": 0.9, "decay": 0.5, "overlap": 1.0},
+                        {"id": "l2", "similarity": 0.5, "decay": 1.0, "overlap": 0.0}]}
+            picks_path.write_text(_json.dumps(seed) + "\n", encoding="utf-8")
+            accepted = handle_command('/memory propose {"overlap": 1.0, "recency": 0.0}',
+                                      tmp, memory=store)
+            self.assertTrue(accepted["accepted"], accepted)
+            self.assertEqual(accepted["new_wins"], 1)
+            self.assertEqual(accepted["old_wins"], 0)
+            after = handle_command("/memory policy", tmp, memory=store)
+            self.assertEqual(after["policy"], {"overlap": 1.0, "recency": 0.0})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,8 @@ X-Qwen-Token header.
 | POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |
 | POST | /api/voice/speak | {text} | Text-to-speech via HELIX_VOICE_TTS_CMD (espeak-ng default); returns wav base64. |
 | GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
+| GET | /api/tools | — | One-line catalog of all seven tool kinds (the context-free default). |
+| POST | /api/tool-doc | {kind} | The deep documentation for one tool kind; 400 on unknown kinds. |
 | POST | /api/rollback | {} | Roll the model back to the last verified state. |
 | POST | /api/memory/search | {query, k, context} | Search the organism memory. |
 | POST | /api/memory/remember | {text, context} | Store an explicit note. |
@@ -38,7 +40,8 @@ X-Qwen-Token header.
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
 /policy LAYER DELTA, /brain, /status, /bench, /dataset, /goals, /act,
-/search, /help. The rolling chat context lives in chat-context.json;
+/search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /help.
+The rolling chat context lives in chat-context.json;
 /clear drops it and /compact archives it into memory.
 
 ## Context budget (the 1M window)
@@ -60,6 +63,26 @@ state-live/ab-policy.json (live-ab-v1 schema) to route incoming
 deterministic hashing during burn-in, then epsilon-greedy with an
 untried-policy floor; verified receipts score 1.0. Each response
 carries ab_policy when the experiment is armed.
+
+## Learnable memory
+
+Memory scoring starts as the classic similarity*decay ranking. The
+model (or the user) can improve it, but only through measurement:
+after /api/memory/search, the harness remembers the candidate set;
+/memory pick ID confirms which hit was right; /memory propose
+{"overlap": w, "recency": w} replays every confirmed pick under the
+old and new scoring and is ACCEPTED ONLY on a strict improvement
+(new_wins > old_wins; ties and regressions never write). The current
+policy rides in /api/status under memory stats. Proposals can never
+fabricate evidence: only explicit picks count.
+
+## Tool docs on demand
+
+Tool documentation is one line by default (/tools, /api/tools) so
+context stays free. /tool KIND or POST /api/tool-doc {kind} pulls the
+deep doc - factorization's certification ladder, the inverse-tower
+theorems, Coppersmith's partial-factor contract, SAT re-checking,
+pattern-fit hold-out rules, game scoring - only when a job needs it.
 
 ## Rate limiting
 

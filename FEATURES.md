@@ -57,6 +57,26 @@ Every feature a serious harness needs, with its status.
       harness sieve granularity (transfers dominate) - same honest
       verdict as the RTX 5090; the probe stays for grid-scale work
 
+## Learnability wave (2026-12-05)
+- [x] Fire default system prompt (qwen_learning/prompts.py): honesty
+      contract + context discipline ride on every tool call and the
+      neverending mode
+- [x] Tool docs on demand: one-line catalog in the prompt discipline
+      (/tools, /api/tools) and deep per-kind docs only when asked
+      (/tool KIND, /api/tool-doc) - the novel tools (tower Theorems A-I,
+      Coppersmith partial factor, SAT re-check contract, pattern-fit
+      held-out rules, the certification ladder) are documented deeply
+      but never pre-loaded into context
+- [x] Learnable memory: /memory pick ID confirms the right hit, /memory
+      propose {overlap, recency} is replayed against confirmed picks and
+      accepted ONLY on strict measured improvement - the verified gate
+      for the memory system itself
+- [x] Meta-router experiment (env-gated, OFF by default):
+      HELIX_META_ROUTER_STATE=<dir> observes verified receipts only
+      (Welford cost/win stats per context+strategy), recommend() refuses
+      until every candidate is trained, and suggest_switch() flips only
+      on a strict replay win - the same measure-first philosophy as the
+      rest of the stack
 ## New this wave
 - [x] 1M-context budget: HELIX_MODEL_MAX_CONTEXT_TOKENS widens chat caps
       (64 messages, tokens*3.5 chars) and the neverending rolling window

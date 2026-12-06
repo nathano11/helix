@@ -82,9 +82,8 @@ class Sentinel:
                                  + active[0]["objective"][:300])
             except (ValueError, OSError):
                 pass
-        system = ("You are the HELIX organism in neverending mode. Continue the "
-                  "one long conversation. You may emit commands (/learn, /brain, "
-                  "/status, /compact). Keep turns under 4000 characters.")
+        from .prompts import NEVERENDING_SYSTEM
+        system = NEVERENDING_SYSTEM
         # Budget-aware window: keep turns until the model's context is
         # actually full (fill limit with the output margin), never a fixed
         # turn count - the Spark's 1M window stays usable end to end.

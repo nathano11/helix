@@ -20,9 +20,11 @@ except ImportError:  # the lead may restructure commands.py
     handle_command = None
 
 LOCAL_COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain",
-                  "/status", "/bench", "/dataset", "/goals", "/act", "/help")
+                  "/status", "/bench", "/dataset", "/goals", "/act",
+                  "/search", "/tools", "/tool", "/memory", "/help")
 
-AUTO_SAFE = {"/learn", "/status", "/brain", "/policy", "/dataset", "/bench"}
+AUTO_SAFE = {"/learn", "/status", "/brain", "/policy", "/dataset", "/bench",
+             "/tools", "/tool", "/memory"}
 
 
 def registry_commands():

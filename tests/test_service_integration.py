@@ -146,7 +146,7 @@ class ServiceIntegrationTests(unittest.TestCase):
 
     def test_rate_limit_returns_429_after_burst(self):
         from qwen_learning.ratelimit import RateLimiter
-        self.app._rate_limiter = RateLimiter(rate_per_min=60000, burst=2)
+        self.app._rate_limiter = RateLimiter(rate_per_min=1, burst=2)
         self.assertEqual(self.call("/api/rollback", {})[0], 200)
         self.assertEqual(self.call("/api/rollback", {})[0], 200)
         status, _, raw = self.call("/api/rollback", {})
@@ -225,6 +225,65 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(args.host, "0.0.0.0")
         self.assertEqual(args.port, 8094)
         self.assertEqual(args.token, "t")
+
+    def test_tools_catalog_and_doc_endpoints(self):
+        status, ctype, raw = self.app.handle("GET", "/api/tools", self.headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(json.loads(raw)["tools"]), 7)
+        status, ctype, raw = self.call("/api/tool-doc", {"kind": "sat"})
+        self.assertEqual(status, 200)
+        self.assertIn("clause", json.loads(raw)["doc"])
+        self.assertEqual(self.call("/api/tool-doc", {"kind": "nope"})[0], 400)
+        status, _, _ = self.app.handle("GET", "/api/tools",
+                                       self.headers | {"X-Qwen-Token": "wrong"})
+        self.assertEqual(status, 403)
+
+    def test_stream_lock_releases_on_generator_close(self):
+        self.workflow.client.chat_stream = Mock(return_value=iter([
+            {"delta": "Hel", "stream_used": True},
+            {"delta": "lo", "stream_used": True, "finish_reason": "stop"},
+        ]))
+        status, ctype, generator = self.call(
+            "/api/chat-stream", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200)
+        next(generator)  # open the stream
+        self.assertEqual(self.call("/api/rollback", {})[0], 409)
+        generator.close()  # client disconnects: the guarded finally frees the lock
+        self.assertFalse(self.app.lock.locked())
+        self.assertEqual(self.call("/api/rollback", {})[0], 200)
+
+    def test_auto_safe_gate_allows_learning_not_mutation(self):
+        from qwen_learning.autocommands import allowed_in_auto
+        for command in ("/learn", "/status", "/brain", "/policy", "/dataset",
+                        "/bench", "/tools", "/tool", "/memory"):
+            self.assertTrue(allowed_in_auto(command), command)
+        for command in ("/clear", "/compact", "/goals", "/act", "/search", "/help"):
+            self.assertFalse(allowed_in_auto(command), command)
+
+    def test_tool_doc_endpoint_keeps_csrf_guard(self):
+        headers = self.headers | {"Origin": "https://untrusted.test"}
+        status, _, _ = self.app.handle("POST", "/api/tool-doc", headers,
+                                       json.dumps({"kind": "sat"}).encode())
+        self.assertEqual(status, 403)
+
+    def test_stream_holds_the_busy_lock_until_exhausted(self):
+        self.workflow.client.chat_stream = Mock(return_value=iter([
+            {"delta": "Hel", "stream_used": True},
+            {"delta": "lo", "stream_used": True, "finish_reason": "stop"},
+        ]))
+        status, ctype, generator = self.call(
+            "/api/chat-stream", {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200)
+        self.assertIn("text/event-stream", ctype)
+        first = next(generator)
+        self.assertIn("event: start", first)
+        self.assertIn("event: delta", next(generator))
+        # The stream is open: the busy lock must be held.
+        self.assertEqual(self.call("/api/rollback", {})[0], 409)
+        # Exhausting the stream releases the lock.
+        list(generator)
+        self.assertFalse(self.app.lock.locked())
+        self.assertEqual(self.call("/api/rollback", {})[0], 200)
 
     def test_status_advertises_service_capabilities(self):
         status, ctype, raw = self.app.handle("GET", "/api/status", self.headers)

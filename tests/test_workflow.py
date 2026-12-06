@@ -72,6 +72,27 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(between_audits["baseline_comparison_performed"])
             self.assertEqual(between_audits["receipt"]["cost"]["total_evaluations"], 23)
 
+    def test_system_prompt_prefix_rides_on_prompt_and_auto(self):
+        from qwen_learning.prompts import SYSTEM_PROMPT
+        job = {"kind": "integer_factorization", "problem": {"n": 77},
+               "budget": {"max_evaluations": 100, "timeout_ms": 1000},
+               "verify": "independent_prime_product"}
+        with tempfile.TemporaryDirectory() as root:
+            prompt_client = FakeClient(job)
+            Workflow(root, prompt_client).run_prompt("Factor 77")
+            system = prompt_client.calls[0][0][0]
+            self.assertEqual(system["role"], "system")
+            self.assertTrue(system["content"].startswith(SYSTEM_PROMPT))
+        with tempfile.TemporaryDirectory() as root:
+            auto_client = StaticClient(
+                {"choices": [{"finish_reason": "stop",
+                              "message": {"content": "no tool needed here"}}]})
+            row = Workflow(root, auto_client).run_auto("a plain question")
+            self.assertEqual(row["status"], "answered")
+            system = auto_client.calls[0][0][0]
+            self.assertEqual(system["role"], "system")
+            self.assertTrue(system["content"].startswith(SYSTEM_PROMPT))
+
     def test_model_factor_call_uses_both_tools_and_single_correct_receipt(self):
         job = {"kind": "integer_factorization", "problem": {"n": 77},
                "budget": {"max_evaluations": 100, "timeout_ms": 1000},

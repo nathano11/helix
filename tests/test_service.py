@@ -354,6 +354,20 @@ class ServiceTests(unittest.TestCase):
             restored = _json.loads(path.read_text(encoding="utf-8"))
             self.assertAlmostEqual(restored["weights"]["chain"], 1.0)
 
+    def test_learned_endpoint_reports_the_ledger_and_requires_the_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.workflow.state_dir = tmp
+            code, mime, raw = self.app.handle("GET", "/api/learned", self.headers)
+            self.assertEqual(code, 200)
+            self.assertIn("application/json", mime)
+            payload = json.loads(raw)
+            self.assertGreaterEqual(len(payload["artifacts"]), 10)
+            self.assertIn("counts", payload)
+            self.assertEqual(payload["counts"]["total"], len(payload["artifacts"]))
+            code2, _mime2, _raw2 = self.app.handle(
+                "GET", "/api/learned", {"Host": "127.0.0.1:8092"})
+            self.assertEqual(code2, 403)
+
     def test_no_external_bind_or_upstream_port(self):
         # 0.0.0.0 is now the documented remote bind (token required), so
         # it is no longer an error; the port and upstream guards remain.

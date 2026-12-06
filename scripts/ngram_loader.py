@@ -35,6 +35,17 @@ Peak extra memory during the conversion drops from ~76 GiB to one shard
 (~320 MiB); the result is bit-identical to torch.cat (same shard order, same
 dtype, same shape). verify_fused() re-reads shard slices from the checkpoint
 and compares them against the loaded parameter.
+
+Second finding (2026-12-06 10:22 OOM): before any conversion, transformers
+calls modeling_utils.caching_allocator_warmup(), which allocates a throw-away
+tensor of the full on-device model size (~105.8 GiB) to pre-reserve the caching
+allocator. On a normal HBM GPU that is just a reservation and the later weights
+fill it; on the GB10 unified-memory box the reservation commits ~105.8 GiB of
+the 121.7 GiB shared pool immediately, leaving ~4-14 GiB for the safetensors
+page cache and the loader's transient buffers, so the kernel starts swapping and
+then OOM-kills the loader at 58/975 (journal 10:00/10:03/10:07) and again at
+55/975 (journal 10:25:52, anon-rss 14.1 GiB). install() therefore also no-ops the
+warmup by default (disable_alloc_warmup=True); it is only a speed optimisation.
 """
 from __future__ import annotations
 
@@ -68,19 +79,23 @@ def _is_ngram_converter(conv) -> bool:
 class _Installed:
     """Handle returned by install(); holds the patched globals."""
 
-    def __init__(self, dest_device, original_add, original_convert):
+    def __init__(self, dest_device, original_add, original_convert, original_warmup):
         self.dest_device = dest_device
         self._original_add = original_add
         self._original_convert = original_convert
+        self._original_warmup = original_warmup
         self._active = True
 
     def uninstall(self):
         if not self._active:
             return
         import transformers.core_model_loading as cml
+        from transformers import modeling_utils
 
         cml.WeightTransform.add_tensor = self._original_add
         cml.WeightConverter.convert = self._original_convert
+        if self._original_warmup is not None:
+            modeling_utils.caching_allocator_warmup = self._original_warmup
         self._active = False
 
     def __enter__(self):
@@ -184,11 +199,13 @@ def _stream_fused(conv, layer_name, dest_device):
     return fused
 
 
-def install(dest_device=None):
+def install(dest_device=None, disable_alloc_warmup=True):
     """Patch the transformers loader so the Qwen4 n-gram embedding streams in place.
 
     dest_device is where the fused parameter must end up (usually the device_map
-    target, e.g. "cuda:0"). Nothing else in the loader changes.
+    target, e.g. "cuda:0"). disable_alloc_warmup no-ops the pre-load
+    caching-allocator reservation, which on a 121.7 GiB unified-memory GB10
+    commits ~105.8 GiB before any weight is loaded. Nothing else changes.
     """
     import transformers.core_model_loading as cml
 
@@ -200,6 +217,23 @@ def install(dest_device=None):
 
     original_add_tensor = cml.WeightTransform.add_tensor
     original_convert = cml.WeightConverter.convert
+    original_warmup = None
+    if disable_alloc_warmup:
+        from transformers import modeling_utils
+
+        original_warmup = getattr(modeling_utils, "caching_allocator_warmup", None)
+        if original_warmup is not None:
+            def _no_alloc_warmup(model, expanded_device_map, hf_quantizer=None):
+                # On unified CPU+GPU memory the warmup's throw-away full-model
+                # reservation commits the pool instead of merely reserving an
+                # HBM allocator block, starving the safetensors page cache.
+                print(
+                    "[ngram-loader] caching_allocator_warmup disabled "
+                    "(unified-memory box: avoid a ~105.8 GiB pre-reservation)",
+                    flush=True,
+                )
+
+            modeling_utils.caching_allocator_warmup = _no_alloc_warmup
 
     def add_tensor(self, target_key, source_key, source_pattern, future):
         if _TARGET_HINT in str(target_key) and _is_ngram_converter(self):
@@ -217,7 +251,11 @@ def install(dest_device=None):
             and self.quantization_operation is None
         ):
             fused = _stream_fused(self, layer_name, device)
-            return {self.target_patterns[0]: fused}
+            # Stock WeightConverter.convert() expands the op's target-pattern key
+            # back to the full parameter name (prefix + pattern + suffix). Our
+            # streaming op skips that machinery, so hand back the full name
+            # directly: layer_name is the target key from param_name_to_load.
+            return {layer_name: fused}
         return original_convert(
             self,
             layer_name,
@@ -233,7 +271,7 @@ def install(dest_device=None):
         f"[ngram-loader] installed streaming converter (fused embedding -> {device})",
         flush=True,
     )
-    return _Installed(device, original_add_tensor, original_convert)
+    return _Installed(device, original_add_tensor, original_convert, original_warmup)
 
 
 # ---------------------------------------------------------------------------

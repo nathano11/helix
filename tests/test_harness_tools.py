@@ -54,6 +54,10 @@ class HarnessToolsTests(unittest.TestCase):
             listed = harness_tools.execute_harness_tool(
                 "harness_goals_list", {}, state_dir=tmp, memory=None)
             self.assertEqual(len(listed["goals"]["goals"]), 1)
+            learned = harness_tools.execute_harness_tool(
+                "harness_learned", {}, state_dir=tmp, memory=None)
+            self.assertIn("artifacts", learned)
+            self.assertEqual(learned["present"], 0)  # fresh state: nothing learned
 
     def test_search_and_observe_degrade_without_network(self):
         with tempfile.TemporaryDirectory() as tmp:

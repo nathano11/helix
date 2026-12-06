@@ -58,3 +58,43 @@ VERDICT: the door stays open ONLY on the download decision. The moment
 the HF weights exist at ~/models/Qwen4-35B-A3B (or HF_HOME points at a
 cache), the guarded pipeline runs as-is: python scripts/finetune_pipeline.py.
 Nothing was trained and nothing was claimed - recorded honestly.
+
+## 2026-12-06: the HF weights landed; the loader is now the door
+
+Facts from the live Spark (113.6 GB BF16 checkpoint at
+`~/models/Qwen4-35B-A3B-HF`, 33 shards, 1466 tensors; venv `~/ft-venv`:
+torch 2.11.0+cu128, transformers 5.26.0, peft, accelerate, datasets):
+
+- **Failure 1 (fixed): Triton needs CPython headers.** Triton's CUDA
+  backend JIT-compiles `cuda_utils.c`, which includes `<Python.h>`; the
+  image has no python3.12-dev and sudo needs a password. Fixed rootlessly:
+  `apt-get download libpython3.12-dev python3.12-dev` into /tmp,
+  `dpkg-deb -x` into `~/python-dev`, and export C_INCLUDE_PATH with THREE
+  roots (`usr/include`, `usr/include/python3.12`,
+  `usr/include/aarch64-linux-gnu/python3.12`) plus
+  `TRITON_CACHE_DIR=~/ft-triton-cache`. Verified with a minimal Triton
+  vector-add on the GB10 and a tiny-model LoRA Trainer loop.
+- **Failure 2 (open): model load, not training.** transformers 5.26 loads
+  the fused Qwen4 ngram embedding
+  (`layers.*.ple.ple_embedding.ngram_embedding.shard_*.weight`, 128
+  shards, 38.1 GiB) through a `WeightConverter("embedding_colwise")` with
+  `force_cpu=True`, materializing it on CPU while the rest of the model is
+  resident: peak ~144 GiB on the 127.6 GB unified box -> OOM-kill (journal
+  `global_oom: task=python` at 10:00:37, 10:03:24, 10:07:08) or a D-state
+  swap livelock (`wchan folio_wait_bit_common`, read rate == swap-in
+  rate).
+- **Tried and insufficient:** CPU-first load (swap livelock),
+  `device_map={"": "cuda:0"}` (died at ~58/975 tensors),
+  `HF_DEACTIVATE_ASYNC_LOAD=1`,
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, a 2400 s timeout.
+- **Next step:** a custom loader (`scripts/ngram_loader.py`) that
+  preallocates the fused parameter on the GPU and copies the 128 shard
+  tensors into slices before `from_pretrained`, avoiding the CPU concat;
+  or a checkpoint variant without the fused ngram embedding. No run has
+  completed, no `finetune-out/summary.json` exists, nothing is claimed.
+- **Runner hardening (landed):** `scripts/spark_finetune_run.sh` exports
+  the header env, pauses llama, runs the training command under
+  `timeout`, and resumes `serve-1m-vision.sh` on ANY catchable exit
+  (EXIT trap plus `trap 'exit 143' TERM INT HUP`), waiting for health 200
+  and n_ctx 1048576; verified twice on real failures (status 137 -> llama
+  back to 200).

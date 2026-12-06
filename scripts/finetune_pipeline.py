@@ -281,6 +281,66 @@ def main() -> int:
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    if os.environ.get("FINETUNE_TRACE_LOAD") == "1":
+        # Diagnostic: show host anonymous memory vs torch GPU allocation as the
+        # loader walks the 975 target parameters. Used to prove the unified-memory
+        # accounting (GPU allocations are invisible to /proc/meminfo except as
+        # missing MemFree; host copies show up in AnonPages).
+        import transformers.core_model_loading as cml
+
+        _trace_counter = {"n": 0}
+        _orig_set_param = cml.set_param_for_module
+        def _dump_anon_maps(tag):
+            try:
+                rollup = Path("/proc/self/smaps_rollup").read_text()
+            except OSError:
+                rollup = ""
+            wanted = {}
+            for line in rollup.splitlines():
+                key, _, rest = line.partition(":")
+                if key in ("Rss", "Pss", "Anonymous", "Private_Dirty", "Shared_Clean", "Swap"):
+                    wanted[key] = rest.strip()
+            print(f"[anon-dump n={tag}] smaps_rollup={wanted}", flush=True)
+            rows = []
+            try:
+                for line in Path("/proc/self/maps").read_text().splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) < 5:
+                        continue
+                    begin, end = parts[0].split("-")
+                    size_mib = (int(end, 16) - int(begin, 16)) / 1048576.0
+                    if size_mib >= 64:
+                        label = parts[5][:70] if len(parts) > 5 else "(anonymous)"
+                        rows.append((size_mib, parts[1], label))
+            except OSError:
+                pass
+            rows.sort(reverse=True)
+            print(f"[anon-dump n={tag}] top mappings:", flush=True)
+            for size_mib, perms, label in rows[:12]:
+                print(f"    {size_mib:9.1f} MiB {perms} {label}", flush=True)
+
+
+        def _traced_set_param(model, target_name, param_value, loading_info, hf_quantizer):
+            _trace_counter["n"] += 1
+            if _trace_counter["n"] % 10 == 0:
+                info = _meminfo()
+                gpu_alloc = torch.cuda.memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+                gpu_reserved = torch.cuda.memory_reserved() / 2**30 if torch.cuda.is_available() else 0.0
+                print(
+                    f"[trace] n={_trace_counter['n']} param={target_name[-52:]} "
+                    f"shape={tuple(param_value.shape)} "
+                    f"anon={info.get('AnonPages', 0) / 1048576.0:.1f}GiB "
+                    f"gpu_alloc={gpu_alloc:.1f}GiB gpu_reserved={gpu_reserved:.1f}GiB "
+                    f"free={info.get('MemFree', 0) / 1048576.0:.1f}GiB "
+                    f"cached={info.get('Cached', 0) / 1048576.0:.1f}GiB "
+                    f"slab={info.get('Slab', 0) / 1048576.0:.2f}GiB",
+                    flush=True,
+                )
+            if _trace_counter["n"] in (5, 60, 120):
+                _dump_anon_maps(_trace_counter["n"])
+            return _orig_set_param(model, target_name, param_value, loading_info, hf_quantizer)
+
+        cml.set_param_for_module = _traced_set_param
     started = time.time()
     try:
         model = AutoModelForCausalLM.from_pretrained(base_model, trust_remote_code=True,

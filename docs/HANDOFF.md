@@ -79,23 +79,33 @@ the previous handoff (git 7b124c9) is superseded by this one.
 - llama vision server: **healthy on 8091** (`/health` 200, `/props`
   n_ctx 1048576), single llama-server process. HELIX systemd on 8094 active
   (token spark-helix-token); SearXNG 8888; whisper 18030.
-- **Fine-tune is NOT training — honest blocker.** The Python.h/Triton crash
-  is fixed (rootless headers verified with a minimal Triton kernel and a
-  tiny-model LoRA Trainer loop). The new blocker is a transformers 5.26
-  loader bug: the 38.1 GiB fused
-  `layers.*.ple.ple_embedding.ngram_embedding.shard_*.weight` (128 shards)
-  is materialized on CPU by a `WeightConverter("embedding_colwise")` with
-  `force_cpu=True` (its own comment says the flow is broken), so peak
-  memory is ~144 GiB on the 127.6 GB box -> OOM-kill (journal
-  `global_oom: task=python` at 10:00:37, 10:03:24, 10:07:08) or D-state
-  swap livelock (attempt #1). CPU-first load, `device_map={"": "cuda:0"}`,
-  `HF_DEACTIVATE_ASYNC_LOAD=1` and `expandable_segments` were all tried;
-  each died in the loader. **Next step**: a small custom loader that
-  preallocates the fused ngram param on the GPU and copies the 128 shard
-  tensors into slices (no CPU concat), e.g. `scripts/ngram_loader.py`
-  imported before `from_pretrained`; or a checkpoint variant without the
-  fused ngram embedding. No training run has completed, no
-  `finetune-out/summary.json` exists; nothing is claimed.
+- **Fine-tune is NOT training — honest blocker, two layers fixed, one
+  remains.** Progress this session: (1) the Python.h/Triton crash is fixed
+  rootlessly; (2) a new `scripts/ngram_loader.py` (imported by
+  `scripts/finetune_pipeline.py` before `from_pretrained`) monkeypatches
+  the transformers 5.26 loader for only the fused PLE n-gram embedding: the
+  38.15 GiB `(160003584, 128)` bf16 tensor is allocated once directly on
+  cuda:0 and the 128 checkpoint shards are copied into row slices and
+  freed (peak transient = one 320 MiB shard instead of a ~76 GiB CPU
+  concat), and `caching_allocator_warmup` (a throw-away ~105.8 GiB
+  pre-reservation that instantly OOMs this unified-memory box) is
+  disabled. That moved the load from OOM at 58/975 tensors in ~30 s to
+  409/975 (~42% of params) in ~6 min.
+  **Remaining blocker (measured):** the transformers sync loader grows
+  *host anon* memory ~1:1 with the GPU allocation on this box (trace:
+  n=10 anon 2.8 GiB vs gpu_alloc 1.9; n=50 anon 5.9 vs 5.1; OOM at anon
+  52 GiB with ~66 GiB device-side, journal `oom-kill ... task=python
+  pid=3214542 ... anon-rss:54246852kB` at 10:38:44 plus `NVRM
+  NV_ERR_NO_MEMORY`). With 105.8 GiB of weights that is ~2x physical, so
+  the load cannot finish as-is. **Next step:** eliminate that host-anon
+  shadow (load params device-side without host materialisation, or find
+  why the `.to("cuda")` from safetensors views retains host memory on
+  GB10), then run `FINETUNE_PHASE=load` -> `step` -> `full`.
+  No training step has ever run, no `finetune-out/summary.json` exists;
+  nothing is claimed. The pipeline now supports FINETUNE_PHASE,
+  FINETUNE_NGRAM_MODE, FINETUNE_DISABLE_ALLOC_WARMUP, FINETUNE_MIN_AVAIL_GIB,
+  FINETUNE_LOG/TIMEOUT and an env-gated FINETUNE_TRACE_LOAD diagnostic;
+  final script hashes are recorded in the commit message/audit trail.
 - Local runner scripts were mirrored to the Spark byte-identically (LF,
   `bash -n`/`py_compile` verified); Spark `~/helix` has local
   modifications in scripts/ only, so the next `git pull --ff-only` needs
@@ -112,10 +122,12 @@ the previous handoff (git 7b124c9) is superseded by this one.
 
 1. **Spark pull + HELIX restart** for this commit (deferred only because the
    Spark was mid-experiment; llama is healthy now).
-2. **Fine-tune loader patch** (above) -> then the real LoRA run -> dataset
-   hash/eval_loss summary -> adapter conversion/registration/activation
-   (audit R4-R6). R7 (one measured frozen-weight efficiency experiment) and
-   R8 (learn router directions from verified evidence) follow R6.
+2. **Fine-tune: finish the loader** (above): remove the host-anon shadow so
+   the 105.8 GiB model loads device-side, then `FINETUNE_PHASE=load` ->
+   `step` -> `full` -> dataset hash/eval_loss summary -> adapter
+   conversion/registration/activation (audit R4-R6). R7 (one measured
+   frozen-weight efficiency experiment) and R8 (learn router directions from
+   verified evidence) follow R6.
 3. **R2 evidence feed**: wire `SelfTune.observe(..., values=...)` /
    `record_measurement` into the dispatch path and a measured sweep so the
    (now real) gate accumulates evidence automatically.

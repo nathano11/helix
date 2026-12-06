@@ -12,7 +12,8 @@ import json
 
 SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "memory_pick", "memory_propose", "tune_current", "tune_propose",
-              "tune_apply", "grade", "quantum", "goals_list", "goals_create")
+              "tune_apply", "grade", "quantum", "goals_list", "goals_create",
+              "doc", "http", "browse", "exec")
 
 
 def harness_tools_schema() -> list[dict]:
@@ -49,6 +50,17 @@ def harness_tools_schema() -> list[dict]:
               "n": {"type": "integer"}, "a": {"type": "integer"}}, ["sub", "n"]),
         tool("harness_goals_list", "List the long-term goals.",
              {}, []),
+        tool("harness_doc", "Read the harness's own documentation (README, API, FEATURES, docs/*).",
+             {"name": {"type": "string", "description": "Doc name: README.md, API.md, FEATURES.md, or docs/X.md."}}, ["name"]),
+        tool("harness_http", "Make an HTTP request and read the response (bounded; credentials are yours to pass, results are data).",
+             {"url": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST"]},
+              "body": {"type": "string"}, "headers": {"type": "object"}}, ["url"]),
+        tool("harness_browse", "Fetch a page and extract its title and links.",
+             {"url": {"type": "string"}}, ["url"]),
+        tool("harness_exec", "Request a terminal command on the operator's machine (the exec bridge approves ask-mode).",
+             {"command": {"type": "string"},
+              "target": {"type": "string", "enum": ["ui", "local"]},
+              "mode": {"type": "string", "enum": ["ask", "auto"]}}, ["command"]),
         tool("harness_goals_create", "Create a long-term goal with a bounded round cap.",
              {"objective": {"type": "string"}, "max_rounds": {"type": "integer", "minimum": 1, "maximum": 100}},
              ["objective"]),
@@ -121,6 +133,45 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if sub == "cost":
                 return shor_cost(n)
             return classical_period_factor(n, int(arguments.get("a", 2)))
+        if short == "doc":
+            from pathlib import Path as _P
+            name = str(arguments.get("name", ""))
+            if "/" in name or "\\" in name or name.startswith("."):
+                return {"error": "doc names are plain file names only"}
+            allowed = {"README.md", "API.md", "FEATURES.md"}
+            root = _P(state_dir).parent.parent
+            candidate = root / name
+            if name not in allowed and not str(candidate).startswith(str((root / "docs").resolve())):
+                return {"error": "unknown doc", "allowed": sorted(allowed) + ["docs/*.md"]}
+            if not candidate.is_file():
+                return {"error": "doc not found", "name": name}
+            return {"name": name, "text": candidate.read_text(encoding="utf-8", errors="replace")[:12000]}
+        if short == "http":
+            from .agent import http_request
+            with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
+                    state_dir, "harness_http", str(arguments.get("url", ""))[:120]):
+                return http_request(str(arguments.get("url", "")),
+                                    method=str(arguments.get("method", "GET")),
+                                    headers=arguments.get("headers"),
+                                    body=str(arguments.get("body", "")),
+                                    timeout=30)
+        if short == "exec":
+            from .remote_exec import request_exec
+            mode = str(arguments.get("mode", "ask"))
+            if mode == "auto" and __import__("os").environ.get("HELIX_REMOTE_EXEC_AUTO") != "on":
+                mode = "ask"  # auto mode is an explicit operator opt-in
+            target = str(arguments.get("target", "ui"))
+            if target == "local":
+                from .agent import env_command
+                with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
+                        state_dir, "harness_exec_local", str(arguments.get("command", ""))[:120]):
+                    return env_command(str(arguments.get("command", "")), shell="bash")
+            return request_exec(state_dir, str(arguments.get("command", "")), target=target, mode=mode)
+        if short == "browse":
+            from .agent import browse
+            with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
+                    state_dir, "harness_browse", str(arguments.get("url", ""))[:120]):
+                return browse(str(arguments.get("url", "")))
         if short in ("goals_list", "goals_create"):
             from .agent import GoalStore
             from pathlib import Path

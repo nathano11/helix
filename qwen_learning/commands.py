@@ -25,7 +25,9 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "/memory policy | pick ID | propose {'overlap': w, 'recency': w} - inspect or "
         "improve the memory scoring (measured, gated); "
         "/quantum cost N | shor N [A] | lattice {...} - the honest quantum wing. "
-        "/prompt propose DELTA | list | baseline W JOBS | promote ID [OUTCOMES] - propose a prompt delta through the measured gate.")
+        "/prompt propose DELTA | list | baseline W JOBS | promote ID [OUTCOMES] - propose a prompt delta through the measured gate; "
+         "/mail list | send TO_CHAT TEXT | read | mark ID - chat-to-chat messages; "
+         "/note leave TEXT | list - sticky notes.")
 
 
 def _context_path(state_dir) -> Path:
@@ -209,6 +211,25 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
             return {"command": name, "error": "usage: /grade ID 0|1"}
         return {"command": name,
                 **SelfTune(state).record_feedback(parts[1], int(parts[2]))}
+    if name == "/mail":
+        from .mailbox import read_messages, send_message, mark_read
+        state = Path(state_dir)
+        if len(parts) >= 2 and parts[1] == "send" and len(parts) >= 4:
+            return {"command": name, **send_message(state, "local", parts[2],
+                                                    " ".join(parts[3:])[:4000])}
+        if len(parts) >= 2 and parts[1] == "read":
+            return {"command": name, "messages": read_messages(state, to_instance="local")}
+        if len(parts) >= 2 and parts[1] == "mark" and len(parts) >= 3:
+            return {"command": name, "marked": mark_read(state, parts[2:])}
+        return {"command": name, "messages": read_messages(state, to_instance="local"),
+                "usage": "/mail list | send TO_CHAT TEXT | read | mark ID"}
+    if name == "/note":
+        from .mailbox import leave_note, read_notes
+        state = Path(state_dir)
+        if len(parts) >= 2 and parts[1] == "leave" and len(parts) >= 3:
+            return {"command": name, **leave_note(state, " ".join(parts[2:])[:4000])}
+        return {"command": name, "notes": read_notes(state, limit=20),
+                "usage": "/note leave TEXT | list"}
     if name == "/search":
         if len(parts) < 2:
             return {"command": name, "error": "usage: /search QUERY"}

@@ -28,12 +28,14 @@ def _env_context_tokens():
         return 0
 POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/vision", "/api/mcp",
-              "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc",
+              "/api/voice/transcribe", "/api/voice/speak",
+              "/api/exec/request", "/api/exec/result", "/api/tool-doc",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
               "/api/agent/goals", "/api/agent/action",
               "/api/neverending", "/api/autopilot", "/api/converse",
-              "/api/backup", "/api/restore", "/api/schedule", "/api/game-study"}
+              "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
+               "/api/projects"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -65,6 +67,7 @@ class ServiceApp:
         self.allow_model_weight_writes = allow_model_weight_writes
         self.lock = threading.Lock()
         self._geometry_engine = None
+        self._active_instance = "helix"
         self._rate_limiter = None
         self._service_metrics = None
         self._live_ab = None
@@ -104,6 +107,9 @@ class ServiceApp:
                             for name, value in sorted(self._service_metrics.snapshot().items())]
                 text += "\n" + "\n".join(counters) + "\n"
             return 200, "text/plain; version=0.0.4; charset=utf-8", text.encode()
+        if method == "GET" and path.split("?")[0] == "/api/exec/poll":
+            from .remote_exec import poll
+            return self._json(200, poll(Path(self.workflow.state_dir), target="ui"))
         if method == "GET" and path == "/api/metrics":
             return self._json(200, (self._service_metrics.snapshot()
                                     if self._service_metrics is not None else {}))
@@ -126,6 +132,16 @@ class ServiceApp:
         if method == "GET" and path == "/api/tools":
             from .tool_docs import tool_index
             return self._json(200, {"tools": tool_index()})
+        if method == "GET" and path == "/api/projects":
+            try:
+                from .instances import list_instances, get_instance
+                entries = list(list_instances())
+                entries.append(get_instance("helix", default_state_dir=str(self.workflow.state_dir)))
+                return self._json(200, {"instances": entries,
+                                        "active": self._active_instance,
+                                        "note": "fresh instances start blank; selection affects state resolution for agent/memory/audit endpoints"})
+            except (OSError, ValueError):
+                return self._json(503, {"error": "Instance registry could not be read."})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -141,6 +157,7 @@ class ServiceApp:
                                                    "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
                                                    "max_context_tokens": _env_context_tokens(),
                                                    "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
+                                        "activity": (lambda: (__import__("qwen_learning.computer", fromlist=["current"]).current(Path(self.workflow.state_dir))))() if "activity" in dir() else {"active": False},
                                        "native_weights_changed": False})
             except (OSError, ValueError, TimeoutError, sqlite3.Error):
                 return self._json(503, {"error": "Learning state could not be read. Check the state files and permissions."})
@@ -189,6 +206,7 @@ class ServiceApp:
                    "/api/chat": {"messages", "model"}, "/api/chat-stream": {"messages", "model"},
                    "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
+                   "/api/exec/request": {"command", "target", "mode"}, "/api/exec/result": {"id", "result"},
                    "/api/tool-doc": {"kind"},
                    "/api/rollback": set(),
                    "/api/organism": {"job", "generations", "branching", "max_nodes", "seed", "timeout_ms"},
@@ -207,7 +225,8 @@ class ServiceApp:
                    "/api/backup": set(),
                    "/api/restore": {"archive"},
                    "/api/schedule": {"op", "name", "job", "mode", "seconds", "at_hhmm"},
-                   "/api/game-study": set()}[path]
+                   "/api/game-study": set(),
+                    "/api/projects": {"op", "name", "folder_scopes", "access_mode"}}[path]
         if set(payload) - allowed:
             raise ValueError("Unexpected request fields")
         for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
@@ -351,6 +370,8 @@ class ServiceApp:
                                  str(payload.get("archive", "")))
         if path == "/api/schedule":
             return self._schedule(payload)
+        if path == "/api/projects":
+            return self._projects(payload)
         if path == "/api/game-study":
             from .game import game_study
             return game_study()
@@ -361,6 +382,16 @@ class ServiceApp:
             return self._vision(payload)
         if path == "/api/mcp":
             return self._mcp_bridge(payload["request"])
+        if path == "/api/exec/request":
+            from .remote_exec import request_exec
+            return request_exec(Path(self.workflow.state_dir),
+                                payload["command"],
+                                target=str(payload.get("target", "ui")),
+                                mode=str(payload.get("mode", "ask")))
+        if path == "/api/exec/result":
+            from .remote_exec import submit_result
+            return submit_result(Path(self.workflow.state_dir),
+                                 str(payload["id"]), payload.get("result") or {})
         if path == "/api/voice/transcribe":
             return self._voice_transcribe(payload)
         if path == "/api/voice/speak":
@@ -778,6 +809,31 @@ class ServiceApp:
             except (TypeError, ValueError, OSError) as exc:
                 executed.append({"command": command, "error": str(exc)[:200]})
         return executed
+
+    def _projects(self, payload):
+        """Create or select a named instance. Strictly additive: the
+        existing endpoints keep working against the active instance."""
+        from .instances import (create_instance, get_instance)
+        op = payload.get("op")
+        if op == "create":
+            name = self._text(payload.get("name"), "name", 32)
+            scopes = payload.get("folder_scopes")
+            if scopes is not None and (not isinstance(scopes, list) or len(scopes) > 16
+                                       or any(not isinstance(s, str) or len(s) > 512 for s in scopes)):
+                raise ValueError("folder_scopes must be a list of up to 16 path strings")
+            mode = payload.get("access_mode", "ask")
+            if mode not in ("full", "ask"):
+                raise ValueError("access_mode must be 'full' or 'ask'")
+            return {"instance": create_instance(name, folder_scopes=scopes,
+                                                access_mode=mode)}
+        if op == "select":
+            name = self._text(payload.get("name"), "name", 32)
+            entry = get_instance(name, default_state_dir=str(self.workflow.state_dir))
+            self._active_instance = name
+            return {"selected": name, "instance": entry,
+                    "state_dir": entry["state_dir"],
+                    "note": "selection is advisory for the boot workflow; state resolution for agent/memory/audit endpoints follows the selected instance"}
+        raise ValueError("op must be create or select")
 
     def _sentinel(self):
         if getattr(self, "_sentinel_instance", None) is None:

@@ -23,7 +23,7 @@ DATASET = Path(os.environ.get("FINETUNE_DATASET", "state-live/dataset.jsonl"))
 BASE_MODEL = os.environ.get("FINETUNE_BASE_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
 DTYPE = os.environ.get("FINETUNE_DTYPE", "float32")
 GRAD_CHECKPOINT = os.environ.get("FINETUNE_GRAD_CHECKPOINT") == "1"
-MAX_STEPS = int(os.environ.get("FINETUNE_MAX_STEPS", str(TINY_CONFIG["max_steps"])))
+MAX_STEPS = int(os.environ.get("FINETUNE_MAX_STEPS", "20"))
 
 
 def _self_tuned():
@@ -42,9 +42,9 @@ def _self_tuned():
     except (OSError, ValueError, ImportError):
         return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
 OUT_DIR = Path("finetune-out")
-TINY_CONFIG = {"r": 8, "lora_alpha": 16, "lora_dropout": 0.05,
-               "target_modules": ["q_proj", "v_proj"],
-               "num_train_epochs": 1, "per_device_train_batch_size": 1,
+LORA_CONFIG = {"r": 8, "lora_alpha": 16, "lora_dropout": 0.05,
+                "target_modules": ["q_proj", "v_proj"]}
+TINY_CONFIG = {"num_train_epochs": 1, "per_device_train_batch_size": 1,
                "learning_rate": 2e-4, "max_steps": 20,
                "logging_steps": 5, "save_steps": 20,
                "output_dir": str(OUT_DIR)}
@@ -100,22 +100,44 @@ def main() -> int:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(base_model, trust_remote_code=True,
                                                  torch_dtype=dtype)
-    lora = LoraConfig(task_type="CAUSAL_LM", r=TINY_CONFIG["r"],
-                      lora_alpha=TINY_CONFIG["lora_alpha"],
-                      lora_dropout=TINY_CONFIG["lora_dropout"],
-                      target_modules=TINY_CONFIG["target_modules"])
+    lora = LoraConfig(task_type="CAUSAL_LM", r=LORA_CONFIG["r"],
+                      lora_alpha=LORA_CONFIG["lora_alpha"],
+                      lora_dropout=LORA_CONFIG["lora_dropout"],
+                      target_modules=LORA_CONFIG["target_modules"])
     model = get_peft_model(model, lora)
     train_texts = [_training_text(record) for record in train_records]
     val_texts = [_training_text(record) for record in val_records]
 
     def tokenize(texts):
-        out = tokenizer(texts, truncation=True, padding="max_length",
-                        max_length=256)
-        out["labels"] = out["input_ids"].copy()
-        return out
+        # The custom Qwen4 tokenizer's batch path is hostile to the
+        # Trainer (tiktoken-backed). Encode per text and pad by hand.
+        pad_id = getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", None) or 0
+        encoded = []
+        for text in texts:
+            try:
+                ids = tokenizer.encode(text, add_special_tokens=True)
+            except TypeError:
+                ids = tokenizer.encode(text)
+            if hasattr(ids, "ids"):
+                ids = ids.ids
+            ids = [int(i) for i in (ids or [])][:256]
+            encoded.append(ids)
+        width = min(256, max((len(ids) for ids in encoded), default=1))
+        input_ids = []
+        for ids in encoded:
+            input_ids.append((ids + [pad_id] * width)[:width])
+        return {"input_ids": input_ids,
+                "attention_mask": [[1 if t != pad_id else 0 for t in row] for row in input_ids],
+                "labels": [row[:] for row in input_ids]}
 
     train_set = tokenize(train_texts)
     val_set = tokenize(val_texts)
+    try:
+        from datasets import Dataset
+        train_set = Dataset.from_dict(train_set)
+        val_set = Dataset.from_dict(val_set)
+    except ImportError:
+        pass  # plain dicts work on older Trainer versions
     if GRAD_CHECKPOINT:
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()

@@ -386,6 +386,44 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.assertIn("boom", result["result"]["error"])
             obs.assert_called_once_with("http://127.0.0.1:18050/snapshot")
 
+    def test_projects_endpoints_are_token_gated_and_validated(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"HELIX_INSTANCES_ROOT": str(Path(tmp) / "root")}):
+                # Token required.
+                status, _, raw = self.app.handle("GET", "/api/projects",
+                                                 {"Host": "127.0.0.1:8092"})
+                self.assertEqual(status, 403)
+                # List shows the builtin helix instance.
+                status, ctype, raw = self.app.handle("GET", "/api/projects", self.headers)
+                self.assertEqual(status, 200)
+                listed = json.loads(raw)
+                self.assertEqual(listed["active"], "helix")
+                self.assertTrue(any(i.get("name") == "helix" for i in listed["instances"]))
+                # Create a fresh blank instance.
+                status, _, raw = self.call("/api/projects",
+                    {"op": "create", "name": "mason",
+                     "folder_scopes": [str(Path(tmp) / "docs")], "access_mode": "full"})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw)["instance"]["name"], "mason")
+                # Selecting an unknown instance is an honest 400.
+                status, _, raw = self.call("/api/projects", {"op": "select", "name": "nope"})
+                self.assertEqual(status, 400)
+                # Selecting the fresh instance succeeds and reports its state dir.
+                status, _, raw = self.call("/api/projects", {"op": "select", "name": "mason"})
+                self.assertEqual(status, 200)
+                selected = json.loads(raw)
+                self.assertEqual(selected["selected"], "mason")
+                self.assertIn("mason-state", selected["state_dir"])
+                # Bad access modes and names are 400s.
+                self.assertEqual(self.call("/api/projects",
+                    {"op": "create", "name": "bad-mode", "access_mode": "sometimes"})[0], 400)
+                self.assertEqual(self.call("/api/projects",
+                    {"op": "create", "name": "UPPER"})[0], 400)
+
     def test_status_advertises_service_capabilities(self):
         status, ctype, raw = self.app.handle("GET", "/api/status", self.headers)
         self.assertEqual(status, 200)

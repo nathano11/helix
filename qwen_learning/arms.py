@@ -85,10 +85,11 @@ _ECM_B1_DIVISOR = 8
 _ECM_MAX_CURVES = 8
 _ECM_SIGMA_START = 6
 _SIQS_THRESHOLD = 10.0
+_SMOOTHNESS_SCHEDULED = False
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
-          "inverse_tower", "partial_factor")
+          "inverse_tower", "partial_factor", "sat")
 _VERIFIER_PRIMES: tuple[int, ...] | None = None
 _VERIFIER_PRIMES_LIMIT = 0
 _STRATEGIES = {
@@ -100,6 +101,7 @@ _STRATEGIES = {
     PATTERN_KIND: pattern_strategies(),
     "inverse_tower": ("bitsliced",),
     "partial_factor": ("coppersmith",),
+    "sat": ("dpll",),
 }
 
 
@@ -124,6 +126,9 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
     if kind == "partial_factor":
         return {"work_unit": "coppersmith_shortcut_probe",
                 "verified_work_unit": "coppersmith_probe_with_exact_prime_check"}
+    if kind == "sat":
+        return {"work_unit": "sat_propagation_step",
+                "verified_work_unit": "sat_clause_recheck"}
     if kind == _KINDS[0]:
         return {"work_unit": "integer_objective_evaluation",
                 "verified_work_unit": "integer_objective_evaluation"}
@@ -177,6 +182,22 @@ def validate_job(job: Any) -> dict[str, Any]:
     _keys(job["budget"], {"max_evaluations", "timeout_ms"}, "budget")
     _integer(job["budget"]["max_evaluations"], 1, MAX_EVALUATIONS, "max_evaluations")
     _integer(job["budget"]["timeout_ms"], 1, MAX_TIMEOUT_MS, "timeout_ms")
+    if job["kind"] == "sat":
+        if job["verify"] != "independent_sat_check":
+            raise InvalidJob("unsupported verifier for sat")
+        _keys(job["problem"], {"n_vars", "clauses"}, "problem")
+        _integer(job["problem"]["n_vars"], 1, 32, "n_vars")
+        clauses = job["problem"]["clauses"]
+        if type(clauses) is not list or not 1 <= len(clauses) <= 4096:
+            raise InvalidJob("clauses must hold 1 through 4096 entries")
+        for clause in clauses:
+            if type(clause) is not list or not clause:
+                raise InvalidJob("each clause must be a non-empty literal list")
+            for lit in clause:
+                _integer(lit, -job["problem"]["n_vars"], job["problem"]["n_vars"], "literal")
+                if lit == 0:
+                    raise InvalidJob("literal 0 is not allowed")
+        return job
     if job["kind"] == "partial_factor":
         if job["verify"] != "independent_prime_product":
             raise InvalidJob("unsupported verifier for partial_factor")
@@ -1022,7 +1043,13 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     bits = n.bit_length()
     if not _SIQS or not 80 <= bits <= 130:
         return None
-    if bits <= 96:
+    if _SMOOTHNESS_SCHEDULED:
+        try:
+            from .smoothness import scheduled_siqs_params
+            factor_base, max_a, sieve_width = scheduled_siqs_params(bits)
+        except ImportError:
+            factor_base, max_a, sieve_width = 8000, 600, 1 << 16
+    elif bits <= 96:
         factor_base, max_a, sieve_width = 4000, 200, 1 << 16
     elif bits <= 110:
         factor_base, max_a, sieve_width = 8000, 600, 1 << 16
@@ -1475,12 +1502,45 @@ def _solve_partial(job: dict, strategy: str, budget: _Budget) -> dict:
     return {"factors": sorted([divisor, problem["n"] // divisor])}
 
 
+def _solve_sat(job: dict, strategy: str, budget: _Budget) -> dict:
+    """Bounded deterministic DPLL; solutions re-checked independently."""
+    try:
+        from .sat import solve_sat
+    except ImportError:
+        raise ValueError("the pinned sat module is unavailable")
+    problem = job["problem"]
+    result = solve_sat(problem["n_vars"], problem["clauses"], budget)
+    return {"assignments": result["solutions"], "complete": result["complete"]}
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
         return verify_pattern(job, candidate, budget)
     if type(candidate) is not dict:
         return False, "candidate must be an object"
+    if job["kind"] == "sat":
+        from .sat import verify_assignment
+        assignments = candidate.get("assignments")
+        if type(assignments) is not list or not assignments or len(assignments) > 64:
+            return False, "candidate must list its satisfying assignments"
+        problem = job["problem"]
+        seen = set()
+        for assignment in assignments:
+            budget.tick()
+            if type(assignment) is not list or len(assignment) != problem["n_vars"]:
+                return False, "assignment length does not match n_vars"
+            key = tuple(assignment)
+            if key in seen:
+                return False, "duplicate assignment"
+            seen.add(key)
+            for clause in problem["clauses"]:
+                budget.tick()
+            if not verify_assignment(assignment, problem["n_vars"],
+                                     problem["clauses"]):
+                return False, "assignment violates a clause"
+        return True, ("every returned assignment satisfies every clause, "
+                       "re-evaluated independently of the solver")
     if job["kind"] == "inverse_tower":
         from .vendor.homonculus_tower import eval_parity_bit
         pairs = candidate.get("pairs")
@@ -1640,7 +1700,8 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
     budget = _Budget(job["budget"]["max_evaluations"], deadline)
     solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern,
               "inverse_tower": _solve_tower,
-              "partial_factor": _solve_partial}[kind]
+              "partial_factor": _solve_partial,
+              "sat": _solve_sat}[kind]
     try:
         receipt["candidate"] = solver(job, strategy, budget)
     except BudgetExhausted as exc:
@@ -1784,7 +1845,20 @@ def registry_schema() -> dict:
                                 "required": ["n", "p_guess"],
                                 "properties": {"n": {"type": "integer", "minimum": 2},
                                                "p_guess": {"type": "integer", "minimum": 2}}}}}
-    return {"oneOf": [minimize, factor, pattern_schema(), tower, partial]}
+    sat = {"type": "object", "additionalProperties": False,
+           "required": ["kind", "problem", "budget", "verify"], "properties": {
+               "kind": {"const": "sat", "type": "string"}, "budget": budget,
+               "verify": {"type": "string", "const": "independent_sat_check"},
+               "problem": {"type": "object", "additionalProperties": False,
+                            "required": ["n_vars", "clauses"],
+                            "properties": {"n_vars": {"type": "integer", "minimum": 1,
+                                                      "maximum": 32},
+                                           "clauses": {"type": "array", "minItems": 1,
+                                                        "maxItems": 4096,
+                                                        "items": {"type": "array",
+                                                                  "minItems": 1,
+                                                                  "items": {"type": "integer"}}}}}}}
+    return {"oneOf": [minimize, factor, pattern_schema(), tower, partial, sat]}
 
 
 def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
@@ -1806,6 +1880,9 @@ def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
         "partial_factor": ("Coppersmith's shortcut: factor n exactly when a factor lies within "
                             "n**(1/4) of the supplied guess - the informed-guess-to-proof bridge; "
                             "the recovered factors are certified by the independent exact checker."),
+        "sat": ("Bounded deterministic SAT solving with independent clause re-checking: "
+                 "every returned assignment is re-evaluated against every clause. "
+                 "No code or commands accepted."),
     }
     return {"type": "function", "function": {
         "name": "solve_" + kind,

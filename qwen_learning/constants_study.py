@@ -83,6 +83,9 @@ SWEEPS = (
     {"name": "siqs_threshold", "strategy": "siqs",
      "constant": "_SIQS_THRESHOLD", "candidates": (8.0, 10.0, 12.0),
      "budget": 16_000_000, "timeout_ms": 180_000},
+    {"name": "smoothness_scheduled", "strategy": "siqs",
+     "constant": "_SMOOTHNESS_SCHEDULED", "candidates": (False, True),
+     "budget": 16_000_000, "timeout_ms": 180_000},
 )
 
 

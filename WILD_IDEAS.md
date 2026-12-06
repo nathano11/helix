@@ -43,6 +43,9 @@ the complexity. Rejected = measured or reasoned away.
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+28. **SAT tool kind**: LANDED - bounded deterministic DPLL with independent clause re-checking (three solver bugs found and fixed on the way: unseeded unit queue, signed-literal satisfied checks, sign-derived queue values).
+29. **Dickman-rho scheduler**: LANDED as a measured constant - rho(u) integrated exactly (verified at rho(2) = 0.3069, rho(3) = 0.0486), wired behind _SMOOTHNESS_SCHEDULED with the constants-study sweep gating adoption.
+
 27. **Shortcut domain survey**: Dickman-rho smoothness scheduling and reimann prime-window calibration recorded as the next calibration layer (estimates only, measured before adoption); homonculus SAT engines parked as a future tool kind behind the tower.
 
 25. **Tower tool kind**: LANDED - the bit-sliced inverse-tower engine (Theorems A-H) is now a verified HELIX job kind with the independent parity re-check; n = 64 solves in milliseconds inside receipts, verified pairs only, tamper-tested.

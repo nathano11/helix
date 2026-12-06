@@ -39,9 +39,12 @@ def run(state_dir: Path, base_url: str, model: str, cycles: int, sleep_s: int) -
     for cycle in range(1, cycles + 1):
         task = MENU[(cycle - 1) % len(MENU)]
         prompt = (f"Night optimization cycle {cycle}: {task} "
-                  "Use the harness control tools; be terse and exact.")
+                  "Call the relevant harness tool FIRST, then answer from its "
+                  "result. Be terse and exact.")
         try:
             result = work.run_auto(prompt)
+            if result.get("status") is None:
+                result["status"] = "tool_driven"
             entry = {"at": int(time.time()), "cycle": cycle, "prompt": prompt,
                      "status": result.get("status"), "answer": str(result.get("answer", ""))[:2000],
                      "harness_rounds": [{"tool": r["tool"], "result": r["result"]}

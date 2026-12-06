@@ -573,6 +573,28 @@ class TestArms(unittest.TestCase):
         self.assertEqual(receipt["candidate"]["factors"], sorted([p64, p65]))
         self.assertTrue(verify_receipt(receipt))
 
+    def test_verified_130_bit_receipt_ecpp_essential(self):
+        # The crown: the 66-bit factor 36893488147419104491 has unsmooth
+        # n-1 AND n+1, so BLS75, Pocklington and Morrison all return None
+        # (measured below) - the Goldwasser-Kilian downrun is the ONLY
+        # exact certifier, and the full 130-bit receipt verifies in ~15 s.
+        from qwen_learning.arms import (_bls75_certify, _morrison_certify,
+                                        _pocklington_certify, _Budget)
+        p64, r66 = 18446744073709551557, 36893488147419104491
+        n = p64 * r66
+        self.assertEqual(n.bit_length(), 130)
+        for certifier in (_bls75_certify, _pocklington_certify,
+                          _morrison_certify):
+            budget = _Budget(16_000_000, __import__("time").perf_counter() + 60)
+            self.assertIsNone(certifier(r66, budget, 1 << 16))
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 600_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"]["factors"], sorted([p64, r66]))
+        self.assertTrue(verify_receipt(receipt))
+
     def test_siqs_large_prime_variant_reaches_121_bits(self):
         # Single-large-prime variation: partial relations keyed by their
         # residual pair up into full relations, stretching the sieve to a

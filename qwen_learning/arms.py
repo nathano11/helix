@@ -1043,6 +1043,13 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
                 flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
     nz = _gmpy.mpz(n) if _GMPY else n
     gpu_active = os.environ.get("HELIX_GPU_ECM") == "on"
+    try:
+        from .self_tune import expert_gate
+        gpu_active = expert_gate("expert.gpu_ecm", kind="integer_factorization",
+                                 band="any", env_var="HELIX_GPU_ECM",
+                                 state_dir=os.environ.get("HELIX_SELF_TUNE_STATE"))
+    except (OSError, ValueError, ImportError):
+        pass
     for sigma in range(_ECM_SIGMA_START, _ECM_SIGMA_START + curves):
         if gpu_active:
             divisor = _ecm_curve_gpu(nz, n, sigma, flags, b1, budget,

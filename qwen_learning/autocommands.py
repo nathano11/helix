@@ -25,6 +25,8 @@ LOCAL_COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain",
                   "/prompt", "/help")
 
 AUTO_SAFE = {"/learn", "/status", "/brain", "/policy", "/dataset", "/bench",
+              "/tools", "/tool", "/memory", "/quantum", "/prompt", "/tune",
+              "/grade", "/search",
              "/tools", "/tool", "/memory"}
 
 

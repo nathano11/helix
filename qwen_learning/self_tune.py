@@ -71,6 +71,7 @@ SETTINGS = {
     "expert.note_policy": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
     "expert.gpu_ecm": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
     "expert.live_ab": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.harness_tools": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
 }
 
 DEFAULT_GRADE_WEIGHTS = {"verified": 1.0, "cost": -0.25, "latency": -0.1}

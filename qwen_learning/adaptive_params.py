@@ -23,7 +23,13 @@ _lock = threading.Lock()
 
 
 def enabled() -> bool:
-    return os.environ.get("HELIX_ADAPTIVE_PARAMS") == "on"
+    try:
+        from .self_tune import expert_gate
+        return expert_gate("expert.adaptive_params", kind="integer_factorization",
+                           band="bits:133-144", env_var="HELIX_ADAPTIVE_PARAMS",
+                           state_dir=os.environ.get("HELIX_SELF_TUNE_STATE"))
+    except (OSError, ValueError, ImportError):
+        return os.environ.get("HELIX_ADAPTIVE_PARAMS") == "on"
 
 
 def state_dir() -> str | None:

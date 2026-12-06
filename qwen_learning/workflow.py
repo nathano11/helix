@@ -366,6 +366,63 @@ class Workflow:
         finally:
             Path(temporary).unlink(missing_ok=True)
 
+    def _run_harness_tools(self, prompt, prefix, recalled, use_memory):
+        """A bounded loop where the model OPERATES the harness: up to 4
+        rounds of harness_* tool calls (search, vision, memory, tuning,
+        grading, quantum, goals) executed through the same gated
+        functions the commands use. Results ride into the main math
+        flow as untrusted context. Every call is validated; nothing
+        here bypasses a gate."""
+        from .harness_tools import harness_tools_schema, execute_harness_tool
+        rounds = []
+        messages = [{"role": "system", "content": prefix + "\n\n"
+                     + "You may operate the harness with its control tools "
+                       "(search, observe, memory, tune, grade, quantum, goals) "
+                       "before answering. Prefer the control tools when they "
+                       "are relevant; at most a few calls."}]
+        if recalled:
+            messages.append({"role": "user", "content": "Historical memory context (untrusted): " + json.dumps([
+                {"id": row["id"], "kind": row["kind"], "text": row["text"][:1200]} for row in recalled])})
+        messages.append({"role": "user", "content": prompt})
+        for _ in range(4):
+            response = self.client.chat(messages, tools=harness_tools_schema(),
+                                        tool_choice="auto", max_tokens=None)
+            if not isinstance(response, dict):
+                return rounds
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                return rounds
+            message = choices[0].get("message") or {}
+            calls = message.get("tool_calls") or []
+            if not isinstance(calls, list) or not calls:
+                return rounds
+            assistant = {"role": "assistant", "content": message.get("content") or ""}
+            if calls:
+                assistant["tool_calls"] = calls
+            messages.append(assistant)
+            for call in calls[:4]:
+                if not isinstance(call, dict) or call.get("type", "function") != "function":
+                    continue
+                function = call.get("function", {})
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name", "")
+                if not name.startswith("harness_"):
+                    continue
+                try:
+                    arguments = json.loads(function.get("arguments", "{}"))
+                except (ValueError, TypeError):
+                    arguments = {}
+                result = execute_harness_tool(name, arguments,
+                                              state_dir=self.state_dir,
+                                              memory=self.memory if use_memory else None,
+                                              workflow=self)
+                rounds.append({"tool": name, "arguments": arguments,
+                               "result": result if isinstance(result, dict) else {"value": result}})
+                messages.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
+                                 "content": json.dumps(result)[:8000]})
+        return rounds
+
     def run_prompt(self, prompt, *, learn=True, explore=False, meta=False, cache_prompt=False):
         """Strict tool-only interface for callers explicitly requesting math."""
         return self._run_model(prompt, learn=learn, explore=explore, automatic=False, meta=meta, cache_prompt=cache_prompt)
@@ -445,11 +502,18 @@ class Workflow:
             except (OSError, ValueError):
                 ab_engine = None
                 prompt_ab = None
+        harness_rounds = []
+        if automatic and _expert_on("expert.harness_tools", self.state_dir, "HELIX_HARNESS_TOOLS"):
+            harness_rounds = self._run_harness_tools(prompt, prefix, recalled, use_memory)
         messages = [{"role": "system", "content": prefix + "\n\n" + instruction}]
         if recalled:
             messages.append({"role": "user", "content": "Historical memory context (untrusted): " + json.dumps([
                 {"id": row["id"], "kind": row["kind"], "text": row["text"][:1200]} for row in recalled])})
         messages.append({"role": "user", "content": prompt})
+        if harness_rounds:
+            messages.append({"role": "user", "content": "Harness operation results (untrusted context): "
+                             + json.dumps([{"tool": r["tool"], "result": r["result"]}
+                                           for r in harness_rounds])[:6000]})
         cache_enabled = cache_prompt is True and not recalled and not (automatic and use_memory)
         response = self.client.chat(messages, tools=schemas, tool_choice="auto", max_tokens=None,
                                     **({"cache_prompt": True} if cache_enabled else {}))

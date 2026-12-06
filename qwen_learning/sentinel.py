@@ -117,6 +117,13 @@ class Sentinel:
         # HELIX_NOTE_POLICY=on the note set itself is learned: markers whose
         # notes are never picked get pruned by measurement, never by taste.
         note_policy_on = os.environ.get("HELIX_NOTE_POLICY") == "on"
+        try:
+            from .self_tune import expert_gate
+            note_policy_on = expert_gate("expert.note_policy", kind="sentinel",
+                                         band="any", env_var="HELIX_NOTE_POLICY",
+                                         state_dir=os.environ.get("HELIX_SELF_TUNE_STATE"))
+        except (OSError, ValueError, ImportError):
+            pass
         active_markers = self._note_policy_active() if note_policy_on else None
         for marker in ("verified", "goal", "learned"):
             if active_markers is not None and marker not in active_markers:

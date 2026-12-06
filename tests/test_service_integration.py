@@ -293,9 +293,10 @@ class ServiceIntegrationTests(unittest.TestCase):
     def test_auto_safe_gate_allows_learning_not_mutation(self):
         from qwen_learning.autocommands import allowed_in_auto
         for command in ("/learn", "/status", "/brain", "/policy", "/dataset",
-                        "/bench", "/tools", "/tool", "/memory"):
+                        "/bench", "/tools", "/tool", "/memory", "/quantum",
+                        "/prompt", "/tune", "/grade", "/search"):
             self.assertTrue(allowed_in_auto(command), command)
-        for command in ("/clear", "/compact", "/goals", "/act", "/search", "/help"):
+        for command in ("/clear", "/compact", "/goals", "/act", "/help"):
             self.assertFalse(allowed_in_auto(command), command)
 
     def test_tool_doc_endpoint_keeps_csrf_guard(self):

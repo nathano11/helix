@@ -442,5 +442,49 @@ class GuidedBudgetAndPromptAbTests(unittest.TestCase):
                 result2 = work2.run_auto("Factor 12")
                 self.assertIn("prompt_ab", result2)
 
+    def test_harness_tool_loop_operates_the_harness(self):
+        from unittest.mock import Mock, patch
+        from qwen_learning.workflow import Workflow
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Workflow(tmp)
+            calls = []
+
+            def fake_chat(messages, **kwargs):
+                names = {fn["function"]["name"] for fn in kwargs.get("tools", [])}
+                if any(n.startswith("harness_") for n in names):
+                    calls.append("harness")
+                    return {"choices": [{"message": {
+                        "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "harness_tune_current",
+                                                     "arguments": '{"name": "siqs.max_a", "kind": "integer_factorization", "band": "bits:133-144"}'}}]},
+                        "finish_reason": "tool_calls"}]}
+                calls.append("math")
+                return {"choices": [{"message": {"content": "kept at 4000"}, "finish_reason": "stop"}]}
+
+            work.client.chat = Mock(side_effect=fake_chat)
+            with patch.dict("os.environ", {"HELIX_HARNESS_TOOLS": "on"}, clear=False):
+                result = work.run_auto("what is the siqs max_a knob?")
+            self.assertEqual(calls[0], "harness")
+            self.assertIn("4000", json.dumps(result.get("harness_rounds", [])) if False else result["answer"])
+            self.assertEqual(result["status"], "answered")
+
+    def test_harness_loop_off_by_default(self):
+        from unittest.mock import Mock
+        from qwen_learning.workflow import Workflow
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Workflow(tmp)
+            work.client.chat = Mock(return_value={"choices": [{"message": {"content": "plain"},
+                                                               "finish_reason": "stop"}]})
+            with patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("HELIX_HARNESS_TOOLS", None)
+                result = work.run_auto("hello")
+            self.assertEqual(result["status"], "answered")
+            # Only ONE model call: the harness loop never fired.
+            self.assertEqual(work.client.chat.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main()

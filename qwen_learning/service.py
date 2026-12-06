@@ -1234,14 +1234,22 @@ class ServiceApp:
         try:
             path = state_dir / "night-autonomy.jsonl"
             if path.is_file():
+                # Autonomy lines carry bounded harness evidence and can exceed
+                # a couple of KB: read a real window and take the newest line
+                # that parses instead of assuming the tail is one line.
                 with path.open("rb") as stream:
                     stream.seek(0, os.SEEK_END)
                     size = stream.tell()
-                    stream.seek(max(0, size - 2000))
+                    stream.seek(max(0, size - 65536))
                     lines = stream.read().decode("utf-8", "replace").strip().splitlines()
-                if lines:
-                    import json as _json
-                    status["last"] = _json.loads(lines[-1])
+                for raw in reversed(lines):
+                    try:
+                        entry = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict):
+                        status["last"] = entry
+                        break
         except (OSError, ValueError):
             pass
         return status

@@ -58,6 +58,9 @@ except ImportError:
 
 VERSION = "2.1.0"
 MAX_EVALUATIONS = 16_000_000
+MAX_TOWER_N = 64
+MAX_TOWER_OBS = 64
+MAX_TOWER_SOLUTIONS = 64
 MAX_TIMEOUT_MS = 600_000
 MAX_TARGETS = 128
 MAX_DOMAIN_SIZE = 100_000
@@ -84,7 +87,8 @@ _ECM_SIGMA_START = 6
 _SIQS_THRESHOLD = 10.0
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
-_KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND)
+_KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
+          "inverse_tower")
 _VERIFIER_PRIMES: tuple[int, ...] | None = None
 _VERIFIER_PRIMES_LIMIT = 0
 _STRATEGIES = {
@@ -94,6 +98,7 @@ _STRATEGIES = {
                 "pminus1", "pplus1", "ecm", "mpqs", "squfof", "siqs", "lehman",
                 "tiered_compact"),
     PATTERN_KIND: pattern_strategies(),
+    "inverse_tower": ("bitsliced",),
 }
 
 
@@ -112,6 +117,9 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
     if kind == PATTERN_KIND:
         return {"work_unit": strategy + "_rational_step",
                 "verified_work_unit": strategy + "_rational_step_with_holdout_check"}
+    if kind == "inverse_tower":
+        return {"work_unit": "tower_bitsliced_word_op",
+                "verified_work_unit": "tower_parity_recheck"}
     if kind == _KINDS[0]:
         return {"work_unit": "integer_objective_evaluation",
                 "verified_work_unit": "integer_objective_evaluation"}
@@ -165,6 +173,21 @@ def validate_job(job: Any) -> dict[str, Any]:
     _keys(job["budget"], {"max_evaluations", "timeout_ms"}, "budget")
     _integer(job["budget"]["max_evaluations"], 1, MAX_EVALUATIONS, "max_evaluations")
     _integer(job["budget"]["timeout_ms"], 1, MAX_TIMEOUT_MS, "timeout_ms")
+    if job["kind"] == "inverse_tower":
+        if job["verify"] != "independent_parity_check":
+            raise InvalidJob("unsupported verifier for inverse_tower")
+        _keys(job["problem"], {"n", "target_sum", "observations"}, "problem")
+        _integer(job["problem"]["n"], 1, MAX_TOWER_N, "n")
+        _integer(job["problem"]["target_sum"], 0, (1 << job["problem"]["n"]) - 1, "target_sum")
+        observations = job["problem"]["observations"]
+        if type(observations) is not list or not 1 <= len(observations) <= MAX_TOWER_OBS:
+            raise InvalidJob(f"observations must hold 1 through {MAX_TOWER_OBS} pairs")
+        for item in observations:
+            if type(item) is not list or len(item) != 2:
+                raise InvalidJob("each observation must be [j, e_bit]")
+            _integer(item[0], 0, (1 << job["problem"]["n"]) - 1, "observation j")
+            _integer(item[1], 0, 1, "observation e_bit")
+        return job
     if job["kind"] == _KINDS[0]:
         _keys(job["problem"], {"objective", "targets"}, "problem")
         if job["problem"]["objective"] != "sum_squared_distance":
@@ -1401,12 +1424,61 @@ def _morrison_certify(value: int, budget: _Budget, trial_limit: int) -> bool | N
     return None
 
 
+def _solve_tower(job: dict, strategy: str, budget: _Budget) -> dict:
+    """Bit-sliced inverse-tower solver (homonculus Theorems A-H): exact
+    recovery of the canonical corner pairs matching every 4-strand parity
+    observation, bounded by the budget as the engine's node budget."""
+    try:
+        from .vendor.homonculus_tower import solve_inverse_tower
+    except ImportError:
+        raise ValueError("the pinned tower engine is unavailable")
+    problem = job["problem"]
+    result = solve_inverse_tower(problem["n"], problem["target_sum"],
+                                 [(item[0], item[1]) for item in problem["observations"]],
+                                 max_solutions=MAX_TOWER_SOLUTIONS,
+                                 node_budget=budget.maximum)
+    for _ in range(min(int(result["nodes"]) + int(result["word_ops"]),
+                        budget.maximum)):
+        budget.tick()
+    budget.tick()
+    return {"pairs": [[u, v] for u, v in result["solutions"]],
+            "complete": bool(result["complete"]),
+            "nodes": int(result["nodes"]),
+            "word_ops": int(result["word_ops"])}
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
         return verify_pattern(job, candidate, budget)
     if type(candidate) is not dict:
         return False, "candidate must be an object"
+    if job["kind"] == "inverse_tower":
+        from .vendor.homonculus_tower import eval_parity_bit
+        pairs = candidate.get("pairs")
+        if type(pairs) is not list or not pairs or len(pairs) > MAX_TOWER_SOLUTIONS:
+            return False, "candidate must list its solution pairs"
+        mask = (1 << job["problem"]["n"]) - 1
+        target = job["problem"]["target_sum"]
+        seen = set()
+        for pair in pairs:
+            budget.tick()
+            if type(pair) is not list or len(pair) != 2:
+                return False, "malformed solution pair"
+            u, v = pair
+            if not (0 <= u <= v <= mask):
+                return False, "pair out of range or not canonical"
+            if (u, v) in seen:
+                return False, "duplicate solution pair"
+            seen.add((u, v))
+            if (u + v) & mask != target:
+                return False, "pair sum does not match target_sum"
+            for item in job["problem"]["observations"]:
+                budget.tick()
+                if eval_parity_bit(item[0], u, v, target) != item[1]:
+                    return False, "pair violates a parity observation"
+        return True, ("every solution pair satisfies the sum and every parity "
+                       "observation, re-evaluated independently of the solver")
     if job["kind"] == _KINDS[0]:
         if set(candidate) != {"x", "objective"} or any(type(v) is not int for v in candidate.values()):
             return False, "malformed minimization candidate"
@@ -1519,7 +1591,9 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
         job = validate_job(job)
         if type(compare_baseline) is not bool:
             raise InvalidJob("compare_baseline must be boolean")
-        baseline_strategy, preferred = strategies_for(kind)[:2]
+        kind_strategies = strategies_for(kind)
+        baseline_strategy = kind_strategies[0]
+        preferred = kind_strategies[1] if len(kind_strategies) > 1 else kind_strategies[0]
         if strategy is None or strategy == "analytic":
             strategy = preferred
         elif strategy == "baseline":
@@ -1536,7 +1610,8 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
     receipt["verification"]["checker"] = job["verify"]
     deadline = started + job["budget"]["timeout_ms"] / 1000
     budget = _Budget(job["budget"]["max_evaluations"], deadline)
-    solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern}[kind]
+    solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern,
+              "inverse_tower": _solve_tower}[kind]
     try:
         receipt["candidate"] = solver(job, strategy, budget)
     except BudgetExhausted as exc:
@@ -1658,7 +1733,21 @@ def registry_schema() -> dict:
                   "verify": {"type": "string", "const": "independent_prime_product"},
                   "problem": {"type": "object", "additionalProperties": False, "required": ["n"],
                               "properties": {"n": {"type": "integer", "minimum": 2}}}}}
-    return {"oneOf": [minimize, factor, pattern_schema()]}
+    tower = {"type": "object", "additionalProperties": False,
+             "required": ["kind", "problem", "budget", "verify"], "properties": {
+                 "kind": {"const": "inverse_tower", "type": "string"}, "budget": budget,
+                 "verify": {"type": "string", "const": "independent_parity_check"},
+                 "problem": {"type": "object", "additionalProperties": False,
+                              "required": ["n", "target_sum", "observations"],
+                              "properties": {"n": {"type": "integer", "minimum": 1,
+                                                        "maximum": MAX_TOWER_N},
+                                             "target_sum": {"type": "integer", "minimum": 0},
+                                             "observations": {"type": "array", "minItems": 1,
+                                                                 "maxItems": MAX_TOWER_OBS,
+                                                                 "items": {"type": "array",
+                                                                             "minItems": 2, "maxItems": 2,
+                                                                             "items": {"type": "integer"}}}}}}}
+    return {"oneOf": [minimize, factor, pattern_schema(), tower]}
 
 
 def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
@@ -1674,6 +1763,9 @@ def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
                     "is independently verified. Never reject a number for its magnitude."),
         PATTERN_KIND: ("Run a bounded offline exact numeric pattern fit with independent "
                        "held-out verification. No code or commands accepted."),
+        "inverse_tower": ("Recover the exact corner pairs matching partial 4-strand parity "
+                          "observations via the bit-sliced tower (Theorems A-H); every returned "
+                          "pair is re-verified independently. No code or commands accepted."),
     }
     return {"type": "function", "function": {
         "name": "solve_" + kind,

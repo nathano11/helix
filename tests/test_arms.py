@@ -619,11 +619,14 @@ class TestArms(unittest.TestCase):
         self.assertFalse(verify_receipt(receipt))
 
     def test_schema_contains_only_allowlisted_jobs(self):
-        self.assertEqual(len(registry_schema()['oneOf']), 3)
-        self.assertEqual(len(tools_schema()), 3)
+        self.assertEqual(len(registry_schema()['oneOf']), 4)
+        self.assertEqual(len(tools_schema()), 4)
         factor_schema = next(s for s in registry_schema()['oneOf']
                              if s['properties']['kind']['const'] == 'integer_factorization')
         self.assertNotIn('maximum', factor_schema['properties']['problem']['properties']['n'])
+        tower_schema = next(s for s in registry_schema()['oneOf']
+                            if s['properties']['kind']['const'] == 'inverse_tower')
+        self.assertIn('observations', tower_schema['properties']['problem']['required'])
 
     def test_pattern_end_to_end_and_failed_holdout(self):
         job = {'kind': 'numeric_pattern_fit', 'problem': {

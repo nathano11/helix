@@ -42,6 +42,8 @@ the complexity. Rejected = measured or reasoned away.
 
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
+25. **Tower tool kind**: LANDED - the bit-sliced inverse-tower engine (Theorems A-H) is now a verified HELIX job kind with the independent parity re-check; n = 64 solves in milliseconds inside receipts, verified pairs only, tamper-tested.
+
 24. **ECPP-essential crown**: r = 36893488147419104491 (66-bit) with unsmooth n-1 AND n+1 - BLS75, Pocklington and Morrison all measured None, so the downrun is the ONLY exact certifier; the 130-bit receipt (64-bit factor + r) verifies in 14.9 s with verify_receipt True. The certification ladder is complete from trial to ECPP.
 
 23. **ECPP downrun LANDED**: the certification bug was the condition itself - q*P = O needs a point of EXACT order q, so the correct search is m*P = O with (m/q)*P != O; fixed, and ecpp_certify(2^64+13) = True in milliseconds. Wired into the checker after BLS75/Pocklington/Morrison, and a 128-bit semiprime with a 65-bit factor (2^64 + 13) now carries a verified receipt in 15.3 s (64-bit factor via Miller-Rabin, 65-bit factor via the exact ladder, verify_receipt True).

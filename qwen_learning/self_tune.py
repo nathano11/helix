@@ -52,6 +52,25 @@ SETTINGS = {
                        "kind": "memory", "band": "any"},
     "portfolio.floor": {"default": 0.1, "low": 0.0, "high": 0.3, "step": 0.02,
                         "kind": "portfolio", "band": "any"},
+    "finetune.grad_accum": {"default": 1, "low": 1, "high": 8, "step": 1,
+                            "kind": "finetune", "band": "any"},
+    "finetune.seq_len": {"default": 256, "low": 64, "high": 1024, "step": 64,
+                         "kind": "finetune", "band": "any"},
+    "torch.threads": {"default": 8, "low": 1, "high": 32, "step": 1,
+                      "kind": "torch", "band": "any"},
+    "cuda.matmul_precision": {"default": 1, "low": 1, "high": 3, "step": 1,
+                              "kind": "torch", "band": "any"},
+    "cuda.cudnn_benchmark": {"default": 0, "low": 0, "high": 1, "step": 1,
+                             "kind": "torch", "band": "any"},
+    "torch.compile": {"default": 0, "low": 0, "high": 1, "step": 1,
+                      "kind": "torch", "band": "any"},
+    "expert.portfolio": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.prompt_ab": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.adaptive_params": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.guided_budgets": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.note_policy": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.gpu_ecm": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
+    "expert.live_ab": {"default": 0, "low": 0, "high": 1, "step": 1, "kind": "expert", "band": "any"},
 }
 
 DEFAULT_GRADE_WEIGHTS = {"verified": 1.0, "cost": -0.25, "latency": -0.1}
@@ -239,3 +258,18 @@ class SelfTune:
 
 def armed():
     return os.environ.get("HELIX_SELF_TUNE") == "on"
+
+
+def expert_gate(name, *, kind="expert", band="any", env_var=None, state_dir=None):
+    """Learned activation for an expert: when the self-tuning store is
+    armed, the per-scenario learned 0/1 knob decides; otherwise the
+    expert's own env switch decides. Off by default everywhere - an
+    expert fires only when something measured turned it on."""
+    if armed() and state_dir:
+        try:
+            return int(SelfTune(state_dir).current(name, kind, band)) == 1
+        except (OSError, ValueError):
+            pass
+    if env_var:
+        return bool(os.environ.get(env_var))
+    return False

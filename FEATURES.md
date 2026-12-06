@@ -126,3 +126,17 @@ Every feature a serious harness needs, with its status.
 - [x] Vision projector LIVE on the Spark (serve-1m-vision.sh): red test
       image answered "Red."; the camera chain described the live wyze
       frame end-to-end
+
+## Torch/CUDA optimization wave (2026-12-06)
+- [x] Five new bounded knobs in the self-tuning registry:
+      finetune.grad_accum (1-8), finetune.seq_len (64-1024, step 64),
+      torch.threads (1-32), cuda.matmul_precision (1-3),
+      cuda.cudnn_benchmark (0/1) - per-(kind, band) learned values,
+      strict-replay application, OFF by default
+- [x] qwen_learning/torch_bench.py: a measured matmul sweep (512-4096,
+      float32/bfloat16/float16, eager vs torch.compile) - real timed
+      numbers only, feeding the same strict self-tuning gate
+- [x] Verified available: torch 2.7.1+cu128 cp312 aarch64 wheels
+      (2.83 GB) for the Spark
+- [ ] Honest note: the HF LFS CDN is unresolvable from both networks;
+      the weights grind via hf-mirror.com in the background (resumable)

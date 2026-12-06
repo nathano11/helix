@@ -21,6 +21,16 @@ class BatchConsolidationError(RuntimeError):
         self.report = report
 
 
+def _expert_on(name, state_dir, env_var):
+    """An expert's learned activation gate; env fallback when the
+    self-tuning store is not armed."""
+    try:
+        from .self_tune import expert_gate
+        return expert_gate(name, state_dir=state_dir, env_var=env_var)
+    except (OSError, ValueError, ImportError):
+        return bool(os.environ.get(env_var))
+
+
 def task_context(job):
     """Bucket by operation and scale, never by the answer or user text."""
     kind = job.get("kind", "unknown")
@@ -104,7 +114,8 @@ class Workflow:
         schedule = self.learner.schedule_task(context, interval=16) if learn else {"audit_due": False}
         compare = learn and (selection["mode"] != "learned" or strategy is not None or explore or schedule["audit_due"])
         portfolio = self._portfolio_plan(context, chosen, list(choices), job) if (
-            strategy is None and learn and not explore and not _read_only) else None
+            strategy is None and learn and not explore and not _read_only
+            and _expert_on("expert.portfolio", self.state_dir, "HELIX_META_ROUTER_STATE")) else None
         portfolio_attempts = None
         if portfolio is not None:
             receipt, update, portfolio_attempts = self._run_portfolio(job, portfolio, context, compare)
@@ -371,7 +382,7 @@ class Workflow:
         started = time.perf_counter()
         schemas = tools_schema()
         eval_guide = "10000 evaluations and 1000 ms"
-        if os.environ.get("HELIX_GUIDED_BUDGETS") == "on":
+        if _expert_on("expert.guided_budgets", self.state_dir, "HELIX_GUIDED_BUDGETS"):
             hint = self._guided_budget_hint()
             if hint is not None:
                 eval_guide = str(hint) + " evaluations and 1000 ms"
@@ -419,7 +430,7 @@ class Workflow:
         prefix = SYSTEM_PROMPT
         prompt_ab = None
         ab_engine = None
-        if automatic and os.environ.get("HELIX_PROMPT_AB") == "on":
+        if automatic and _expert_on("expert.prompt_ab", self.state_dir, "HELIX_PROMPT_AB"):
             try:
                 from .ab import LiveAB
                 ab_engine = LiveAB(self.state_dir / "prompt-ab",

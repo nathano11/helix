@@ -51,7 +51,7 @@ X-Qwen-Token header.
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
 /policy LAYER DELTA, /brain, /status, /bench, /dataset, /goals, /act,
-/search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /quantum cost N | shor N [A] | lattice {...}, /prompt propose DELTA | list | baseline W JOBS | promote ID, /help.
+/search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /quantum cost N | shor N [A] | lattice {...}, /prompt propose DELTA | list | baseline W JOBS | promote ID, /help. /tune NAME KIND BAND | apply NAME KIND BAND VALUE | grades /grade ID 0|1
 The rolling chat context lives in chat-context.json;
 /clear drops it and /compact archives it into memory.
 
@@ -91,6 +91,18 @@ HELIX_MODEL_ROUTES (file), HELIX_WEBHOOK_URLS, HELIX_ADAPTIVE_PARAMS +
 HELIX_ADAPTIVE_STATE, HELIX_GUIDED_BUDGETS + HELIX_META_ROUTER_STATE,
 HELIX_PROMPT_AB, HELIX_NOTE_POLICY, HELIX_GPU_ECM, HELIX_VISION_SOURCE_URL,
 HELIX_MEMORY_EMBEDDINGS_URL/_MODEL/_DIMENSIONS. Every one is a measured
+experiment: unset means today's behavior, byte for byte.
+
+## Self-tuned knobs (/tune)
+
+Every default is a named, bounded knob with per-(kind, band) learned
+values: siqs.max_a/factor_base, ecm.b1_divisor, prompt.max_evals_guidance,
+finetune.max_steps/learning_rate/grad_accum/seq_len, memory.overlap/recency,
+portfolio.floor, torch.threads, cuda.matmul_precision, cuda.cudnn_benchmark.
+/tune NAME KIND BAND shows the current value and the measured proposal;
+/tune apply NAME KIND BAND VALUE applies ONLY on strict replay
+improvement; /tune grades learns the grading weights from /grade ID 0|1
+feedback. OFF unless HELIX_SELF_TUNE=on.
 experiment: unset means today's behavior, byte for byte.
 
 ## Learnable memory

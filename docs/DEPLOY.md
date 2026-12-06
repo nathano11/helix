@@ -83,3 +83,16 @@ end: a 64x64 red test image answered "Red."; the camera chain
 POST /api/vision {prompt, source: http://127.0.0.1:18050/snapshot}
 described the live wyze frame (night-vision fisheye, wall, door frame).
 The organism can see. n_ctx stays 1048576.
+
+## Fine-tune infrastructure status (2026-12-06)
+
+- Verified dataset: 30 records staged at ~/helix-state/dataset.jsonl
+  (pipeline splits 24 train / 6 val).
+- Runner: scripts/spark_finetune_run.sh pauses the llama server, runs
+  the guarded pipeline (bf16, gradient checkpointing, 20 steps),
+  records finetune-out/summary.json, and resumes serve-1m-vision.sh.
+- Torch install in flight in ~/ft-venv (torch 2.7.1+cu128 cp312 aarch64,
+  2.83 GB wheel verified available); HF weights downloading via
+  hf-mirror.com (the HF LFS CDN is unresolvable from both networks -
+  the mirror path is resumable and running in the background).
+- Nothing is trained until the weights land; no fabricated claims.

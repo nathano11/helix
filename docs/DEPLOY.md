@@ -74,3 +74,12 @@ The Tailscale path is the recommended remote route (WireGuard
 encryption; plain HTTP stays inside the tailnet). Do not raw-port-forward
 8094 to the internet; if a public HTTPS link is ever wanted, use the
 cloudflared quick-tunnel notes in docs/TLS.md.
+
+## Vision: LIVE (2026-12-06)
+
+The model server now runs the vision variant (serve-1m-vision.sh: same
+1M config + --mmproj models/vision/mmproj-BF16.gguf). Verified end to
+end: a 64x64 red test image answered "Red."; the camera chain
+POST /api/vision {prompt, source: http://127.0.0.1:18050/snapshot}
+described the live wyze frame (night-vision fisheye, wall, door frame).
+The organism can see. n_ctx stays 1048576.

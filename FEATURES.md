@@ -111,3 +111,18 @@ Every feature a serious harness needs, with its status.
 - [x] The organism with eyes (observe action -> camera frame -> vision)
 - [x] Options, curriculum study, calibration learner, meta-router, portfolio - measured gates, off by default
 - [x] PyPI packaging verified (build + twine + venv smoke; upload = owner token, docs/PYPI.md)
+
+## Self-tuning wave (2026-12-06)
+- [x] self_tune.py: every default becomes a named, bounded knob
+      (siqs.max_a/factor_base, ecm.b1_divisor, prompt guidance,
+      finetune.max_steps/learning_rate, memory.overlap/recency,
+      portfolio.floor) with per-(kind, band) learned values
+- [x] Its own grading learns too: /grade labels outcomes, learn_grades()
+      coordinate-ascends the grade weights (verified/cost/latency) on
+      strict improvement only
+- [x] Wired env-gated into arms (SIQS band), workflow (prompt guidance),
+      the fine-tune pipeline, and /tune /grade chat commands - OFF by
+      default, ties never apply, bounded lattice steps
+- [x] Vision projector LIVE on the Spark (serve-1m-vision.sh): red test
+      image answered "Red."; the camera chain described the live wyze
+      frame end-to-end

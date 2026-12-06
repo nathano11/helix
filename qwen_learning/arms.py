@@ -1141,6 +1141,17 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 3000, 1 << 17
     else:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 4000, 1 << 17
+    if os.environ.get("HELIX_SELF_TUNE") == "on":
+        try:
+            from .self_tune import SelfTune
+            state = os.environ.get("HELIX_SELF_TUNE_STATE")
+            if state:
+                tune = SelfTune(state)
+                band_key = "bits:133-144"
+                max_a = int(tune.current("siqs.max_a", "integer_factorization", band_key))
+                factor_base = int(tune.current("siqs.factor_base", "integer_factorization", band_key))
+        except (OSError, ValueError):
+            pass  # the self-tuning store can never break a run
     # Failure-adaptive parameters (env-gated, OFF by default): the
     # 133-144 bit band's max_a drifts +1000 on failure (cap 6000, all
     # measured-proven at 140 bits) and back toward 4000 on success.

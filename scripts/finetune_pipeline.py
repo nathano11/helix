@@ -13,12 +13,34 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import random
 import sys
 from pathlib import Path
 
 REQUIRED = ("torch", "transformers", "peft")
-DATASET = Path("state-live/dataset.jsonl")
+DATASET = Path(os.environ.get("FINETUNE_DATASET", "state-live/dataset.jsonl"))
+BASE_MODEL = os.environ.get("FINETUNE_BASE_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
+DTYPE = os.environ.get("FINETUNE_DTYPE", "float32")
+GRAD_CHECKPOINT = os.environ.get("FINETUNE_GRAD_CHECKPOINT") == "1"
+MAX_STEPS = int(os.environ.get("FINETUNE_MAX_STEPS", str(TINY_CONFIG["max_steps"])))
+
+
+def _self_tuned():
+    """When HELIX_SELF_TUNE=on and a state dir is set, the finetune knobs
+    come from the learned per-scenario values; otherwise the defaults."""
+    if os.environ.get("FINETUNE_SELF_TUNE") != "on":
+        return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
+    try:
+        from qwen_learning.self_tune import SelfTune
+        state = os.environ.get("FINETUNE_SELF_TUNE_STATE")
+        if not state:
+            return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
+        tune = SelfTune(state)
+        return (int(tune.current("finetune.max_steps", "finetune")),
+                float(tune.current("finetune.learning_rate", "finetune")))
+    except (OSError, ValueError, ImportError):
+        return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
 OUT_DIR = Path("finetune-out")
 TINY_CONFIG = {"r": 8, "lora_alpha": 16, "lora_dropout": 0.05,
                "target_modules": ["q_proj", "v_proj"],
@@ -68,14 +90,16 @@ def main() -> int:
     random.Random(20261205).shuffle(records)
     split = max(1, len(records) // 5)
     val_records, train_records = records[:split], records[split:]
-    base_model = "Qwen/Qwen2.5-0.5B-Instruct"
+    base_model = BASE_MODEL
+    dtype = getattr(torch, DTYPE, None)
     print(f"fine-tune pipeline: real LoRA run on {len(train_records)} train / "
-          f"{len(val_records)} val verified records, base {base_model}", flush=True)
+          f"{len(val_records)} val verified records, base {base_model}, "
+          f"dtype {DTYPE}, grad_checkpoint {GRAD_CHECKPOINT}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(base_model, trust_remote_code=True,
-                                                 torch_dtype=torch.float32)
+                                                 torch_dtype=dtype)
     lora = LoraConfig(task_type="CAUSAL_LM", r=TINY_CONFIG["r"],
                       lora_alpha=TINY_CONFIG["lora_alpha"],
                       lora_dropout=TINY_CONFIG["lora_dropout"],
@@ -92,7 +116,12 @@ def main() -> int:
 
     train_set = tokenize(train_texts)
     val_set = tokenize(val_texts)
-    args = TrainingArguments(**TINY_CONFIG)
+    if GRAD_CHECKPOINT:
+        model.gradient_checkpointing_enable()
+        model.enable_input_require_grads()
+    tuned_steps, tuned_lr = _self_tuned()
+    config = dict(TINY_CONFIG, max_steps=tuned_steps, learning_rate=tuned_lr)
+    args = TrainingArguments(**config)
     trainer = Trainer(model=model, args=args, train_dataset=train_set,
                       eval_dataset=val_set)
     trainer.train()

@@ -11,7 +11,7 @@ from pathlib import Path
 
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
             "/bench", "/dataset", "/goals", "/act", "/search",
-            "/tools", "/tool", "/memory", "/quantum", "/prompt", "/help")
+            "/tools", "/tool", "/memory", "/quantum", "/prompt", "/tune", "/grade", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
@@ -180,6 +180,35 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         if len(parts) >= 3 and parts[1] == "complete":
             return {"command": name, **store.complete(parts[2], "")}
         return {"command": name, "usage": "/goals create OBJECTIVE | list | advance ID | complete ID"}
+    if name == "/tune":
+        from .self_tune import SelfTune, SETTINGS
+        state = Path(state_dir)
+        tune = SelfTune(state)
+        if len(parts) >= 2 and parts[1] == "grades":
+            return {"command": name, **tune.learn_grades()}
+        if len(parts) >= 2 and parts[1] == "apply" and len(parts) >= 6:
+            setting = parts[2]
+            if setting not in SETTINGS:
+                return {"command": name, "error": "unknown setting; see /tune", "settings": sorted(SETTINGS)}
+            try:
+                value = float(parts[5])
+            except ValueError:
+                return {"command": name, "error": "VALUE must be a number"}
+            return {"command": name,
+                    **tune.apply(setting, parts[3], parts[4], value)}
+        if len(parts) >= 4 and parts[1] in SETTINGS:
+            return {"command": name, "setting": parts[1],
+                    "current": tune.current(parts[1], parts[2], parts[3]),
+                    **({"proposal": tune.propose(parts[1], parts[2], parts[3])}
+                       if tune.propose(parts[1], parts[2], parts[3]) is not None else {})}
+        return {"command": name, "settings": sorted(SETTINGS),
+                "usage": "/tune NAME KIND BAND | apply NAME KIND BAND VALUE | grades"}
+    if name == "/grade":
+        from .self_tune import SelfTune
+        if len(parts) != 3 or parts[2] not in ("0", "1"):
+            return {"command": name, "error": "usage: /grade ID 0|1"}
+        return {"command": name,
+                **SelfTune(state).record_feedback(parts[1], int(parts[2]))}
     if name == "/search":
         if len(parts) < 2:
             return {"command": name, "error": "usage: /search QUERY"}

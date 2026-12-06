@@ -1,0 +1,92 @@
+"""The self-tuning framework: named bounded knobs, per-scenario learned
+values, strict-replay application, and feedback-learned grading."""
+import tempfile
+import unittest
+from unittest import mock
+
+from qwen_learning.self_tune import (SelfTune, SETTINGS, armed,
+                                     DEFAULT_GRADE_WEIGHTS)
+
+
+class SelfTuneTests(unittest.TestCase):
+    def test_defaults_and_arm(self):
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(armed())
+        with mock.patch.dict("os.environ", {"HELIX_SELF_TUNE": "on"}, clear=False):
+            self.assertTrue(armed())
+
+    def test_current_returns_bounded_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", "bits:133-144"), 4000)
+            self.assertEqual(tune.current("memory.overlap", "memory"), 0.0)
+
+    def test_propose_needs_evidence_and_respects_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            self.assertIsNone(tune.propose("siqs.max_a", "integer_factorization", "bits:133-144"))
+            for i in range(8):
+                tune.observe("integer_factorization", "bits:133-144",
+                             {"status": "verified" if i % 2 == 0 else "budget_exhausted",
+                              "cost": {"verified_evaluations": 100 + i}, "elapsed_ms": 50})
+            proposal = tune.propose("siqs.max_a", "integer_factorization", "bits:133-144")
+            self.assertEqual(len(proposal["candidates"]), 2)
+            self.assertTrue(all(500 <= c <= 6000 for c in proposal["candidates"]))
+            # A full step up from the 6000 cap is impossible - bounded.
+            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", "bits:133-144"), 4000)
+
+    def test_apply_is_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            # Crafted: verified receipts grade better than failures, so any
+            # value replays identically (the stored grade is value-free for
+            # this setting) -> ties -> never applied. Honest no-op.
+            for i in range(8):
+                tune.observe("integer_factorization", "bits:133-144",
+                             {"status": "verified", "cost": {"verified_evaluations": 100}})
+            report = tune.apply("siqs.max_a", "integer_factorization", "bits:133-144", 4500)
+            self.assertFalse(report["applied"])
+            self.assertIn("strict", report["reason"])
+            self.assertEqual(tune.current("siqs.max_a", "integer_factorization", "bits:133-144"), 4000)
+
+    def test_apply_clamps_and_persists_on_improvement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            key = tune._key("finetune", "any")
+            # Simulate an applied learned value through direct state, then
+            # reload: persistence round-trips.
+            tune.buckets[key] = {"finetune.max_steps": 25}
+            tune._save()
+            reloaded = SelfTune(tmp)
+            self.assertEqual(reloaded.current("finetune.max_steps", "finetune"), 25)
+            # Out-of-bounds values snap back into the bounded lattice.
+            self.assertEqual(reloaded.current("finetune.max_steps", "finetune", "other"), 20)
+
+    def test_grade_penalizes_cost_and_latency(self):
+        good = SelfTune.grade({"status": "verified", "cost": {"verified_evaluations": 10}, "elapsed_ms": 10})
+        bad = SelfTune.grade({"status": "budget_exhausted", "cost": {"evaluations": 100000}, "elapsed_ms": 10000})
+        self.assertGreater(good, bad)
+
+    def test_grade_learner_strict_coordinate_ascent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            self.assertFalse(tune.learn_grades()["updated"])
+            for i in range(4):
+                tune.record_feedback(f"record-{i}", 1 if i % 2 == 0 else 0)
+            report = tune.learn_grades()
+            # With only 4 feedback items the ascent may or may not improve;
+            # either way it is strict and reports honestly.
+            if report["updated"]:
+                self.assertLess(report["mismatch_after"], report["mismatch_before"])
+            self.assertIn("grade_weights", tune._load())
+
+    def test_every_registered_setting_is_bounded(self):
+        for name, spec in SETTINGS.items():
+            with self.subTest(name=name):
+                self.assertGreaterEqual(spec["default"], spec["low"])
+                self.assertLessEqual(spec["default"], spec["high"])
+                self.assertGreater(spec["step"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

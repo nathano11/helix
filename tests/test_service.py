@@ -402,5 +402,275 @@ class ServiceTests(unittest.TestCase):
                 serve("unused", **kwargs)
 
 
+class MultiUserHardeningTests(unittest.TestCase):
+    """Per-identity chat rate limits, the bounded sign-in audit API, and the
+    operator path that must keep working before the first account exists."""
+
+    PASSWORD = "correct horse battery"
+    OTHER_PASSWORD = "another horse battery"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        self.workflow = Mock()
+        self.workflow.state_dir = str(self.state)
+        self.workflow.client.model = "test-model"
+        self.workflow.client.base_url = "http://127.0.0.1:8091"
+        self.workflow.client.chat.return_value = {
+            "choices": [{"message": {"content": "hello"}}]}
+        self.workflow.learner.snapshot.return_value = {"episodes": 0}
+        self.app = ServiceApp(self.workflow, token="test-token")
+        self.headers = {"Host": "127.0.0.1:8092",
+                        "Content-Type": "application/json",
+                        "X-Qwen-Token": "test-token"}
+        from qwen_learning import settings, users
+        users.reset_chat_rate_limiter()
+        self.addCleanup(users.reset_chat_rate_limiter)
+        settings.reset("chat_rate_limit_per_min", self.state)
+        self.addCleanup(settings.reset, "chat_rate_limit_per_min", str(self.state))
+
+    # -- helpers ---------------------------------------------------------
+    def post(self, path, payload, headers=None, remote=None):
+        merged = dict(self.headers)
+        if headers:
+            merged.update(headers)
+        code, content_type, raw = self.app.handle(
+            "POST", path, merged, json.dumps(payload).encode(), remote=remote)
+        self.assertEqual(content_type, "application/json; charset=utf-8")
+        return code, json.loads(raw)
+
+    def get(self, path, headers=None, remote=None):
+        merged = dict(self.headers)
+        if headers:
+            merged.update(headers)
+        code, content_type, raw = self.app.handle(
+            "GET", path, merged, remote=remote)
+        self.assertEqual(content_type, "application/json; charset=utf-8")
+        return code, json.loads(raw)
+
+    def bootstrap(self, name="alice", password=None):
+        from qwen_learning import users
+        users.ensure_operator(name, password or self.PASSWORD,
+                              state_dir=self.state)
+
+    def login(self, name="alice", password=None, remote="203.0.113.9"):
+        code, data = self.post("/api/user/login",
+                               {"name": name,
+                                "password": password or self.PASSWORD},
+                               remote=remote)
+        self.assertEqual(code, 200, data)
+        return {"X-Qwen-User": name, "X-Qwen-Session": data["token"]}, data
+
+    def chat(self, headers=None, remote="203.0.113.9"):
+        return self.post("/api/chat",
+                         {"messages": [{"role": "user", "content": "hi"}]},
+                         headers=headers, remote=remote)
+
+    # -- legacy operator path --------------------------------------------
+    def test_legacy_token_operator_path_works_before_accounts_exist(self):
+        code, data = self.chat(remote="198.51.100.1")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["user"], "operator")
+        code, data = self.get("/api/chats", remote="198.51.100.1")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["user"], "operator")
+        # The legacy operator's chat is saved under the operator identity.
+        self.assertEqual(len(data["chats"]), 1)
+        self.assertEqual(data["chats"][0]["turns"], 2)
+        code, data = self.get("/api/user/audit", remote="198.51.100.1")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["user"], "operator")
+        self.assertEqual(data["events"], [])
+        self.assertEqual(data["cap"], 1024)
+
+    # -- chat rate limit --------------------------------------------------
+    def test_chat_rate_limit_returns_429_with_retry_after_for_chat_and_stream(self):
+        from qwen_learning import settings, users
+        self.bootstrap()
+        settings.set("chat_rate_limit_per_min", 2, self.state, actor="test")
+        session, _login = self.login()
+        users.reset_chat_rate_limiter()
+        for _index in range(2):
+            code, _data = self.chat(headers=session)
+            self.assertEqual(code, 200)
+        code, data = self.chat(headers=session)
+        self.assertEqual(code, 429)
+        self.assertIn("rate limit", data["error"].lower())
+        self.assertEqual(data["limit_per_min"], 2)
+        self.assertGreaterEqual(data["retry_after"], 1)
+        code, data = self.post("/api/chat-stream",
+                               {"messages": [{"role": "user", "content": "hi"}]},
+                               headers=session)
+        self.assertEqual(code, 429)
+        self.assertEqual(data["limit_per_min"], 2)
+
+    def test_another_account_has_its_own_chat_bucket(self):
+        from qwen_learning import settings, users
+        self.bootstrap()
+        settings.set("chat_rate_limit_per_min", 1, self.state, actor="test")
+        alice, _ = self.login()
+        users.reset_chat_rate_limiter()
+        self.assertEqual(self.chat(headers=alice)[0], 200)
+        self.assertEqual(self.chat(headers=alice, remote="203.0.113.9")[0], 429)
+        from qwen_learning import users as user_module
+        user_module.ensure_operator("bob", self.OTHER_PASSWORD,
+                                    state_dir=self.state)
+        bob, _ = self.login("bob", self.OTHER_PASSWORD)
+        self.assertEqual(self.chat(headers=bob)[0], 200)
+
+    def test_legacy_chat_limit_falls_back_to_the_remote_address(self):
+        from qwen_learning import settings, users
+        settings.set("chat_rate_limit_per_min", 2, self.state, actor="test")
+        users.reset_chat_rate_limiter()
+        for _index in range(2):
+            self.assertEqual(self.chat(remote="198.51.100.1")[0], 200)
+        self.assertEqual(self.chat(remote="198.51.100.1")[0], 429)
+        self.assertEqual(self.chat(remote="198.51.100.2")[0], 200)
+
+    def test_only_chat_routes_are_rate_limited(self):
+        from qwen_learning import settings, users
+        settings.set("chat_rate_limit_per_min", 1, self.state, actor="test")
+        users.reset_chat_rate_limiter()
+        self.assertEqual(self.chat(remote="198.51.100.9")[0], 200)
+        self.assertEqual(self.chat(remote="198.51.100.9")[0], 429)
+        code, _data = self.get("/api/status", remote="198.51.100.9")
+        self.assertEqual(code, 200)
+        code, _data = self.post("/api/job", {"job": {"kind": "test"}},
+                                remote="198.51.100.9")
+        self.assertNotEqual(code, 429)
+
+    def test_operator_can_set_the_chat_limit_through_the_settings_route(self):
+        from qwen_learning import settings, users
+        self.bootstrap()
+        session, _ = self.login()
+        code, data = self.post("/api/settings",
+                               {"op": "set", "name": "chat_rate_limit_per_min",
+                                "value": 1}, headers=session)
+        self.assertEqual(code, 200, data)
+        self.assertEqual(data["setting"]["value"], 1)
+        users.reset_chat_rate_limiter()
+        self.assertEqual(self.chat(headers=session)[0], 200)
+        code, data = self.chat(headers=session)
+        self.assertEqual(code, 429)
+        self.assertEqual(data["limit_per_min"], 1)
+        settings.reset("chat_rate_limit_per_min", self.state)
+        users.reset_chat_rate_limiter()
+        self.assertEqual(self.chat(headers=session)[0], 200)
+
+    def test_429_handler_advertises_the_retry_after_header(self):
+        import inspect
+        from qwen_learning.service import make_handler
+        source = inspect.getsource(make_handler)
+        self.assertIn("Retry-After", source)
+        self.assertIn("retry_after", source)
+
+    # -- sign-in audit ----------------------------------------------------
+    def test_sign_in_audit_is_operator_only_and_records_the_remote(self):
+        self.bootstrap()
+        session, login = self.login(remote="203.0.113.9")
+        code, data = self.get("/api/user/audit", headers=session)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["user"], "alice")
+        self.assertEqual(data["limit"], 20)
+        newest = data["events"][0]
+        self.assertEqual(newest["event"], "login_ok")
+        self.assertEqual(newest["name"], "alice")
+        self.assertEqual(newest["remote"], "203.0.113.9")
+        self.assertEqual(newest["role"], "operator")
+        # A failed attempt is recorded too, and no credential reaches disk.
+        code, _data = self.post("/api/user/login",
+                                {"name": "alice", "password": "wrong password"},
+                                remote="203.0.113.9")
+        self.assertEqual(code, 401)
+        code, data = self.get("/api/user/audit?limit=5", headers=session)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["events"][0]["event"], "login_failed")
+        raw = (self.state / "users-login-audit.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("wrong password", raw)
+        self.assertNotIn(login["token"], raw)
+        self.assertNotIn(self.PASSWORD, raw)
+
+    def test_audit_route_auth_and_limit_validation(self):
+        self.bootstrap()
+        session, _ = self.login()
+        # accounts exist: no session is 401
+        self.assertEqual(self.get("/api/user/audit")[0], 401)
+        # members are read-only operators
+        from qwen_learning import users
+        users.create_user("carol", self.OTHER_PASSWORD, "member",
+                          state_dir=self.state)
+        member, _ = self.login("carol", self.OTHER_PASSWORD)
+        self.assertEqual(self.get("/api/user/audit", headers=member)[0], 403)
+        # POST is not a route
+        self.assertEqual(self.post("/api/user/audit", {}, headers=session)[0],
+                         404)
+        for query in ("?limit=0", "?limit=201", "?limit=abc"):
+            with self.subTest(query=query):
+                self.assertEqual(
+                    self.get("/api/user/audit" + query, headers=session)[0], 400)
+        code, data = self.get("/api/user/audit?limit=250", headers=session)
+        self.assertEqual(code, 400)
+        code, data = self.get("/api/user/audit?limit=1", headers=session)
+        self.assertEqual(code, 200)
+        self.assertEqual(data["limit"], 1)
+        self.assertEqual(len(data["events"]), 1)
+
+    def test_chats_without_a_session_once_accounts_exist_is_401(self):
+        self.bootstrap()
+        self.assertEqual(self.get("/api/chats")[0], 401)
+        session, _ = self.login()
+        self.assertEqual(self.get("/api/chats", headers=session)[0], 200)
+
+    def test_real_http_429_carries_the_retry_after_header(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from qwen_learning import settings, users
+        from qwen_learning.service import make_handler
+
+        self.bootstrap()
+        settings.set("chat_rate_limit_per_min", 1, self.state, actor="test")
+        session, _ = self.login(remote="127.0.0.1")
+        users.reset_chat_rate_limiter()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app))
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+        self.addCleanup(stop)
+        port = server.server_address[1]
+        self.app.port = port  # the loopback Host check uses the advertised port
+        url = "http://127.0.0.1:" + str(port) + "/api/chat"
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+
+        def send():
+            request = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"Host": "127.0.0.1:" + str(port),
+                         "X-Qwen-Token": "test-token",
+                         "Content-Type": "application/json",
+                         "X-Qwen-User": "alice",
+                         "X-Qwen-Session": session["X-Qwen-Session"]})
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status
+
+        self.assertEqual(send(), 200)
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            send()
+        error = raised.exception
+        self.assertEqual(error.code, 429)
+        self.assertEqual(error.headers.get("Retry-After"), "60")
+        payload = json.loads(error.read())
+        self.assertEqual(payload["limit_per_min"], 1)
+        self.assertGreaterEqual(payload["retry_after"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

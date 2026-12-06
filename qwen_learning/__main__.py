@@ -5,6 +5,12 @@ import json
 from pathlib import Path
 
 
+# The measured hint ON/OFF A/B lives in scripts/tool_policy_ab.py (a standalone
+# script, also usable from the Spark checkout). This module name lets tests
+# inject a stub module instead of executing the real measurement.
+TOOL_POLICY_AB_MODULE = "helix_tool_policy_ab_script"
+
+
 def output(value):
     print(json.dumps(value, indent=2, allow_nan=False))
 
@@ -228,6 +234,10 @@ def build_parser():
     users_passwd.add_argument("--password-stdin", action="store_true")
     users_del = users_sub.add_parser("delete", help="Delete an account and its saved chats")
     users_del.add_argument("name")
+    users_audit = users_sub.add_parser(
+        "audit", help="Recent local login events (time, name, remote; never credentials)")
+    users_audit.add_argument("--limit", type=int, default=20,
+                             help="events to show, newest first (1-1024)")
 
     company = sub.add_parser("company",
                              help="Company-mode coordination: boss + distributed hierarchy")
@@ -259,10 +269,16 @@ def build_parser():
     instances_sub.add_parser("list")
 
     tool_policy = sub.add_parser("tool-policy",
-                                 help="Learned tool-selection policy: summary or reset")
+                                 help="Learned tool-selection policy: summary, reset or a measured hint A/B")
     tool_policy_sub = tool_policy.add_subparsers(dest="tool_policy_op", required=True)
     tool_policy_sub.add_parser("summary")
     tool_policy_sub.add_parser("reset")
+    tool_policy_ab = tool_policy_sub.add_parser(
+        "ab", help="Measure the harness-loop hint ON vs OFF on the fixed prompt set")
+    tool_policy_ab.add_argument("--dry-run", action="store_true",
+                                help="plan and print the frozen seed without calling the model")
+    tool_policy_ab.add_argument("--repeats", type=int, default=3,
+                                help="repeats per prompt per arm (1-8)")
 
     autonomy = sub.add_parser("autonomy",
                               help="Full autonomy driver switches: status or set")
@@ -350,7 +366,7 @@ def settings_command(state, op, name=None, value=None):
     raise ValueError("settings op must be list, set, reset or toggle")
 
 
-def users_command(state, op, name=None, role="member", password=None):
+def users_command(state, op, name=None, role="member", password=None, limit=None):
     """Local account administration (operator CLI). Returns JSON-safe dicts;
     passwords are never echoed or stored in the result."""
     from . import users
@@ -371,7 +387,9 @@ def users_command(state, op, name=None, role="member", password=None):
         return users.change_password(name, password, state_dir=state, actor="operator")
     if op == "delete":
         return users.delete_user(name, state_dir=state, actor="operator")
-    raise ValueError("users op must be list, add, passwd or delete")
+    if op == "audit":
+        return {"events": users.login_audit(state, limit=20 if limit is None else limit)}
+    raise ValueError("users op must be list, add, passwd, delete or audit")
 
 
 def company_command(state, op, *, mode=None, boss="helix", tiers=2, fanout=2,
@@ -416,7 +434,41 @@ def tool_policy_command(state, op):
         if not hasattr(tool_policy, "reset"):
             raise ValueError("this build has no tool-policy reset")
         return tool_policy.reset(state)
-    raise ValueError("tool-policy op must be summary or reset")
+    raise ValueError("tool-policy op must be summary, reset or ab")
+
+
+def _load_tool_policy_ab():
+    """Load scripts/tool_policy_ab.py from the checkout (cached), or an injected
+    stub under TOOL_POLICY_AB_MODULE. A packaged install without scripts/ says so
+    honestly instead of pretending the A/B exists."""
+    import sys
+    module = sys.modules.get(TOOL_POLICY_AB_MODULE)
+    if module is not None:
+        return module
+    import importlib.util
+    path = Path(__file__).resolve().parents[1] / "scripts" / "tool_policy_ab.py"
+    if not path.is_file():
+        raise ValueError("scripts/tool_policy_ab.py is not available in this install; "
+                         "run the A/B from a repository checkout")
+    spec = importlib.util.spec_from_file_location(TOOL_POLICY_AB_MODULE, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[TOOL_POLICY_AB_MODULE] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(TOOL_POLICY_AB_MODULE, None)
+        raise
+    return module
+
+
+def tool_policy_ab_command(state, *, dry_run=False, repeats=None,
+                           base_url=None, model=None):
+    """The measured tool-policy hint ON/OFF A/B (bounded; one JSON-facing dict)."""
+    module = _load_tool_policy_ab()
+    return module.run(state,
+                      dry_run=bool(dry_run),
+                      repeats=3 if repeats is None else int(repeats),
+                      base_url=base_url, model=model)
 
 
 def autonomy_command(state, op, *, enabled=None, mode=None, cycles=None, sleep=None):
@@ -656,7 +708,8 @@ def main():
                                        password=_read_password(
                                            getattr(args, "password_stdin", False))
                                        if getattr(args, "users_op", "") in ("add", "passwd")
-                                       else None)
+                                       else None,
+                                       limit=getattr(args, "limit", None))
             elif args.command == "company":
                 result = company_command(
                     args.state, args.company_op,
@@ -674,7 +727,14 @@ def main():
                                            name=getattr(args, "name", None),
                                            access_mode=getattr(args, "access_mode", "ask"))
             elif args.command == "tool-policy":
-                result = tool_policy_command(args.state, args.tool_policy_op)
+                if args.tool_policy_op == "ab":
+                    result = tool_policy_ab_command(
+                        args.state,
+                        dry_run=getattr(args, "dry_run", False),
+                        repeats=getattr(args, "repeats", None),
+                        base_url=args.base_url, model=args.model)
+                else:
+                    result = tool_policy_command(args.state, args.tool_policy_op)
             else:
                 result = autonomy_command(
                     args.state, args.autonomy_op,
@@ -683,6 +743,14 @@ def main():
                     cycles=getattr(args, "cycles", None),
                     sleep=getattr(args, "sleep", None))
             output(result)
+            if (args.command == "tool-policy"
+                    and args.tool_policy_op == "ab"
+                    and isinstance(result, dict)):
+                # Honest exit codes: the JSON status is authoritative.
+                if result.get("status") == "blocked":
+                    raise SystemExit(2)
+                if result.get("status") == "failed":
+                    raise SystemExit(1)
         except ValueError as exc:
             output({"error": str(exc)})
             raise SystemExit(1) from None

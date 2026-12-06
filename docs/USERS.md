@@ -5,14 +5,19 @@ username/password accounts: a chat is saved under the account that sent it, and
 the dashboard grows a login card, a saved-chat list, and Settings/Company
 panels. `qwen_learning/users.py` is the whole account layer; the service
 wires it into `POST /api/user/login`, `GET /api/user/me`,
-`POST /api/user/logout`, `GET`/`POST /api/chats`, and an
-optional `chat_id` on `/api/chat` and `/api/chat-stream`.
+`POST /api/user/logout`, `GET`/`POST /api/chats`,
+`GET /api/user/audit`, and an optional `chat_id` on
+`/api/chat` and `/api/chat-stream`. Chat requests are rate
+limited per identity, and sign-in successes/failures are recorded in a
+bounded audit file.
 
-Status: local-only by design, ON once an account exists. 61 tests / 77 subtests
-green in `tests/test_users.py` (1 skip: POSIX file modes on Windows).
+Status: local-only by design, ON once an account exists. 77 tests / 89 subtests
+green in `tests/test_users.py` (2 skips: POSIX file modes on Windows). The
+multi-user hardening (chat rate limit, bounded sign-in audit, audit API/CLI) is
+covered there and in `tests/test_service.py` / `tests/test_settings.py`.
 
 ```powershell
-python -m pytest tests/test_users.py -q
+python -m pytest tests/test_users.py tests/test_service.py tests/test_settings.py -q
 ```
 
 ## What this is — and is not
@@ -144,7 +149,84 @@ state/users/<name>/chat-context.json     # rolling context for commands.py
   trail.
 
 `health(state_dir)` is the tolerant diagnostic: account/session/chat
-counts, `corrupt` file count, short issue strings. It never raises.
+counts, sign-in event count, the effective chat rate limit, the
+`corrupt` file count, and short issue strings. It never raises.
+
+## Password reset
+
+There is no email or token reset flow, by design: a forgotten password is an
+operator action on the machine, not a self-service surprise.
+
+```powershell
+python -m qwen_learning --state state users passwd alice
+'a new long local password' | python -m qwen_learning --state state users passwd alice --password-stdin
+```
+
+The CLI prompts without echoing when `--password-stdin` is omitted. A
+reset replaces the PBKDF2 hash (240k iterations, a fresh 16-byte salt)
+atomically, revokes every live session for that account (other tabs must sign
+in again), and appends `user_password_changed` to the policy audit trail.
+It never echoes or records the old or the new password. The dashboard has no
+reset control: only an operator with filesystem/CLI access can reset.
+
+Deleting or demoting the last operator is still refused; if every operator is
+lost, `ensure_operator(name, password)` (or
+`users add NAME --role operator`) is the rescue path.
+
+## Chat rate limit
+
+`/api/chat` and `/api/chat-stream` are limited per identity by a
+bounded in-process token bucket: capacity is the per-minute limit and it
+refills continuously at limit/60 per second. The key is the signed-in account;
+for the legacy token identity it falls back to the remote address, so the old
+single-operator workflow is still limited per client. A request over the limit
+gets 429 with `{"error","retry_after","limit_per_min"}` and an HTTP
+`Retry-After` header. The bucket remembers at most 512 identities (the
+least-recently-used half is evicted), so distinct keys cannot grow the process
+without bound.
+
+The switch is `chat_rate_limit_per_min` (registry name, env
+`HELIX_CHAT_RATE_LIMIT_PER_MIN`, default 30, accepted 1..600):
+
+```powershell
+python -m qwen_learning --state state settings set chat_rate_limit_per_min 10
+python -m qwen_learning --state state settings reset chat_rate_limit_per_min
+```
+
+The dashboard Settings tab and `POST /api/settings` (operator-only) do
+the same. This is separate from the older service-wide per-token limiter
+(`rate_limit_per_min`, default 60) which still applies to every request.
+The chat limiter is per process and starts full again on restart; it is not a
+distributed throttle.
+
+## Sign-in audit
+
+Every successful and failed local sign-in appends one row to
+`state/users-login-audit.jsonl` (atomic, mode 0600 where supported,
+capped at the 1024 newest events):
+
+```json
+{"at": 1796596295, "event": "login_ok", "name": "alice",
+ "remote": "203.0.113.7", "role": "operator"}
+{"at": 1796596295, "event": "login_failed", "name": "alice",
+ "remote": "203.0.113.7"}
+```
+
+Only the time, event, account name, remote address and (on success) role are
+recorded. Passwords, password hashes, session tokens, chat content and other
+request detail never are. Reads are tolerant: a missing or corrupt file is an
+empty history and malformed lines are skipped.
+
+```powershell
+python -m qwen_learning --state state users audit --limit 20
+```
+
+prints `{"events": [...]}` newest first. Operators can also
+`GET /api/user/audit?limit=N` (1-200, default 20; 401 without a session
+once accounts exist, 403 for a member); the dashboard Settings tab shows the
+last 20 with a Refresh button, rendered as text only. This file is separate
+from the policy audit trail, which also records `user_login` /
+`user_login_failed` but without the remote address.
 
 ## Audit events
 
@@ -168,9 +250,10 @@ resolve the `X-Qwen-User`/`X-Qwen-Session` pair:
 | `POST /api/user/login` `{name,password}` | any token holder | 200 with `ok/user/role/token/expires_at`; bad credentials are 401 `invalid name or password` |
 | `POST /api/user/logout` | signed in | revokes the presented session; returns `{"logged_out": true}` |
 | `GET /api/user/me` | any token holder | `{"logged_in":true,...,"legacy":false}`; `{"logged_in":false,"login_required":true}` when accounts exist and no valid session; legacy operator while no accounts exist (or multiuser is off) |
-| `GET /api/chats?limit=N` | signed in / legacy | `{"user","chats":[{chat_id,title,started_at,updated_at,turns,dropped_turns}]}` |
+| `GET /api/chats?limit=N` | signed in / legacy | `{"user","chats":[{chat_id,title,started_at,updated_at,turns,dropped_turns}]}`; 401 without a session once accounts exist |
 | `POST /api/chats` | signed in / legacy | `{op:"list"|"new"|"get"|"delete"}`; `new` creates an empty chat |
-| `POST /api/chat`, `/api/chat-stream` | signed in / legacy | optional `chat_id`; the response (and the stream's `start`/`stats` events) carries the persisted `chat_id` and `user` |
+| `GET /api/user/audit?limit=N` | operator only | `{"user","events":[{at,event,name,remote,role?}],"limit","cap"}`; 401/403 as noted, 400 for a bad limit |
+| `POST /api/chat`, `/api/chat-stream` | signed in / legacy | optional `chat_id`; the response (and the stream's `start`/`stats` events) carries the persisted `chat_id` and `user`; 429 with `retry_after` + `Retry-After` when the per-identity chat limit is exhausted |
 | `GET /api/settings`, `POST /api/settings` | read: any session; write: operator only | list returns the settings summary; `{op:"toggle"|"set"|"reset"}` mutations are 403 for members |
 | `GET /api/company`, `POST /api/company` | read: any; write: operator only | mode/boss/members/assignments; `set_mode`/`spawn`/`assign`/`tick` |
 
@@ -228,8 +311,15 @@ network:
   malicious extension, devtools on the machine) can read it.
 - **No per-account lockout.** A wrong password costs one PBKDF2 run
   (~51 ms here) and the service keeps its global rate limit (60 requests/min
-  by default, `HELIX_RATE_LIMIT_PER_MIN`). That is not an online
-  brute-force defence; use real passwords and keep the serve on loopback.
+  by default, `HELIX_RATE_LIMIT_PER_MIN`). Sign-in attempts are not
+  limited per account; the bounded sign-in audit records them, it does not
+  block them. Use real passwords and keep the serve on loopback.
+- **The chat limit is a burst limit, not a quota.** `chat_rate_limit_per_min`
+  bounds how fast one identity can call `/api/chat`; it is held in process
+  memory, starts full after a restart, and a signed-in user can stop their own
+  work by exceeding it (wait `retry_after` seconds). The sign-in audit is
+  bounded at 1024 newest events and local to this state directory; it is not a
+  tamper-proof security log.
 - **No TLS story here.** The token and prompts would travel in cleartext over
   a non-local bind. See `docs/TLS.md`; do not expose this publicly
   without TLS, and remember the page embeds the serve token.
@@ -253,8 +343,15 @@ session caps, corrupt-store tolerance, chat append/list/get/delete and user
 isolation, per-user `commands` context, title truncation and all size
 bounds, atomic writes (a failed write leaves the old store usable), audit
 events without secrets, `multiuser` resolution through the settings
-registry with an honest fallback, and the dashboard page: login card,
-saved-chat list, Settings and Company panels present; no `innerHTML`;
-token embedding kept; the inline script passes `node --check`; its session
-helpers run under node against a stubbed `sessionStorage`; and the served page
-carries the same mounts.
+registry with an honest fallback, the chat token bucket (exhaustion,
+retry-after, refill, per-key isolation, key eviction, setting/env resolution),
+the capped sign-in audit (success/failure rows with remote, ordering, cap,
+redaction, corrupt-file tolerance, CLI), and the dashboard page: login card,
+saved-chat list, identity/sign-in audit card, Settings and Company panels
+present; no `innerHTML`; token embedding kept; the inline script passes
+`node --check`; its session helpers run under node against a stubbed
+`sessionStorage`; and the served page carries the same mounts. The
+service-side tests cover the 429 paths on `/api/chat` and
+`/api/chat-stream`, the operator-only `/api/user/audit` route, the
+legacy token operator path before accounts exist, and remote-address recording
+through a real login.

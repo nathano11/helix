@@ -285,6 +285,17 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div class="hint" id="settingsHint">Loading settings…</div>
       <div class="rows" id="settingsList" style="max-height:520px"></div>
       <div class="hint">Effective value resolves override &gt; environment &gt; default. Operators can toggle, set or reset a switch; members get the same read-only view. Every change is audited.</div>
+      <div class="company-block" id="auditBlock">
+        <h3>Identity and sign-ins</h3>
+        <div class="hint" id="identitySummary" style="margin-top:0">—</div>
+        <div class="kv" style="align-items:center;margin-top:6px">
+          <span class="hint" id="auditHint" style="margin-top:0">Login audit is operator-only.</span>
+          <span class="spacer" style="flex:1"></span>
+          <button id="auditRefresh" style="margin-top:0;padding:4px 10px;font-size:11px">Refresh</button>
+        </div>
+        <div class="rows" id="auditList" style="max-height:240px"></div>
+        <div class="hint">The last 20 successful and failed local sign-ins (time, account, remote address). Passwords, password hashes and session tokens are never recorded. The history lives in the bounded state/users-login-audit.jsonl (1024 newest events).</div>
+      </div>
     </div>
     <div class="panel" id="panel-company">
       <div class="kv" style="align-items:center">
@@ -326,6 +337,7 @@ const MAX_RENDERED_MESSAGES=200;
 const MAX_MESSAGE_CHARS=20000;
 const MAX_SETTINGS_ROWS=80;
 const MAX_COMPANY_ROWS=32;
+const AUDIT_LIMIT=20;
 const identity={loggedIn:false,legacy:false,user:null,role:null,token:null,expiresAt:0};
 let currentChatId=null;
 function authHeaders(){
@@ -363,6 +375,18 @@ function clearSession(){
   try{sessionStorage.removeItem(SESSION_KEY)}catch(error){}
 }
 function operatorAllowed(){return identity.role==='operator'||identity.legacy}
+function updateIdentitySummary(){
+  const node=$('identitySummary');
+  if(!node)return;
+  if(identity.loggedIn&&identity.user){
+    const expires=identity.expiresAt>0?(' · session expires '+new Date(identity.expiresAt*1000).toLocaleString()):'';
+    node.textContent=identity.user+' · '+(identity.role||'member')+expires;
+  }else if(identity.legacy){
+    node.textContent='legacy operator (shared token) · no per-user session';
+  }else{
+    node.textContent='not signed in';
+  }
+}
 function renderIdentity(){
   const who=$('userBadge');
   if(identity.loggedIn&&identity.user){who.textContent=identity.user+' · '+(identity.role||'member');who.className='who on'}
@@ -370,6 +394,7 @@ function renderIdentity(){
   else{who.textContent='not signed in';who.className='who'}
   $('logoutBtn').hidden=!(identity.loggedIn||identity.legacy);
   $('loginCard').hidden=identity.loggedIn||identity.legacy;
+  updateIdentitySummary();
 }
 function showLogin(message){
   $('loginCard').hidden=false;
@@ -451,6 +476,9 @@ async function doLogout(){
   renderChatList([],'Sign in to save and load your chats.');
   $('settingsList').replaceChildren();
   notify('settingsHint','Sign in to read settings.','');
+  $('auditList').replaceChildren();
+  notify('auditHint','Login audit is operator-only.','');
+  updateIdentitySummary();
   $('companyBody').replaceChildren();
   notify('companyHint','Sign in to read company status.','');
   probeBackCompat();
@@ -503,7 +531,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   t.classList.add('on');$('panel-'+t.dataset.panel).classList.add('on');
   if(t.dataset.panel==='projects')loadProjects();
-  if(t.dataset.panel==='settings')loadSettings();
+  if(t.dataset.panel==='settings'){loadSettings();loadAudit();}
   if(t.dataset.panel==='company')loadCompany();
   if(t.dataset.panel==='chat')loadChats();
 });
@@ -929,6 +957,45 @@ function renderSettings(settings){
     row.appendChild(controls);mount.appendChild(row);
   }
 }
+async function loadAudit(){
+  const hint=$('auditHint');
+  const mount=$('auditList');
+  updateIdentitySummary();
+  mount.replaceChildren();
+  if(!operatorAllowed()){
+    hint.textContent='Login audit is operator-only.';
+    hint.className='hint';
+    return;
+  }
+  hint.textContent='Loading login audit…';
+  hint.className='hint';
+  try{
+    const data=await api('/api/user/audit?limit='+AUDIT_LIMIT);
+    const events=Array.isArray(data.events)?data.events:[];
+    for(const event of events.slice(0,AUDIT_LIMIT)){
+      const row=document.createElement('div');row.className='row';
+      const eventName=String((event&&event.event)||'event').slice(0,32);
+      const label=document.createElement('b');
+      label.className=eventName==='login_ok'?'ok-text':'bad-text';
+      label.textContent=(eventName==='login_ok'?'signed in':'failed sign-in')+' · '+
+        String((event&&event.name)||'(unknown)').slice(0,32);
+      const meta=document.createElement('span');
+      const at=Number((event&&event.at)||0);
+      meta.textContent=String((event&&event.remote)||'local').slice(0,64)+
+        (event&&event.role?' · '+String(event.role).slice(0,16):'')+
+        ' · '+(at>0?new Date(at*1000).toLocaleString():'unknown time');
+      row.appendChild(label);row.appendChild(meta);mount.appendChild(row);
+    }
+    if(!events.length){
+      const empty=document.createElement('div');empty.className='hint';
+      empty.textContent='No sign-in events recorded yet.';mount.appendChild(empty);
+    }
+    hint.textContent=events.length+' recent sign-in event(s) · cap '+String(data.cap===undefined?'—':data.cap);
+  }catch(error){
+    hint.textContent='Login audit unavailable: '+(error.message||'unknown error');
+    hint.className='hint bad-text';
+  }
+}
 async function loadSettings(){
   const hint=$('settingsHint');hint.className='hint';hint.textContent='Loading settings…';
   try{
@@ -1095,6 +1162,7 @@ $('logoutBtn').onclick=()=>doLogout();
 $('chatNew').onclick=()=>newChat();
 $('chatRefresh').onclick=()=>loadChats();
 $('settingsRefresh').onclick=()=>loadSettings();
+$('auditRefresh').onclick=()=>loadAudit();
 $('companyRefresh').onclick=()=>loadCompany();
 $('companySetMode').onclick=()=>companyOp('set_mode');
 $('companySpawn').onclick=()=>companyOp('spawn');

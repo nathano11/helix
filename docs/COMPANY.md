@@ -366,6 +366,51 @@ logic for operators: it always prints one JSON summary
 and `--dry-run` only plans. `--dry-run`'s `started`/`stopped` are the
 planned actions, not claims that they happened.
 
+### The company tick timer (systemd)
+
+Mailbox evidence must keep being collected even when no model cycle runs. The
+autonomy driver ticks once per cycle (section 3), but tick is also a standalone
+bounded oneshot:
+
+* `deploy/helix-company-tick.service` - `Type=oneshot`, `User=nollspark`,
+  `WorkingDirectory=/home/nollspark/helix`, `TimeoutStartSec=30`. It runs
+  `python -B scripts/company_tick.py --state /home/nollspark/helix-state
+  --json` over the shared company state. No sudo, no systemctl, no model
+  calls, no network; one bounded `company.tick()` (at most 8 member state
+  dirs and 20 messages per inbox read) and one atomic save only when a
+  transition was actually observed.
+* `deploy/helix-company-tick.timer` - `OnCalendar=*:0/5` (every five
+  minutes), `AccuracySec=30s`, `Persistent=true` (one catch-up tick after a
+  reboot/downtime), `WantedBy=timers.target`. Only the timer is enabled; the
+  oneshot service has no `[Install]` section and is never enabled
+  directly. The timer's next tick is the retry, so the service does not
+  restart-loop on failure.
+* `scripts/spark_deploy.sh` installs both units (daemon-reload when they
+  changed), enables and (re)starts `helix-company-tick.timer`, and lists the
+  timer in its verification output. It never enables the oneshot service and
+  never auto-starts company worker instances.
+* The wrapper `scripts/company_tick.py` always exits 0 and prints exactly one
+  JSON summary. `company_mode` or `company_workers` off is not an error: it
+  prints `{skipped: true, reason: "company_mode off" | "company_workers
+  off"}` and does nothing, so a disabled feature cannot fill the journal with
+  failed units. A corrupt company file is reported as `corrupt: true` (with
+  exit 0); an unexpected failure is reported as `ok: false` plus a bounded
+  error. The second tick over unchanged mailboxes reports `updated: 0`.
+
+```
+# one bounded tick by hand (same code the timer runs)
+python scripts/company_tick.py --state ~/helix-state --json
+
+# timer inspection
+systemctl list-timers helix-company-tick.timer
+journalctl -u helix-company-tick.service -n 20 --no-pager
+```
+
+The timer is intentionally independent of `helix.service`,
+`helix-autonomy.service` and `llama.service`: a worker completion should be
+recorded even while the autonomy driver is paused, the model server is
+restarting, or the operator is deploying.
+
 ### Operator commands
 
 ```
@@ -425,6 +470,47 @@ unbounded backoff.
   isolated); company/instance tools inside the worker read that worker-local
   snapshot, not the boss's. Only the completion reply crosses back into the
   shared company mailbox.
+
+### Worker isolation: own state, mailbox-only crossing (design note)
+
+Decision: a worker process runs its harness tools against **its own** raw
+instance state directory, and constructs no shared memory store
+(`qwen_learning/worker.py:run_cycle` resolves the member's `state_dir` and
+passes it to every tool call with `memory=None`). Consequences - all observed
+live and reported honestly by the worker itself, never fabricated:
+
+* `harness_learned` reads `<worker-state>/`, so a **fresh** worker reports
+  its ledger artifacts absent: they are absent (its own ledger is empty), not
+  broken.
+* `harness_memory_remember` / `harness_memory_search` /
+  `harness_memory_pick` return "memory unavailable" because the worker has no
+  memory store object; its completion summary says so instead of claiming a
+  note was stored.
+* Learning, tuning, goals, skills and extension tools created by a worker stay
+  in that worker's state directory. A worker tool never writes the boss's
+  organism.
+* The only cross-instance channel is the mailbox: assignment in, tagged
+  `[<assignment-id>] done: ...` reply out. `company.tick` (and the tick
+  timer above) observes that evidence; `complete_assignment` refuses without
+  it.
+
+Why: a raw instance is a blank organism by design. Letting a worker write into
+the boss's learner/memory/tuning store would silently blend learning
+provenance, break the per-instance audit story, and let a delegated task mutate
+shared state through model prose. Isolated state is the honest default; a
+worker that cannot see something says so.
+
+**"Shared read-only view" design note (not implemented).** The considered
+alternative is a read-only shared view: a worker could *read* the boss's
+learned ledger or memory search results as explicitly marked **untrusted
+context** (like web-search results), bounded and never written back. That would
+let a delegated task know what the company has already learned without
+contaminating state. It is deliberately outside this contract: it needs its own
+server-side filtering (no secrets, no unbounded paths), an operator setting to
+arm it, a distinct untrusted label in tool results and prompts, and an audit
+event per read. Until those exist, the isolation contract above stands and a
+fresh worker truthfully reports its own empty ledger instead of pretending to
+see the boss's.
 
 ### Verified live (2026-12-06, Spark)
 
@@ -501,7 +587,7 @@ Honest limits:
 
 ```
 python -m pytest tests/test_worker.py tests/test_company.py tests/test_instances.py \
-    tests/test_mailbox.py tests/test_settings.py -q
+    tests/test_mailbox.py tests/test_settings.py tests/test_company_tick.py -q
 ```
 
 `tests/test_company.py` covers auto/explicit naming and back-compat, the company
@@ -512,4 +598,10 @@ context, and bounded log lines. `tests/test_worker.py` covers the worker
 claim/evidence/completion rules, the one-shot and unavailable-model paths with
 an injected fake client (no network), loop bounds and settings-off refusals,
 the bounded actions log, and the reconcile plan/dry-run logic with a fake
-runner (no real systemd or sudo).
+runner (no real systemd or sudo). `tests/test_company_tick.py` covers the
+static systemd/deploy contract for `helix-company-tick.service` +
+`helix-company-tick.timer` (oneshot, no sudo/restart, timer enabled and the
+oneshot service not enabled, no worker auto-start) and the pure
+`scripts/company_tick.py` wrapper: settings gating, an honest skipped summary,
+idempotent tick, corrupt-state and hostile-path tolerance, JSON-safety, and
+exit code 0 with one JSON object (no real systemd or timer firing).

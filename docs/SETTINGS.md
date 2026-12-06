@@ -47,11 +47,22 @@ company worker driver (qwen_learning/worker.py), and the service's fallback
 readers all consult the registry first and the environment only as a fallback,
 so the registry wins when it is importable.
 
+### Multi-user hardening (wave 4)
+
+| name | default | kind | meaning |
+|---|---|---|---|
+| chat_rate_limit_per_min | 30 | int | per-user (per-IP for the legacy token) chat requests per minute (1-600) |
+
+The serve reads it through qwen_learning.users on every chat request
+(settings first, environment fallback, default 30) and bounds the per-identity
+token bucket with it; see docs/USERS.md for the 429/retry-after and the
+separate service-wide rate_limit_per_min limiter.
+
 ---
 
 ## 2. The complete registry
 
-Generated from qwen_learning/settings.py at doc time (47 entries) and
+Generated from qwen_learning/settings.py at doc time (48 entries) and
 hand-checked. "persistable" is whether an operator override may be stored in
 <state_dir>/settings.json; secrets are deliberately not persistable.
 
@@ -65,6 +76,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tool_policy | HELIX_TOOL_POLICY | bool | on | feature | yes | learned tool-selection policy, armed only by measured outcomes |
 | multiuser | HELIX_MULTIUSER | bool | on | feature | yes | local multi-user accounts and per-user saved chats |
 | extensions | HELIX_EXTENSIONS | bool | on | feature | yes | agent self-extension registry (declarative tools, skills, UI panels) |
+| chat_rate_limit_per_min | HELIX_CHAT_RATE_LIMIT_PER_MIN | int | 30 | feature | yes | per-user (per-IP for the legacy token) chat requests per minute (1-600) |
 | company_workers | HELIX_COMPANY_WORKERS | bool | on | feature | yes | autonomous worker processes claim company assignments (off = no worker driver) |
 | company_worker_rounds | HELIX_COMPANY_WORKER_ROUNDS | int | 4 | feature | yes | bounded model+harness-tool rounds per worker assignment (1-12) |
 | company_worker_sleep | HELIX_COMPANY_WORKER_SLEEP | int | 30 | feature | yes | seconds a company worker sleeps between mailbox checks (5-3600) |
@@ -136,6 +148,7 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | autonomy_sleep | 10 .. 3600 |
 | rate_limit_per_min | 0 .. 10^6 |
 | rate_limit_burst | 1 .. 10^6 |
+| chat_rate_limit_per_min | 1 .. 600 |
 | memory_embeddings_dimensions | 1 .. 65536 |
 | model_max_context_tokens | 0 .. 10^9 |
 | wallet_max_satoshis | 1 .. 2.1 * 10^15 |
@@ -266,9 +279,9 @@ toggle reaches in-process env-reading gates immediately.
 The dashboard Settings card consumes the same payloads:
 
 * GET /api/settings -> summary(state_dir).
-* POST /api/settings {"action": "set", "name": ..., "value": ...} -> set(...)
-* POST /api/settings {"action": "toggle", "name": ...} -> toggle(...)
-* POST /api/settings {"action": "reset", "name": ...} -> reset(...)
+* POST /api/settings {"op": "set", "name": ..., "value": ...} -> set(...)
+* POST /api/settings {"op": "toggle", "name": ...} -> toggle(...)
+* POST /api/settings {"op": "reset", "name": ...} -> reset(...)
 
 with actor "operator". The token gate, method handling, and error mapping live
 in the service; this module owns validation, persistence, and the payload
@@ -317,7 +330,10 @@ application; JSON-safe summary shapes; CLI parser/helper/main dispatch
 including the honest JSON error path; the company-worker switches
 (company_workers / company_worker_rounds / company_worker_sleep /
 company_worker_max_cycles) through the same resolution, bounds and
-persistence paths; and docs/SETTINGS.md staying in sync with the registry.
+persistence paths; the multi-user hardening switch
+(chat_rate_limit_per_min, default 30, bounds 1..600) through the same
+resolution, bounds and persistence paths; and docs/SETTINGS.md staying in sync
+with the registry.
 
 Run:
 

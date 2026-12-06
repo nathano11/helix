@@ -13,6 +13,7 @@ available.
 """
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -694,6 +695,196 @@ class HealthAndSwitchTests(UsersCase):
             self.assertTrue(users.multiuser_enabled(self.state))
 
 
+class ChatRateLimitTests(unittest.TestCase):
+    def test_bucket_allows_the_limit_then_reports_retry_after(self):
+        limiter = users.ChatRateLimiter(max_keys=8)
+        self.assertEqual(limiter.allow("user:alice", 2, now=100.0), (True, 0))
+        self.assertEqual(limiter.allow("user:alice", 2, now=100.0), (True, 0))
+        allowed, retry_after = limiter.allow("user:alice", 2, now=100.0)
+        self.assertFalse(allowed)
+        self.assertEqual(retry_after, 30)  # one token at limit/60 per second
+
+    def test_refill_reopens_the_bucket(self):
+        limiter = users.ChatRateLimiter(max_keys=8)
+        self.assertTrue(limiter.allow("k", 2, now=0.0)[0])
+        self.assertTrue(limiter.allow("k", 2, now=0.0)[0])
+        self.assertFalse(limiter.allow("k", 2, now=0.0)[0])
+        self.assertTrue(limiter.allow("k", 2, now=30.0)[0])
+        self.assertFalse(limiter.allow("k", 2, now=30.0)[0])
+
+    def test_keys_are_independent(self):
+        limiter = users.ChatRateLimiter(max_keys=8)
+        self.assertTrue(limiter.allow("user:alice", 1, now=0.0)[0])
+        self.assertFalse(limiter.allow("user:alice", 1, now=0.0)[0])
+        self.assertTrue(limiter.allow("user:bob", 1, now=0.0)[0])
+        self.assertTrue(limiter.allow("ip:198.51.100.7", 1, now=0.0)[0])
+
+    def test_memory_is_bounded(self):
+        limiter = users.ChatRateLimiter(max_keys=4)
+        for index in range(10):
+            limiter.allow("key-" + str(index), 5, now=float(index))
+        self.assertLessEqual(limiter.size(), 4)
+
+    def test_limit_is_clamped_and_defaulted(self):
+        self.assertEqual(users.clamp_chat_rate_limit(0), 1)
+        self.assertEqual(users.clamp_chat_rate_limit(1), 1)
+        self.assertEqual(users.clamp_chat_rate_limit(600), 600)
+        self.assertEqual(users.clamp_chat_rate_limit(601), 600)
+        self.assertEqual(users.clamp_chat_rate_limit("garbage"), 30)
+        self.assertEqual(users.clamp_chat_rate_limit(None), 30)
+
+    def test_effective_limit_prefers_settings_then_env_then_default(self):
+        from qwen_learning import settings
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = Path(directory.name)
+        with no_settings_module():
+            with mock.patch.dict(os.environ):
+                os.environ.pop("HELIX_CHAT_RATE_LIMIT_PER_MIN", None)
+                self.assertEqual(users.chat_rate_limit_per_min(state), 30)
+                os.environ["HELIX_CHAT_RATE_LIMIT_PER_MIN"] = "5"
+                self.assertEqual(users.chat_rate_limit_per_min(state), 5)
+                os.environ["HELIX_CHAT_RATE_LIMIT_PER_MIN"] = "9999"
+                self.assertEqual(users.chat_rate_limit_per_min(state), 600)
+                os.environ["HELIX_CHAT_RATE_LIMIT_PER_MIN"] = "garbage"
+                self.assertEqual(users.chat_rate_limit_per_min(state), 30)
+        settings.set("chat_rate_limit_per_min", 7, state, actor="test")
+        self.addCleanup(settings.reset, "chat_rate_limit_per_min", state)
+        self.assertEqual(users.chat_rate_limit_per_min(state), 7)
+        settings.reset("chat_rate_limit_per_min", state)
+        self.assertEqual(users.chat_rate_limit_per_min(state), 30)
+
+    def test_process_limiter_and_reset(self):
+        users.reset_chat_rate_limiter()
+        self.addCleanup(users.reset_chat_rate_limiter)
+        self.assertTrue(users.enforce_chat_rate("user:alice", limit=2)[0])
+        self.assertTrue(users.enforce_chat_rate("user:alice", limit=2)[0])
+        allowed, retry_after = users.enforce_chat_rate("user:alice", limit=2)
+        self.assertFalse(allowed)
+        self.assertGreaterEqual(retry_after, 1)
+        users.reset_chat_rate_limiter()
+        self.assertTrue(users.enforce_chat_rate("user:alice", limit=2)[0])
+
+
+class LoginAuditTests(UsersCase):
+    def test_success_and_failure_carry_time_name_remote_and_role(self):
+        self.operator()
+        token = self.login(remote="203.0.113.7")["token"]
+        users.login("alice", "wrong password", state_dir=self.state,
+                    remote="203.0.113.7")
+        events = users.login_audit(self.state, limit=10)
+        self.assertEqual([event["event"] for event in events],
+                         ["login_failed", "login_ok"])
+        self.assertEqual(events[1]["name"], "alice")
+        self.assertEqual(events[1]["role"], "operator")
+        self.assertEqual(events[0]["remote"], "203.0.113.7")
+        self.assertIs(type(events[0]["at"]), int)
+        blob = b"".join(path.read_bytes() for path in self.state.rglob("*")
+                        if path.is_file())
+        self.assertNotIn(PASSWORD.encode(), blob)
+        self.assertNotIn(token.encode(), blob)
+        self.assertIn("login_ok", self.raw("users-login-audit.jsonl"))
+
+    def test_order_limit_and_cap(self):
+        self.operator()
+        for index in range(6):
+            users.login("alice", PASSWORD, state_dir=self.state,
+                        remote="10.0.0." + str(index))
+        self.assertEqual([event["remote"]
+                          for event in users.login_audit(self.state, limit=3)],
+                         ["10.0.0.5", "10.0.0.4", "10.0.0.3"])
+        with mock.patch.object(users, "MAX_LOGIN_AUDIT_LINES", 4):
+            for index in range(6, 12):
+                users.login("alice", PASSWORD, state_dir=self.state,
+                            remote="10.0.0." + str(index))
+        self.assertEqual(len(users.login_audit(self.state, limit=1000)), 4)
+        raw_lines = [line for line in self.raw("users-login-audit.jsonl").splitlines()
+                     if line.strip()]
+        self.assertEqual(len(raw_lines), 4)
+        self.assertEqual(users.login_audit(self.state, limit=1)[0]["remote"],
+                         "10.0.0.11")
+
+    def test_corrupt_audit_is_tolerated_and_health_counts_events(self):
+        self.operator()
+        self.login()
+        path = self.state / "users-login-audit.jsonl"
+        path.write_text("not json\n"
+                        '{"at": 1, "event": "login_ok", "name": "x", "remote": "y"}\n',
+                        encoding="utf-8")
+        self.assertEqual(len(users.login_audit(self.state)), 1)
+        self.assertGreaterEqual(users.health(self.state)["login_events"], 1)
+        path.write_text("garbage entirely", encoding="utf-8")
+        self.assertEqual(users.login_audit(self.state), [])
+        self.assertTrue(self.login()["ok"])
+
+    def test_audit_failure_never_breaks_login(self):
+        self.operator()
+        (self.state / "users-login-audit.jsonl").mkdir()
+        result = users.login("alice", PASSWORD, state_dir=self.state,
+                             remote="127.0.0.1")
+        self.assertTrue(result["ok"])
+
+    def test_remote_and_name_are_sanitized_and_bounded(self):
+        self.operator()
+        users.login("alice", "wrong", state_dir=self.state,
+                    remote="1.2.3.4\nignored\x00tail" + "x" * 200)
+        users.login("A" * 200, "wrong", state_dir=self.state, remote=None)
+        events = users.login_audit(self.state)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["remote"], "local")
+        self.assertLessEqual(len(events[0]["name"]), 32)
+        self.assertNotIn("\n", events[1]["remote"])
+        self.assertLessEqual(len(events[1]["remote"]), 64)
+
+    def test_health_reports_the_effective_limit(self):
+        self.operator()
+        self.login()
+        report = users.health(self.state)
+        self.assertEqual(report["chat_rate_limit_per_min"], 30)
+        self.assertGreaterEqual(report["login_events"], 1)
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes are not meaningful on Windows")
+    def test_login_audit_file_is_private_on_posix(self):
+        self.operator()
+        self.login()
+        path = self.state / "users-login-audit.jsonl"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+
+class UsersCliAuditTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        users.ensure_operator("alice", PASSWORD, state_dir=self.state)
+        users.login("alice", PASSWORD, state_dir=self.state, remote="203.0.113.9")
+        users.login("alice", "wrong password", state_dir=self.state,
+                    remote="203.0.113.9")
+
+    def test_cli_users_audit_prints_newest_first_json(self):
+        from qwen_learning.__main__ import main
+        with mock.patch.object(sys, "argv",
+                               ["qwen_learning", "--state", str(self.state),
+                                "users", "audit", "--limit", "5"]):
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                main()
+        payload = json.loads(captured.getvalue())
+        self.assertEqual([event["event"] for event in payload["events"]],
+                         ["login_failed", "login_ok"])
+        self.assertEqual(payload["events"][0]["remote"], "203.0.113.9")
+        self.assertNotIn(PASSWORD, captured.getvalue())
+
+    def test_parser_exposes_the_audit_subcommand(self):
+        from qwen_learning.__main__ import build_parser
+        defaults = build_parser().parse_args(["--state", "x", "users", "audit"])
+        self.assertEqual(defaults.users_op, "audit")
+        self.assertEqual(defaults.limit, 20)
+        bounded = build_parser().parse_args(["--state", "x", "users", "audit",
+                                             "--limit", "7"])
+        self.assertEqual(bounded.limit, 7)
+
+
 class DashboardPageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -718,6 +909,15 @@ class DashboardPageTests(unittest.TestCase):
         self.assertIn("sessionStorage.setItem", self.source)
         self.assertIn("sessionStorage.getItem", self.source)
         self.assertNotIn("localStorage", self.source)
+
+    def test_identity_and_sign_in_audit_card_mounts(self):
+        for marker in ('id="auditBlock"', 'id="identitySummary"',
+                       'id="auditHint"', 'id="auditList"',
+                       'id="auditRefresh"', "const AUDIT_LIMIT=20",
+                       "async function loadAudit", "/api/user/audit",
+                       "function updateIdentitySummary"):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, self.source)
 
     def test_saved_chats_mounts_and_loaders(self):
         for marker in ('id="chatHistory"', 'id="chatNew"', 'id="chatHint"',
@@ -796,6 +996,7 @@ class DashboardPageTests(unittest.TestCase):
             "assert.equal(authHeaders()['X-Qwen-Session'],'session-token');\n"
             "assert.ok(store['helix.user.session'].includes('session-token'));\n"
             "assert.equal($('userBadge').textContent,'alice · operator');\n"
+            "assert.ok($('identitySummary').textContent.includes('alice · operator'));\n"
             "assert.equal($('loginCard').hidden,true);\n"
             "assert.equal($('logoutBtn').hidden,false);\n"
             "assert.equal(operatorAllowed(),true);\n"
@@ -803,6 +1004,8 @@ class DashboardPageTests(unittest.TestCase):
             "assert.equal(identity.loggedIn,false);\n"
             "assert.deepEqual(authHeaders(),{});\n"
             "assert.equal(store['helix.user.session'],undefined);\n"
+            "renderIdentity();\n"
+            "assert.equal($('identitySummary').textContent,'not signed in');\n"
             "store['helix.user.session']=JSON.stringify({user:'bob',role:'member',"
             "token:'t',expires_at:1});\n"
             "assert.equal(loadStoredSession(),false);\n"
@@ -834,7 +1037,8 @@ class DashboardPageTests(unittest.TestCase):
         for expected in (b'id="loginCard"', b'id="loginUser"', b'id="loginPassword"',
                          b'id="chatHistory"', b'id="panel-settings"',
                          b'id="panel-company"', b'id="logoutBtn"',
-                         b'id="userBadge"'):
+                         b'id="userBadge"', b'id="auditBlock"',
+                         b'id="auditList"', b'id="identitySummary"'):
             with self.subTest(expected=expected):
                 self.assertIn(expected, page)
 

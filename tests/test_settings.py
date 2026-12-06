@@ -140,6 +140,17 @@ class RegistryShapeTests(unittest.TestCase):
                 self.assertEqual(by_name[name]["kind"], expected_kind)
         self.assertFalse(by_name["harness_tools"]["default"])
 
+    def test_multiuser_hardening_switch_is_registered_and_bounded(self):
+        by_name = {entry["name"]: entry for entry in REGISTRY}
+        self.assertIn("chat_rate_limit_per_min", by_name)
+        entry = by_name["chat_rate_limit_per_min"]
+        self.assertEqual(entry["env"], "HELIX_CHAT_RATE_LIMIT_PER_MIN")
+        self.assertEqual(entry["kind"], "int")
+        self.assertEqual(entry["default"], 30)
+        self.assertEqual(entry["scope"], "feature")
+        self.assertTrue(entry["persistable"])
+        self.assertEqual(settings._BOUNDS["chat_rate_limit_per_min"], (1, 600))
+
     def test_the_registry_holds_at_least_the_known_minimum(self):
         # 30 switches read by qwen_learning code at the time of writing, plus
         # HELIX_SUDO_PASS (scripts), plus the eight wave-2 switches.
@@ -370,6 +381,8 @@ class MutationTests(SettingsCase):
                  ("company_worker_sleep", 4), ("company_worker_sleep", 3601),
                  ("company_worker_max_cycles", -1),
                  ("company_worker_max_cycles", 10001),
+                 ("chat_rate_limit_per_min", 0),
+                 ("chat_rate_limit_per_min", 601),
                  ("llama_port", 0), ("llama_port", 65536),
                  ("autonomy_mode", "bogus"), ("wallet_network", "signet"))
         for name, value in cases:
@@ -473,6 +486,26 @@ class MutationTests(SettingsCase):
                 self.assertEqual(get(name, self.root), low)
                 set_setting(name, high, self.root)
                 self.assertEqual(get(name, self.root), high)
+
+    def test_chat_rate_limit_switch_resolves_bounds_and_persists(self):
+        self.assertEqual(get("chat_rate_limit_per_min", self.root), 30)
+        os.environ["HELIX_CHAT_RATE_LIMIT_PER_MIN"] = "12"
+        self.assertEqual(get("chat_rate_limit_per_min", self.root), 12)
+        set_setting("chat_rate_limit_per_min", 7, self.root)
+        self.assertEqual(get("chat_rate_limit_per_min", self.root), 7)
+        reset("chat_rate_limit_per_min", self.root)
+        self.assertEqual(get("chat_rate_limit_per_min", self.root), 12)
+        os.environ.pop("HELIX_CHAT_RATE_LIMIT_PER_MIN", None)
+        for low, high in ((1, 600),):
+            for value in (low, high):
+                set_setting("chat_rate_limit_per_min", value, self.root)
+                self.assertEqual(get("chat_rate_limit_per_min", self.root), value)
+        for bad in (0, 601, -1, "1.5", True, "abc"):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ValueError):
+                    set_setting("chat_rate_limit_per_min", bad, self.root)
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertEqual(payload["overrides"]["chat_rate_limit_per_min"], 600)
 
     def test_set_into_a_missing_state_dir_creates_it(self):
         nested = Path(self.root) / "nested" / "state"

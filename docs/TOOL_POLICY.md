@@ -1,6 +1,7 @@
 # TOOL_POLICY - the learned tool-selection preference
 
-**Status:** implemented and tested (tests/test_tool_policy.py).
+**Status:** implemented and tested (tests/test_tool_policy.py,
+tests/test_tool_policy_ab.py).
 **Scope:** a small, measured preference about *which harness control tool worked
 for a kind of request*, stored in the state directory and offered to the model
 loop as one advisory line.
@@ -223,6 +224,9 @@ Python/operator API (qwen_learning/tool_policy.py):
   {"reset", "removed", "file"}); audited
 * action(state_dir, op) - "summary" | "health" | "reset" for an operator endpoint
 * enabled(state_dir=None) - the effective toggle
+* the measured hint ON/OFF A/B is a script (scripts/tool_policy_ab.py) that
+  writes <state_dir>/tool-policy-ab.json and never changes this store; see
+  section 10
 
 Service: GET /api/tool-policy is token-gated like every /api route and returns
 summary(state_dir). The reset/health helpers are exported for an operator action
@@ -303,9 +307,133 @@ normalization.
 
 ---
 
-## 10. Tests
+## 10. A/B measurement: does the hint change behaviour?
 
-    python -m pytest tests/test_tool_policy.py tests/test_workflow.py tests/test_self_tune.py -q
+The policy is a preference, so its effect is measured, not assumed.
+scripts/tool_policy_ab.py runs the same fixed prompt set twice through the real
+workflow harness-tool loop - once with the hint ON and once with it forced OFF -
+and stores the comparison as one bounded artifact:
+
+    <state_dir>/tool-policy-ab.json
+
+Both arms see the same prompts, the same model client and the SAME frozen
+snapshot of <state_dir>/tool-policy.json. The only difference is the single hint
+line in the harness loop's system message; the measured-preference discipline
+paragraph is present in both arms. Every run uses a fresh temporary state
+directory seeded with the frozen policy bytes, so the measurement cannot write to
+the real state directory.
+
+### Fixed prompt set (ten buckets)
+
+| prompt id | bucket | asks for |
+|---|---|---|
+| quantum | quantum | harness quantum Shor cost estimate |
+| tuning | tuning | harness tune_current read of siqs.max_a |
+| docs | docs | harness doc read of FEATURES.md |
+| learned | learned | harness learned-artifact ledger names |
+| extensions | extensions | harness tool_list counts |
+| goals | goals | harness goals list |
+| memory | memory | harness memory search |
+| search_web | search_web | harness search (local SearXNG) |
+| math_factor | math_factor | a verified factorization in the main flow |
+| none | none | a one-word acknowledgement |
+
+The set is validated against tool_policy.bucket_for on every run; if the keyword
+tables stop extracting the declared bucket the measurement refuses to run instead
+of mislabelling a prompt. The set deliberately asks only for read-only harness
+operations (or for nothing) and never for exec, camera or arbitrary external
+fetches, so a live run cannot queue operator approvals as a side effect.
+
+### What is recorded
+
+One row per (repeat, prompt, arm): the frozen policy's target tool, whether the
+hint was injected, the executed harness tool rounds and their measured outcome
+(verified when the final receipt verified, error when the tool returned an error
+dict, useful otherwise), the first tool, the tool-call count, whether the frozen
+target was adopted, and the run/receipt status. Model answer text is NOT stored.
+The artifact aggregates the rows per arm and per bucket: chosen-tool rates,
+verified/useful/error counts, tool-call means, hint-adoption rate, and the
+hint_on minus hint_off delta for each.
+
+### Isolation: the A/B never trains the policy
+
+The runs' tool-policy observations are suppressed for both arms (the workflow
+observe hooks are replaced with no-ops in the scratch run) and run_auto uses
+learn=False. This is deliberate: if the A/B fed its outcomes back as evidence the
+policy would reinforce whichever behaviour the hint happened to produce
+(self-reinforcement), and later live requests would be measured against a store
+the experiment itself changed. The artifact is the deliverable;
+<state_dir>/tool-policy.json is byte-for-byte unchanged by a measurement.
+HELIX_HARNESS_TOOLS is forced on for the duration of the measurement and restored
+afterwards (without the harness loop there would be no hint to measure).
+
+### Running it
+
+    python -m qwen_learning --state <state> tool-policy ab [--repeats N]
+    python -m qwen_learning --state <state> tool-policy ab --dry-run [--repeats N]
+    python scripts/tool_policy_ab.py --state <state> [--repeats N] [--dry-run]
+
+Both forms print exactly one JSON object on stdout. --dry-run plans the
+measurement, prints the frozen seed, the available tools and the per-prompt hint
+target, and never calls the model.
+
+| status | meaning | exit |
+|---|---|---|
+| dry_run | plan and frozen seed only; no model call, no artifact | 0 |
+| disabled | the tool_policy setting is off; the ON arm would inject nothing | 0 |
+| no_evidence | the frozen store gives no margin-passing hint for any prompt; the arms would be identical input | 0 |
+| completed | the artifact was written; the numbers inside are measurements | 0 |
+| blocked | the model endpoint was unreachable or another I/O failure; no artifact, nothing fabricated | 2 |
+| failed | an unexpected client/harness error aborted the measurement; no artifact | 1 |
+
+A live measurement needs real policy evidence in <state_dir>/tool-policy.json;
+with none it reports no_evidence and spends no model calls. The measurement cost
+is bounded: planned_runs = 10 prompts x repeats x 2 arms (20 per repeat), one
+workflow harness session per run. At the default 3 repeats that is 60 runs; use
+--repeats 1 or 2 for a short live pass. The live run is done by the operator on
+the real endpoint; the command makes no assumptions about which model serves.
+
+### Bounds
+
+| What | Bound |
+|---|---|
+| repeats per prompt per arm | 1-8 (default 3) |
+| prompts | 10 fixed, validated buckets |
+| arms | 2 |
+| rows in the artifact | at most 160 |
+| tool rounds recorded per run | at most 8 |
+| one tool-policy-ab.json | 256 KiB, version 1, kind tool_policy_hint_ab |
+
+The artifact is written atomically (tempfile, fsync, os.replace) and one
+tool_policy_ab_written policy-audit event records the run counts, artifact bytes
+and the frozen policy sha256. Nothing in the measurement writes tool-policy
+evidence, and no result is fed back automatically.
+
+### Honest limits
+
+* This measures measured behaviour on ten fixed prompts, with a frozen policy and
+  one model. It is not a capability claim and not a causal proof that the hint
+  improved an answer. The model can ignore the hint (the run then records adoption
+  0), and the hint cannot make a tool correct.
+* Live model sampling is not perfectly deterministic; repeats are the variance
+  control, and the artifact reports every row plus per-arm aggregates rather than
+  hiding the spread. A small repeats value is a small sample.
+* Only ten of the fourteen buckets are exercised, and only with read-only tools
+  (no exec/vision/external fetch) so a live run cannot cause operator approvals or
+  camera captures. That is a safety choice, not a claim about which buckets matter.
+* Agent-declared ext_* tools are not copied into the scratch state, so the
+  measured ON arm only ever hints the built-in harness tools; a hint whose target
+  is an extension tool would not fire during the measurement.
+* The artifact records adoption of the frozen policy's choice, not whether that
+  choice was the best available action; verified/useful/error outcomes describe
+  the workflow result that followed, which may have been produced by another tool
+  or the main math flow.
+
+---
+
+## 11. Tests
+
+    python -m pytest tests/test_tool_policy.py tests/test_tool_policy_ab.py tests/test_workflow.py tests/test_self_tune.py -q
 
 tests/test_tool_policy.py covers: every bucket's keyword table and deterministic
 matching, shape features, unknown prompts, observe/decay/bounds, the MIN_EVIDENCE
@@ -314,3 +442,12 @@ summary/health/reset/action, the settings/env toggle (including a broken
 settings registry), the measured hint in the real workflow loop with a scripted
 client, useful vs error vs verified observations, the settings-off no-op, and the
 self-tune feed on mocked verified/unverified factorization receipts.
+
+tests/test_tool_policy_ab.py covers the measurement itself with an injected fake
+client (never a real model): the ten validated prompt buckets and their safety
+constraints, bounded repeats, dry-run planning with and without frozen evidence,
+the completed artifact (rows, per-bucket adoption delta, per-arm outcomes,
+bounded/atomic write), a hint the fake model ignores (delta 0), error rounds,
+row order, blocked-on-unreachable-model, failed-on-unexpected-error, disabled and
+no_evidence short circuits, corrupt/oversized seed handling, and the CLI parser,
+JSON-on-stdout output, exit codes 0/1/2 and the honest script loader.

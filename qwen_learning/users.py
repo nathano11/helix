@@ -27,15 +27,25 @@ parse, and every account/chat management change appends one audit event
 through qwen_learning.audit. The audit detail never contains a password,
 password hash or session token.
 
+Hardening: chat requests are limited per account (per remote address for the
+legacy token identity) by a bounded in-process token bucket configured through
+the central settings registry (chat_rate_limit_per_min, default 30, 1..600).
+Sign-in success and failure are recorded in a capped, atomic, 0600 JSONL file
+with the account name, time and remote address only - never a password, hash,
+session token or chat content. login_audit() returns the newest-first events.
+
 Honest limits: file mode 0600 is best effort on Windows; the last-operator
 rule protects against lockout but this is still a local trust boundary, not
-a secret store. See docs/USERS.md.
+a secret store. The chat limiter and the login audit are both in-process and
+bounded, not a distributed throttle or an indefinite history. See
+docs/USERS.md.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -70,6 +80,14 @@ __all__ = [
     "clear_chats",
     "multiuser_enabled",
     "health",
+    "ChatRateLimiter",
+    "chat_rate_limit_per_min",
+    "enforce_chat_rate",
+    "reset_chat_rate_limiter",
+    "login_audit",
+    "DEFAULT_CHAT_RATE_LIMIT_PER_MIN",
+    "MAX_CHAT_RATE_LIMIT_PER_MIN",
+    "MAX_LOGIN_AUDIT_LINES",
     "ROLES",
     "SESSION_TTL_SECONDS",
 ]
@@ -101,6 +119,18 @@ MAX_TURN_CHARS = 32_768
 MAX_META_BYTES = 2_048
 MAX_USER_STORE_BYTES = 16 * 1024 * 1024
 TITLE_CHARS = 60
+
+# Per-identity chat rate limiting: a bounded in-process token bucket.
+DEFAULT_CHAT_RATE_LIMIT_PER_MIN = 30
+MIN_CHAT_RATE_LIMIT_PER_MIN = 1
+MAX_CHAT_RATE_LIMIT_PER_MIN = 600
+MAX_RATE_LIMIT_KEYS = 512
+
+# Bounded login audit (successes and failures; never credentials).
+LOGIN_AUDIT_FILE = "users-login-audit.jsonl"
+MAX_LOGIN_AUDIT_LINES = 1024
+MAX_LOGIN_AUDIT_NAME_CHARS = 32
+MAX_LOGIN_AUDIT_REMOTE_CHARS = 64
 
 _LOCK = threading.RLock()
 _DEFAULT_STATE_DIR = None
@@ -625,14 +655,17 @@ def _issue_session_locked(state, name, now, ttl):
     return token, expires_at
 
 
-def login(name, password, *, state_dir=None, ttl=None):
+def login(name, password, *, state_dir=None, ttl=None, remote=None):
     """Check a password and issue a session token.
 
     Returns {"ok": True, "user", "role", "token", "expires_at"} on success and
     {"ok": False, "error": "invalid name or password"} on any bad credential.
     A corrupt account store is reported honestly as ok False, never raised;
     the generic credential error is identical for unknown names and bad
-    passwords, and an unknown name still spends one PBKDF2 run."""
+    passwords, and an unknown name still spends one PBKDF2 run.
+
+    Every attempt appends one capped login-audit event carrying the name, time
+    and remote address only - never the password, a hash or the token."""
     state = _state(state_dir)
     ttl = SESSION_TTL_SECONDS if ttl is None else _clamp_ttl(ttl)
     now = _now()
@@ -640,6 +673,7 @@ def login(name, password, *, state_dir=None, ttl=None):
         try:
             users = _strict_accounts(state)
         except ValueError:
+            _record_login_event(state, "login_failed", name, remote=remote, now=now)
             return {"ok": False, "error": "the local account store is corrupt; "
                                            "recreate the bootstrap operator"}
         wanted = _valid_name(name)
@@ -648,12 +682,16 @@ def login(name, password, *, state_dir=None, ttl=None):
             target = next((row for row in users if row["name"] == wanted), None)
         if target is None or not _verify_password(password, target["password"]):
             _burn_password(password)
+            _record_login_event(state, "login_failed", wanted or name,
+                                remote=remote, now=now)
             if wanted is not None:
                 _audit(state, "user_login_failed", {"name": wanted})
             return {"ok": False, "error": "invalid name or password"}
         target["last_login"] = round(now)
         _save_accounts(state, users)
         token, expires_at = _issue_session_locked(state, target["name"], now, ttl)
+        _record_login_event(state, "login_ok", target["name"], remote=remote,
+                            role=target["role"], now=now)
         _audit(state, "user_login", {"name": target["name"], "role": target["role"]})
         return {"ok": True, "user": target["name"], "role": target["role"],
                 "token": token, "expires_at": expires_at}
@@ -758,6 +796,208 @@ def revoke_user(name, *, state_dir=None):
     if count:
         _audit(state, "sessions_revoked", {"name": wanted, "sessions": count})
     return count
+
+
+# ---------------------------------------------------------------------------
+# bounded login audit: state/users-login-audit.jsonl
+# ---------------------------------------------------------------------------
+
+_LOGIN_AUDIT_LOCK = threading.Lock()
+
+
+def _audit_text(value, limit):
+    """Printable, bounded text for an audit field (never a credential)."""
+    if value is None:
+        return ""
+    raw = str(value)[:max(1, int(limit))]
+    return "".join(ch for ch in raw if 32 <= ord(ch) < 127)
+
+
+def _login_audit_path(state_dir):
+    return _state(state_dir) / LOGIN_AUDIT_FILE
+
+
+def _record_login_event(state_dir, event, name=None, *, remote=None, role=None,
+                        now=None):
+    """Append one capped login-audit event; False (never raises) on failure.
+
+    The row is {"at", "event", "name", "remote"} plus the role on a success.
+    Passwords, hashes and session tokens are never accepted by this function,
+    so they can never reach the file."""
+    try:
+        at = round(_now() if now is None else now)
+        row = {"at": int(at), "event": _audit_text(event, 32),
+               "name": _audit_text(name, MAX_LOGIN_AUDIT_NAME_CHARS),
+               "remote": _audit_text(remote, MAX_LOGIN_AUDIT_REMOTE_CHARS) or "local"}
+        if role in ROLES:
+            row["role"] = role
+        line = _dump(row)
+        path = _login_audit_path(state_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _LOGIN_AUDIT_LOCK:
+            lines = []
+            if path.is_file():
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    lines = []
+            lines.append(line)
+            if len(lines) > MAX_LOGIN_AUDIT_LINES:
+                lines = lines[-MAX_LOGIN_AUDIT_LINES:]
+            _atomic_write(path, "\n".join(lines) + "\n", mode=0o600)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _read_login_audit(state_dir):
+    """Valid login-audit rows in file order (oldest first); tolerant."""
+    path = _login_audit_path(state_dir)
+    try:
+        if not path.is_file():
+            return []
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    events = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        event = row.get("event")
+        at = row.get("at")
+        if not isinstance(event, str) or not isinstance(at, (int, float)):
+            continue
+        clean = {"at": int(at), "event": _audit_text(event, 32),
+                 "name": _audit_text(row.get("name"), MAX_LOGIN_AUDIT_NAME_CHARS),
+                 "remote": _audit_text(row.get("remote"), MAX_LOGIN_AUDIT_REMOTE_CHARS) or "local"}
+        if row.get("role") in ROLES:
+            clean["role"] = row["role"]
+        events.append(clean)
+    return events
+
+
+def login_audit(state_dir=None, limit=50):
+    """The newest-first bounded login events: time, event, name, remote, role.
+
+    Tolerant: a missing or corrupt audit file is [] and malformed lines are
+    skipped. No password, password hash or session token is ever recorded."""
+    try:
+        limit = max(1, min(MAX_LOGIN_AUDIT_LINES, int(limit)))
+    except (TypeError, ValueError):
+        limit = 50
+    return list(reversed(_read_login_audit(state_dir)))[:limit]
+
+
+# ---------------------------------------------------------------------------
+# per-identity chat rate limiting: a bounded token bucket
+# ---------------------------------------------------------------------------
+
+def clamp_chat_rate_limit(value):
+    """Coerce one chat limit into 1..600; junk becomes the 30/min default."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CHAT_RATE_LIMIT_PER_MIN
+    return max(MIN_CHAT_RATE_LIMIT_PER_MIN,
+               min(MAX_CHAT_RATE_LIMIT_PER_MIN, number))
+
+
+def chat_rate_limit_per_min(state_dir=None):
+    """Effective per-user chat limit (settings override > env > 30, 1..600)."""
+    value = None
+    try:
+        from .settings import get as get_setting
+    except ImportError:
+        get_setting = None
+    if get_setting is not None:
+        try:
+            value = get_setting("chat_rate_limit_per_min", state_dir)
+        except Exception:  # noqa: BLE001 - a broken registry falls back
+            value = None
+    if value is None:
+        value = os.environ.get("HELIX_CHAT_RATE_LIMIT_PER_MIN")
+    return clamp_chat_rate_limit(
+        DEFAULT_CHAT_RATE_LIMIT_PER_MIN if value is None else value)
+
+
+class ChatRateLimiter:
+    """Bounded, thread-safe token bucket per chat identity.
+
+    Capacity is the per-minute limit and refill is continuous at limit/60 per
+    second, so a burst of "limit" requests is allowed and then one request per
+    60/limit seconds. At most max_keys identities are remembered (the
+    least-recently-used half is evicted), so distinct keys cannot grow the
+    process without bound. allow() returns (allowed, retry_after_seconds)."""
+
+    def __init__(self, max_keys=MAX_RATE_LIMIT_KEYS):
+        try:
+            max_keys = int(max_keys)
+        except (TypeError, ValueError):
+            max_keys = MAX_RATE_LIMIT_KEYS
+        self.max_keys = max(1, max_keys)
+        self._lock = threading.Lock()
+        self._buckets = {}
+
+    def allow(self, key, limit=None, now=None):
+        if not isinstance(key, str) or not key:
+            return True, 0
+        limit = clamp_chat_rate_limit(
+            DEFAULT_CHAT_RATE_LIMIT_PER_MIN if limit is None else limit)
+        now = time.monotonic() if now is None else float(now)
+        refill = limit / 60.0
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= self.max_keys:
+                    self._evict_locked()
+                bucket = [float(limit), now]
+                self._buckets[key] = bucket
+            tokens, last = bucket
+            elapsed = now - last
+            if elapsed > 0:
+                tokens = min(float(limit), tokens + elapsed * refill)
+            bucket[1] = now
+            if tokens >= 1.0:
+                bucket[0] = tokens - 1.0
+                return True, 0
+            bucket[0] = tokens
+            wait = (1.0 - tokens) / refill
+            return False, max(1, int(math.ceil(wait - 1e-9)))
+
+    def _evict_locked(self):
+        drop = max(1, self.max_keys // 2)
+        oldest = sorted(self._buckets.items(), key=lambda item: item[1][1])[:drop]
+        for key, _bucket in oldest:
+            self._buckets.pop(key, None)
+
+    def reset(self):
+        """Forget every bucket (tests and an explicit operator reset)."""
+        with self._lock:
+            self._buckets.clear()
+
+    def size(self):
+        """How many identities are currently remembered (bounded)."""
+        with self._lock:
+            return len(self._buckets)
+
+
+_CHAT_LIMITER = ChatRateLimiter()
+
+
+def enforce_chat_rate(key, *, limit=None, state_dir=None, now=None):
+    """Take one chat token for key; returns (allowed, retry_after_seconds)."""
+    if limit is None:
+        limit = chat_rate_limit_per_min(state_dir)
+    return _CHAT_LIMITER.allow(key, limit, now=now)
+
+
+def reset_chat_rate_limiter():
+    """Clear the process-wide chat buckets (used by tests and on demand)."""
+    _CHAT_LIMITER.reset()
 
 
 # ---------------------------------------------------------------------------
@@ -1091,12 +1331,15 @@ def _multiuser_fallback(state):
 
 
 def health(state_dir=None):
-    """Tolerant diagnostics for the account store and saved chats.
+    """Tolerant diagnostics for the account store, sessions, chats, the
+    bounded login audit and the effective chat rate limit.
 
     Never raises: missing pieces are 0 and every problem is a short issue
     string. Files that fail to parse are counted in "corrupt"."""
     result = {"present": False, "users": 0, "operators": 0, "sessions": 0,
-              "chats": 0, "corrupt": 0, "issues": [], "multiuser": False}
+              "chats": 0, "corrupt": 0, "issues": [], "multiuser": False,
+              "login_events": 0,
+              "chat_rate_limit_per_min": DEFAULT_CHAT_RATE_LIMIT_PER_MIN}
     try:
         state = _state(state_dir)
     except (TypeError, ValueError):
@@ -1154,6 +1397,14 @@ def health(state_dir=None):
                             result["chats"] += 1
             except OSError:
                 result["issues"].append("saved chats could not be scanned")
+        try:
+            result["login_events"] = len(_read_login_audit(state))
+        except (OSError, ValueError, TypeError):
+            result["issues"].append("login audit could not be read")
+        try:
+            result["chat_rate_limit_per_min"] = chat_rate_limit_per_min(state)
+        except Exception:  # noqa: BLE001 - diagnostics never break on a registry
+            result["chat_rate_limit_per_min"] = DEFAULT_CHAT_RATE_LIMIT_PER_MIN
         result["multiuser"] = bool(multiuser_enabled(state))
     except OSError:
         result["issues"].append("account state could not be read")

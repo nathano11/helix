@@ -72,6 +72,15 @@ class _Forbidden(Exception):
     """The current session role cannot perform this action."""
 
 
+class _RateLimited(Exception):
+    """The per-identity chat rate limit is exhausted."""
+
+    def __init__(self, retry_after, limit):
+        super().__init__("chat rate limit exceeded")
+        self.retry_after = int(retry_after)
+        self.limit = int(limit)
+
+
 def _header_value(headers, name):
     """Case-insensitive header lookup for the in-process handler."""
     target = str(name).lower()
@@ -104,7 +113,7 @@ class ServiceApp:
             self._router = None  # routing is an armed-only feature
         self._routed_clients = {}
 
-    def handle(self, method, path, headers, body=b""):
+    def handle(self, method, path, headers, body=b"", remote=None):
         headers = {key.lower(): value for key, value in headers.items()}
         host = headers.get("host", "")
         if not self.remote_ok and host not in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}:
@@ -216,6 +225,36 @@ class ServiceApp:
                 return self._json(503, {"error": "The wallet state dir could not be accessed."})
         if method == "GET" and path == "/api/user/me":
             return self._json(200, self._me(headers))
+        if method == "GET" and path.split("?")[0] == "/api/user/audit":
+            try:
+                identity = self._require_operator(headers)
+            except _LoginRequired:
+                return self._json(401, {"error": "Login required: send X-Qwen-User "
+                                                 "and X-Qwen-Session."})
+            except _Forbidden:
+                return self._json(403, {"error": "This account is not an operator."})
+            limit = 20
+            for part in urlsplit(path).query.split("&"):
+                if part.startswith("limit="):
+                    try:
+                        limit = int(part[len("limit="):])
+                    except ValueError:
+                        return self._json(400, {"error": "limit must be an integer"})
+                    if not 1 <= limit <= 200:
+                        return self._json(400, {"error": "limit must be 1-200"})
+            users = self._user_module()
+            state_dir = self._state_path()
+            events = []
+            cap = 0
+            if users is not None:
+                cap = int(getattr(users, "MAX_LOGIN_AUDIT_LINES", 0))
+                if state_dir is not None:
+                    try:
+                        events = users.login_audit(state_dir, limit=limit)
+                    except (OSError, ValueError, TypeError):
+                        events = []
+            return self._json(200, {"user": identity["name"], "events": events,
+                                    "limit": limit, "cap": cap})
         if method == "GET" and path.split("?")[0] == "/api/chats":
             limit = 20
             for part in urlsplit(path).query.split("&"):
@@ -224,8 +263,14 @@ class ServiceApp:
                         limit = int(part[len("limit="):])
                     except ValueError:
                         limit = 20
-            return self._json(200, self._chats(headers, {"op": "list",
-                                                         "limit": limit}))
+            try:
+                payload = self._chats(headers, {"op": "list", "limit": limit})
+            except _LoginRequired:
+                return self._json(401, {"error": "Login required: send X-Qwen-User "
+                                                 "and X-Qwen-Session."})
+            except _Forbidden:
+                return self._json(403, {"error": "This account is not an operator."})
+            return self._json(200, payload)
         if method == "GET" and path == "/api/settings":
             try:
                 from .settings import summary as settings_summary
@@ -283,7 +328,7 @@ class ServiceApp:
             payload = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
-            result = self._execute(path, payload, headers)
+            result = self._execute(path, payload, headers, remote)
             if hasattr(result, "__next__"):
                 self._metric("streams_total")
                 streamed = True
@@ -298,6 +343,13 @@ class ServiceApp:
         except _Forbidden:
             self._metric("failures_total")
             return self._json(403, {"error": "This account is not an operator."})
+        except _RateLimited as exc:
+            self._metric("failures_total")
+            self._metric("chat_rate_limited_total")
+            return self._json(429, {"error": "Chat rate limit exceeded; retry after "
+                                             + str(exc.retry_after) + "s",
+                                    "retry_after": exc.retry_after,
+                                    "limit_per_min": exc.limit})
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError) as exc:
             self._metric("failures_total")
             return self._json(400, {"error": str(exc)[:300]})
@@ -311,7 +363,7 @@ class ServiceApp:
             if not streamed:
                 self.lock.release()
 
-    def _execute(self, path, payload, headers=None):
+    def _execute(self, path, payload, headers=None, remote=None):
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
@@ -505,6 +557,7 @@ class ServiceApp:
             if chat_id is not None and (not isinstance(chat_id, str)
                                         or not _CHAT_ID_RE.match(chat_id)):
                 raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
+            self._enforce_chat_rate(identity, remote)
             return self._chat_stream(self._validate_messages(payload["messages"]),
                                      client=self._client_for(path, payload),
                                      identity=identity, chat_id=chat_id)
@@ -529,7 +582,7 @@ class ServiceApp:
         if path == "/api/tool-doc":
             return self._tool_doc(payload)
         if path == "/api/user/login":
-            return self._user_login(payload)
+            return self._user_login(payload, remote)
         if path == "/api/user/logout":
             return self._user_logout(headers)
         if path == "/api/chats":
@@ -551,6 +604,7 @@ class ServiceApp:
         if chat_id is not None and (not isinstance(chat_id, str)
                                     or not _CHAT_ID_RE.match(chat_id)):
             raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
+        self._enforce_chat_rate(identity, remote)
         # Commands: /clear, /compact, /learn, /policy, /brain, /status,
         # /bench, /dataset, /goals, /act - intercepted before any upstream
         # call, so the model can run them by emitting them in the
@@ -1083,6 +1137,38 @@ class ServiceApp:
             raise _Forbidden()
         return identity
 
+    @staticmethod
+    def _chat_rate_key(identity, remote):
+        """Per account when signed in; per remote address for the legacy
+        token identity (the only identity available before accounts exist)."""
+        remote_text = ""
+        if remote is not None:
+            text = str(remote)[:64]
+            remote_text = "".join(ch for ch in text if 32 <= ord(ch) < 127)
+        if identity is not None and not identity.get("legacy"):
+            return "user:" + str(identity.get("name") or "unknown")
+        return "ip:" + (remote_text or "local")
+
+    def _enforce_chat_rate(self, identity, remote):
+        """Apply the per-identity chat limit; raise _RateLimited on 429.
+
+        A missing or broken user/settings module never blocks chat: the
+        limiter is advisory hardening and degrades to allow."""
+        users = self._user_module()
+        if users is None:
+            return
+        try:
+            state_dir = self._state_path()
+            limit = (users.chat_rate_limit_per_min(state_dir=state_dir)
+                     if state_dir is not None
+                     else users.DEFAULT_CHAT_RATE_LIMIT_PER_MIN)
+            key = self._chat_rate_key(identity, remote)
+            allowed, retry_after = users.enforce_chat_rate(key, limit=limit)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return
+        if not allowed:
+            raise _RateLimited(int(retry_after), int(limit))
+
     def _chat_state_dir(self, identity):
         """Commands and rolling context live beside the user's saved chats
         when a real account is active; the legacy shared state dir
@@ -1116,7 +1202,7 @@ class ServiceApp:
             pass
         return chat_id
 
-    def _user_login(self, payload):
+    def _user_login(self, payload, remote=None):
         users = self._user_module()
         if users is None:
             raise ValueError("the local user store is not available")
@@ -1124,7 +1210,8 @@ class ServiceApp:
         password = payload.get("password")
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
-        result = users.login(name, password, state_dir=Path(self.workflow.state_dir))
+        result = users.login(name, password, state_dir=Path(self.workflow.state_dir),
+                             remote=remote)
         if not isinstance(result, dict):
             raise ValueError("login failed")
         if not result.get("ok"):
@@ -1625,11 +1712,34 @@ def make_handler(app):
         def log_message(self, fmt, *args):
             pass  # Do not log prompts, chat content, or session tokens.
 
+        def _remote(self):
+            """Best-effort client address for the per-IP legacy fallback."""
+            try:
+                address = self.client_address
+            except (AttributeError, TypeError):
+                return None
+            if isinstance(address, str):
+                return address[:64]
+            try:
+                return str(address[0])[:64]
+            except (IndexError, KeyError, TypeError):
+                return None
+
         def _respond(self, status, content_type, body):
             if hasattr(body, "__next__"):
                 self._respond_stream(status, content_type, body)
                 return
             self.send_response(status)
+            if status == 429:
+                retry = 0
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict):
+                        retry = int(parsed.get("retry_after", 0) or 0)
+                except (ValueError, TypeError, AttributeError):
+                    retry = 0
+                if retry > 0:
+                    self.send_header("Retry-After", str(retry))
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -1666,7 +1776,8 @@ def make_handler(app):
                 self.close_connection = True
 
         def do_GET(self):
-            self._respond(*app.handle("GET", self.path, dict(self.headers)))
+            self._respond(*app.handle("GET", self.path, dict(self.headers),
+                                      remote=self._remote()))
 
         def do_POST(self):
             lengths = self.headers.get_all("Content-Length", [])
@@ -1684,7 +1795,8 @@ def make_handler(app):
             except (ValueError, TimeoutError):
                 self._respond(*app._json(400, {"error": "Invalid or incomplete request body"}))
                 return
-            self._respond(*app.handle("POST", self.path, dict(self.headers), body))
+            self._respond(*app.handle("POST", self.path, dict(self.headers), body,
+                                      remote=self._remote()))
     return Handler
 
 

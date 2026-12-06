@@ -1,0 +1,22 @@
+[Unit]
+Description=HELIX company tick: bounded mailbox evidence collection for the company roster
+Documentation=file:///home/nollspark/helix/docs/COMPANY.md
+
+[Service]
+Type=oneshot
+User=nollspark
+# Literal paths: in a system unit %h is the manager's home (/root), not the
+# service user's home (the same pitfall fixed in helix-worker@.service).
+WorkingDirectory=/home/nollspark/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+# One bounded company.tick over the shared company state: no sudo, no
+# systemctl, no model calls, no network. The wrapper itself exits 0 with an
+# honest {skipped: true} summary when company_mode/company_workers are off.
+ExecStart=/home/nollspark/helix/.venv/bin/python -B scripts/company_tick.py --state /home/nollspark/helix-state --json
+# A tick is a bounded read of company.json + mailboxes plus one atomic save
+# when evidence changed. It is not retried in-unit: the timer's next tick is
+# the retry, and there is deliberately no [Install] section - the timer is the
+# unit that gets enabled.
+TimeoutStartSec=30
+

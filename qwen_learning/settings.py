@@ -66,6 +66,7 @@ _BOUNDS = {
     "autonomy_sleep": (10, 3600),
     "rate_limit_per_min": (0, 10 ** 6),
     "rate_limit_burst": (1, 10 ** 6),
+    "chat_rate_limit_per_min": (1, 600),
     "memory_embeddings_dimensions": (1, 1 << 16),
     "model_max_context_tokens": (0, 10 ** 9),
     "wallet_max_satoshis": (1, 21_000_000 * 100_000_000),
@@ -118,6 +119,11 @@ REGISTRY = (
     {"name": "extensions", "env": "HELIX_EXTENSIONS", "kind": "bool",
      "default": True,
      "description": "agent self-extension registry (declarative tools, skills, UI panels)",
+     "scope": "feature", "persistable": True},
+    # -- multi-user hardening (wave 4) -------------------------------------
+    {"name": "chat_rate_limit_per_min", "env": "HELIX_CHAT_RATE_LIMIT_PER_MIN",
+     "kind": "int", "default": 30,
+     "description": "per-user (per-IP for the legacy token) chat requests per minute (1-600)",
      "scope": "feature", "persistable": True},
     # -- autonomous company workers ----------------------------------------
     {"name": "company_workers", "env": "HELIX_COMPANY_WORKERS", "kind": "bool",

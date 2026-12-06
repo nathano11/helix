@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One-command Spark update for HELIX: pull, install the three systemd units,
-# restart the services, and verify. The model server restart is opt-in
-# (--model) because it costs ~60 s of load time.
+# One-command Spark update for HELIX: pull, install the systemd units and the
+# company tick timer, restart the services, and verify. The model server
+# restart is opt-in (--model) because it costs ~60 s of load time.
 #
 #   bash scripts/spark_deploy.sh             # pull + HELIX + autonomy + verify
 #   bash scripts/spark_deploy.sh --model     # ... and install/restart the model server
@@ -61,10 +61,24 @@ install_unit "$ROOT/deploy/helix-autonomy.service" helix-autonomy.service
 # autonomy driver each cycle) or an operator starts helix-worker@<name>.service
 # only for the current company roster.
 install_unit "$ROOT/deploy/helix-worker@.service" "helix-worker@.service"
+# Company tick timer: one bounded oneshot company.tick every 5 minutes. It is
+# independent of the autonomy driver (completions keep being observed while
+# autonomy is paused/restarting) and runs as nollspark over ~/helix-state with
+# no sudo; the script itself exits 0 with a skipped summary when company_mode
+# or company_workers are off. The oneshot .service is not enabled: the timer
+# drives it.
+install_unit "$ROOT/deploy/helix-company-tick.service" helix-company-tick.service
+install_unit "$ROOT/deploy/helix-company-tick.timer" helix-company-tick.timer
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
 for unit in helix.service llama.service helix-autonomy.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
 done
+# Enable + (re)start only the timer; restarting is harmless and makes the
+# schedule pick up a changed unit after deploy. Never enable the oneshot
+# service itself, and never auto-start every company worker.
+sudo_run systemctl enable helix-company-tick.timer >/dev/null 2>&1
+sudo_run systemctl restart helix-company-tick.timer 2>/dev/null \
+  || sudo_run systemctl start helix-company-tick.timer 2>/dev/null || true
 
 # --- passwordless pause/resume for the model + service units ------------
 # The fine-tune runner pauses llama.service for memory and resumes it on any
@@ -146,6 +160,10 @@ done
 if [ -f "$SYSTEMD/helix-worker@.service" ]; then
   printf '%-24s %s\n' "helix-worker@ (template)" "installed"
   systemctl list-units --type=service --all --no-legend 'helix-worker@*.service' 2>/dev/null | head -8 || true
+fi
+printf '%-24s %s\n' "helix-company-tick.timer" "$(systemctl is-active helix-company-tick.timer 2>/dev/null)"
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl list-timers helix-company-tick.timer --no-legend 2>/dev/null | head -1 || true
 fi
 echo "=== health ==="
 echo "helix=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8094/health)"

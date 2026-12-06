@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from qwen_learning.agent import GoalStore
 from qwen_learning.peer import _extract_reply, converse, send_message
@@ -66,6 +67,33 @@ class SentinelTests(unittest.TestCase):
             self.assertTrue(autopilot.verified)
             self.assertEqual(notes, ["Autopilot verified the task: " + json.dumps(
                 {"factors": sorted([10007, 10009])})])
+
+    def test_budget_aware_window_keeps_turns_until_full(self):
+        # With a large model window the old 64-turn cap no longer applies:
+        # many turns stay in the conversation, and only an overflowing
+        # window drops the oldest turns.
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict("os.environ",
+                                 {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "1000000"}):
+                sentinel = Sentinel(tmp, lambda m: {"choices": []}, None)
+                for _ in range(80):
+                    sentinel.step()
+                turns = load_conversation(tmp)
+                # 80 assistant turns all fit a 1M-token window (roughly
+                # 20k tokens), so none were dropped.
+                self.assertEqual(len(turns), 80)
+            with mock.patch.dict("os.environ",
+                                 {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "4096"}):
+                def chat_filling(m):
+                    return {"choices": [{"message": {"content": "x" * 800}}]}
+                sentinel2 = Sentinel(tmp, chat_filling, None)
+                for _ in range(20):
+                    sentinel2.step()
+                turns2 = load_conversation(tmp)
+                # 20 turns of ~200 tokens exceed the 4k window's fill;
+                # the oldest turns were dropped by the budget, not a
+                # fixed turn count.
+                self.assertLess(len(turns2), 20)
 
     def test_autopilot_status_carries_goal(self):
         with tempfile.TemporaryDirectory() as tmp:

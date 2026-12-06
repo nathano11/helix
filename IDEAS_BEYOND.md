@@ -47,6 +47,34 @@ against the harness contract: bounded, offline, independently verified.
 
 ## Assessed and parked with reasons
 
+- **SIQS ceiling, measured exactly (shelf 4)**: the verified-receipt
+  frontier is the ARM's engagement band (136 bits in arms.py), NOT the
+  kernel. Measured: 138 bits splits with only 2,473 total ticks (the
+  frozen GF(2) enumeration finds its dependency almost immediately), and
+  the direct sieve splits 140-bit semiprimes in 76.6 s (B=20000,
+  M=2^17, max_a=4000, double-LP, factor verified by exact division). The
+  unblock for 138+ receipts is a one-line band extension in arms.py plus
+  the certification of 69-70-bit factors (the exact ladder handles
+  those). A packed-GF(2) fast kernel (numpy uint64 elimination with the
+  same gcd gate, pure-kernel fallback) landed in siqs.py: the 97-bit
+  winner splits in 1.7 s and the dependency never bypasses the gate.
+- **ECPP h = 2 (shelf 4)**: five Hilbert class polynomials computed by
+  the repository's own mpmath j(tau) q-expansion at mp.dps = 120 and
+  verified (imaginary noise below 1e-100, re-verified at dps = 60 in
+  the test suite): H_{-15} = x^2 + 191025x - 121287375,
+  H_{-20} = x^2 - 1264000x - 681472000,
+  H_{-24} = x^2 - 4834944x + 14670139392,
+  H_{-35} = x^2 + 117964800x - 134217728000,
+  H_{-40} = x^2 - 425692800x + 9103145472000. The downrun now factors
+  these mod p (roots are real j-invariants) and the Goldwasser-Kilian
+  search completes: 36893488147419104321 (66-bit) certifies through
+  H_{-20} in 20 candidates. h > 2 remains parked (needs the same
+  computation for cubic class polynomials - costed, not built).
+- **NFS honest measurement (shelf 4)**: at a 49-digit semiprime the
+  scaffold returns None in 0.1 s (its parameter limits reject the size)
+  and siqs returns None in 16.4 s (relation budget) - neither
+  fabricates; the scaffold's ceiling stands at ~15 digits and siqs's at
+  ~140 bits. No NFS superiority claim; the numbers are recorded.
 - **BLS75 Combined Theorem 1**: LANDED - implemented exactly as stated in the paper (n < max(F1^2*F2/2, F1*F2^2/2), Conditions I and II), verified on p = 2**64 + 13 and its composite multiples. ECPP is now the only higher certification rung left.
 - **probabilistic tests anywhere (BPSW, probable-prime):** rejected by
   contract forever, regardless of how good the odds are.

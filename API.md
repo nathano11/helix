@@ -20,6 +20,12 @@ X-Qwen-Token header.
 | POST | /api/solve | {prompt, learn, explore, meta} | Model-proposed pattern fit with held-out verification. |
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
 | POST | /api/chat | {messages} | Chat through the upstream model; rollback on divergence. |
+| POST | /api/chat-stream | {messages} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate). |
+| POST | /api/vision | {prompt, images} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The upstream must support image_url parts. |
+| POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
+| POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |
+| POST | /api/voice/speak | {text} | Text-to-speech via HELIX_VOICE_TTS_CMD (espeak-ng default); returns wav base64. |
+| GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
 | POST | /api/rollback | {} | Roll the model back to the last verified state. |
 | POST | /api/memory/search | {query, k, context} | Search the organism memory. |
 | POST | /api/memory/remember | {text, context} | Store an explicit note. |
@@ -27,12 +33,38 @@ X-Qwen-Token header.
 | POST | /api/geometry | {n, moduli, rotation, projection, run, ...} | The geometry lab expansion. |
 | POST | /api/compact | {keep} | Archive the oldest notes into one summary (verified records untouched). |
 | POST | /api/policy | {layer, delta, verify_jobs} | Model-proposed learned-weight change through the verified gate (serve --allow-model-weight-writes to enable). |
+| GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
 
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
-/policy LAYER DELTA, /brain, /status, /bench, /dataset, /help. The
-rolling chat context lives in chat-context.json; /clear drops it and
-/compact archives it into memory.
+/policy LAYER DELTA, /brain, /status, /bench, /dataset, /goals, /act,
+/search, /help. The rolling chat context lives in chat-context.json;
+/clear drops it and /compact archives it into memory.
+
+## Context budget (the 1M window)
+
+Chat caps are 32 messages / 600,000 characters by default. Set
+HELIX_MODEL_MAX_CONTEXT_TOKENS on the serve (1048576 for the Spark's
+full window) and the caps widen to 64 messages / tokens*3.5 characters.
+That is a chars/4 estimate with margin — the authoritative measurement
+is the model's own /tokenize budget (client.context_budget), which the
+chat path already consults for output room. The neverending mode
+(sentinel) turns the same env into a budget-aware rolling window: turns
+accumulate until the window is actually full, and only then archive.
+
+## Live A/B
+
+Set HELIX_AB_EXPERIMENT=NAME and drop a matching
+state-live/ab-policy.json (live-ab-v1 schema) to route incoming
+/api/job and /api/solve requests through the A/B engine. Assignment is
+deterministic hashing during burn-in, then epsilon-greedy with an
+untried-policy floor; verified receipts score 1.0. Each response
+carries ab_policy when the experiment is armed.
+
+## Rate limiting
+
+One token bucket per API token: HELIX_RATE_LIMIT_PER_MIN (60) and
+HELIX_RATE_LIMIT_BURST (30); 0 disables. Exhaustion returns 429.
 
 Job kinds: integer_factorization, bounded_integer_minimization,
 numeric_pattern_fit, inverse_tower, partial_factor, sat.
@@ -54,3 +86,7 @@ dashboard shows them live.
 - Chunked bodies are disabled; bodies are bounded; JSON forbids NaN,
   infinity, and duplicate keys.
 - Receipts are sealed with HMAC and verified independently of the solver.
+- Rate limiting applies per token (429 on exhaustion; see above).
+- MCP tools/call runs the same verified dispatch as the HTTP API — a
+  receipt through MCP is the same receipt, sealed and independently
+  checked.

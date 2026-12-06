@@ -1,15 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
-name = "qwen-verified-learning"
-version = "0.3.0"
-description = "Verified local task arms, strategy learning and staged router experiments"
+name = "helix-qwen-harness"
+version = "2.1.0"
+description = "Bounded, offline, independently-verified local math and agent harness around a Qwen model"
+readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+license = { text = "MIT" }
+authors = [{ name = "nathano11" }]
+keywords = ["factorization", "primality", "ecpp", "organism", "harness", "mcp"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+  "numpy",
+  "sympy",
+  "reportlab",
+  "openpyxl",
+  "python-docx",
+  "Pillow",
+]
+
+[project.optional-dependencies]
+# aarch64 and bleeding-edge Pythons often lack wheels; the harness
+# abstains honestly when these are absent
+gmpy2 = ["gmpy2"]
+pycosat = ["pycosat"]
+all = ["gmpy2", "pycosat"]
 
 [project.scripts]
-qwen-learning = "qwen_learning.__main__:main"
+helix = "qwen_learning.__main__:main"
 
-[tool.setuptools.packages.find]
-include = ["qwen_learning*"]
+[tool.setuptools]
+packages = ["qwen_learning", "qwen_learning.vendor"]
 
 [tool.setuptools.package-data]
-qwen_learning = ["ui.html", "geometry_ui.html", "vendor/*.json"]
+qwen_learning = ["ui.html", "geometry_ui.html"]

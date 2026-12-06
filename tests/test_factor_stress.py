@@ -178,6 +178,23 @@ class TestFactorStress(unittest.TestCase):
                                   "solver_evaluations": receipt["cost"]["evaluations"],
                                   "checker_evaluations": receipt["verification"]["cost"]["evaluations"]})
 
+    def test_00_siqs_fast_kernel_matches_the_pure_kernel(self):
+        # The packed-GF(2) dependency must pass the same gcd gate as the
+        # pure enumeration: both split the 97-bit winner, and the fast
+        # path's factor divides n exactly (never a fabricated factor).
+        from qwen_learning.siqs import fast_kernel_dependency, siqs
+        p, q = 281474976710677, 281474993487889
+        n = p * q
+        divisor = siqs(n, B=8000, M=1 << 16, max_a=600, fast_kernel=True)
+        self.assertIn(divisor, (p, q))
+        self.assertEqual(n % divisor, 0)
+        # the dependency helper returns a non-trivial left null vector on
+        # a small synthetic singular matrix
+        rows = [[1, 0, 1], [0, 1, 1], [1, 1, 0]]
+        dependency = fast_kernel_dependency(rows)
+        self.assertIsNotNone(dependency)
+        self.assertTrue(dependency)  # non-trivial
+
     def test_01_registered_strategies(self):
         self.assertTrue(set(EXPECTED_STRATEGIES).issubset(self.strategies))
         self.assertEqual(len(self.strategies), len(set(self.strategies)))

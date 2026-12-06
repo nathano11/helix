@@ -22,6 +22,56 @@ from .vendor.reimann_mpqs import (_gf2_kernel_combinations, is_prime, jacobi,
                                   primes_upto, tonelli)
 
 
+def fast_kernel_dependency(rows: list[list[int]], tick=None):
+    """One GF(2) dependency via packed-uint64 Gaussian elimination.
+
+    The matrix rows are augmented with the identity; row-reduction makes a
+    zero row whose identity part is a left null vector - a dependency. The
+    caller then runs the exact same gcd verification as the pure kernel,
+    so a wrong dependency can never produce a factor (gcd = 1 or n only).
+    Pure numpy word ops; one bounded step per elimination sweep.
+    """
+    import numpy as np
+    height = len(rows)
+    width = len(rows[0])
+    words = (width + 63) // 64
+    matrix = np.zeros((height, words), dtype=np.uint64)
+    for i, row in enumerate(rows):
+        for j, bit in enumerate(row):
+            if bit:
+                matrix[i, j >> 6] |= np.uint64(1) << (j & 63)
+    identity = np.eye(height, dtype=np.uint64)
+    pivot_row = 0
+    for column in range(width):
+        word, offset = column >> 6, column & 63
+        mask = np.uint64(1) << offset
+        chosen = None
+        for i in range(pivot_row, height):
+            if matrix[i, word] & mask:
+                chosen = i
+                break
+        if chosen is None:
+            continue
+        if chosen != pivot_row:
+            matrix[[pivot_row, chosen]] = matrix[[chosen, pivot_row]]
+            identity[[pivot_row, chosen]] = identity[[chosen, pivot_row]]
+        for i in range(height):
+            if tick is not None:
+                tick()
+            if i != pivot_row and matrix[i, word] & mask:
+                matrix[i] ^= matrix[pivot_row]
+                identity[i] ^= identity[pivot_row]
+        pivot_row += 1
+        if pivot_row == height:
+            break
+    for i in range(height):
+        if not np.any(matrix[i]):
+            dependency = identity[i].astype(bool)
+            if np.any(dependency):
+                return [int(j) for j, value in enumerate(dependency) if value]
+    return None
+
+
 def batch_inverses(values: list[int], modulus: int) -> list[int]:
     """Montgomery batch inversion: one modular inverse for the whole
     list via prefix products; used for the large-prime a-inverses so the
@@ -74,7 +124,7 @@ def _b_roots(n: int, q1: int, q2: int) -> list[int]:
 
 def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
          large_bound: int | None = None, threshold: float = 10.0,
-         double_lp: bool = False):
+         double_lp: bool = False, fast_kernel: bool = False):
     """Return a nontrivial factor of n, or None.
 
     Single-large-prime variation: a candidate whose residual is one value
@@ -264,9 +314,11 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
         for a in a_list:
             row[len(fb) + 1 + a_index[a]] = 1
         rows.append(row)
-    for c in _gf2_kernel_combinations(rows):
-        if tick is not None:
-            tick()
+
+    def evaluate_dependency(c):
+        """The exact square-root gcd check for one dependency vector; only
+        a genuine dependency can produce a factor, so this is the gate
+        every fast path must pass through (gcd = 1 or n otherwise)."""
         X, tot = 1, [0] * width
         for j, (x_list, a_list, b_list, e) in enumerate(rels):
             if c[j]:
@@ -287,4 +339,24 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
         g = gcd((X + Y) % n, n)
         if 1 < g < n:
             return g
+        return None
+
+    if fast_kernel:
+        # The packed-GF(2) elimination finds one dependency in word ops;
+        # the exact gcd gate above re-verifies it, and the pure kernel
+        # remains the fallback whenever the fast path misses.
+        dependency = fast_kernel_dependency(rows, tick=tick)
+        if dependency is not None:
+            vector = [False] * len(rels)
+            for j in dependency:
+                vector[j] = True
+            factor = evaluate_dependency(vector)
+            if factor is not None:
+                return factor
+    for c in _gf2_kernel_combinations(rows):
+        if tick is not None:
+            tick()
+        factor = evaluate_dependency(c)
+        if factor is not None:
+            return factor
     return None

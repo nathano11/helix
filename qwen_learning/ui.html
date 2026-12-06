@@ -133,8 +133,12 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div class="chatlog" id="chatlog"><div class="hint">The model proposes; the harness verifies. Everything here passes through the verified gates.</div></div>
       <label>Message</label>
       <input type="text" id="chatInput" placeholder="Ask the organism...">
-      <button class="primary" id="chatSend">Send</button>
-      <div class="hint">Commands (you or the model): /clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /help</div>
+      <div class="kv">
+        <button class="primary" id="chatSend">Send</button>
+        <label style="margin-left:14px;display:inline-block"><input type="checkbox" id="chatStream" checked style="width:auto"> stream · live tok/s</label>
+      </div>
+      <div class="hint" id="chatTps">—</div>
+      <div class="hint">Commands (you or the model): /clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /help</div>
     </div>
     <div class="panel" id="panel-memory">
       <label>Remember</label>
@@ -218,11 +222,46 @@ function addMessage(role,content,meta){
   if(meta){const m=document.createElement('div');m.className='meta';m.textContent=meta;card.appendChild(m)}
   $('chatlog').appendChild(card);$('chatlog').scrollTop=$('chatlog').scrollHeight;
 }
+async function chatStream(value){
+  const response=await fetch('/api/chat-stream',{method:'POST',
+    headers:{'X-Qwen-Token':TOKEN,'Content-Type':'application/json'},
+    body:JSON.stringify({messages:[{role:'user',content:value}]})});
+  if(!response.ok){const text=await response.text();throw new Error(text.slice(0,220))}
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder();
+  let buffer='';
+  const card=document.createElement('div');card.className='msg model';
+  const text=document.createElement('span');card.appendChild(text);
+  const meta=document.createElement('div');meta.className='meta';meta.textContent='streaming…';
+  card.appendChild(meta);$('chatlog').appendChild(card);$('chatlog').scrollTop=$('chatlog').scrollHeight;
+  while(true){
+    const {value,done}=await reader.read();
+    if(done)break;
+    buffer+=decoder.decode(value,{stream:true});
+    let index;
+    while((index=buffer.indexOf('\n\n'))>=0){
+      const frame=buffer.slice(0,index);buffer=buffer.slice(index+2);
+      const lines=frame.split('\n');
+      const event=(lines.find(l=>l.startsWith('event: '))||'event: message').slice(7);
+      const data=lines.filter(l=>l.startsWith('data: ')).map(l=>l.slice(6)).join('\n');
+      if(event==='delta'){text.textContent+=data}
+      else if(event==='stats'){try{
+          const s=JSON.parse(data);
+          meta.textContent='verified · '+s.tokens+' tok · '+s.elapsed_seconds+'s · '+s.tokens_per_second+' tok/s'+(s.stream_used?'':' · single-reply fallback');
+          $('chatTps').textContent='last reply: '+s.tokens_per_second+' tok/s';
+        }catch{meta.textContent=data}}
+      else if(event==='command'){try{const c=JSON.parse(data);meta.textContent='command: '+((c.command_result&&c.command_result.command)||'')}catch{}}
+      else if(event==='error'){meta.textContent='error: '+data;meta.className='meta bad-text'}
+    }
+    $('chatlog').scrollTop=$('chatlog').scrollHeight;
+  }
+}
 $('chatSend').onclick=async()=>{const value=$('chatInput').value.trim();if(!value)return;
   $('chatInput').value='';addMessage('user',value);
-  try{const r=await api('/api/chat',{messages:[{role:'user',content:value}]});
+  try{
+    if($('chatStream').checked){await chatStream(value);return}
+    const r=await api('/api/chat',{messages:[{role:'user',content:value}]});
     const content=(r.reply&&r.reply.content)||(r.choices&&r.choices[0]&&r.choices[0].message&&r.choices[0].message.content)||JSON.stringify(r);
-    const tps=r.tokens_per_second!==undefined?(' · '+r.tokens_per_second+' tok/s'):'';
     addMessage('model',content,'verified'+(r.tokens_per_second?' · '+r.tokens_per_second+' tok/s':'')+(r.status==='truncated'?' · truncated':''));
   }catch(e){addMessage('model',e.message,'error')}};
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter')$('chatSend').click()});

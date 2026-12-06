@@ -80,6 +80,63 @@ class EcppTests(unittest.TestCase):
         self.assertEqual(count_points(1), 20)
         self.assertEqual(count_points(4), 40)
 
+    def test_h2_class_polynomials_verified_by_computation(self):
+        # The h = 2 Hilbert polynomials were computed by this repository's
+        # own mpmath j(tau) q-expansion; this test recomputes H_{-20} at
+        # 60 digits and checks the coefficients against the stored table
+        # (imaginary noise below 1e-40), so nothing is trusted from memory.
+        import mpmath as mp
+        from qwen_learning.ecpp import CLASS_POLYS
+        mp.mp.dps = 60
+        def sigma3(value):
+            return sum(divisor ** 3 for divisor in range(1, value + 1)
+                       if value % divisor == 0)
+        def j_tau(tau):
+            q = mp.e ** (2 * mp.pi * 1j * tau)
+            e4 = mp.mpf(1)
+            qn = mp.mpf(1)
+            for n in range(1, 500):
+                qn *= q
+                term = 240 * sigma3(n) * qn
+                e4 += term
+                if abs(term) < mp.mpf("1e-50"):
+                    break
+            delta = mp.mpf(1)
+            qn = mp.mpf(1)
+            for n in range(1, 500):
+                qn *= q
+                delta *= (1 - qn) ** 24
+                if abs(qn) < mp.mpf("1e-50"):
+                    break
+            delta *= q
+            return e4 ** 3 / delta
+        tau1 = (0 + 1j * mp.sqrt(20)) / 10
+        tau2 = (-2 + 1j * mp.sqrt(20)) / 4
+        j1, j2 = j_tau(tau1), j_tau(tau2)
+        self.assertLess(abs((j1 + j2).imag), mp.mpf("1e-40"))
+        self.assertLess(abs((j1 * j2).imag), mp.mpf("1e-40"))
+        _lead, b_poly, c_poly = CLASS_POLYS[-20]
+        self.assertEqual(b_poly, -int(round(mp.re(j1 + j2))))
+        self.assertEqual(c_poly, int(round(mp.re(j1 * j2))))
+
+    def test_h2_discriminant_certifies_66_bit_prime(self):
+        # 36893488147419104321 certifies through the computed H_{-20}:
+        # the roots mod n are real j-invariants and the Goldwasser-Kilian
+        # point search completes - h = 2 extends ECPP beyond class number
+        # one with polynomials this repository verified itself.
+        import time as _time
+        import qwen_learning.ecpp as ecpp_mod
+        from qwen_learning.arms import _Budget
+        from qwen_learning.ecpp import CLASS_POLYS, ecpp_certify
+        p = 36893488147419104321
+        original = ecpp_mod.DISCRIMINANT_ORDER
+        ecpp_mod.DISCRIMINANT_ORDER = tuple(CLASS_POLYS)
+        try:
+            budget = _Budget(16_000_000, _time.perf_counter() + 300)
+            self.assertTrue(ecpp_certify(p, budget))
+        finally:
+            ecpp_mod.DISCRIMINANT_ORDER = original
+
     def test_measure_discriminant_order_reports_counts(self):
         from qwen_learning.ecpp import measure_discriminant_order
         report = measure_discriminant_order([36893488147419103363],)

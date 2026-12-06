@@ -190,6 +190,39 @@ def env_command(command: str, shell: str = "wsl") -> dict:
                 "elapsed_seconds": round(time.perf_counter() - started, 2)}
 
 
+def search(query: str, searxng_url: str | None = None,
+           timeout: int = 20) -> dict:
+    """Search through a SearXNG instance (the Spark runs one locally);
+    the JSON results fold into a compact title/url/snippet summary.
+    Degrades honestly: an unreachable or non-JSON endpoint reports the
+    error in the result, never crashes the caller."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("search needs a non-empty query")
+    import os
+    base = (searxng_url or os.environ.get("HELIX_SEARXNG_URL")
+            or "http://192.168.68.68:8080")
+    base = base.rstrip("/")
+    import urllib.parse
+    url = base + "/search?q=" + urllib.parse.quote(query[:500]) + "&format=json"
+    result = http_request(url, timeout=timeout)
+    if result.get("status") != 200:
+        return {"status": result.get("status"), "error": result.get("error"),
+                "note": "SearXNG unreachable; the search action stays configurable"}
+    try:
+        payload = json.loads(result["body"])
+    except ValueError:
+        return {"status": result.get("status"), "error": "non-JSON SearXNG response"}
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        return {"status": result.get("status"), "results": [], "note": "no results field"}
+    summary = [{"title": (item.get("title") or "")[:200],
+                "url": (item.get("url") or "")[:500],
+                "snippet": (item.get("content") or item.get("snippet") or "")[:300]}
+               for item in results[:16] if isinstance(item, dict)]
+    return {"status": result.get("status"), "results": summary,
+            "count": len(summary), "engine": base}
+
+
 def browse(url: str) -> dict:
     """The little browser: fetch a page and extract its links and title."""
     result = http_request(url)

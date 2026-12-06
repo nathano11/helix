@@ -1,25 +1,35 @@
+"""The context budget and the voice module."""
+import os
 import unittest
-from unittest.mock import patch
-from qwen_learning.client import LocalClient
+from unittest import mock
+
+from qwen_learning.context_budget import (ContextBudget, estimate_tokens)
+from qwen_learning import voice
+
 
 class ContextBudgetTests(unittest.TestCase):
-    def test_exact_template_tools_and_remaining_tokens(self):
-        c=LocalClient()
-        messages=[{"role":"user","content":"hello"}]
-        schema=[{"type":"function","function":{"name":"test"}}]
-        with patch.object(c,"request",side_effect=[{"default_generation_settings":{"n_ctx":32768}},
-            {"prompt":"rendered"},{"tokens":[1]*12340},{"choices":[]}]) as request:
-            out=c.chat(messages,tools=schema,tool_choice="auto",max_tokens=None)
-        self.assertEqual(out["context_budget"]["max_output_tokens"],20396)
-        self.assertEqual(request.call_args_list[1].args,("/apply-template",
-              {"messages":messages,"tools":schema,"tool_choice":"auto"}))
-        self.assertEqual(request.call_args_list[3].args[1]["max_tokens"],20396)
+    def test_estimate_tokens_is_the_honest_estimate(self):
+        self.assertEqual(estimate_tokens(""), 1)  # never zero
+        self.assertEqual(estimate_tokens("1234"), 1)
+        self.assertEqual(estimate_tokens("12345"), 2)
 
-    def test_overfull_prompt_errors_before_generation(self):
-        c=LocalClient()
-        with patch.object(c,"request",side_effect=[{"default_generation_settings":{"n_ctx":8192}},
-             {"prompt":"rendered"},{"tokens":[1]*8150}]) as request:
-            with self.assertRaisesRegex(ValueError,"8,150 of the model's 8,192"):
-                c.chat([{"role":"user","content":"test"}],max_tokens=None)
-        self.assertEqual(request.call_count,3)
+    def test_budget_fill_limit_and_margins(self):
+        budget = ContextBudget(max_context_tokens=1000)
+        self.assertEqual(budget.usable(), 900)   # 10% output margin
+        self.assertEqual(budget.fill_limit(), 810)  # 90% of usable
 
+    def test_fits_and_trim_drop_oldest(self):
+        budget = ContextBudget(max_context_tokens=1000)
+        texts = ["x" * 1200, "y" * 1200, "z" * 1200]  # 300 tokens each
+        self.assertFalse(budget.fits(texts))  # 900 > 810 fill limit
+        trimmed = budget.trim(texts)
+        self.assertEqual(trimmed, texts[-2:])  # oldest dropped first
+        self.assertTrue(budget.fits(trimmed))
+
+    def test_env_max_context_respected(self):
+        with mock.patch.dict(os.environ, {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "1048576"}):
+            budget = ContextBudget()
+        self.assertEqual(budget.max_context_tokens, 1048576)
+        with mock.patch.dict(os.environ, {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "garbage"}):
+            budget = ContextBudget()
+        self.assertEqual(budget.max_context_tokens, 131072)

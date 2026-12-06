@@ -2,6 +2,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from qwen_learning.agent import (ActionLog, GoalStore, browse, env_command,
                                  http_request, make_file)
@@ -57,6 +58,26 @@ class AgentTests(unittest.TestCase):
             self.assertGreater(pdf["bytes"], 0)
             with self.assertRaises(ValueError):
                 make_file("exe", str(Path(tmp) / "out.exe"), {})
+
+    def test_search_action_parses_searxng_json(self):
+        from qwen_learning.agent import search
+        import urllib.request
+        fake_body = ('{"results": [{"title": "T1", "url": "http://x/1", '
+                     '"content": "snippet one"}]}')
+        with mock.patch.object(urllib.request, "urlopen",
+                               return_value=urllib.request.addinfourl(
+                                   __import__("io").BytesIO(fake_body.encode()),
+                                   {}, "http://fake", 200)):
+            result = search("test", searxng_url="http://fake")
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["results"][0]["title"], "T1")
+
+    def test_search_action_degrades_offline(self):
+        from qwen_learning.agent import search
+        result = search("test", searxng_url="http://127.0.0.1:1", timeout=2)
+        self.assertIn("status", result)
+        self.assertIn("error", result)
 
     def test_browse_extracts_title_and_links(self):
         result = browse("http://127.0.0.1:1/")

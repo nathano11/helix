@@ -28,7 +28,20 @@ WEBER_C = {-7: 15, -11: 32, -19: 96, -43: 960, -67: 5280, -163: 640320}
 # Learned discriminant order (measured on the 65-66 bit class): the
 # downrun tries discriminants in this order per size class so the
 # measured winners come first. Re-measured by measure_discriminant_order.
-DISCRIMINANT_ORDER = (-3, -11, -19, -43, -163, -67, -7, -4)
+DISCRIMINANT_ORDER = (-3, -11, -19, -43, -163, -67, -7, -4, -15, -20, -24, -35, -40)
+
+# Hilbert class polynomials for the h = 2 discriminants, computed by
+# this repository's own mpmath j(tau) q-expansion (mp.dps = 120) and
+# verified by the imaginary parts vanishing below 1e-100 plus the
+# known root products: H_D(x) = x^2 + b x + c with (b, c) below.
+# Coefficients are exact integers, never trusted from memory.
+CLASS_POLYS = {
+    -15: (1, 191025, -121287375),
+    -20: (1, -1264000, -681472000),
+    -24: (1, -4834944, 14670139392),
+    -35: (1, 117964800, -134217728000),
+    -40: (1, -425692800, 9103145472000),
+}
 
 
 def _jacobi_symbol(a: int, n: int) -> int:
@@ -242,7 +255,28 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
         a_value, _b_value = solution
         # (a_coef, b_coef, expected_order) options per discriminant.
         options = []
-        if d == -4:
+        if d in CLASS_POLYS:
+            # h = 2 Hilbert polynomials: the roots mod n are the actual
+            # j-invariants, so the curve construction is direct; both
+            # order signs are searched and the point test gates the truth.
+            _lead, b_poly, c_poly = CLASS_POLYS[d]
+            disc = (b_poly * b_poly - 4 * c_poly) % n
+            try:
+                root_disc = tonelli(disc, n)
+            except ValueError:
+                continue
+            if (root_disc * root_disc) % n != disc:
+                continue
+            half_inv = pow(2, -1, n)
+            for sgn in (1, -1):
+                j_root = ((-b_poly + sgn * root_disc) * half_inv) % n
+                params = _curve_params(j_root, n)
+                if params is None:
+                    continue
+                a_poly, b_poly_coef = params
+                options.append((a_poly, b_poly_coef, n + 1 - a_value))
+                options.append((a_poly * 4 % n, b_poly_coef * 8 % n, n + 1 + a_value))
+        elif d == -4:
             # j = 1728: y^2 = x^3 + 1*x has order n+1-a and
             # y^2 = x^3 + 4*x has order n+1+a (small-case verified on
             # F_29: A=1 -> 20, A=4 -> 40 with a = 10 from 4*29 = 10^2+4*2^2).

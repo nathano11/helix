@@ -96,3 +96,119 @@ class LocalClient:
         if budget is not None:
             response["context_budget"] = budget
         return response
+
+    def chat_stream(self, messages, *, tools=None, tool_choice=None, max_tokens=512,
+                    adapter=None, cache_prompt=False):
+        """Stream a chat completion from the upstream OpenAI-compatible
+        server and yield one dict per content delta:
+        {"delta": str, "finish_reason": str|None, "usage": dict|None}.
+        This is real token-level streaming: the upstream must answer the
+        request with SSE (llama.cpp and vLLM both do). If the upstream
+        ignores stream mode and answers with one plain JSON object, the
+        whole reply is yielded as a single delta and the generator flags
+        {"stream_used": False} on the final event so callers stay honest.
+        """
+        payload = {"model": self.model, "messages": messages, "temperature": 0,
+                   "max_tokens": max_tokens, "stream": True,
+                   "cache_prompt": cache_prompt is True}
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        if adapter is not None:
+            if (set(adapter) != {"id", "scale"} or type(adapter["id"]) is not int
+                    or adapter["id"] < 0 or type(adapter["scale"]) not in (int, float)
+                    or not -0.1 <= adapter["scale"] <= 0.1):
+                raise ValueError("Adapter needs a preloaded integer ID and bounded scale")
+            payload["lora"] = [adapter]
+        budget = None
+        if max_tokens is None:
+            budget = self.context_budget(payload)
+            payload["max_tokens"] = budget["max_output_tokens"]
+        req = Request(self.base_url + "/v1/chat/completions",
+                      json.dumps(payload, allow_nan=False, ensure_ascii=False).encode(),
+                      {"Content-Type": "application/json"})
+        timeout = self.timeout
+        if type(payload["max_tokens"]) is int:
+            timeout = max(timeout, min(900, 45 + payload["max_tokens"] / 60))
+        usage = None
+        with self.opener.open(req, timeout=timeout) as response:
+            first = response.readline(16_000_000 + 1)
+            if len(first) > 16_000_000:
+                raise ValueError("Model stream line exceeded size limit")
+            if not first.startswith(b"data:"):
+                # The upstream ignored stream mode: one plain JSON body.
+                try:
+                    whole = json.loads(first + response.read(16_000_000))
+                except (ValueError, UnicodeDecodeError):
+                    raise ValueError("Model stream returned an unparseable response")
+                if not isinstance(whole, dict):
+                    raise ValueError("Expected object model response")
+                content = self._chat_content(whole)
+                yield {"delta": content, "finish_reason": self._chat_finish(whole),
+                       "usage": self._chat_usage(whole), "stream_used": False}
+                if budget is not None:
+                    yield {"delta": "", "finish_reason": None, "usage": None,
+                           "stream_used": False, "context_budget": budget}
+                return
+            for line in _iter_sse_lines(response, first):
+                data = line[6:].strip()
+                if data == b"[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except (ValueError, UnicodeDecodeError):
+                    continue  # ignore malformed frames, keep streaming
+                if not isinstance(chunk, dict):
+                    continue
+                choices = chunk.get("choices")
+                delta = ""
+                finish = None
+                if (isinstance(choices, list) and choices
+                        and isinstance(choices[0], dict)):
+                    item = choices[0].get("delta") or {}
+                    delta = item.get("content") or "" if isinstance(item, dict) else ""
+                    finish = choices[0].get("finish_reason")
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                if delta or finish:
+                    yield {"delta": delta, "finish_reason": finish,
+                           "usage": usage, "stream_used": True}
+        if budget is not None:
+            yield {"delta": "", "finish_reason": None, "usage": usage,
+                   "stream_used": True, "context_budget": budget}
+
+    @staticmethod
+    def _chat_content(chunk):
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message") or {}
+            return message.get("content") or "" if isinstance(message, dict) else ""
+        return ""
+
+    @staticmethod
+    def _chat_finish(chunk):
+        choices = chunk.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            return choices[0].get("finish_reason")
+        return None
+
+    @staticmethod
+    def _chat_usage(chunk):
+        usage = chunk.get("usage")
+        return usage if isinstance(usage, dict) else None
+
+
+def _iter_sse_lines(response, first_line):
+    """Yield SSE payload lines from an open upstream response; the caller
+    passed the first line already read. Non-data lines (heartbeats) are
+    skipped, oversized lines raise."""
+    yield first_line
+    while True:
+        line = response.readline(16_000_000 + 1)
+        if not line:
+            return
+        if len(line) > 16_000_000:
+            raise ValueError("Model stream line exceeded size limit")
+        if line.startswith(b"data:"):
+            yield line

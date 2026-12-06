@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
-            "/bench", "/dataset", "/goals", "/act", "/help")
+            "/bench", "/dataset", "/goals", "/act", "/search", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
@@ -18,7 +18,8 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "change through the verified gate; /brain - show the learned policy; /status - harness "
         "status; /bench - quick self benchmark; /dataset - export the verified dataset; "
         "/goals create OBJECTIVE | list | advance ID | complete ID - long-term goals; "
-        "/act JSON - run a recorded agent action (http, browse, make_file, env).")
+        "/act JSON - run a recorded agent action (http, browse, make_file, env, search); "
+        "/search QUERY - search the web through the SearXNG engine.")
 
 
 def _context_path(state_dir) -> Path:
@@ -140,8 +141,13 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         if len(parts) >= 3 and parts[1] == "complete":
             return {"command": name, **store.complete(parts[2], "")}
         return {"command": name, "usage": "/goals create OBJECTIVE | list | advance ID | complete ID"}
+    if name == "/search":
+        if len(parts) < 2:
+            return {"command": name, "error": "usage: /search QUERY"}
+        from .agent import search
+        return {"command": name, **search(" ".join(parts[1:])[:500])}
     if name == "/act":
-        from .agent import ActionLog, browse, env_command, http_request, make_file
+        from .agent import ActionLog, browse, env_command, http_request, make_file, search
         import time as _time
         from pathlib import Path as _Path
         try:
@@ -165,8 +171,10 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
                                    params.get("spec", {}))
             elif action == "env":
                 result = env_command(str(params.get("command", "")))
+            elif action == "search":
+                result = search(str(params.get("query", "")))
             else:
-                raise ValueError("action must be http, browse, make_file or env")
+                raise ValueError("action must be http, browse, make_file, env or search")
         except (ValueError, TypeError, OSError) as exc:
             result = {"error": str(exc)[:300]}
         record = log.record(str(action), params,

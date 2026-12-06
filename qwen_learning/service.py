@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -14,8 +15,20 @@ from urllib.parse import urlsplit
 
 from .client import MAX_PROMPT_CHARS
 
-MAX_BODY_BYTES = 4194304
+MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
+
+
+def _env_context_tokens():
+    """HELIX_MODEL_MAX_CONTEXT_TOKENS or 0 (off). The honest chars/4
+    estimate drives the widened caps; the measured /tokenize budget in
+    client.py stays authoritative for output room."""
+    try:
+        return max(0, int(os.environ.get("HELIX_MODEL_MAX_CONTEXT_TOKENS", "0")))
+    except ValueError:
+        return 0
 POST_PATHS = {"/api/job", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
+              "/api/chat-stream", "/api/vision", "/api/mcp",
+              "/api/voice/transcribe", "/api/voice/speak",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
               "/api/agent/goals", "/api/agent/action",
@@ -52,6 +65,9 @@ class ServiceApp:
         self.allow_model_weight_writes = allow_model_weight_writes
         self.lock = threading.Lock()
         self._geometry_engine = None
+        self._rate_limiter = None
+        self._service_metrics = None
+        self._live_ab = None
 
     def handle(self, method, path, headers, body=b""):
         headers = {key.lower(): value for key, value in headers.items()}
@@ -70,9 +86,21 @@ class ServiceApp:
             return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
         if not hmac.compare_digest(headers.get("x-qwen-token", ""), self.token):
             return self._json(403, {"error": "Missing or invalid session token"})
+        if self._rate_limited():
+            return self._json(429, {"error": "Rate limit exceeded; wait for the bucket to refill"})
+        self._metric("requests_total")
+        self._metric("requests_" + path.strip("/").replace("/", "_").replace(".", "_"))
         if method == "GET" and path == "/metrics":
             from .ops import Metrics
-            return 200, "text/plain; version=0.0.4; charset=utf-8", Metrics(self).render().encode()
+            text = Metrics(self).render()
+            if self._service_metrics is not None:
+                counters = [f"helix_service_{name.replace('.', '_').replace('-', '_')} {value}"
+                            for name, value in sorted(self._service_metrics.snapshot().items())]
+                text += "\n" + "\n".join(counters) + "\n"
+            return 200, "text/plain; version=0.0.4; charset=utf-8", text.encode()
+        if method == "GET" and path == "/api/metrics":
+            return self._json(200, (self._service_metrics.snapshot()
+                                    if self._service_metrics is not None else {}))
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -83,6 +111,11 @@ class ServiceApp:
                                        "upstream": self.workflow.client.base_url,
                                        "upstream_status": "not_checked",
                                        "capabilities": list(registered_kinds()),
+                                       "service": {"streaming": True, "vision": True,
+                                                   "voice": True, "mcp": True,
+                                                   "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
+                                                   "max_context_tokens": _env_context_tokens(),
+                                                   "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
                                        "native_weights_changed": False})
             except (OSError, ValueError, TimeoutError, sqlite3.Error):
                 return self._json(503, {"error": "Learning state could not be read. Check the state files and permissions."})
@@ -104,12 +137,18 @@ class ServiceApp:
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
             result = self._execute(path, payload)
+            if hasattr(result, "__next__"):
+                self._metric("streams_total")
+                return 200, "text/event-stream; charset=utf-8", result
             return self._json(200, result)
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError) as exc:
+            self._metric("failures_total")
             return self._json(400, {"error": str(exc)[:300]})
         except (OSError, URLError, TimeoutError, sqlite3.Error):
+            self._metric("failures_total")
             return self._json(503, {"error": "The local model or state could not be accessed. Check the server and permissions."})
         except Exception:
+            self._metric("failures_total")
             return self._json(500, {"error": "Request failed; previous state remains available for inspection."})
         finally:
             self.lock.release()
@@ -118,7 +157,10 @@ class ServiceApp:
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages"}, "/api/rollback": set(),
+                   "/api/chat": {"messages"}, "/api/chat-stream": {"messages"},
+                   "/api/vision": {"prompt", "images"}, "/api/mcp": {"request"},
+                   "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
+                   "/api/rollback": set(),
                    "/api/organism": {"job", "generations", "branching", "max_nodes", "seed", "timeout_ms"},
                    "/api/memory/search": {"query", "k", "context"},
                    "/api/memory/remember": {"text", "context"},
@@ -144,15 +186,31 @@ class ServiceApp:
         if path == "/api/rollback":
             return self.workflow.learner.rollback()
         if path == "/api/job":
-            return self.workflow.run_job(payload["job"], learn=payload.get("learn", True), explore=payload.get("explore", False), **({"meta": True} if payload.get("meta") else {}))
+            ab_policy = self._ab_assign(payload["job"])
+            job_kind = payload["job"].get("kind") if isinstance(payload["job"], dict) else "unknown"
+            self._metric("jobs_" + str(job_kind))
+            result = self.workflow.run_job(payload["job"], learn=payload.get("learn", True), explore=payload.get("explore", False), **({"meta": True} if payload.get("meta") else {}))
+            self._note_result(result)
+            self._ab_score(ab_policy, result)
+            if ab_policy is not None:
+                result["ab_policy"] = ab_policy
+            return result
         if path == "/api/solve":
-            return self.workflow.run_prompt(payload["prompt"], learn=payload.get("learn", True), explore=payload.get("explore", False), **{k: True for k in ("meta", "cache_prompt") if payload.get(k)})
+            ab_policy = self._ab_assign({"kind": "prompt"})
+            result = self.workflow.run_prompt(payload["prompt"], learn=payload.get("learn", True), explore=payload.get("explore", False), **{k: True for k in ("meta", "cache_prompt") if payload.get(k)})
+            self._note_result(result)
+            self._ab_score(ab_policy, result)
+            if ab_policy is not None:
+                result["ab_policy"] = ab_policy
+            return result
         if path == "/api/auto":
             options = {"learn": payload.get("learn", True), "explore": payload.get("explore", False)}
             options.update({k: True for k in ("meta", "cache_prompt") if payload.get(k)})
             if "use_memory" in payload:
                 options["use_memory"] = payload["use_memory"]
-            return self.workflow.run_auto(payload["prompt"], **options)
+            result = self.workflow.run_auto(payload["prompt"], **options)
+            result["auto_commands"] = self._run_auto_commands(result)
+            return result
         if path == "/api/memory/search":
             query = self._text(payload.get("query"), "query", 2048)
             k = self._integer(payload.get("k", 5), "k", 1, 20)
@@ -232,18 +290,17 @@ class ServiceApp:
         if path == "/api/game-study":
             from .game import game_study
             return game_study()
-        messages = payload["messages"]
-        if not isinstance(messages, list) or not 1 <= len(messages) <= 32:
-            raise ValueError("Chat needs 1-32 messages")
-        size = 0
-        for message in messages:
-            if not isinstance(message, dict) or set(message) != {"role", "content"}:
-                raise ValueError("Chat messages need role and content")
-            if message["role"] not in {"user", "assistant", "system"} or not isinstance(message["content"], str):
-                raise ValueError("Invalid chat message")
-            size += len(message["content"])
-        if size > MAX_PROMPT_CHARS:
-            raise ValueError(f"Chat exceeds {MAX_PROMPT_CHARS} characters")
+        if path == "/api/chat-stream":
+            return self._chat_stream(self._validate_messages(payload["messages"]))
+        if path == "/api/vision":
+            return self._vision(payload)
+        if path == "/api/mcp":
+            return self._mcp_bridge(payload["request"])
+        if path == "/api/voice/transcribe":
+            return self._voice_transcribe(payload)
+        if path == "/api/voice/speak":
+            return self._voice_speak(payload)
+        messages = self._validate_messages(payload["messages"])
         # Commands: /clear, /compact, /learn, /policy, /brain, /status,
         # /bench, /dataset, /goals, /act - intercepted before any upstream
         # call, so the model can run them by emitting them in the
@@ -279,6 +336,249 @@ class ServiceApp:
         response["tokens_per_second"] = round(estimated_tokens / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
         return response
+
+    def _validate_messages(self, messages):
+        """Shared chat/chat-stream validation. The 32-message / 600k-char
+        caps are the honest defaults; when HELIX_MODEL_MAX_CONTEXT_TOKENS
+        is set (the Spark advertises 1M), the caps widen to 64 messages
+        and tokens*3.5 characters (the chars/4 estimate with margin). The
+        measured /tokenize budget in client.py remains authoritative."""
+        if not isinstance(messages, list):
+            raise ValueError("Chat needs a list of messages")
+        max_messages, max_chars = 32, MAX_PROMPT_CHARS
+        budget = _env_context_tokens()
+        if budget >= 4096:
+            max_messages, max_chars = 64, int(budget * 3.5)
+        if not 1 <= len(messages) <= max_messages:
+            raise ValueError(f"Chat needs 1-{max_messages} messages")
+        size = 0
+        for message in messages:
+            if not isinstance(message, dict) or set(message) != {"role", "content"}:
+                raise ValueError("Chat messages need role and content")
+            if message["role"] not in {"user", "assistant", "system"} or not isinstance(message["content"], str):
+                raise ValueError("Invalid chat message")
+            size += len(message["content"])
+        if size > max_chars:
+            raise ValueError(f"Chat exceeds {max_chars} characters")
+        return messages
+
+    def _chat_stream(self, messages):
+        """Server-Sent Events over the real upstream token stream: one
+        delta event per content delta, heartbeats, and a final stats
+        event with the true wall time and tokens per second. When the
+        upstream reports usage tokens they win over the chars/4 estimate.
+        messages are validated eagerly at dispatch so 400s stay HTTP 400s."""
+        from .sse import format_sse
+        try:
+            from .commands import handle_command
+            state_dir = Path(self.workflow.state_dir)
+            for message in reversed(messages):
+                command = handle_command(message.get("content", ""), state_dir,
+                                         memory=self._get_memory(),
+                                         allow_writes=self.allow_model_weight_writes)
+                if command is not None:
+                    yield format_sse(event="command",
+                                     data=json.dumps({"command_result": command, "status": "command"}))
+                    return
+        except (TypeError, ValueError, OSError):
+            pass  # no state dir: the streaming path still works
+        started = time.perf_counter()
+        total_chars = 0
+        usage = None
+        finish = None
+        streamed = False
+        heartbeat = 0
+        yield format_sse(event="start", data=json.dumps({"status": "streaming"}))
+        try:
+            for event in self.workflow.client.chat_stream(messages, max_tokens=None):
+                if not isinstance(event, dict):
+                    continue
+                delta = event.get("delta") or ""
+                if event.get("stream_used") is True:
+                    streamed = True
+                usage = event.get("usage") or usage
+                finish = event.get("finish_reason") or finish
+                if event.get("context_budget"):
+                    yield format_sse(event="budget", data=json.dumps(event["context_budget"]))
+                if delta:
+                    total_chars += len(delta)
+                    heartbeat += 1
+                    yield format_sse(event="delta", data=delta)
+                    if heartbeat % 8 == 0:
+                        yield ": heartbeat\n\n"
+        except (OSError, TimeoutError, ValueError) as exc:
+            yield format_sse(event="error", data=json.dumps({"error": str(exc)[:300]}))
+            return
+        elapsed = max(time.perf_counter() - started, 1e-9)
+        tokens = (int(usage["completion_tokens"])
+                  if isinstance(usage, dict) and usage.get("completion_tokens")
+                  else max(1, total_chars // 4))
+        yield format_sse(event="stats", data=json.dumps({
+            "tokens": tokens, "chars": total_chars,
+            "elapsed_seconds": round(elapsed, 3),
+            "tokens_per_second": round(tokens / elapsed, 2),
+            "stream_used": streamed, "finish_reason": finish}))
+
+    def _vision(self, payload):
+        """Vision chat: base64 images plus a prompt, sent as OpenAI-style
+        multimodal content parts. The upstream must support image_url
+        parts; if it does not, its own error surfaces honestly."""
+        import base64
+        from .vision import image_payload
+        prompt = self._text(payload.get("prompt"), "prompt", 4000)
+        images = payload.get("images")
+        if not isinstance(images, list) or not 1 <= len(images) <= 4:
+            raise ValueError("vision needs 1-4 images")
+        parts = []
+        for index, image in enumerate(images):
+            if not isinstance(image, str) or not image:
+                raise ValueError(f"image {index} must be a base64 string")
+            try:
+                raw = base64.b64decode(image, validate=True)
+            except ValueError:
+                raise ValueError(f"image {index} is not valid base64")
+            if len(raw) > 8_000_000:
+                raise ValueError(f"image {index} exceeds 8 MB decoded")
+            try:
+                parts.extend(image_payload(raw, ""))
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"image {index}: {exc}") from None
+        parts.append({"type": "text", "text": prompt})
+        started = time.perf_counter()
+        response = self.workflow.client.chat(
+            [{"role": "user", "content": parts}], max_tokens=None)
+        elapsed = max(time.perf_counter() - started, 1e-9)
+        reply = ""
+        choices = response.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message") or {}
+            reply = message.get("content") if isinstance(message, dict) else ""
+        response["vision"] = True
+        response["tokens_per_second"] = round(max(1, len(reply) // 4) / elapsed, 2)
+        response["elapsed_seconds"] = round(elapsed, 3)
+        return response
+
+    def _mcp_bridge(self, request):
+        """HTTP bridge over the stdio MCP server: one JSON-RPC request or
+        a batch. The standard transport stays stdio (python -m
+        qwen_learning.mcp); this endpoint exists for agents that only
+        speak HTTP. Dispatch and receipts stay identical."""
+        from . import mcp
+        handle = getattr(mcp, "handle_request", None)
+        if handle is None:
+            raise ValueError("MCP dispatch is unavailable in this build")
+        if isinstance(request, list):
+            if not request or len(request) > 16:
+                raise ValueError("MCP batch must hold 1-16 requests")
+            return {"responses": [handle(item) if isinstance(item, dict) else
+                    {"jsonrpc": "2.0", "id": None,
+                     "error": {"code": -32600, "message": "Invalid Request"}}
+                    for item in request]}
+        if not isinstance(request, dict):
+            raise ValueError("MCP request must be a JSON-RPC object or batch")
+        return handle(request)
+
+    def _voice_transcribe(self, payload):
+        import base64
+        from .voice import transcribe
+        encoded = self._text(payload.get("audio_base64"), "audio_base64", 8_000_000)
+        try:
+            audio = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise ValueError("audio_base64 is not valid base64")
+        return transcribe(audio)
+
+    def _voice_speak(self, payload):
+        import base64
+        from .voice import speak
+        text = self._text(payload.get("text"), "text", 2000)
+        try:
+            audio = speak(text)
+        except RuntimeError as exc:
+            raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
+        return {"audio_base64": base64.b64encode(audio).decode(),
+                "bytes": len(audio), "format": "wav"}
+
+    def _rate_limited(self):
+        if os.environ.get("HELIX_RATE_LIMIT_PER_MIN") == "0":
+            return False  # documented escape hatch
+        if self._rate_limiter is None:
+            from .ratelimit import RateLimiter
+            self._rate_limiter = RateLimiter()
+        return not self._rate_limiter.allow(self.token)
+
+    def _metric(self, name, amount=1):
+        if self._service_metrics is None:
+            from .metrics import Metrics
+            self._service_metrics = Metrics()
+        self._service_metrics.inc(name, amount)
+
+    def _note_result(self, result):
+        if isinstance(result, dict) and isinstance(result.get("receipt"), dict) \
+                and result["receipt"].get("status") == "verified":
+            self._metric("receipts_verified")
+
+    def _ab_assign(self, context):
+        """Live A/B assignment for incoming jobs; None when no experiment
+        is armed (HELIX_AB_EXPERIMENT + a matching state-live/ab-policy.json)."""
+        experiment = os.environ.get("HELIX_AB_EXPERIMENT", "").strip()
+        if not experiment:
+            return None
+        try:
+            if self._live_ab is None:
+                from .ab import LiveAB
+                policy_path = Path(self.workflow.state_dir) / "ab-policy.json"
+                if not policy_path.is_file():
+                    return None
+                existing = json.loads(policy_path.read_text(encoding="utf-8"))
+                if (not isinstance(existing, dict)
+                        or existing.get("experiment") != experiment
+                        or not existing.get("policies")):
+                    return None
+                self._live_ab = LiveAB(self.workflow.state_dir,
+                                       experiment=experiment, policies={})
+            return self._live_ab.assign(json.dumps(context, sort_keys=True))
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _ab_score(self, policy, result):
+        if policy is None or self._live_ab is None:
+            return
+        reward = 0.0
+        if isinstance(result, dict) and isinstance(result.get("receipt"), dict):
+            receipt = result["receipt"]
+            verification = receipt.get("verification") or {}
+            if receipt.get("status") == "verified" and verification.get("passed"):
+                reward = 1.0
+        try:
+            self._live_ab.score(policy, reward)
+        except (OSError, ValueError):
+            pass
+
+    def _run_auto_commands(self, result):
+        """The auto flow may run the safe learning/inspection commands the
+        model emitted in its answer; conversation/world-mutating commands
+        are refused with an explanation."""
+        from .autocommands import parse_model_commands, allowed_in_auto
+        text = ""
+        if isinstance(result, dict):
+            text = str(result.get("answer") or result.get("reply") or "")
+        executed = []
+        for command, args in parse_model_commands(text):
+            if not allowed_in_auto(command):
+                executed.append({"command": command,
+                                 "refused": "not allowed in the auto flow"})
+                continue
+            try:
+                from .commands import handle_command
+                outcome = handle_command((command + " " + args).strip(),
+                                         Path(self.workflow.state_dir),
+                                         memory=self._get_memory(),
+                                         allow_writes=self.allow_model_weight_writes)
+                executed.append({"command": command, "result": outcome})
+            except (TypeError, ValueError, OSError) as exc:
+                executed.append({"command": command, "error": str(exc)[:200]})
+        return executed
 
     def _sentinel(self):
         if getattr(self, "_sentinel_instance", None) is None:
@@ -376,7 +676,7 @@ class ServiceApp:
 
     def _agent_action(self, payload):
         from .agent import (ActionLog, browse, env_command, http_request,
-                             make_file)
+                             make_file, search)
         action = payload.get("action")
         args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
         log = ActionLog(Path(self.workflow.state_dir))
@@ -403,8 +703,11 @@ class ServiceApp:
                 result = env_command(str(args.get("command", "")),
                                      shell=str(args.get("shell", "wsl")))
                 outcome = "ok"
+            elif action == "search":
+                result = search(str(args.get("query", "")))
+                outcome = "ok" if result.get("status") else "error"
             else:
-                raise ValueError("action must be http, browse, make_file or env")
+                raise ValueError("action must be http, browse, make_file, env or search")
         except (ValueError, TypeError, OSError) as exc:
             outcome, result = "error", {"error": str(exc)[:300]}
         record = log.record(action, args, outcome, json.dumps(result)[:2000],
@@ -480,6 +783,9 @@ def make_handler(app):
             pass  # Do not log prompts, chat content, or session tokens.
 
         def _respond(self, status, content_type, body):
+            if hasattr(body, "__next__"):
+                self._respond_stream(status, content_type, body)
+                return
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -490,6 +796,26 @@ def make_handler(app):
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(body)
+
+        def _respond_stream(self, status, content_type, generator):
+            """Stream one SSE response: no Content-Length, flush per frame,
+            close the connection when the generator ends or the client
+            leaves. Broken pipes never become errors."""
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            try:
+                for chunk in generator:
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                self.close_connection = True
 
         def do_GET(self):
             self._respond(*app.handle("GET", self.path, dict(self.headers)))

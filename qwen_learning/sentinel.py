@@ -6,7 +6,10 @@ Every cycle: load the rolling conversation, check pending goals and
 scheduled work, take one bounded step (a model turn or a scheduled
 job), append the turn, and note only what matters - verified receipts,
 goal completions, and learned changes - never arbitrary text. The
-rolling context auto-archives past the bound (the /compact machinery).
+rolling context is budget-aware: turns accumulate until the model's
+context window is actually full (HELIX_MODEL_MAX_CONTEXT_TOKENS,
+defaulting to 131072, with an output margin), and only then do the
+oldest turns archive.
 """
 from __future__ import annotations
 
@@ -15,9 +18,10 @@ import threading
 import time
 from pathlib import Path
 
+from .context_budget import ContextBudget, estimate_tokens
+
 VERSION = "neverending-v1"
-MAX_CONTEXT_TURNS = 64
-MAX_TURN_CHARS = 4000
+MAX_TURN_CHARS = 4000  # per-turn sanity cap; the window is budget-driven
 
 
 def _conversation_path(state_dir) -> Path:
@@ -36,8 +40,12 @@ def load_conversation(state_dir) -> list:
 
 
 def save_conversation(state_dir, turns) -> None:
-    payload = turns[-MAX_CONTEXT_TURNS:]
-    _conversation_path(state_dir).write_text(json.dumps(payload, separators=(",", ":")),
+    """Persist the budget-trimmed window (oldest turns drop first)."""
+    contents = [turn.get("content", "") if isinstance(turn, dict) else str(turn)
+                for turn in turns]
+    trimmed = ContextBudget().trim(contents)
+    kept = turns[-len(trimmed):]
+    _conversation_path(state_dir).write_text(json.dumps(kept, separators=(",", ":")),
                                              encoding="utf-8")
 
 
@@ -77,8 +85,19 @@ class Sentinel:
         system = ("You are the HELIX organism in neverending mode. Continue the "
                   "one long conversation. You may emit commands (/learn, /brain, "
                   "/status, /compact). Keep turns under 4000 characters.")
-        messages = ([{"role": "system", "content": system + " " + goal_hint}]
-                    + turns[-MAX_CONTEXT_TURNS:])
+        # Budget-aware window: keep turns until the model's context is
+        # actually full (fill limit with the output margin), never a fixed
+        # turn count - the Spark's 1M window stays usable end to end.
+        budget = ContextBudget()
+        window = budget.trim([turn.get("content", "") if isinstance(turn, dict)
+                              else str(turn) for turn in turns])
+        system_text = system + " " + goal_hint
+        while window and not budget.fits([system_text] + window):
+            window.pop(0)
+        recent = [turn for turn in turns][-len(window):]
+        messages = ([{"role": "system", "content": system_text}]
+                    + [dict(turn) if isinstance(turn, dict) else {"role": "assistant", "content": str(turn)}
+                       for turn in recent])
         try:
             reply = self.chat_fn(messages)
         except (OSError, TimeoutError, ValueError) as exc:

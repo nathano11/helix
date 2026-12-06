@@ -87,6 +87,7 @@ _ECM_SIGMA_START = 6
 _SIQS_THRESHOLD = 10.0
 _SMOOTHNESS_SCHEDULED = False
 _SIQS_DOUBLE_LP = False
+_SIQS_TOP_B = 20000
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
@@ -1059,7 +1060,7 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     elif bits <= 132:
         factor_base, max_a, sieve_width = 16000, 2400, 1 << 17
     else:
-        factor_base, max_a, sieve_width = 20000, 3000, 1 << 17
+        factor_base, max_a, sieve_width = _SIQS_TOP_B, 3000, 1 << 17
     divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
                          threshold=_SIQS_THRESHOLD,
                          double_lp=_SIQS_DOUBLE_LP and bits > 120)

@@ -23,7 +23,8 @@ class ConstantsStudyTests(unittest.TestCase):
         self.assertEqual(names, {"fermat_probes", "rho_batch", "pminus1_batch",
                                  "pminus1_b1_divisor", "ecm_max_curves",
                                  "ecm_sigma_start", "siqs_threshold",
-                                 "smoothness_scheduled"})
+                                 "smoothness_scheduled", "ecm_b1_divisor",
+                                 "siqs_top_b"})
         for sweep in SWEEPS:
             self.assertTrue(hasattr(arms, sweep["constant"]))
             self.assertIn(getattr(arms, sweep["constant"]), sweep["candidates"])

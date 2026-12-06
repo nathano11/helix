@@ -55,6 +55,9 @@ def _bench_cases() -> dict:
     cases["pminus1_b1_divisor"] = semis
     # ecm curve count: an 80-bit case inside ecm's engagement band
     cases["ecm_max_curves"] = [_fermat_case(rng, 40, 16)]
+    cases["ecm_b1_divisor"] = cases["ecm_max_curves"]
+    # siqs top-band B: the 128-bit receipt winner measures the top band
+    cases["siqs_top_b"] = [18446744073709551557 * 18374686479671623681]
     cases["ecm_sigma_start"] = cases["ecm_max_curves"]
     # siqs threshold: the 97-bit receipt winner inside the siqs band
     cases["siqs_threshold"] = [281474976710677 * 281474993487889]
@@ -87,6 +90,12 @@ SWEEPS = (
     {"name": "smoothness_scheduled", "strategy": "siqs",
      "constant": "_SMOOTHNESS_SCHEDULED", "candidates": (False, True),
      "budget": 16_000_000, "timeout_ms": 180_000},
+    {"name": "ecm_b1_divisor", "strategy": "ecm",
+     "constant": "_ECM_B1_DIVISOR", "candidates": (8, 16, 32),
+     "budget": 4_000_000, "timeout_ms": 90_000},
+    {"name": "siqs_top_b", "strategy": "siqs",
+     "constant": "_SIQS_TOP_B", "candidates": (16000, 20000, 24000),
+     "budget": 16_000_000, "timeout_ms": 300_000},
 )
 
 

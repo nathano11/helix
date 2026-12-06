@@ -215,18 +215,23 @@ class ServiceApp:
         if size > MAX_PROMPT_CHARS:
             raise ValueError(f"Chat exceeds {MAX_PROMPT_CHARS} characters")
         # Commands: /clear, /compact, /learn, /policy, /brain, /status,
-        # /bench, /dataset - intercepted before any upstream call, so the
-        # model can run them by emitting them in the conversation.
-        from .commands import append_turn, handle_command
-        state_dir = Path(self.workflow.state_dir)
-        for message in reversed(messages):
-            command = handle_command(message.get("content", ""), state_dir,
-                                     memory=self._get_memory(),
-                                     allow_writes=self.allow_model_weight_writes)
-            if command is not None:
-                return {"command_result": command, "status": "command"}
-        for message in messages:
-            append_turn(state_dir, message.get("role", "user"), message.get("content", ""))
+        # /bench, /dataset, /goals, /act - intercepted before any upstream
+        # call, so the model can run them by emitting them in the
+        # conversation. Without a usable state dir they degrade to the
+        # ordinary chat path (never an error).
+        try:
+            from .commands import append_turn, handle_command
+            state_dir = Path(self.workflow.state_dir)
+            for message in reversed(messages):
+                command = handle_command(message.get("content", ""), state_dir,
+                                         memory=self._get_memory(),
+                                         allow_writes=self.allow_model_weight_writes)
+                if command is not None:
+                    return {"command_result": command, "status": "command"}
+            for message in messages:
+                append_turn(state_dir, message.get("role", "user"), message.get("content", ""))
+        except (TypeError, ValueError, OSError):
+            pass  # no state dir: the ordinary chat path still works
         # The ordinary chat path never calls the learner or receipt writer.
         started = time.perf_counter()
         response = self.workflow.client.chat(messages, max_tokens=None)

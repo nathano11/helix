@@ -556,6 +556,23 @@ class TestArms(unittest.TestCase):
         self.assertIn(p, factors)
         self.assertTrue(verify_receipt(receipt))
 
+    def test_verified_receipt_with_65_bit_ecpp_factor(self):
+        # A 128-bit semiprime whose 64-bit factor certifies by
+        # deterministic Miller-Rabin and whose 65-bit factor (2^64 + 13)
+        # sits beyond that bound - the checker's exact ladder (BLS75 or
+        # the Goldwasser-Kilian downrun) certifies it, one verified
+        # receipt for the pair. Measured at ~15 s on this machine.
+        p64, p65 = 18446744073709551557, 18446744073709551629
+        n = p64 * p65
+        self.assertEqual(n.bit_length(), 128)
+        job = {"kind": "integer_factorization", "problem": {"n": n},
+               "budget": {"max_evaluations": 16_000_000, "timeout_ms": 600_000},
+               "verify": "independent_prime_product"}
+        receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertEqual(receipt["candidate"]["factors"], sorted([p64, p65]))
+        self.assertTrue(verify_receipt(receipt))
+
     def test_siqs_large_prime_variant_reaches_121_bits(self):
         # Single-large-prime variation: partial relations keyed by their
         # residual pair up into full relations, stretching the sieve to a

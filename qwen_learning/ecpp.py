@@ -198,16 +198,24 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
                     continue
                 if q >= arms._DETERMINISTIC_MR_BOUND:
                     continue  # needs the full recursion; beyond this module
-                point = _point(n, a_t, b_t, budget, start_x=1 + (twist - 1))
-                if point is None:
-                    continue
-                try:
-                    budget.tick()
-                    multiple = _ec_mul(point, q, a_t, n, budget)
-                except (ValueError, ZeroDivisionError):
-                    # a non-invertible denominator exposes a factor
-                    return False
-                if multiple is None:
-                    return True  # q * P = O with q > (N^(1/4)+1)^2: prime
-                # Wrong twist or order: try the next combination.
+                for start_x in range(1, 40):
+                    point = _point(n, a_t, b_t, budget, start_x=start_x)
+                    if point is None:
+                        continue
+                    try:
+                        budget.tick()
+                        multiple = _ec_mul(point, m_candidate, a_t, n, budget)
+                        if multiple is not None:
+                            # order does not divide m: wrong twist/sign
+                            break
+                        budget.tick()
+                        witness = _ec_mul(point, m_candidate // q, a_t, n, budget)
+                    except (ValueError, ZeroDivisionError):
+                        # a non-invertible denominator exposes a factor
+                        return False
+                    if witness is not None:
+                        # a point of exact order q: q * witness = O, q prime
+                        # and q > (N^(1/4)+1)^2 - Goldwasser-Kilian proof
+                        return True
+                # The next twist/order combination.
     return None

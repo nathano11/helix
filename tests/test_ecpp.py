@@ -8,6 +8,21 @@ from qwen_learning.vendor.reimann_mpqs import tonelli
 
 
 class EcppTests(unittest.TestCase):
+    def test_ecpp_certifies_2p64_plus_13(self):
+        # The complete Goldwasser-Kilian downrun on the class-number-one
+        # curves: N = 2^64 + 13 with D = -19, a = 5401367315,
+        # b = 1532322067, m = N + 1 - a, q = 47372832389497 prime - a
+        # point of exact order q certifies primality beyond the
+        # deterministic Miller-Rabin bound.
+        import time as _time
+        from qwen_learning.arms import _Budget
+        from qwen_learning.ecpp import ecpp_certify
+        p = 2 ** 64 + 13
+        budget = _Budget(16_000_000, _time.perf_counter() + 120)
+        self.assertTrue(ecpp_certify(p, budget))
+        # The certificate never wrongly accepts a composite.
+        budget2 = _Budget(16_000_000, _time.perf_counter() + 120)
+        self.assertIn(ecpp_certify(p * 3, budget2), (False, None))
     def test_weber_j_values_match_the_classic_invariants(self):
         # The simplified Weber conversion j = w^3 with root w = -c must
         # reproduce the classic j-invariants exactly (Ramanujan family).

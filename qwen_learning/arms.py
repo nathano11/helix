@@ -984,7 +984,7 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     factorization. numpy is required; without it the arm abstains.
     """
     bits = n.bit_length()
-    if not _SIQS or not 80 <= bits <= 128:
+    if not _SIQS or not 80 <= bits <= 130:
         return None
     if bits <= 96:
         factor_base, max_a, sieve_width = 4000, 200, 1 << 16
@@ -1464,6 +1464,19 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
             if not verdict:
                 return False, "composite factor"
             continue
+        # Goldwasser-Kilian over the class-number-one Weber curves: the
+        # last exact prover before the exhaustive fallback, certifying
+        # primes whose n-1 and n+1 resist every classical factorization.
+        try:
+            from .ecpp import ecpp_certify as _ecpp
+        except ImportError:
+            _ecpp = None
+        if _ecpp is not None:
+            verdict = _ecpp(prime, budget)
+            if verdict is True:
+                continue
+            if verdict is False:
+                return False, "composite factor"
         if primes is None:
             if not _trial_prime(prime, budget):
                 return False, "composite factor"

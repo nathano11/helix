@@ -42,6 +42,8 @@ the complexity. Rejected = measured or reasoned away.
 
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
+23. **ECPP downrun LANDED**: the certification bug was the condition itself - q*P = O needs a point of EXACT order q, so the correct search is m*P = O with (m/q)*P != O; fixed, and ecpp_certify(2^64+13) = True in milliseconds. Wired into the checker after BLS75/Pocklington/Morrison, and a 128-bit semiprime with a 65-bit factor (2^64 + 13) now carries a verified receipt in 15.3 s (64-bit factor via Miller-Rabin, 65-bit factor via the exact ladder, verify_receipt True).
+
 22. **ECPP demo found**: N = 2^64 + 13 with D = -19, a = 5401367315, b = 1532322067, m = N + 1 - a, q = 47372832389497 prime > (N^(1/4)+1)^2 - the Goldwasser-Kilian data exists; the downrun point/twist search is the remaining debug.
 
 18. **128-bit frontier**: LANDED - the SIQS band now runs to 128 bits with per-band scaling (B up to 16000, M up to 2^17, max_a up to 2400) because 64-bit factors are provable by the deterministic Miller-Rabin bound; a 128-bit semiprime carries a fully verified receipt in ~25 s (measured). The trial loop also hoists the per-candidate a%p checks into a per-a active list, and the 113-bit band case now splits through the arm itself.

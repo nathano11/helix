@@ -266,11 +266,11 @@ def expert_gate(name, *, kind="expert", band="any", env_var=None, state_dir=None
     armed, the per-scenario learned 0/1 knob decides; otherwise the
     expert's own env switch decides. Off by default everywhere - an
     expert fires only when something measured turned it on."""
+    if env_var and os.environ.get(env_var):
+        return True  # an explicitly set env switch is the operator's override
     if armed() and state_dir:
         try:
             return int(SelfTune(state_dir).current(name, kind, band)) == 1
         except (OSError, ValueError):
             pass
-    if env_var:
-        return bool(os.environ.get(env_var))
     return False

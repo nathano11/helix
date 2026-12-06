@@ -88,5 +88,25 @@ class SelfTuneTests(unittest.TestCase):
                 self.assertGreater(spec["step"], 0)
 
 
+    def test_env_override_beats_learned_knob(self):
+        import tempfile
+        from unittest import mock
+        from qwen_learning.self_tune import expert_gate, SelfTune
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            bucket = tune.buckets.setdefault(tune._key("expert", "any"), {})
+            bucket["expert.harness_tools"] = 0
+            tune._save()
+            with mock.patch.dict("os.environ", {"HELIX_SELF_TUNE": "on",
+                                                "HELIX_SELF_TUNE_STATE": tmp,
+                                                "HELIX_HARNESS_TOOLS": "on"}):
+                self.assertTrue(expert_gate("expert.harness_tools", env_var="HELIX_HARNESS_TOOLS",
+                                            state_dir=tmp))
+            with mock.patch.dict("os.environ", {"HELIX_SELF_TUNE": "on",
+                                                "HELIX_SELF_TUNE_STATE": tmp}):
+                self.assertFalse(expert_gate("expert.harness_tools", env_var="HELIX_HARNESS_TOOLS",
+                                             state_dir=tmp))
+
+
 if __name__ == "__main__":
     unittest.main()

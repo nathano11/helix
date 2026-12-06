@@ -75,9 +75,11 @@ class LocalClient:
         return {"mode": "measured", "slot_tokens": limit, "prompt_tokens": len(tokens),
                 "max_output_tokens": min(room, MAX_OUTPUT_TOKENS), "headroom_tokens": CONTEXT_HEADROOM}
 
-    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False):
+    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False, extra=None):
         payload = {"model": self.model, "messages": messages, "temperature": 0,
                    "max_tokens": max_tokens, "stream": False, "cache_prompt": cache_prompt is True}
+        if isinstance(extra, dict):
+            payload.update(extra)
         if tools is not None:
             payload["tools"] = tools
         if tool_choice is not None:

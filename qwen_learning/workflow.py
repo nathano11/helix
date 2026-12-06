@@ -385,15 +385,19 @@ class Workflow:
                 {"id": row["id"], "kind": row["kind"], "text": row["text"][:1200]} for row in recalled])})
         messages.append({"role": "user", "content": prompt})
         for _ in range(4):
+            # Thinking mode off: tool rounds must be fast, not reflective.
+            extra = {"chat_template_kwargs": {"enable_thinking": False}}
             try:
                 response = self.client.chat(messages, tools=harness_tools_schema(),
-                                            tool_choice="required", max_tokens=None)
+                                            tool_choice="required", max_tokens=None,
+                                            extra=extra)
             except (ValueError, OSError) as exc:
                 # Upstreams that reject required tool choice fall back to auto.
                 if "tool_choice" not in str(exc) and "required" not in str(exc):
                     raise
                 response = self.client.chat(messages, tools=harness_tools_schema(),
-                                            tool_choice="auto", max_tokens=None)
+                                            tool_choice="auto", max_tokens=None,
+                                            extra=extra)
             if not isinstance(response, dict):
                 return rounds
             choices = response.get("choices")

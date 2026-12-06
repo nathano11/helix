@@ -128,8 +128,10 @@ committed, pushed, deployed and verified unless explicitly marked otherwise.
    verified evidence; R9 dead-module triage.
 4. Projects delete endpoint/UI; wallet mainnet testing remains an operator
    decision (only testnet is exercised).
-5. Extension layer is new: curated example tools/skills/panels are not shipped
-   by default (empty registry until the agent declares some).
+5. Extension layer is new: one demo dashboard panel (`ops`) is seeded in the
+   Spark state through the registry (verified live in /api/ui-extensions and
+   rendered by the "Agent extensions" card); tools and skills are empty until
+   the agent declares them (harness_tool_define / harness_skill_save).
 
 ## Environment gotchas (hard-won)
 - **safetensors mmap on this GB10 leaks host anon on H2D copy** - use

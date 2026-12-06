@@ -385,8 +385,15 @@ class Workflow:
                 {"id": row["id"], "kind": row["kind"], "text": row["text"][:1200]} for row in recalled])})
         messages.append({"role": "user", "content": prompt})
         for _ in range(4):
-            response = self.client.chat(messages, tools=harness_tools_schema(),
-                                        tool_choice="auto", max_tokens=None)
+            try:
+                response = self.client.chat(messages, tools=harness_tools_schema(),
+                                            tool_choice="required", max_tokens=None)
+            except (ValueError, OSError) as exc:
+                # Upstreams that reject required tool choice fall back to auto.
+                if "tool_choice" not in str(exc) and "required" not in str(exc):
+                    raise
+                response = self.client.chat(messages, tools=harness_tools_schema(),
+                                            tool_choice="auto", max_tokens=None)
             if not isinstance(response, dict):
                 return rounds
             choices = response.get("choices")

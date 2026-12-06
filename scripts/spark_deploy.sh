@@ -31,6 +31,10 @@ fi
 echo "HEAD: $(git log --oneline -1)"
 
 PW=${HELIX_SUDO_PASS:-}
+# The Windows wrapper pipes the password on stdin. Only read it when the env
+# var is absent: when this script is itself piped over ssh, stdin is the
+# script stream, so callers using that path pass HELIX_SUDO_PASS explicitly.
+if [ -z "$PW" ] && [ ! -t 0 ]; then IFS= read -r PW || true; fi
 sudo_run() {
   if [ -n "$PW" ]; then printf '%s\n' "$PW" | sudo -S -p '' "$@"; else sudo "$@"; fi
 }
@@ -72,7 +76,7 @@ if ! sudo_run cmp -s "$ROOT/deploy/helix-sudoers" /etc/sudoers.d/helix-services;
   else
     echo "WARN: deploy/helix-sudoers failed visudo validation; not installed"
   fi
-  rm -f "$tmp"
+  sudo_run rm -f "$tmp"
 fi
 
 # --- model server (systemd-owned) ---------------------------------------
@@ -80,7 +84,12 @@ model_started=0
 if [ "$MODEL" = 1 ]; then
   echo "=== installing the model launch script and restarting llama.service ==="
   install -m 700 "$ROOT/deploy/serve-1m-vision.sh" "$HOME/qwen4-spark/serve-1m-vision.sh"
-  sudo_run systemctl restart llama.service
+  # A bare llama-server (old manual launch or an experiment) must not hold
+  # the port while systemd starts the unit, or the unit loops in auto-restart.
+  sudo_run systemctl stop llama.service >/dev/null 2>&1 || true
+  pkill -f 'llama-server.*--port 8091' 2>/dev/null || true
+  for _ in $(seq 1 30); do pgrep -f 'llama-server.*--port 8091' >/dev/null || break; sleep 1; done
+  sudo_run systemctl start llama.service
   model_started=1
 elif ! systemctl is-active --quiet llama.service; then
   # Migrate a bare llama-server (from an older manual launch) to systemd.

@@ -294,6 +294,11 @@ class ServiceTests(unittest.TestCase):
             self.assertIn("application/json", mime)
             self.assertIn("state", json.loads(raw)["error"])
 
+    def test_handler_uses_http11_keep_alive(self):
+        from qwen_learning.service import make_handler
+        handler = make_handler(self.app)
+        self.assertEqual(handler.protocol_version, "HTTP/1.1")
+
     def test_page_has_ephemeral_token_and_safe_result_rendering(self):
         code, mime, page = self.app.handle("GET", "/", {"Host": "127.0.0.1:8092"})
         self.assertEqual(code, 200)

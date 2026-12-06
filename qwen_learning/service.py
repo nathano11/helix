@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -1106,10 +1107,22 @@ class ServiceApp:
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
         server_version = "QwenLearning/0.1"
+        # Keep-alive: the dashboard issues several small API calls per load
+        # and the exec bridge polls every 3 s; HTTP/1.0 closed the socket
+        # after every response. Every non-stream response sets
+        # Content-Length, and streaming responses force close_connection.
+        protocol_version = "HTTP/1.1"
 
         def setup(self):
             super().setup()
             self.connection.settimeout(15)
+            try:
+                # SSE deltas and small JSON replies should not wait on
+                # Nagle + delayed-ACK batching.
+                self.connection.setsockopt(socket.IPPROTO_TCP,
+                                           socket.TCP_NODELAY, 1)
+            except (OSError, AttributeError):
+                pass  # not a TCP socket (tests use in-process fakes)
 
         def log_message(self, fmt, *args):
             pass  # Do not log prompts, chat content, or session tokens.

@@ -635,6 +635,26 @@ class TestArms(unittest.TestCase):
         finally:
             arms_mod._SIQS_DOUBLE_LP = False
 
+    def test_verified_134_bit_receipt_two_67_bit_factors(self):
+        # The current frontier: a 134-bit semiprime with TWO 67-bit prime
+        # factors, both above the Miller-Rabin bound - the double-large-
+        # prime sieve splits it and the exact ladder certifies both.
+        import qwen_learning.arms as arms_mod
+        arms_mod._SIQS_DOUBLE_LP = True
+        try:
+            n = 147573952555316674417 * 147573952589676412909
+            self.assertEqual(n.bit_length(), 134)
+            job = {"kind": "integer_factorization", "problem": {"n": n},
+                   "budget": {"max_evaluations": 16_000_000, "timeout_ms": 600_000},
+                   "verify": "independent_prime_product"}
+            receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+            self.assertEqual(receipt["status"], "verified", receipt["errors"])
+            self.assertEqual(receipt["candidate"]["factors"],
+                             sorted([147573952555316674417, 147573952589676412909]))
+            self.assertTrue(verify_receipt(receipt))
+        finally:
+            arms_mod._SIQS_DOUBLE_LP = False
+
     def test_siqs_large_prime_variant_reaches_121_bits(self):
         # Single-large-prime variation: partial relations keyed by their
         # residual pair up into full relations, stretching the sieve to a

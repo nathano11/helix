@@ -28,7 +28,7 @@ WEBER_C = {-7: 15, -11: 32, -19: 96, -43: 960, -67: 5280, -163: 640320}
 # Learned discriminant order (measured on the 65-66 bit class): the
 # downrun tries discriminants in this order per size class so the
 # measured winners come first. Re-measured by measure_discriminant_order.
-DISCRIMINANT_ORDER = (-3, -11, -19, -43, -163, -67, -7)
+DISCRIMINANT_ORDER = (-3, -11, -19, -43, -163, -67, -7, -4)
 
 
 def _jacobi_symbol(a: int, n: int) -> int:
@@ -242,7 +242,13 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
         a_value, _b_value = solution
         # (a_coef, b_coef, expected_order) options per discriminant.
         options = []
-        if d == -3:
+        if d == -4:
+            # j = 1728: y^2 = x^3 + 1*x has order n+1-a and
+            # y^2 = x^3 + 4*x has order n+1+a (small-case verified on
+            # F_29: A=1 -> 20, A=4 -> 40 with a = 10 from 4*29 = 10^2+4*2^2).
+            options = [(1, 0, n + 1 - a_value),
+                       (4 % n, 0, n + 1 + a_value)]
+        elif d == -3:
             # j = 0: y^2 = x^3 + 1 has order n+1+a (verified by small-case
             # brute force); a cubic non-residue constant flips to n+1-a.
             noncube = 2

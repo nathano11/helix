@@ -92,8 +92,14 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
                                 "nodes": len(report["nodes"])})
     combo_state["weights"] = update_weights(combo_state["weights"], combo_state["hits"])
     save_combo(str(combo_path), combo_state)
+    try:
+        from .ecpp import DISCRIMINANT_ORDER
+        ecpp_order = list(DISCRIMINANT_ORDER)
+    except ImportError:
+        ecpp_order = []
     brain = {"version": VERSION, "combo": combo_state,
              "chain_champions": chains_table,
+             "ecpp_discriminant_order": ecpp_order,
              "constants": {name: entry["measured_best"]
                            for name, entry in constants["constants"].items()},
              "model_hook": {

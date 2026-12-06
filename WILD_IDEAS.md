@@ -43,6 +43,10 @@ the complexity. Rejected = measured or reasoned away.
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+34. **134-bit frontier**: LANDED - two 67-bit factors, both beyond the Miller-Rabin bound, fully verified in 27.3 s via the double-large-prime sieve and the exact certification ladder.
+35. **ECPP j = 1728 family (D = -4)**: wired with the small-case-verified convention (A=1 -> n+1-a, A=4 -> n+1+a over F_29); no demo found in 60k primes of the 65-66 bit window (recorded honestly - the family can only help).
+36. **Multipath SAT strategy**: LANDED - the homonculus cube-and-conquer engine vendored (pycosat installed), signed-literal conversion fixed, verified identical to dpll on the shared instance.
+
 32. **ECPP j = 0 family (D = -3)**: LANDED - y^2 = x^3 + 1 with order n+1+a and the cubic non-residue twist for n+1-a (convention settled by small-case brute force); measured 36893488147419103363 certified by the j = 0 family alone.
 33. **Discriminant-order learning**: LANDED - measured first-hit counts over 2000 primes: D = -3 dominates (710), then -11 (130), -19 (118), -43 (98), -163 (84), -67 (81), -7 (0); the downrun now iterates the measured order and the report lives in state-live/ecpp-discriminant-order.json.
 

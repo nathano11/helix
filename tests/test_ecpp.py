@@ -65,6 +65,21 @@ class EcppTests(unittest.TestCase):
         finally:
             ecpp_mod.DISCRIMINANT_ORDER = original
 
+    def test_j_1728_family_small_case_convention(self):
+        # D = -4 (j = 1728): over F_29 with 4*29 = 10^2 + 4*2^2, the curve
+        # y^2 = x^3 + x has order 20 = n+1-a and y^2 = x^3 + 4x has
+        # 40 = n+1+a - the exact convention the downrun relies on.
+        def count_points(A):
+            total = 1
+            for x in range(29):
+                rhs = (x * x * x + A * x) % 29
+                for y in range(29):
+                    if (y * y) % 29 == rhs:
+                        total += 1
+            return total
+        self.assertEqual(count_points(1), 20)
+        self.assertEqual(count_points(4), 40)
+
     def test_measure_discriminant_order_reports_counts(self):
         from qwen_learning.ecpp import measure_discriminant_order
         report = measure_discriminant_order([36893488147419103363],)

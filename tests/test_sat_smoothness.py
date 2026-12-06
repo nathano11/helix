@@ -33,6 +33,15 @@ class SatKindTests(unittest.TestCase):
         # No satisfying assignment exists; the solver honestly reports none.
         self.assertEqual(receipt["status"], "rejected")
 
+    def test_multipath_strategy_matches_dpll(self):
+        receipt = dispatch(SAT_JOB, strategy="multipath", compare_baseline=False)
+        self.assertEqual(receipt["status"], "verified", receipt["errors"])
+        self.assertIn([1, 0, 1], receipt["candidate"]["assignments"])
+        self.assertTrue(verify_receipt(receipt))
+        dpll = dispatch(SAT_JOB, strategy="dpll", compare_baseline=False)
+        self.assertEqual(receipt["candidate"]["assignments"],
+                         dpll["candidate"]["assignments"])
+
     def test_bad_clause_rejected(self):
         job = {"kind": "sat",
                "problem": {"n_vars": 2, "clauses": [[1], [0]]},

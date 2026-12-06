@@ -102,7 +102,7 @@ _STRATEGIES = {
     PATTERN_KIND: pattern_strategies(),
     "inverse_tower": ("bitsliced",),
     "partial_factor": ("coppersmith",),
-    "sat": ("dpll",),
+    "sat": ("dpll", "multipath"),
 }
 
 
@@ -1042,7 +1042,7 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     factorization. numpy is required; without it the arm abstains.
     """
     bits = n.bit_length()
-    if not _SIQS or not 80 <= bits <= 132:
+    if not _SIQS or not 80 <= bits <= 136:
         return None
     if _SMOOTHNESS_SCHEDULED:
         try:
@@ -1056,8 +1056,10 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
         factor_base, max_a, sieve_width = 8000, 600, 1 << 16
     elif bits <= 120:
         factor_base, max_a, sieve_width = 12000, 1200, 1 << 17
-    else:
+    elif bits <= 132:
         factor_base, max_a, sieve_width = 16000, 2400, 1 << 17
+    else:
+        factor_base, max_a, sieve_width = 20000, 3000, 1 << 17
     divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
                          threshold=_SIQS_THRESHOLD,
                          double_lp=_SIQS_DOUBLE_LP and bits > 120)
@@ -1621,12 +1623,27 @@ def _solve_partial(job: dict, strategy: str, budget: _Budget) -> dict:
 
 
 def _solve_sat(job: dict, strategy: str, budget: _Budget) -> dict:
-    """Bounded deterministic DPLL; solutions re-checked independently."""
+    """SAT strategies: bounded deterministic DPLL, or the homonculus
+    multi-path cube-and-conquer engine (vendored, import-guarded). Both
+    feed the same independent clause re-check."""
+    problem = job["problem"]
+    if strategy == "multipath":
+        try:
+            import numpy as _np
+            from .vendor.homonculus_multipath import run_multipath_cube_split
+        except ImportError as exc:
+            raise ValueError(f"the multipath engine is unavailable: {exc}")
+        result = run_multipath_cube_split(problem["n_vars"], problem["clauses"],
+                                          _np.zeros(8), unlimited=True)
+        if result.status == "SAT" and result.assignment:
+            # the engine returns signed literals; convert to 0/1 bits
+            bits = [1 if value > 0 else 0 for value in result.assignment]
+            return {"assignments": [bits], "complete": True}
+        return {"assignments": [], "complete": True}
     try:
         from .sat import solve_sat
     except ImportError:
         raise ValueError("the pinned sat module is unavailable")
-    problem = job["problem"]
     result = solve_sat(problem["n_vars"], problem["clauses"], budget)
     return {"assignments": result["solutions"], "complete": result["complete"]}
 

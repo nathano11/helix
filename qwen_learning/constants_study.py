@@ -58,6 +58,7 @@ def _bench_cases() -> dict:
     cases["ecm_sigma_start"] = cases["ecm_max_curves"]
     # siqs threshold: the 97-bit receipt winner inside the siqs band
     cases["siqs_threshold"] = [281474976710677 * 281474993487889]
+    cases["smoothness_scheduled"] = cases["siqs_threshold"]
     return cases
 
 

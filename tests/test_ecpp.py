@@ -47,6 +47,30 @@ class EcppTests(unittest.TestCase):
         # no solution: 4*5 = 20, r0^2 == -3 mod 20 has no square-free fit
         self.assertIsNone(cornacchia(20, 3, 3))
 
+    def test_j_zero_family_certifies_66_bit_prime(self):
+        # D = -3 (j = 0): y^2 = x^3 + 1 has order n+1+a; the non-cube
+        # twist flips it - measured 36893488147419103363 (66-bit, 1 mod 3).
+        # Forcing the order to (-3,) proves the j = 0 family alone works.
+        import time as _time
+        import qwen_learning.ecpp as ecpp_mod
+        from qwen_learning.arms import _Budget
+        from qwen_learning.ecpp import ecpp_certify
+        p = 36893488147419103363
+        self.assertEqual(p % 3, 1)
+        original = ecpp_mod.DISCRIMINANT_ORDER
+        ecpp_mod.DISCRIMINANT_ORDER = (-3,)
+        try:
+            budget = _Budget(16_000_000, _time.perf_counter() + 300)
+            self.assertTrue(ecpp_certify(p, budget))
+        finally:
+            ecpp_mod.DISCRIMINANT_ORDER = original
+
+    def test_measure_discriminant_order_reports_counts(self):
+        from qwen_learning.ecpp import measure_discriminant_order
+        report = measure_discriminant_order([36893488147419103363],)
+        self.assertIn(-3, report["order"])
+        self.assertGreaterEqual(report["counts"][-3], 1)
+
     def test_curve_params_reject_singular_cases(self):
         # j = 0 and j = 1728 are the singular constructions; the other
         # Weber j-values give proper curve parameters.

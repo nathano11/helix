@@ -43,6 +43,9 @@ the complexity. Rejected = measured or reasoned away.
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+32. **ECPP j = 0 family (D = -3)**: LANDED - y^2 = x^3 + 1 with order n+1+a and the cubic non-residue twist for n+1-a (convention settled by small-case brute force); measured 36893488147419103363 certified by the j = 0 family alone.
+33. **Discriminant-order learning**: LANDED - measured first-hit counts over 2000 primes: D = -3 dominates (710), then -11 (130), -19 (118), -43 (98), -163 (84), -67 (81), -7 (0); the downrun now iterates the measured order and the report lives in state-live/ecpp-discriminant-order.json.
+
 30. **BLS75 Theorems 2/3**: LANDED - the factoring-bound rung with Conditions III/IV and the k*F1*F2 + r*F1 + 1 divisor search; essential demo n = 1180591620717411317671 where T1, Pocklington and Morrison all return None and T2/3 certifies.
 31. **Double-large-prime SIQS**: LANDED - the lp-sieve + CRT batch inversion extends the verified frontier to 132 bits (13.4 s receipt, verify_receipt True). ECPP h>1 is data-blocked (Sutherland's ClassPolys URL moved); D=-3/-4 special-curve families documented as the next self-contained extension.
 

@@ -25,6 +25,11 @@ VERSION = "ecpp-class-one-v1"
 # (D = -3 gives j = 0 and is excluded: the curve construction needs j != 0).
 WEBER_C = {-7: 15, -11: 32, -19: 96, -43: 960, -67: 5280, -163: 640320}
 
+# Learned discriminant order (measured on the 65-66 bit class): the
+# downrun tries discriminants in this order per size class so the
+# measured winners come first. Re-measured by measure_discriminant_order.
+DISCRIMINANT_ORDER = (-3, -11, -19, -43, -163, -67, -7)
+
 
 def _jacobi_symbol(a: int, n: int) -> int:
     """Jacobi symbol (a | n) for odd positive n."""
@@ -40,6 +45,61 @@ def _jacobi_symbol(a: int, n: int) -> int:
             result = -result
         a %= n
     return result if n == 1 else 0
+
+
+def measure_discriminant_order(samples: list[int], budget_factory=None) -> dict:
+    """Count which discriminant's descent certifies each sample prime;
+    the measured order becomes the downrun's iteration order (learning)."""
+    import time
+    from . import arms
+    counts = {d: 0 for d in (-3, -7, -11, -19, -43, -67, -163)}
+    for value in samples:
+        for d in (-3, -7, -11, -19, -43, -67, -163):
+            budget = (budget_factory() if budget_factory is not None
+                      else arms._Budget(16_000_000, time.perf_counter() + 120))
+            if d == -3:
+                if _jacobi_symbol(-3, value) != 1:
+                    continue
+                try:
+                    r0 = tonelli((-3) % value, value)
+                except ValueError:
+                    continue
+                if (r0 + 3) % 2:
+                    r0 = value - r0
+                solution = cornacchia(4 * value, 3, r0)
+                if solution is None:
+                    continue
+                a_value, _b_value = solution
+                m_candidate = value + 1 + a_value
+            else:
+                if _jacobi_symbol(d, value) != 1:
+                    continue
+                try:
+                    r0 = tonelli((-abs(d)) % value, value)
+                except ValueError:
+                    continue
+                if (r0 - d) % 2:
+                    r0 = value - r0
+                solution = cornacchia(4 * value, abs(d), r0)
+                if solution is None:
+                    continue
+                a_value, _b_value = solution
+                m_candidate = value + 1 - a_value
+            hit = False
+            for m_candidate in (value + 1 - a_value, value + 1 + a_value):
+                if m_candidate <= 0:
+                    continue
+                q = _large_prime_factor(m_candidate, budget, 100_000)
+                if (q is not None
+                        and q > (math.isqrt(math.isqrt(value)) + 1) ** 2
+                        and q < arms._DETERMINISTIC_MR_BOUND and q != value):
+                    counts[d] += 1
+                    hit = True
+                    break
+            if hit:
+                break  # first-hit attribution per sample
+    ranked = sorted(counts, key=lambda d: (-counts[d], d))
+    return {"counts": counts, "order": ranked}
 
 
 def cornacchia(m: int, d: int, r0: int) -> tuple[int, int] | None:
@@ -155,13 +215,15 @@ def _large_prime_factor(m: int, budget, trial_limit: int) -> int | None:
 
 
 def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
-    """Goldwasser-Kilian certificate over the class-number-one curves.
-    True = proven prime, False = proven composite (factor exposed),
-    None = this module's discriminants cannot decide n."""
+    """Goldwasser-Kilian certificate over the class-number-one curves
+    (the seven simplified-Weber discriminants plus the j = 0 family for
+    D = -3). True = proven prime, False = proven composite (a factor
+    exposed), None = this module's discriminants cannot decide n."""
     from . import arms
     if n < 2:
         return False
-    for d in (-7, -11, -19, -43, -67, -163):
+    bound = lower_q if lower_q > 1 else (math.isqrt(math.isqrt(n)) + 1) ** 2
+    for d in DISCRIMINANT_ORDER:
         budget.tick()
         if _jacobi_symbol(d, n) != 1:
             continue
@@ -178,44 +240,55 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
         if solution is None:
             continue
         a_value, _b_value = solution
-        j = _weber_j(d, n)
-        if j is None:
-            continue
-        params = _curve_params(j, n)
-        if params is None:
-            continue
-        a_coef, b_coef = params
-        bound = lower_q if lower_q > 1 else (math.isqrt(math.isqrt(n)) + 1) ** 2
-        for twist in (1, 2):
-            if twist == 2 and _jacobi_symbol(2, n) != -1:
-                continue
-            a_t = a_coef * twist * twist % n
-            b_t = b_coef * twist * twist * twist % n
-            for m_candidate in (n + 1 - a_value, n + 1 + a_value):
+        # (a_coef, b_coef, expected_order) options per discriminant.
+        options = []
+        if d == -3:
+            # j = 0: y^2 = x^3 + 1 has order n+1+a (verified by small-case
+            # brute force); a cubic non-residue constant flips to n+1-a.
+            noncube = 2
+            while noncube < 64:
                 budget.tick()
-                q = _large_prime_factor(m_candidate, budget, 100_000)
-                if q is None or q <= bound or q == n:
+                if pow(noncube, (n - 1) // 3, n) != 1:
+                    break
+                noncube += 1
+            options = [(0, 1, n + 1 + a_value),
+                       (0, noncube % n, n + 1 - a_value)]
+        else:
+            j = _weber_j(d, n)
+            if j is None:
+                continue
+            params = _curve_params(j, n)
+            if params is None:
+                continue
+            a_coef, b_coef = params
+            # Base curve has order n+1-a (the Weber convention verified
+            # on D = -7); the quadratic twist by a non-residue flips it.
+            options = [(a_coef, b_coef, n + 1 - a_value),
+                       (a_coef * 4 % n, b_coef * 8 % n, n + 1 + a_value)]
+        for a_t, b_t, m_candidate in options:
+            budget.tick()
+            q = _large_prime_factor(m_candidate, budget, 100_000)
+            if q is None or q <= bound or q == n:
+                continue
+            if q >= arms._DETERMINISTIC_MR_BOUND:
+                continue  # needs the full recursion; beyond this module
+            for start_x in range(1, 40):
+                point = _point(n, a_t, b_t, budget, start_x=start_x)
+                if point is None:
                     continue
-                if q >= arms._DETERMINISTIC_MR_BOUND:
-                    continue  # needs the full recursion; beyond this module
-                for start_x in range(1, 40):
-                    point = _point(n, a_t, b_t, budget, start_x=start_x)
-                    if point is None:
-                        continue
-                    try:
-                        budget.tick()
-                        multiple = _ec_mul(point, m_candidate, a_t, n, budget)
-                        if multiple is not None:
-                            # order does not divide m: wrong twist/sign
-                            break
-                        budget.tick()
-                        witness = _ec_mul(point, m_candidate // q, a_t, n, budget)
-                    except (ValueError, ZeroDivisionError):
-                        # a non-invertible denominator exposes a factor
-                        return False
-                    if witness is not None:
-                        # a point of exact order q: q * witness = O, q prime
-                        # and q > (N^(1/4)+1)^2 - Goldwasser-Kilian proof
-                        return True
-                # The next twist/order combination.
+                try:
+                    budget.tick()
+                    multiple = _ec_mul(point, m_candidate, a_t, n, budget)
+                    if multiple is not None:
+                        # order does not divide m: wrong option
+                        break
+                    budget.tick()
+                    witness = _ec_mul(point, m_candidate // q, a_t, n, budget)
+                except (ValueError, ZeroDivisionError):
+                    # a non-invertible denominator exposes a factor
+                    return False
+                if witness is not None:
+                    # a point of exact order q: q * witness = O, q prime
+                    # and q > (N^(1/4)+1)^2 - Goldwasser-Kilian proof
+                    return True
     return None

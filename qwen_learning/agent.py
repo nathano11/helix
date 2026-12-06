@@ -1,0 +1,217 @@
+"""The agent layer: long-term goals, recorded actions, and the
+sandbox surfaces (HTTP, files, browser, and the local Linux env via
+WSL/ssh) - all bounded, all logged, nothing silent.
+
+The agent contract: every action is recorded with its outcome and cost;
+goals persist and advance in bounded rounds; file creation goes through
+the bundled office libraries; environment commands run under the
+configured shell with hard time and output caps.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "agent-v1"
+MAX_GOALS = 64
+MAX_HTTP_BYTES = 1 << 20
+MAX_ENV_SECONDS = 30
+MAX_ENV_OUTPUT = 32768
+
+
+class GoalStore:
+    """Persistent long-term goals with bounded advancement."""
+
+    def __init__(self, state_dir: Path):
+        self.path = state_dir / "goals.json"
+
+    def _load(self) -> dict:
+        if not self.path.is_file():
+            return {"version": VERSION, "goals": []}
+        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) and isinstance(payload.get("goals"), list)             else {"version": VERSION, "goals": []}
+
+    def _save(self, payload) -> None:
+        self.path.write_text(json.dumps(payload, indent=2, sort_keys=True),
+                             encoding="utf-8")
+
+    def create(self, objective: str, max_rounds: int = 8) -> dict:
+        if not isinstance(objective, str) or not objective.strip():
+            raise ValueError("goal objectives must be non-empty strings")
+        max_rounds = max(1, min(int(max_rounds), 64))
+        payload = self._load()
+        if len(payload["goals"]) >= MAX_GOALS:
+            raise ValueError(f"at most {MAX_GOALS} goals")
+        goal = {"id": f"goal-{int(time.time() * 1000)}", "objective": objective.strip(),
+                "rounds": 0, "max_rounds": max_rounds, "status": "active",
+                "created_at": int(time.time())}
+        payload["goals"].append(goal)
+        self._save(payload)
+        return goal
+
+    def list(self) -> dict:
+        payload = self._load()
+        return {"goals": payload["goals"],
+                "active": [g for g in payload["goals"] if g["status"] == "active"]}
+
+    def advance(self, goal_id: str, note: str = "") -> dict:
+        payload = self._load()
+        for goal in payload["goals"]:
+            if goal["id"] != goal_id:
+                continue
+            if goal["status"] != "active":
+                raise ValueError("only active goals advance")
+            goal["rounds"] += 1
+            goal["last_note"] = note[:500]
+            if goal["rounds"] >= goal["max_rounds"]:
+                goal["status"] = "completed"
+            self._save(payload)
+            return goal
+        raise ValueError("goal not found")
+
+    def complete(self, goal_id: str, note: str = "") -> dict:
+        payload = self._load()
+        for goal in payload["goals"]:
+            if goal["id"] == goal_id:
+                goal["status"] = "completed"
+                goal["last_note"] = note[:500]
+                self._save(payload)
+                return goal
+        raise ValueError("goal not found")
+
+
+class ActionLog:
+    """Every agent action is recorded: nothing silent, nothing unlogged."""
+
+    def __init__(self, state_dir: Path):
+        self.path = state_dir / "agent-actions.jsonl"
+
+    def record(self, action: str, args: dict, outcome: str, detail: str,
+               elapsed_ms: float) -> dict:
+        entry = {"action": action, "args": args, "outcome": outcome,
+                 "detail": detail[:2000], "elapsed_ms": round(elapsed_ms, 2),
+                 "at": int(time.time())}
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        return entry
+
+    def recent(self, limit: int = 64) -> dict:
+        if not self.path.is_file():
+            return {"actions": []}
+        lines = self.path.read_text(encoding="utf-8").strip().splitlines()
+        return {"actions": [json.loads(line) for line in lines[-limit:]]}
+
+
+def http_request(url: str, method: str = "GET", headers: dict | None = None,
+                 body: str = "", timeout: int = 20) -> dict:
+    """Bounded outbound HTTP; the agent's own network surface."""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        raise ValueError("url must be http(s)")
+    if method not in {"GET", "POST"}:
+        raise ValueError("method must be GET or POST")
+    started = time.perf_counter()
+    request = urllib.request.Request(url, data=body.encode() if body else None,
+                                     method=method)
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
+    try:
+        with urllib.request.urlopen(request, timeout=min(timeout, 60)) as response:
+            data = response.read(MAX_HTTP_BYTES)
+            truncated = len(data) >= MAX_HTTP_BYTES
+            return {"status": response.status,
+                    "content_type": response.headers.get("Content-Type", ""),
+                    "body": data[:MAX_HTTP_BYTES].decode("utf-8", "replace"),
+                    "truncated": truncated,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
+    except urllib.error.HTTPError as exc:
+        return {"status": exc.code, "error": str(exc.reason),
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"status": 0, "error": str(exc),
+                "elapsed_ms": round((time.perf_counter() - started) * 1000, 2)}
+
+
+def make_file(kind: str, path: str, spec: dict) -> dict:
+    """Create xlsx/pdf/docx files from a JSON spec via the bundled libs."""
+    target = Path(path)
+    if kind == "xlsx":
+        from openpyxl import Workbook
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = spec.get("sheet", "Sheet1")
+        for row in spec.get("rows", []):
+            sheet.append(list(row))
+        workbook.save(target)
+    elif kind == "pdf":
+        from reportlab.pdfgen import canvas
+        pdf = canvas.Canvas(str(target))
+        y = 780
+        for line in spec.get("lines", []):
+            pdf.drawString(60, y, str(line)[:120])
+            y -= 18
+            if y < 60:
+                pdf.showPage()
+                y = 780
+        pdf.save()
+    elif kind == "docx":
+        from docx import Document
+        document = Document()
+        document.add_heading(str(spec.get("title", "")), level=0)
+        for line in spec.get("lines", []):
+            document.add_paragraph(str(line))
+        document.save(target)
+    else:
+        raise ValueError("kind must be xlsx, pdf or docx")
+    return {"kind": kind, "path": str(target), "bytes": target.stat().st_size}
+
+
+def env_command(command: str, shell: str = "wsl") -> dict:
+    """A bounded command in the agent's local Linux environment."""
+    if not isinstance(command, str) or not command.strip() or len(command) > 8000:
+        raise ValueError("commands must be non-empty strings under 8000 characters")
+    started = time.perf_counter()
+    if shell == "wsl":
+        runner = ["wsl", "-e", "bash", "-c", command]
+    else:
+        runner = ["bash", "-c", command]
+    try:
+        result = subprocess.run(runner, capture_output=True, text=True,
+                                timeout=MAX_ENV_SECONDS)
+        return {"exit_code": result.returncode,
+                "stdout": result.stdout[:MAX_ENV_OUTPUT],
+                "stderr": result.stderr[:MAX_ENV_OUTPUT],
+                "elapsed_seconds": round(time.perf_counter() - started, 2)}
+    except subprocess.TimeoutExpired:
+        return {"exit_code": None, "error": "timeout after " + str(MAX_ENV_SECONDS) + "s",
+                "elapsed_seconds": round(time.perf_counter() - started, 2)}
+
+
+def browse(url: str) -> dict:
+    """The little browser: fetch a page and extract its links and title."""
+    result = http_request(url)
+    if result.get("status") not in (200,):
+        return result
+    text = result.get("body", "")
+    title = ""
+    if "<title" in text:
+        start = text.index("<title") + 6
+        title = text[start:text.index("</title>", start)][:200]
+    links = []
+    cursor = 0
+    while True:
+        found = text.find('href="', cursor)
+        if found < 0:
+            break
+        end = text.find('"', found + 6)
+        if end < 0:
+            break
+        link = text[found + 6:end][:300]
+        if link.startswith(("http", "/", "./", "../")):
+            links.append(link)
+        cursor = end
+    return {"status": result["status"], "title": title,
+            "links": links[:64], "elapsed_ms": result.get("elapsed_ms")}

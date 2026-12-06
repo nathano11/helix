@@ -72,6 +72,16 @@ def main():
     omni.add_argument("--max-nodes", type=int, default=16)
     omni.add_argument("--allow-model-weight-writes", action="store_true",
                       help="let the served model propose learned-weight changes through the verified gate")
+    bench = sub.add_parser("bench",
+                            help="Benchmark the service API: latency percentiles and throughput, local or remote")
+    bench.add_argument("--url", default="http://127.0.0.1:8092",
+                        help="harness base URL (any host running the service)")
+    bench.add_argument("--token", default="", help="session token (embedded in the served UI)")
+    bench.add_argument("--requests", type=int, default=60)
+    bench.add_argument("--concurrency", type=int, default=1)
+    bench.add_argument("--jobs", default="health,status,factor,sat,tower")
+    export = sub.add_parser("export-dataset",
+                             help="Export verified learning records as fine-tuning-ready JSONL")
     combo = sub.add_parser("combo",
                             help="Giant combo learner: constants + contributions + organism episodes + weight rebalancing")
     combo.add_argument("file", type=Path)
@@ -253,6 +263,17 @@ def main():
         output(run_study(cases=args.cases, seed=args.seed,
                          max_evaluations=args.max_evaluations, timeout_ms=args.timeout_ms,
                          output=args.output, workers=args.workers))
+        return
+    if args.command == "bench":
+        from .bench import bench
+        if not args.token:
+            parser.error("bench requires --token (read it from the served page)")
+        output(bench(args.url, args.token, requests=args.requests,
+                     concurrency=args.concurrency, jobs=args.jobs))
+        return
+    if args.command == "export-dataset":
+        from .export_dataset import export_dataset
+        output(export_dataset(Path(args.state)))
         return
     if args.command == "omni":
         if args.file.stat().st_size > 32768:

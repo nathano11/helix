@@ -487,6 +487,28 @@ class MemoryStore:
                 _finish_write(conn, savepoint, rollback=True)
                 raise
 
+    def compact(self, keep=128):
+        """Archive the oldest notes beyond the keep count into one
+        summary note; verified receipts and skills are never touched."""
+        with self._connection() as conn:
+            rows = list(conn.execute(
+                "SELECT id, text FROM memories WHERE namespace=? AND model_id=? "
+                "AND kind='note' ORDER BY id", (self.namespace, self.model_id)))
+            archived = rows[:-keep] if len(rows) > keep else []
+            if not archived:
+                return {"archived": 0, "kept": len(rows), "note": "nothing to compact"}
+            summary = ("Archived " + str(len(archived)) + " older notes; "
+                       "their receipt-verified records remain in the state files.")
+            for identifier, _text in archived:
+                conn.execute("DELETE FROM memories WHERE id=?", (identifier,))
+            conn.execute("INSERT INTO memories (namespace, model_id, kind, text) "
+                         "VALUES (?, ?, 'note', ?)",
+                         (self.namespace, self.model_id, summary))
+            conn.commit()
+        return {"archived": len(archived), "kept": keep,
+                "note": "older notes collapsed into one summary; verified records untouched"}
+
+
     def stats(self):
         with self._connection() as conn:
             counts = dict(conn.execute("SELECT kind,COUNT(*) FROM memories WHERE namespace=? AND model_id=? GROUP BY kind", (self.namespace, self.model_id)))

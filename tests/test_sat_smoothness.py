@@ -34,6 +34,9 @@ class SatKindTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "rejected")
 
     def test_multipath_strategy_matches_dpll(self):
+        import importlib.util
+        if importlib.util.find_spec("pycosat") is None:
+            self.skipTest("pycosat unavailable; the multipath engine abstains honestly")
         receipt = dispatch(SAT_JOB, strategy="multipath", compare_baseline=False)
         self.assertEqual(receipt["status"], "verified", receipt["errors"])
         self.assertIn([1, 0, 1], receipt["candidate"]["assignments"])

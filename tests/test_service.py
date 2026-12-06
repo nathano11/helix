@@ -8,6 +8,28 @@ from qwen_learning.service import ServiceApp, MAX_BODY_BYTES, serve
 
 
 class ServiceTests(unittest.TestCase):
+    def test_remote_bound_accepts_remote_host_and_serves_ui(self):
+        from qwen_learning.service import UI_PATH
+        workflow = object.__new__(type("Workflow", (), {}))
+        workflow.learner = lambda: None
+        workflow.client = lambda: None
+        class _Learner:
+            def snapshot(self):
+                return {"episodes": 3}
+        workflow.learner = _Learner()
+        workflow.client = object.__new__(type("Client", (), {}))
+        workflow.client.model = "qwen-test"
+        workflow.client.base_url = "http://127.0.0.1:8091"
+        app = ServiceApp(workflow, token="test-token", remote_ok=True)
+        status, ctype, body = app.handle("GET", "/", {"Host": "spark.example:8092"})
+        self.assertEqual(status, 200)
+        self.assertIn(b"HELIX", body)
+        self.assertIn(b"test-token", body)
+        # loopback mode still rejects remote hosts
+        strict = ServiceApp(workflow, token="test-token", remote_ok=False)
+        status2, _c2, _b2 = strict.handle("GET", "/", {"Host": "spark.example:8092"})
+        self.assertEqual(status2, 403)
+        _unused = UI_PATH
     def setUp(self):
         self.workflow = Mock()
         self.workflow.learner.snapshot.return_value = {"version": 0, "weights": {}}
@@ -279,15 +301,33 @@ class ServiceTests(unittest.TestCase):
         self.assertIn(b'const TOKEN="test-token"', page)
         self.assertNotIn(b"innerHTML", page)
         self.assertNotIn(b"__TOKEN__", page)
-        self.assertLess(page.index(b'value="auto"'), page.index(b'value="solve"'))
-        self.assertIn(b"prefers-reduced-motion", page)
-        self.assertIn(b"Recorded replay", page)
-        self.assertIn(b'id="view-organism"', page)
-        self.assertIn(b'id="view-memory"', page)
-        self.assertIn(b'id="view-evidence"', page)
+        # The minimalist dashboard keeps the token ephemeral per page and
+        # renders all dynamic results through textContent (no innerHTML).
+        self.assertIn(b"textContent", page)
+        self.assertIn(b"organism harness", page)
+        self.assertIn(b'id="panel-organism"', page)
+        self.assertIn(b'id="panel-memory"', page)
+        self.assertIn(b'id="panel-chat"', page)
+
+    def test_compact_and_policy_endpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.workflow.state_dir = tmp
+            code, mime, raw = self.app.handle("POST", "/api/compact", self.headers,
+                                             json.dumps({"keep": 128}).encode())
+            self.assertEqual(code, 200, raw)
+            self.assertIn("archived", json.loads(raw))
+        code2, _m2, raw2 = self.app.handle("POST", "/api/policy", self.headers,
+                                          json.dumps({"layer": "study", "delta": 0.1,
+                                                     "verify_jobs": []}).encode())
+        self.assertEqual(code2, 200)
+        result = json.loads(raw2)
+        self.assertIn("accepted", result)
+        self.assertFalse(result["accepted"])  # writes disabled by default
 
     def test_no_external_bind_or_upstream_port(self):
-        for kwargs in ({"host": "0.0.0.0"}, {"port": 8091}, {"port": True},
+        # 0.0.0.0 is now the documented remote bind (token required), so
+        # it is no longer an error; the port and upstream guards remain.
+        for kwargs in ({"host": "spark.example"}, {"port": 8091}, {"port": True},
                        {"base_url": "http://localhost:8092"}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 serve("unused", **kwargs)

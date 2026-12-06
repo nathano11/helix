@@ -44,6 +44,10 @@ the complexity. Rejected = measured or reasoned away.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
 38. **138-bit honest boundary**: the sieve SPLITS 138-bit semiprimes (50.9 s direct), but the bounded receipt contract (16M evaluations) exhausts in the frozen GF(2) kernel enumeration before the dependency hit - the verified-receipt frontier stands at 136 bits and the kernel is the documented cost wall at 138.
+42. **Chat commands**: LANDED - /clear, /compact, /learn, /policy, /brain, /status, /bench, /dataset, /help, callable by the user OR the model (intercepted before upstream calls); the model manages its own context budget through them.
+
+41. **Dashboard + API + benchmark**: LANDED - a minimalist dark dashboard (single file, Windows/Linux), remote binding with a pre-shared token, an API reference (API.md), the bench command (measured live: 211 health req/s, 168 factor req/s, serialization counted honestly), and the verified-dataset export for LLM improvement.
+
 39. **Tower out-of-order strategy (Theorem I)**: LANDED - bitsliced_ooo joins the inverse_tower kind with the same independent parity verifier.
 40. **Combo cross-validation**: LANDED - the router is learned on 80% of the study rows and adopted only when the held-out 20% is no worse than no learning at all; the gate report rides in brain.json.
 

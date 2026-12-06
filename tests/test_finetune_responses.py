@@ -132,6 +132,196 @@ def test_pipeline_step_count_respects_env(tmp_path, monkeypatch):
     assert learning_rate > 0
 
 
+def _chat_record(prompt="12 + 30", answer="42"):
+    return {"task": "arithmetic_answer",
+            "messages": [{"role": "user", "content": prompt},
+                         {"role": "assistant", "content": answer}],
+            "target": {"answer": answer}}
+
+
+class _FakeChatTokenizer:
+    """Character-id tokenizer with plain-string chat templates.
+
+    apply_chat_template(messages, add_generation_prompt=True) returns the
+    configured prompt prefix (with a generation prompt), the plain call returns
+    the full rendering; encode() is ord() per character so a string prefix is
+    also a token prefix unless a test overrides prefix_ids.
+    """
+
+    def __init__(self, prefix, full, prefix_ids=None):
+        self.prefix = prefix
+        self.full = full
+        self.prefix_ids = prefix_ids
+        self.template_calls = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        self.template_calls.append((messages, tokenize, add_generation_prompt))
+        return self.prefix if add_generation_prompt else self.full
+
+    def encode(self, text, add_special_tokens=True):
+        if self.prefix_ids is not None and text == self.prefix:
+            return list(self.prefix_ids)
+        return [ord(ch) for ch in text]
+
+
+def test_prompt_masking_sets_prompt_tokens_to_ignore():
+    pipeline = _load("helix_finetune_mask1", "finetune_pipeline.py")
+    prefix = "<user>12 + 30</user><assistant>"
+    full = prefix + "42"
+    tokenizer = _FakeChatTokenizer(prefix, full)
+    record = _chat_record()
+    example = pipeline._supervised_example(record, tokenizer, True)
+    assert example == (full, prefix)
+    batch = pipeline._tokenize(tokenizer, [example])
+    ids = batch["input_ids"][0]
+    labels = batch["labels"][0]
+    prefix_ids = [ord(ch) for ch in prefix]
+    assert ids[:len(prefix_ids)] == prefix_ids
+    assert labels[:len(prefix_ids)] == [-100] * len(prefix_ids)
+    assert labels[len(prefix_ids):] == ids[len(prefix_ids):]
+    assert all(label != -100 for label in labels[len(prefix_ids):])
+    assert set(batch["attention_mask"][0]) == {1}
+    prefix_calls = [call for call in tokenizer.template_calls
+                    if call[2] is True]
+    assert len(prefix_calls) == 1
+    assert prefix_calls[0][0] == [record["messages"][0]]
+    assert prefix_calls[0][1] is False
+
+
+def test_prompt_masking_pads_only_answer_labels_and_masks_short_rows():
+    pipeline = _load("helix_finetune_mask2", "finetune_pipeline.py")
+    tokenizer = _FakeChatTokenizer("P|", "P|A")
+    record = _chat_record()
+    masked = pipeline._supervised_example(record, tokenizer, True)
+    plain = "zz"
+    batch = pipeline._tokenize(tokenizer, [masked, plain])
+    width = len(batch["input_ids"][0])
+    assert width == len("P|A")
+    assert batch["labels"][0] == [-100, -100, ord("A")]
+    assert batch["input_ids"][1] == [ord("z"), ord("z"), 0]
+    assert batch["attention_mask"][1] == [1, 1, 0]
+    assert batch["labels"][1] == [ord("z"), ord("z"), 0]
+    assert len(batch["labels"][0]) == width
+
+
+def test_prompt_masking_falls_back_to_current_behaviour():
+    pipeline = _load("helix_finetune_mask3", "finetune_pipeline.py")
+    record = _chat_record()
+    tokenizer = _FakeChatTokenizer("P|", "P|A")
+    # toggle off / no tokenizer -> plain full text, unmasked tokenization
+    assert pipeline._supervised_example(record, tokenizer, False) == "P|A"
+    assert pipeline._supervised_example(record, None, True).startswith(
+        "Task: arithmetic_answer")
+    unmasked = pipeline._tokenize(tokenizer, ["P|A"])
+    assert unmasked["labels"][0] == unmasked["input_ids"][0]
+    # template string is not a prefix of the full rendering -> fallback
+    mismatched = _FakeChatTokenizer("Q|", "P|A")
+    assert pipeline._supervised_example(record, mismatched, True) == "P|A"
+    # a broken template can only make the sample unmasked
+    class Broken:
+        def apply_chat_template(self, *args, **kwargs):
+            raise ValueError("no chat template")
+        def encode(self, text, add_special_tokens=True):
+            return [1]
+    fallback = pipeline._supervised_example(record, Broken(), True)
+    assert fallback.startswith("Task: arithmetic_answer")
+    # fewer than two messages: nothing to mask
+    single = {"task": "t",
+              "messages": [{"role": "user", "content": "q"}],
+              "target": {"answer": "a"}}
+    assert pipeline._supervised_example(single, tokenizer, True) == "P|A"
+    # a prefix that tokenizes differently from the full text is not masked
+    bad_ids = _FakeChatTokenizer("P|", "P|A", prefix_ids=[999, 1000])
+    example = pipeline._supervised_example(record, bad_ids, True)
+    batch = pipeline._tokenize(bad_ids, [example])
+    assert batch["labels"][0] == batch["input_ids"][0]
+    # prefix equal to the whole text would leave no answer tokens: unmasked
+    all_prompt = _FakeChatTokenizer("P|A", "P|A")
+    example = pipeline._supervised_example(record, all_prompt, True)
+    batch = pipeline._tokenize(all_prompt, [example])
+    assert batch["labels"][0] == batch["input_ids"][0]
+
+
+def test_prompt_masking_uses_the_shared_token_prefix():
+    pipeline = _load("helix_finetune_mask4", "finetune_pipeline.py")
+    record = _chat_record()
+    tokenizer = _FakeChatTokenizer("P|", "P|A")
+    # The separately encoded prefix shares only its first token with the full
+    # text (a BPE boundary merge): the honest behaviour is to mask exactly the
+    # shared prompt tokens and keep the rest trained.
+    tokenizer.encode = lambda text, add_special_tokens=True: (
+        [ord("P"), 999] if text == "P|" else [ord("P"), ord("|"), ord("A")])
+    example = pipeline._supervised_example(record, tokenizer, True)
+    batch = pipeline._tokenize(tokenizer, [example])
+    assert batch["input_ids"][0] == [ord("P"), ord("|"), ord("A")]
+    assert batch["labels"][0] == [-100, ord("|"), ord("A")]
+
+
+def test_adapter_setting_bounds_and_defaults(monkeypatch):
+    pipeline = _load("helix_finetune_bounds", "finetune_pipeline.py")
+    for name in ("FINETUNE_LEARNING_RATE", "FINETUNE_LORA_RANK",
+                 "FINETUNE_MASK_PROMPTS", "FINETUNE_SELF_TUNE"):
+        monkeypatch.delenv(name, raising=False)
+    assert pipeline._learning_rate() == pytest.approx(pipeline.TINY_CONFIG["learning_rate"])
+    assert pipeline._lora_rank() == pipeline.LORA_CONFIG["r"]
+    assert pipeline._mask_prompts_enabled() is True
+    for value in (1e-6, 5e-5, 1e-2):
+        monkeypatch.setenv("FINETUNE_LEARNING_RATE", str(value))
+        assert pipeline._learning_rate() == pytest.approx(value)
+    for bad in ("1e-7", "0.0101", "0", "-1", "nan", "inf", "abc"):
+        monkeypatch.setenv("FINETUNE_LEARNING_RATE", bad)
+        with pytest.raises(ValueError):
+            pipeline._learning_rate()
+    monkeypatch.delenv("FINETUNE_LEARNING_RATE")
+    for value in (1, 8, 64):
+        monkeypatch.setenv("FINETUNE_LORA_RANK", str(value))
+        assert pipeline._lora_rank() == value
+    for bad in ("0", "65", "-1", "8.5", "abc"):
+        monkeypatch.setenv("FINETUNE_LORA_RANK", bad)
+        with pytest.raises(ValueError):
+            pipeline._lora_rank()
+    for raw, expected in (("1", True), ("on", True), ("0", False),
+                          ("off", False), ("no", False), ("disabled", False),
+                          (" false ", False)):
+        monkeypatch.setenv("FINETUNE_MASK_PROMPTS", raw)
+        assert pipeline._mask_prompts_enabled() is expected
+    monkeypatch.setenv("FINETUNE_LORA_RANK", "97")
+    with pytest.raises(ValueError):
+        pipeline._adapter_settings()
+
+
+def test_learning_rate_env_overrides_the_default(monkeypatch):
+    monkeypatch.setenv("FINETUNE_SELF_TUNE", "off")
+    monkeypatch.setenv("FINETUNE_LEARNING_RATE", "1e-5")
+    monkeypatch.setenv("FINETUNE_MAX_STEPS", "7")
+    pipeline = _load("helix_finetune_lr", "finetune_pipeline.py")
+    steps, learning_rate = pipeline._self_tuned()
+    assert steps == 7
+    assert learning_rate == pytest.approx(1e-5)
+    monkeypatch.setenv("FINETUNE_LEARNING_RATE", "1e-1")
+    with pytest.raises(ValueError):
+        pipeline._self_tuned()
+
+
+def test_summary_fields_record_mask_lr_and_rank(monkeypatch):
+    pipeline = _load("helix_finetune_summary", "finetune_pipeline.py")
+    monkeypatch.setenv("FINETUNE_SELF_TUNE", "off")
+    monkeypatch.setenv("FINETUNE_MASK_PROMPTS", "0")
+    monkeypatch.setenv("FINETUNE_LEARNING_RATE", "5e-5")
+    monkeypatch.setenv("FINETUNE_LORA_RANK", "32")
+    settings = pipeline._adapter_settings()
+    assert settings["mask_prompts"] is False
+    assert settings["learning_rate_used"] == pytest.approx(5e-5)
+    assert settings["lora_rank"] == 32
+    fields = pipeline._summary_metric_fields(settings)
+    assert fields == {"mask_prompts": False,
+                      "learning_rate_used": pytest.approx(5e-5),
+                      "lora_rank": 32}
+    summary = {"base_model": "base", "phase": "full", **fields}
+    assert json.dumps(summary)  # the summary the pipeline writes stays JSON-safe
+    assert {"mask_prompts", "learning_rate_used", "lora_rank"} <= set(summary)
+
+
 def test_pipeline_out_dir_is_env_overridable(tmp_path, monkeypatch):
     pytest.importorskip("pytest")
     # The module reads FINETUNE_OUT_DIR at import time; load a fresh copy.

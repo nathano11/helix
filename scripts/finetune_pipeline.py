@@ -31,12 +31,26 @@ checkpoint, so the whole model loads without the ~105.8 GiB shadow.
 FINETUNE_PHASE=load  -> load, verify the fused embedding, print memory, stop
 FINETUNE_PHASE=step  -> load + one real forward/backward/optimizer step (loss printed)
 FINETUNE_PHASE=full  -> load + Trainer run (20 steps) + eval + finetune-out/summary.json
+
+Next-candidate knobs (all validated before the heavy model load):
+  FINETUNE_MASK_PROMPTS   prompt-masked SFT switch (default on): for records
+                          with a chat "messages" list the prompt prefix is set
+                          to -100 so the loss trains only on the assistant
+                          answer; 0/off/false/no disables it (labels fall back
+                          to the previous full-text behaviour).
+  FINETUNE_LEARNING_RATE  finite learning rate in [1e-6, 1e-2] (default
+                          TINY_CONFIG 2e-4); wins over the self-tuned store.
+  FINETUNE_LORA_RANK      LoRA r, integer 1..64 (default 8), passed to
+                          LoraConfig.
+The summary records mask_prompts, learning_rate_used and lora_rank so an
+operator can compare candidates honestly.
 """
 from __future__ import annotations
 
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import random
 import sys
@@ -54,27 +68,6 @@ NGRAM_MODE = os.environ.get("FINETUNE_NGRAM_MODE", "auto").strip().lower()
 MIN_AVAIL_GIB = float(os.environ.get("FINETUNE_MIN_AVAIL_GIB", "100"))
 
 
-def _self_tuned():
-    """The step count comes from FINETUNE_MAX_STEPS unless the self-tuned
-    consumer is explicitly enabled (HELIX_SELF_TUNE=on + a state dir). The
-    runner exports FINETUNE_MAX_STEPS for the operator; before this fix the
-    env was silently ignored and every run used 20 steps."""
-    steps = MAX_STEPS
-    lr = TINY_CONFIG["learning_rate"]
-    if os.environ.get("FINETUNE_SELF_TUNE") != "on":
-        return steps, lr
-    try:
-        from qwen_learning.self_tune import SelfTune
-        state = os.environ.get("FINETUNE_SELF_TUNE_STATE")
-        if not state:
-            return steps, lr
-        tune = SelfTune(state)
-        return (int(tune.current("finetune.max_steps", "finetune")),
-                float(tune.current("finetune.learning_rate", "finetune")))
-    except (OSError, ValueError, ImportError):
-        return steps, lr
-
-
 OUT_DIR = Path(os.environ.get("FINETUNE_OUT_DIR", "finetune-out"))
 LORA_CONFIG = {"r": 8, "lora_alpha": 16, "lora_dropout": 0.05,
                 "target_modules": ["q_proj", "v_proj"]}
@@ -82,6 +75,99 @@ TINY_CONFIG = {"num_train_epochs": 1, "per_device_train_batch_size": 1,
                "learning_rate": 2e-4, "max_steps": 20,
                "logging_steps": 5, "save_steps": 20,
                "output_dir": str(OUT_DIR)}
+LEARNING_RATE_BOUNDS = (1e-6, 1e-2)
+LORA_RANK_BOUNDS = (1, 64)
+
+
+def _env_flag(name, default=True):
+    """A boolean FINETUNE_* switch: 0/off/false/no/disabled turn it off."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "off", "false", "no", "disabled")
+
+
+def _mask_prompts_enabled():
+    """FINETUNE_MASK_PROMPTS: default on for chat-messages records."""
+    return _env_flag("FINETUNE_MASK_PROMPTS", True)
+
+
+def _validated_learning_rate(value, source="FINETUNE_LEARNING_RATE"):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(source + " must be a number in [1e-6, 1e-2]") from None
+    if (not math.isfinite(number)
+            or not LEARNING_RATE_BOUNDS[0] <= number <= LEARNING_RATE_BOUNDS[1]):
+        raise ValueError(source + " must be finite and in [1e-6, 1e-2]")
+    return number
+
+
+def _learning_rate():
+    """FINETUNE_LEARNING_RATE, validated, or the TINY_CONFIG default."""
+    raw = os.environ.get("FINETUNE_LEARNING_RATE")
+    if raw is None or not raw.strip():
+        return float(TINY_CONFIG["learning_rate"])
+    return _validated_learning_rate(raw)
+
+
+def _lora_rank():
+    """FINETUNE_LORA_RANK (integer 1..64) or the LORA_CONFIG default."""
+    raw = os.environ.get("FINETUNE_LORA_RANK")
+    if raw is None or not raw.strip():
+        return int(LORA_CONFIG["r"])
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ValueError("FINETUNE_LORA_RANK must be an integer in [1, 64]") from None
+    if not LORA_RANK_BOUNDS[0] <= value <= LORA_RANK_BOUNDS[1]:
+        raise ValueError("FINETUNE_LORA_RANK must be an integer in [1, 64]")
+    return value
+
+
+def _self_tuned():
+    """Step count and LR for this run.
+
+    FINETUNE_MAX_STEPS sets the step count. FINETUNE_SELF_TUNE=on + a state dir
+    can replace both from the self-tuned store; an explicit
+    FINETUNE_LEARNING_RATE always wins over the store. Every LR is validated to
+    the finite [1e-6, 1e-2] band."""
+    steps = MAX_STEPS
+    explicit_lr = None
+    raw_lr = os.environ.get("FINETUNE_LEARNING_RATE")
+    if raw_lr is not None and raw_lr.strip():
+        explicit_lr = _validated_learning_rate(raw_lr)
+    base_lr = explicit_lr if explicit_lr is not None else float(TINY_CONFIG["learning_rate"])
+    if os.environ.get("FINETUNE_SELF_TUNE") != "on":
+        return steps, base_lr
+    try:
+        from qwen_learning.self_tune import SelfTune
+        state = os.environ.get("FINETUNE_SELF_TUNE_STATE")
+        if not state:
+            return steps, base_lr
+        tune = SelfTune(state)
+        tuned_steps = int(tune.current("finetune.max_steps", "finetune"))
+        tuned_lr = _validated_learning_rate(
+            tune.current("finetune.learning_rate", "finetune"),
+            "self-tuned finetune learning rate")
+        return tuned_steps, (explicit_lr if explicit_lr is not None else tuned_lr)
+    except (OSError, ValueError, ImportError):
+        return steps, base_lr
+
+
+def _adapter_settings():
+    """One run's validated adapter settings (also the summary's honest record)."""
+    steps, learning_rate = _self_tuned()
+    return {"mask_prompts": _mask_prompts_enabled(),
+            "learning_rate_used": float(learning_rate),
+            "lora_rank": _lora_rank(), "max_steps": int(steps)}
+
+
+def _summary_metric_fields(settings):
+    """The three comparison fields the next-candidate summary must carry."""
+    return {"mask_prompts": bool(settings["mask_prompts"]),
+            "learning_rate_used": float(settings["learning_rate_used"]),
+            "lora_rank": int(settings["lora_rank"])}
 
 
 def _load_records() -> list[dict]:
@@ -119,6 +205,46 @@ def _training_text(record: dict, tokenizer=None) -> str:
     return ("Task: " + record.get("task", "") +
             "\nInput: " + json.dumps(record.get("input", {}), sort_keys=True) +
             "\nVerified target: " + json.dumps(record["target"], sort_keys=True))
+
+
+def _encode_ids(tokenizer, text):
+    """Token ids for one text via the tokenizer's single-text path."""
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=True)
+    except TypeError:
+        ids = tokenizer.encode(text)
+    if hasattr(ids, "ids"):
+        ids = ids.ids
+    return [int(item) for item in (ids or [])]
+
+
+def _supervised_example(record: dict, tokenizer=None, mask_prompts=True):
+    """(full_text, prompt_prefix|None) for one supervised record.
+
+    Chat-messages records keep the exact chat rendering. With prompt masking
+    enabled the prompt prefix is rendered separately through
+    tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True)
+    and returned only when it is a genuine string prefix of the full rendering.
+    Any error, a non-string prefix, an empty prefix or a mismatch falls back to
+    the previous plain-text behaviour - the answer is never silently dropped and
+    a broken template can only make the sample unmasked, never corrupt.
+    """
+    full = _training_text(record, tokenizer)
+    if not mask_prompts or tokenizer is None:
+        return full
+    messages = record.get("messages")
+    if not (isinstance(messages, list) and len(messages) >= 2):
+        return full
+    try:
+        prefix = tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True)
+    except (TypeError, ValueError, RuntimeError, AttributeError):
+        return full
+    if not isinstance(prefix, str) or not prefix.strip():
+        return full
+    if not full.startswith(prefix):
+        return full
+    return (full, prefix)
 
 
 def _meminfo() -> dict:
@@ -165,26 +291,56 @@ def _mem_report(tag: str) -> str:
 
 
 def _tokenize(tokenizer, texts):
-    # The custom Qwen4 tokenizer's batch path is hostile to the
-    # Trainer (tiktoken-backed). Encode per text and pad by hand.
+    """Tokenize, pad and build labels by hand.
+
+    The custom Qwen4 tokenizer's batch path is hostile to the Trainer
+    (tiktoken-backed). Items may be plain strings or (full_text, prompt_prefix)
+    pairs; for a pair the prompt tokens are set to -100 so the causal-LM loss
+    only trains the assistant answer. The shared leading token ids are compared
+    rather than assumed: a BPE boundary merge can make the separately encoded
+    prefix differ in its last token, in which case the common token prefix is
+    masked. A prefix with no shared token prefix, or one as long as the whole
+    text, falls back to unmasked labels.
+    """
     pad_id = getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", None) or 0
-    encoded = []
-    for text in texts:
-        try:
-            ids = tokenizer.encode(text, add_special_tokens=True)
-        except TypeError:
-            ids = tokenizer.encode(text)
-        if hasattr(ids, "ids"):
-            ids = ids.ids
-        ids = [int(i) for i in (ids or [])][:256]
-        encoded.append(ids)
-    width = min(256, max((len(ids) for ids in encoded), default=1))
-    input_ids = []
-    for ids in encoded:
-        input_ids.append((ids + [pad_id] * width)[:width])
-    return {"input_ids": input_ids,
-            "attention_mask": [[1 if t != pad_id else 0 for t in row] for row in input_ids],
-            "labels": [row[:] for row in input_ids]}
+    rows = []
+    for item in texts:
+        if isinstance(item, tuple) and len(item) == 2:
+            full, prefix = item
+        else:
+            full, prefix = item, None
+        ids = _encode_ids(tokenizer, full)[:256]
+        labels = list(ids)
+        masked = False
+        if prefix is not None:
+            try:
+                prefix_ids = _encode_ids(tokenizer, prefix)[:256]
+            except (TypeError, ValueError, RuntimeError, AttributeError, IndexError):
+                prefix_ids = None
+            if prefix_ids and len(prefix_ids) < len(ids):
+                # Mask the shared leading token ids; a boundary merge can make
+                # the last separately-encoded prefix token differ, and masking
+                # only the genuine prompt tokens is always safe.
+                shared = 0
+                while (shared < len(prefix_ids)
+                       and prefix_ids[shared] == ids[shared]):
+                    shared += 1
+                if shared:
+                    labels = [-100] * shared + ids[shared:]
+                    masked = True
+        rows.append((ids, labels, masked))
+    width = min(256, max((len(ids) for ids, _labels, _masked in rows), default=1))
+    input_ids, attention_mask, labels_out = [], [], []
+    for ids, labels, masked in rows:
+        row = (ids + [pad_id] * width)[:width]
+        input_ids.append(row)
+        attention_mask.append([1 if token != pad_id else 0 for token in row])
+        if masked:
+            labels_out.append(labels[:width] + [-100] * max(0, width - len(labels)))
+        else:
+            labels_out.append(row[:])
+    return {"input_ids": input_ids, "attention_mask": attention_mask,
+            "labels": labels_out}
 
 
 def _device_of(model, fallback):
@@ -266,6 +422,14 @@ def main() -> int:
         print("fine-tune pipeline: blocked honestly - too few verified records "
               f"({len(records)}); run export-dataset first.", flush=True)
         return 0
+    # Validate every next-candidate knob before the (huge) model load; an
+    # invalid value is an honest refusal, not a silently different run.
+    try:
+        settings = _adapter_settings()
+    except ValueError as exc:
+        print("fine-tune pipeline: blocked honestly - invalid adapter settings: "
+              + str(exc), flush=True)
+        return 4
     random.Random(20261205).shuffle(records)
     split = max(1, len(records) // 5)
     val_records, train_records = records[:split], records[split:]
@@ -288,7 +452,9 @@ def main() -> int:
           f"{len(val_records)} val verified records, base {base_model}, "
           f"dtype {DTYPE}, grad_checkpoint {GRAD_CHECKPOINT}, "
           f"device_map {device_map or 'cpu'}, phase {PHASE}, "
-          f"ngram_mode {NGRAM_MODE}", flush=True)
+          f"ngram_mode {NGRAM_MODE}, mask_prompts {settings['mask_prompts']}, "
+          f"lr {settings['learning_rate_used']}, "
+          f"lora_rank {settings['lora_rank']}", flush=True)
     loader = None
     ngram_loader = None
     if device is not None and NGRAM_MODE != "off":
@@ -393,7 +559,7 @@ def main() -> int:
     if PHASE == "load":
         print("PHASE_LOAD_OK", flush=True)
         return 0
-    lora = LoraConfig(task_type="CAUSAL_LM", r=LORA_CONFIG["r"],
+    lora = LoraConfig(task_type="CAUSAL_LM", r=settings["lora_rank"],
                       lora_alpha=LORA_CONFIG["lora_alpha"],
                       lora_dropout=LORA_CONFIG["lora_dropout"],
                       target_modules=LORA_CONFIG["target_modules"])
@@ -402,13 +568,16 @@ def main() -> int:
     print(f"fine-tune pipeline: LoRA adapter attached, "
           f"{trainable_params} trainable parameters", flush=True)
     _mem_report("after-peft")
-    train_texts = [_training_text(record, tokenizer) for record in train_records]
-    val_texts = [_training_text(record, tokenizer) for record in val_records]
-    train_set = _tokenize(tokenizer, train_texts)
-    val_set = _tokenize(tokenizer, val_texts)
-    tuned_steps, tuned_lr = _self_tuned()
+    train_examples = [_supervised_example(record, tokenizer,
+                                           settings["mask_prompts"])
+                      for record in train_records]
+    val_examples = [_supervised_example(record, tokenizer,
+                                        settings["mask_prompts"])
+                    for record in val_records]
+    train_set = _tokenize(tokenizer, train_examples)
+    val_set = _tokenize(tokenizer, val_examples)
     if PHASE == "step":
-        _one_step(model, train_set, tuned_lr, device)
+        _one_step(model, train_set, settings["learning_rate_used"], device)
         _mem_report("after-step")
         print("PHASE_STEP_OK", flush=True)
         return 0
@@ -421,7 +590,8 @@ def main() -> int:
     if GRAD_CHECKPOINT:
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()
-    config = dict(TINY_CONFIG, max_steps=tuned_steps, learning_rate=tuned_lr)
+    config = dict(TINY_CONFIG, max_steps=settings["max_steps"],
+                  learning_rate=settings["learning_rate_used"])
     history = None
     eval_loss = None
     try:
@@ -438,7 +608,8 @@ def main() -> int:
               "falling back to the manual measured loop", flush=True)
         import traceback
         traceback.print_exc()
-        history = _manual_train(model, train_set, tuned_steps, tuned_lr, device)
+        history = _manual_train(model, train_set, settings["max_steps"],
+                                settings["learning_rate_used"], device)
     _mem_report("after-train")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(OUT_DIR)
@@ -455,6 +626,7 @@ def main() -> int:
                "config": config, "output_dir": str(OUT_DIR),
                "phase": PHASE, "ngram_streaming_loader": ngram_loader is not None,
                "trainable_parameters": trainable_params,
+               **_summary_metric_fields(settings),
                "dataset": {"path": str(dataset_path), "sha256": dataset_sha,
                            "records": len(records), "trainable_records": len(records) - len(val_records)},
                "activation": "not_activated",

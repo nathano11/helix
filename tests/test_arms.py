@@ -619,8 +619,8 @@ class TestArms(unittest.TestCase):
         self.assertFalse(verify_receipt(receipt))
 
     def test_schema_contains_only_allowlisted_jobs(self):
-        self.assertEqual(len(registry_schema()['oneOf']), 4)
-        self.assertEqual(len(tools_schema()), 4)
+        self.assertEqual(len(registry_schema()['oneOf']), 5)
+        self.assertEqual(len(tools_schema()), 5)
         factor_schema = next(s for s in registry_schema()['oneOf']
                              if s['properties']['kind']['const'] == 'integer_factorization')
         self.assertNotIn('maximum', factor_schema['properties']['problem']['properties']['n'])

@@ -42,6 +42,9 @@ the complexity. Rejected = measured or reasoned away.
 
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
+26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+27. **Shortcut domain survey**: Dickman-rho smoothness scheduling and reimann prime-window calibration recorded as the next calibration layer (estimates only, measured before adoption); homonculus SAT engines parked as a future tool kind behind the tower.
+
 25. **Tower tool kind**: LANDED - the bit-sliced inverse-tower engine (Theorems A-H) is now a verified HELIX job kind with the independent parity re-check; n = 64 solves in milliseconds inside receipts, verified pairs only, tamper-tested.
 
 24. **ECPP-essential crown**: r = 36893488147419104491 (66-bit) with unsmooth n-1 AND n+1 - BLS75, Pocklington and Morrison all measured None, so the downrun is the ONLY exact certifier; the 130-bit receipt (64-bit factor + r) verifies in 14.9 s with verify_receipt True. The certification ladder is complete from trial to ECPP.

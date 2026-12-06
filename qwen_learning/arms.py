@@ -88,7 +88,7 @@ _SIQS_THRESHOLD = 10.0
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
-          "inverse_tower")
+          "inverse_tower", "partial_factor")
 _VERIFIER_PRIMES: tuple[int, ...] | None = None
 _VERIFIER_PRIMES_LIMIT = 0
 _STRATEGIES = {
@@ -99,6 +99,7 @@ _STRATEGIES = {
                 "tiered_compact"),
     PATTERN_KIND: pattern_strategies(),
     "inverse_tower": ("bitsliced",),
+    "partial_factor": ("coppersmith",),
 }
 
 
@@ -120,6 +121,9 @@ def _work_units(kind: str, strategy: str) -> dict[str, str]:
     if kind == "inverse_tower":
         return {"work_unit": "tower_bitsliced_word_op",
                 "verified_work_unit": "tower_parity_recheck"}
+    if kind == "partial_factor":
+        return {"work_unit": "coppersmith_shortcut_probe",
+                "verified_work_unit": "coppersmith_probe_with_exact_prime_check"}
     if kind == _KINDS[0]:
         return {"work_unit": "integer_objective_evaluation",
                 "verified_work_unit": "integer_objective_evaluation"}
@@ -173,6 +177,15 @@ def validate_job(job: Any) -> dict[str, Any]:
     _keys(job["budget"], {"max_evaluations", "timeout_ms"}, "budget")
     _integer(job["budget"]["max_evaluations"], 1, MAX_EVALUATIONS, "max_evaluations")
     _integer(job["budget"]["timeout_ms"], 1, MAX_TIMEOUT_MS, "timeout_ms")
+    if job["kind"] == "partial_factor":
+        if job["verify"] != "independent_prime_product":
+            raise InvalidJob("unsupported verifier for partial_factor")
+        _keys(job["problem"], {"n", "p_guess"}, "problem")
+        _integer(job["problem"]["n"], 2, 10**200, "n")
+        _integer(job["problem"]["p_guess"], 2, 10**200, "p_guess")
+        if job["problem"]["p_guess"] >= job["problem"]["n"]:
+            raise InvalidJob("p_guess must be below n")
+        return job
     if job["kind"] == "inverse_tower":
         if job["verify"] != "independent_parity_check":
             raise InvalidJob("unsupported verifier for inverse_tower")
@@ -1447,6 +1460,21 @@ def _solve_tower(job: dict, strategy: str, budget: _Budget) -> dict:
             "word_ops": int(result["word_ops"])}
 
 
+def _solve_partial(job: dict, strategy: str, budget: _Budget) -> dict:
+    """Coppersmith's shortcut: recover a factor within n**(1/4) of the
+    supplied guess. The candidate factors go through the normal exact
+    checker, so the lattice/scan can never produce a false factor."""
+    try:
+        from .coppersmith import small_root
+    except ImportError:
+        raise ValueError("the pinned coppersmith module is unavailable")
+    problem = job["problem"]
+    divisor = small_root(problem["n"], problem["p_guess"], budget=budget)
+    if divisor is None:
+        raise ValueError("no factor lies within n**(1/4) of the guess")
+    return {"factors": sorted([divisor, problem["n"] // divisor])}
+
+
 def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
     budget.check()
     if job["kind"] == PATTERN_KIND:
@@ -1611,7 +1639,8 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
     deadline = started + job["budget"]["timeout_ms"] / 1000
     budget = _Budget(job["budget"]["max_evaluations"], deadline)
     solver = {_KINDS[0]: _minimize, _KINDS[1]: _factor, PATTERN_KIND: solve_pattern,
-              "inverse_tower": _solve_tower}[kind]
+              "inverse_tower": _solve_tower,
+              "partial_factor": _solve_partial}[kind]
     try:
         receipt["candidate"] = solver(job, strategy, budget)
     except BudgetExhausted as exc:
@@ -1747,7 +1776,15 @@ def registry_schema() -> dict:
                                                                  "items": {"type": "array",
                                                                              "minItems": 2, "maxItems": 2,
                                                                              "items": {"type": "integer"}}}}}}}
-    return {"oneOf": [minimize, factor, pattern_schema(), tower]}
+    partial = {"type": "object", "additionalProperties": False,
+               "required": ["kind", "problem", "budget", "verify"], "properties": {
+                   "kind": {"const": "partial_factor", "type": "string"}, "budget": budget,
+                   "verify": {"type": "string", "const": "independent_prime_product"},
+                   "problem": {"type": "object", "additionalProperties": False,
+                                "required": ["n", "p_guess"],
+                                "properties": {"n": {"type": "integer", "minimum": 2},
+                                               "p_guess": {"type": "integer", "minimum": 2}}}}}
+    return {"oneOf": [minimize, factor, pattern_schema(), tower, partial]}
 
 
 def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
@@ -1766,6 +1803,9 @@ def tool_schema(kind: str = "bounded_integer_minimization") -> dict:
         "inverse_tower": ("Recover the exact corner pairs matching partial 4-strand parity "
                           "observations via the bit-sliced tower (Theorems A-H); every returned "
                           "pair is re-verified independently. No code or commands accepted."),
+        "partial_factor": ("Coppersmith's shortcut: factor n exactly when a factor lies within "
+                            "n**(1/4) of the supplied guess - the informed-guess-to-proof bridge; "
+                            "the recovered factors are certified by the independent exact checker."),
     }
     return {"type": "function", "function": {
         "name": "solve_" + kind,

@@ -1,15 +1,18 @@
 # WALLET — the opt-in, gated agent wallet
 
 `qwen_learning/wallet.py` is a deliberately small Bitcoin P2WPKH wallet
-surface for the harness: read an address, look up a balance, request a
-spend, and (ask mode) return a signed transaction for the operator to
-broadcast. It is a **library**, not a chat/tool capability: nothing in the
-agent loop, the service API, or the harness tool schema can reach it yet.
-That gap is intentional - money is the one surface that ships behind a
-review step - and it is recorded under "Not wired in" below.
+for the harness: read an address, look up a balance, request a spend, and
+(ask mode) return a signed transaction for the operator to broadcast. It
+is **operator-only**: the only surfaces are the token-gated `GET`/`POST
+/api/wallet` endpoint on the local service and the `wallet` CLI
+subcommand. There is deliberately no harness tool, chat command, or
+autocommand for it, so the model loop cannot request or approve money -
+approval stays an operator action.
 
-Status: opt-in only, testnet by default, 20 tests / 77 subtests green
-(`python -m pytest tests/test_wallet.py -q`).
+Status: opt-in only, OFF by default, testnet by default; 29 tests / 94
+subtests green in this file, 57 tests / 130 subtests together with the
+service suite
+(`python -m pytest tests/test_wallet.py tests/test_service.py -q`).
 
 Dependencies: `ecdsa` (pure Python secp256k1) is declared in
 `pyproject.toml` so it installs with the package; the wallet is the only
@@ -40,6 +43,98 @@ module that uses it. Nothing else in the harness needs it.
 - **Network claims are honest.** `balance` only reports `satoshis` when the
   Blockstream API answered; on any error it returns `{"error": ...}` and no
   number. A failed UTXO fetch rejects the spend instead of inventing one.
+
+## Operator surface: the service API and the wallet CLI
+
+The wallet is wired behind two **operator-facing** surfaces and nothing
+else. Both use the same module, state dir, safety contract, and ask-mode
+flow; both are OFF until `HELIX_WALLET_ENABLED=on`, and both are testnet
+unless `HELIX_WALLET_NETWORK=mainnet` is explicit.
+
+### Service API
+
+`POST /api/wallet` takes exactly `{op, to, satoshis, memo, request_id}`:
+
+| op | What it does | Network |
+| --- | --- | --- |
+| `status` | `address()`: enabled, network, address (never the WIF) | no |
+| `balance` | confirmed balance in integer satoshis | yes |
+| `pending` | spend requests still awaiting approval (read-only) | no |
+| `request` | validate and persist a spend request (`to`, `satoshis`, `memo`) | no |
+| `approve` | sign one pending request (`request_id`) | yes |
+
+`GET /api/wallet` returns the same `status` dict with no network call.
+The routes sit inside the existing service guard: loopback Host check,
+Origin/Sec-Fetch-Site checks, and the `X-Qwen-Token` header. Unknown
+fields, unknown ops, and wrong types are 400; a bad wallet environment
+(e.g. an unknown network) is a 400 JSON error; a state dir that cannot be
+created/read is a 503 JSON error - no traceback is ever returned. With the
+module off every op returns the wallet's own honest
+`{"enabled": false, "reason": "HELIX_WALLET_ENABLED is not on"}`.
+
+```powershell
+# enable once (the serve and the CLI both read these; they are off otherwise)
+$env:HELIX_WALLET_ENABLED = "on"         # required to arm the module
+$env:HELIX_WALLET_NETWORK = "testnet"    # the default; mainnet must be explicit
+$env:HELIX_WALLET_WIF = "<wif>"          # only place the key is ever read from
+$env:HELIX_WALLET_MAX_SATOSHIS = "10000" # hard cap, default
+# $env:HELIX_WALLET_AUTO_SPEND = "on"    # ask mode is the default; leave unset
+
+python -B -m qwen_learning --state <state> serve --port 8092 --token <token>
+```
+
+```powershell
+# status (no network call, no key)
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>"
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>" `
+  -H "Content-Type: application/json" -d '{"op":"status"}'
+
+# request a spend: dust (546) <= satoshis <= cap
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>" `
+  -H "Content-Type: application/json" `
+  -d '{"op":"request","to":"tb1q...","satoshis":1000,"memo":"operator note"}'
+
+# what is awaiting approval (read-only)
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>" `
+  -H "Content-Type: application/json" -d '{"op":"pending"}'
+
+# approve: ask mode signs and returns signed_hex; it does NOT broadcast
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>" `
+  -H "Content-Type: application/json" `
+  -d '{"op":"approve","request_id":"<request_id>"}'
+
+# balance: the other network call, an honest error when offline
+curl.exe -s http://127.0.0.1:8092/api/wallet -H "X-Qwen-Token: <token>" `
+  -H "Content-Type: application/json" -d '{"op":"balance"}'
+```
+
+### Operator CLI
+
+The same operations from the operator's shell. The global `--state`
+selects the wallet state dir and every command prints JSON on stdout;
+nothing ever prints the WIF.
+
+```powershell
+python -B -m qwen_learning --state <state> wallet status
+python -B -m qwen_learning --state <state> wallet pending
+python -B -m qwen_learning --state <state> wallet balance
+python -B -m qwen_learning --state <state> wallet request tb1q... 1000 "operator note"
+python -B -m qwen_learning --state <state> wallet approve <request_id>
+```
+
+`request` returns `{"status": "pending_approval", "request_id": ...}` or
+`{"status": "rejected", "error": ...}` (cap, dust, address, memo); the
+same bounds apply through the API and the CLI because both call the same
+`Wallet` methods. `approve` in ask mode returns
+`{"status": "signed_awaiting_operator", "signed_hex": ...}` for the
+operator to broadcast; it returns the signed hex even if a later broadcast
+fails in auto mode. A request can be approved once.
+
+**Why this cannot be model-driven:** the service route is only reachable
+with the serve token (plus the local Host/Origin checks), the CLI only
+from a shell, and there is intentionally no harness tool, chat command,
+or autocommand for the wallet. Nothing the model loop can emit resolves
+to `request` or `approve`.
 
 ## Keys and addresses
 
@@ -145,16 +240,18 @@ and audits the failure - the signature is not re-made.
   1-block target. No coin selection, RBF/CPFP, PSBT, or hardware wallet.
 - No fee bumping, no watch-only mode, no multi-signature.
 - Blockstream's API is the only network source; no fallback endpoint.
-- **Not wired in:** there is no CLI command, service endpoint, harness
-  tool, or chat command for the wallet. Wiring it in (a token-gated
-  `/api/wallet` with the same ask-mode operator approval, plus tests for
-  the exposure) is a deliberate next step, not an oversight.
+- **Operator-only, by design:** the only surfaces are the token-gated
+  `GET`/`POST /api/wallet` service route and the `wallet` CLI
+  subcommand. There is no harness tool, chat command, or autocommand for
+  the wallet, so the model loop cannot request or approve money; the
+  serve token (or process access) is the gate. This is not an oversight -
+  money is the one surface that keeps a human in front of every approval.
 
 ## Tests
 
 ```
-python -m pytest tests/test_wallet.py -q
-# 20 passed, 77 subtests passed
+python -m pytest tests/test_wallet.py tests/test_service.py -q
+# 57 passed, 130 subtests passed
 ```
 
 - `Bech32VectorTests`: BIP173/BIP350 generic and segwit vectors above,
@@ -165,6 +262,16 @@ python -m pytest tests/test_wallet.py -q
   derivation from WIF, network mismatch rejection, cap/dust/address
   rejection, ask-mode sign-without-broadcast, auto-spend broadcast, honest
   offline/insufficient-funds behavior, and the key never surfacing.
+- `WalletServiceSurfaceTests`: token required, OFF by default for all five
+  ops, GET status with no network call, request -> pending -> approve in
+  ask mode with the network mocked exactly as the library test does,
+  cap/dust/address rejections surfacing the wallet's own error, bad config
+  400 / broken state 503 as honest JSON, and the WIF absent from every
+  response body, pending file, and audit log.
+- `WalletCliTests`: the `wallet` subparser, the operator helper's
+  JSON-safe dicts from a temp state dir (no subprocess), the same
+  request/pending/approve flow with mocked network, and the `main()`
+  dispatch.
 
 ## References
 

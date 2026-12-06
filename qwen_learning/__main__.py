@@ -172,6 +172,20 @@ def build_parser():
     server.add_argument("--allow-model-weight-writes", action="store_true",
                         help="let model-proposed learned-weight changes through the "
                              "decision-invariant verified gate (off by default)")
+    wallet = sub.add_parser("wallet",
+                            help="Operator wallet: status, pending, balance, request, approve "
+                                 "(OFF unless HELIX_WALLET_ENABLED=on; testnet by default)")
+    wallet_sub = wallet.add_subparsers(dest="wallet_op", required=True)
+    wallet_sub.add_parser("status", help="Enabled/network/address; never touches the network")
+    wallet_sub.add_parser("pending", help="Spend requests awaiting approval, read-only")
+    wallet_sub.add_parser("balance", help="Confirmed balance from the Blockstream API (network call)")
+    wallet_request = wallet_sub.add_parser("request", help="Queue a spend inside the dust/cap bounds")
+    wallet_request.add_argument("to", help="native segwit destination (bc1.../tb1...)")
+    wallet_request.add_argument("satoshis", type=int, help="integer satoshis, dust <= amount <= cap")
+    wallet_request.add_argument("memo", nargs="?", default="", help="optional memo, at most 200 characters")
+    wallet_approve = wallet_sub.add_parser("approve",
+                                           help="Sign one pending request; ask mode only returns signed_hex")
+    wallet_approve.add_argument("request_id")
     inspect = sub.add_parser("router-inspect", help="Inspect source GGUF router shapes without loading weights")
     inspect.add_argument("models", nargs="+", type=Path)
     inspect.add_argument("--layer", type=int, default=0)
@@ -186,8 +200,35 @@ def build_parser():
     return parser
 
 
+def wallet_command(state, op, to=None, satoshis=None, memo="", request_id=None):
+    """The operator wallet's single CLI entry point. Returns the wallet's own
+    honest dict (JSON-safe, never the WIF). Deliberately not reachable from the
+    model loop: the operator CLI and the token-gated /api/wallet are the only
+    surfaces, and approval stays an operator action."""
+    from .wallet import Wallet
+    wallet = Wallet(Path(state))
+    if op == "status":
+        return wallet.address()
+    if op == "pending":
+        return wallet.pending()
+    if op == "balance":
+        return wallet.balance()
+    if op == "request":
+        return wallet.request_spend(to, satoshis, memo)
+    if op == "approve":
+        return wallet.approve_spend(request_id)
+    raise ValueError("wallet op must be status, pending, balance, request or approve")
+
+
 def main():
     args = build_parser().parse_args()
+    if args.command == "wallet":
+        output(wallet_command(args.state, args.wallet_op,
+                              to=getattr(args, "to", None),
+                              satoshis=getattr(args, "satoshis", None),
+                              memo=getattr(args, "memo", ""),
+                              request_id=getattr(args, "request_id", None)))
+        return
     if args.command in ("tune-batches", "batch-policy", "batch-rollback"):
         from .bottleneck_learning import BottleneckTuner
         tuner = BottleneckTuner(Path(args.state) / "bottlenecks")

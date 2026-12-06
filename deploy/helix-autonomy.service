@@ -1,0 +1,20 @@
+[Unit]
+Description=HELIX night autonomy driver (the model operates the harness through the gates)
+After=llama.service helix.service
+Wants=llama.service helix.service
+
+[Service]
+User=nollspark
+WorkingDirectory=/home/nollspark/helix
+Environment=PYTHONUNBUFFERED=1
+Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
+Environment=HELIX_HARNESS_TOOLS=on
+Environment=HELIX_SELF_TUNE=on
+Environment=HELIX_SELF_TUNE_STATE=/home/nollspark/helix-state
+ExecStart=/home/nollspark/helix/.venv/bin/python -B scripts/night_autonomy.py --state /home/nollspark/helix-state --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b --cycles 100000 --sleep 180
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

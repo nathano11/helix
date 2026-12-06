@@ -1,7 +1,7 @@
 [Unit]
 Description=HELIX organism harness
-After=network-online.target
-Wants=network-online.target
+After=network-online.target llama.service
+Wants=network-online.target llama.service
 
 [Service]
 User=nollspark
@@ -11,8 +11,8 @@ Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
 Environment=HELIX_SEARXNG_URL=http://127.0.0.1:8888
 Environment=HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
 ExecStart=/home/nollspark/helix/.venv/bin/python -m qwen_learning --state /home/nollspark/helix-state --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b serve --host 0.0.0.0 --port 8094 --token spark-helix-token
-# Restart=always also covers a plain "kill" of the process: the box's reload
-# path must not need a sudo password. systemctl stop still stops it.
+# Restart=always also covers a plain "kill" of the process: the reload path
+# must not require a sudo password. systemctl stop still stops it.
 Restart=always
 RestartSec=3
 TimeoutStopSec=15

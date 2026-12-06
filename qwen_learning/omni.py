@@ -147,5 +147,5 @@ def run_omni(state_path: Path, job: dict, *, cases: int = 28, workers: int = 1,
     return {"brain": brain, "episodes": episode_reports,
             "quantization": quant_report,
             "next": "report artifacts written (brain.json, combo-policy.json, "
-                    "combo-policy.json.int8.json); the consumed policy is combo-policy.json"},
+                    "combo-policy.json.int8.json); the consumed policy is combo-policy.json"}
 

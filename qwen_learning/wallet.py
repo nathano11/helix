@@ -358,6 +358,35 @@ class Wallet:
         except (ValueError, KeyError, TypeError) as exc:
             return {"enabled": True, "error": str(exc)[:200]}
 
+    def pending(self) -> dict:
+        """The pending-spend file, read-only: no audit entry, no mutation,
+        no network call. Rows are the requests still awaiting approval,
+        with their request data as the file holds it."""
+        if not self.enabled:
+            return {"enabled": False, "reason": "HELIX_WALLET_ENABLED is not on"}
+        pending_path = self.state_dir / "wallet-pending.json"
+        try:
+            data = (json.loads(pending_path.read_text(encoding="utf-8"))
+                    if pending_path.is_file() else {})
+        except (ValueError, OSError) as exc:
+            return {"enabled": True, "network": self.network,
+                    "error": "pending file unreadable: " + str(exc)[:160],
+                    "requests": [], "count": 0}
+        requests = data.get("requests") if isinstance(data, dict) else None
+        items = sorted(requests.items()) if isinstance(requests, dict) else ()
+        rows = []
+        for request_id, request in items:
+            if not isinstance(request, dict) or request.get("status") != "pending":
+                continue
+            rows.append({"request_id": request_id,
+                         "to": request.get("to"),
+                         "satoshis": request.get("satoshis"),
+                         "memo": request.get("memo", ""),
+                         "at": request.get("at"),
+                         "status": "pending"})
+        return {"enabled": True, "network": self.network,
+                "requests": rows, "count": len(rows)}
+
     def _validate_destination(self, to_address: str):
         decoded = bech32_decode(to_address)
         if decoded is None:

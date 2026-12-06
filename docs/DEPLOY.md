@@ -8,10 +8,11 @@ kept in ~/restart-nathan-llm.sh on the Spark.
 
 | Port | Process | Notes |
 |---|---|---|
-| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, --cache-reuse 256, alias qwen4-35b-a3b |
+| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | llama.service; ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, -b 4096 -ub 1024, alias qwen4-35b-a3b |
 | 8094 | HELIX organism harness (systemd helix.service) | token spark-helix-token, 0.0.0.0 |
 | 8888 | searxng/searxng container | formats html+json, settings in ~/searxng/settings.yml (repo: deploy/searxng-settings.yml) |
 | 18030 | whisper_server (faster-whisper uvicorn) | raw-audio POST /transcribe |
+| — | helix-autonomy.service | the night autonomy driver: one model-driven, verified harness task every 180 s (Restart=always, ~/helix-state/night-autonomy.jsonl) |
 | 8080 | open-webui (owner's) | NOT SearXNG — do not point HELIX_SEARXNG_URL here |
 
 HELIX environment (in /etc/systemd/system/helix.service, source:
@@ -22,44 +23,62 @@ HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
 
 ## One-command update (recommended)
 
-    bash ~/helix/scripts/spark_deploy.sh           # pull + unit install + restart + verify
-    bash ~/helix/scripts/spark_deploy.sh --model   # ... and restart the model server too
+    bash ~/helix/scripts/spark_deploy.sh           # pull + units + HELIX/autonomy restart + verify
+    bash ~/helix/scripts/spark_deploy.sh --model   # ... and install/restart the model server
     bash ~/helix/scripts/spark_deploy.sh --no-pull # deploy the checkout as-is
 
-The script pulls a fast-forward, installs `helix.service` from the repo when
-it changed, `daemon-reload`s, restarts HELIX under systemd, waits for
-`/health`, and prints the health/learned/llama status lines (a final
-`DEPLOY_OK` / `DEPLOY_FAIL`). It reads the sudo password from
-`HELIX_SUDO_PASS` if set (never stored in the repo) or lets sudo prompt.
+It fast-forwards the checkout, installs `helix.service`, `deploy/llama.service`
+and `deploy/helix-autonomy.service` when they changed, installs the validated
+`deploy/helix-sudoers` drop-in, `daemon-reload`s, restarts the services, waits
+for `/health` and prints the unit/health/learned/llama lines plus a final
+`DEPLOY_OK` / `DEPLOY_FAIL`. The sudo password is read from
+`HELIX_SUDO_PASS` (never stored in the repo) or prompted once.
 
-The unit uses `Restart=always`, so a plain `kill` of the HELIX process is
-recovered automatically without sudo - that is the deliberate reload path
-for boxes where the operator does not have the password to hand. A manual
-process left behind by an older fallback is killed by the deploy script
-before the unit starts.
+What runs under systemd (all `Restart=always`, all enabled at boot):
+
+| Unit | Role |
+| --- | --- |
+| `llama.service` | the model server; `Nice=-5`, 600 s start timeout (loads ~55 GB) |
+| `helix.service` | the harness/dashboard on 8094; starts after the model unit |
+| `helix-autonomy.service` | the night autonomy driver (model-driven verified tasks every 180 s) |
+
+`deploy/helix-sudoers` grants the harness account NOPASSWD stop/start/
+restart/is-active for exactly those three units, so the fine-tune runner can
+pause the model for memory and resume it on any exit path without an
+operator password. Unit installation and `daemon-reload` still require the
+operator password.
 
 Manual equivalent (still valid):
 
     cd ~/helix && git pull --ff-only
     sudo cp ~/helix/helix.service /etc/systemd/system/helix.service
-    sudo systemctl daemon-reload && sudo systemctl restart helix.service
+    sudo cp ~/helix/deploy/llama.service /etc/systemd/system/llama.service
+    sudo cp ~/helix/deploy/helix-autonomy.service /etc/systemd/system/helix-autonomy.service
+    sudo systemctl daemon-reload && sudo systemctl restart llama.service helix.service helix-autonomy.service
 
 ## Model server
 
-The launch script is versioned (`deploy/serve-1m-vision.sh`) and installed
-by `scripts/spark_deploy.sh --model`, which restarts llama and waits for
-health 200:
+Managed by `llama.service`, launched from the versioned
+`deploy/serve-1m-vision.sh` (installed to `~/qwen4-spark/serve-1m-vision.sh`
+by `scripts/spark_deploy.sh --model`). Measured on the GB10 (medians of
+three fresh 7000-token prompts):
+
+| Flag set | prompt processing | text generation | repeated prompt |
+| --- | --- | --- | --- |
+| stock `-b 2048 -ub 512` | 2501 t/s | ~39 t/s | ~0.25 s (KV cache) |
+| `-b 4096 -ub 1024` (adopted) | 2638 t/s (+5.5%) | ~39 t/s | ~0.25 s (KV cache) |
+
+Prompt processing is compute-bound; generation is bandwidth-bound by the Q8
+weights, so those are the honest limits of the installed build. The 1M
+context is single-slot (`-np 1`): one request at a time, oldest first.
 
     cd ~/helix && bash scripts/spark_deploy.sh --model
+    systemctl status llama.service
+    curl -s http://127.0.0.1:8091/health && curl -s http://127.0.0.1:8091/props | head -c 200
 
-Manual equivalent:
-
-    install -m 700 ~/helix/deploy/serve-1m-vision.sh ~/qwen4-spark/serve-1m-vision.sh
-    cd ~/qwen4-spark && umask 077 && setsid nohup bash ./serve-1m-vision.sh > server-vision.log 2>&1 </dev/null &
-    echo $! > server.pid
-
-Memory reality: the Q8 model + 1M KV (q8_0) takes most of the 121 GiB;
-the 122B vLLM cannot coexist (it OOMs). One model at a time.
+Memory reality: the Q8 model + 1M KV takes most of the 121 GiB; the HF
+fine-tune needs the model server paused (the runner does that through
+systemd), and the 122B vLLM cannot coexist (it OOMs). One model at a time.
 
 ## Verified live
 

@@ -335,5 +335,220 @@ class WalletContractTests(unittest.TestCase):
             self.assertNotIn(self.WIF[-20:], everything)
 
 
+class WalletServiceSurfaceTests(unittest.TestCase):
+    """The token-gated service surface: OFF by default, token required, the
+    same ask-mode approval, and the WIF never in any response body."""
+
+    WIF = WalletContractTests.WIF
+    ADDRESS = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+    FAKE_UTXOS = [{"txid": "ef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a",
+                   "vout": 0, "value": 100_000}]
+    ARMED = {"HELIX_WALLET_ENABLED": "on",
+             "HELIX_WALLET_WIF": WalletContractTests.WIF,
+             "HELIX_WALLET_NETWORK": "mainnet",
+             "HELIX_WALLET_AUTO_SPEND": "off"}
+
+    def setUp(self):
+        from qwen_learning.service import ServiceApp
+        self.workflow = mock.Mock()
+        self.state = tempfile.TemporaryDirectory()
+        self.workflow.state_dir = self.state.name
+        self.app = ServiceApp(self.workflow, token="test-token")
+        self.headers = {"Host": "127.0.0.1:8092", "Content-Type": "application/json",
+                        "X-Qwen-Token": "test-token"}
+
+    def tearDown(self):
+        self.state.cleanup()
+
+    def post(self, value, headers=None):
+        status, content_type, raw = self.app.handle(
+            "POST", "/api/wallet", headers or self.headers, json.dumps(value).encode())
+        self.assertEqual(content_type, "application/json; charset=utf-8")
+        return status, json.loads(raw), raw
+
+    def test_off_by_default_and_token_required(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for op in ("status", "balance", "pending", "request", "approve"):
+                with self.subTest(op=op):
+                    code, result, _ = self.post({"op": op})
+                    self.assertEqual(code, 200)
+                    self.assertFalse(result["enabled"])
+                    self.assertIn("HELIX_WALLET_ENABLED", result["reason"])
+            code, _mime, _raw = self.app.handle("GET", "/api/wallet",
+                                                {"Host": "127.0.0.1:8092"})
+            self.assertEqual(code, 403)
+            untokened = {key: value for key, value in self.headers.items()
+                         if key != "X-Qwen-Token"}
+            code, result, _ = self.post({"op": "status"}, untokened)
+            self.assertEqual(code, 403)
+            self.assertEqual(result, {"error": "Missing or invalid session token"})
+            self.assertFalse((Path(self.state.name) / "wallet-audit.jsonl").exists())
+
+    def test_get_status_never_calls_the_network(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code, _mime, raw = self.app.handle("GET", "/api/wallet", self.headers)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(raw), {"enabled": False,
+                                               "reason": "HELIX_WALLET_ENABLED is not on"})
+        with mock.patch.dict(os.environ, self.ARMED, clear=False), \
+                mock.patch("qwen_learning.wallet._http_json",
+                           side_effect=AssertionError("network call")):
+            code, _mime, raw = self.app.handle("GET", "/api/wallet", self.headers)
+            self.assertEqual(code, 200)
+            status = json.loads(raw)
+            self.assertEqual(status["address"], self.ADDRESS)
+            self.assertEqual(status["network"], "mainnet")
+
+    def test_request_pending_approve_ask_mode_and_the_key_never_leaks(self):
+        with mock.patch.dict(os.environ, self.ARMED, clear=False):
+            code, requested, raw_requested = self.post(
+                {"op": "request", "to": self.ADDRESS, "satoshis": 1000, "memo": "operator"})
+            self.assertEqual(code, 200)
+            self.assertEqual(requested["status"], "pending_approval")
+            request_id = requested["request_id"]
+            code, pending, raw_pending = self.post({"op": "pending"})
+            self.assertEqual(code, 200)
+            self.assertEqual(pending["count"], 1)
+            self.assertEqual(pending["requests"][0]["request_id"], request_id)
+            with mock.patch("qwen_learning.wallet._http_json",
+                            side_effect=[self.FAKE_UTXOS, {"1": 2}]):
+                code, approved, raw_approved = self.post({"op": "approve",
+                                                          "request_id": request_id})
+            self.assertEqual(code, 200)
+            self.assertEqual(approved["status"], "signed_awaiting_operator")
+            self.assertFalse(approved["auto_spend"])
+            self.assertTrue(approved["signed_hex"].startswith("020000000001"))
+            for body in (raw_requested, raw_pending, raw_approved):
+                self.assertNotIn(self.WIF.encode(), body)
+                self.assertNotIn(self.WIF[-20:].encode(), body)
+            self.assertEqual(self.post({"op": "pending"})[1]["requests"], [])
+            audit = (Path(self.state.name) / "wallet-audit.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn(self.WIF, audit)
+
+    def test_cap_dust_and_address_rejections_surface_the_wallet_error(self):
+        with mock.patch.dict(os.environ, self.ARMED, clear=False):
+            for satoshis, needle in ((10_001, "cap"), (100, "dust")):
+                with self.subTest(satoshis=satoshis):
+                    code, result, _ = self.post({"op": "request", "to": self.ADDRESS,
+                                                 "satoshis": satoshis})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(result["status"], "rejected")
+                    self.assertIn(needle, result["error"])
+            bad = self.post({"op": "request", "to": "not-an-address", "satoshis": 1000})[1]
+            self.assertEqual(bad["status"], "rejected")
+            for payload in ({"op": "request", "to": self.ADDRESS, "satoshis": True},
+                            {"op": "request", "to": self.ADDRESS, "satoshis": "1000"},
+                            {"op": "request", "to": self.ADDRESS, "satoshis": 1000,
+                             "memo": 5},
+                            {"op": "status", "extra": 1},
+                            {"op": "not_an_op"}):
+                with self.subTest(payload=payload):
+                    self.assertEqual(self.post(payload)[0], 400)
+
+    def test_bad_config_and_broken_state_are_honest_json(self):
+        with mock.patch.dict(os.environ, {"HELIX_WALLET_ENABLED": "on",
+                                          "HELIX_WALLET_NETWORK": "signet"}, clear=False):
+            code, result, _ = self.post({"op": "status"})
+            self.assertEqual(code, 400)
+            self.assertIn("HELIX_WALLET_NETWORK", result["error"])
+            self.assertNotIn("Traceback", result["error"])
+            code, _mime, raw = self.app.handle("GET", "/api/wallet", self.headers)
+            self.assertEqual(code, 400)
+            self.assertIn("HELIX_WALLET_NETWORK", json.loads(raw)["error"])
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = Path(directory) / "not-a-directory"
+            blocked.write_text("x", encoding="utf-8")
+            self.workflow.state_dir = str(blocked)
+            with mock.patch.dict(os.environ, {}, clear=True):
+                code, result, _ = self.post({"op": "status"})
+                self.assertEqual(code, 503)
+                self.assertIn("error", result)
+                code, _mime, raw = self.app.handle("GET", "/api/wallet", self.headers)
+                self.assertEqual(code, 503)
+                self.assertIn("error", json.loads(raw))
+
+
+class WalletCliTests(unittest.TestCase):
+    """The operator CLI helper: JSON-safe dicts from a temp state dir, the same
+    ask-mode flow, and no WIF in anything it returns. The helper is called
+    directly (no subprocess), exactly as the command dispatcher calls it."""
+
+    WIF = WalletContractTests.WIF
+    ADDRESS = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+    FAKE_UTXOS = [{"txid": "ef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a",
+                   "vout": 0, "value": 100_000}]
+    ARMED = {"HELIX_WALLET_ENABLED": "on",
+             "HELIX_WALLET_WIF": WalletContractTests.WIF,
+             "HELIX_WALLET_NETWORK": "mainnet",
+             "HELIX_WALLET_AUTO_SPEND": "off"}
+
+    def test_parser_accepts_the_operator_subcommands(self):
+        from qwen_learning.__main__ import build_parser
+        parser = build_parser()
+        self.assertEqual(parser.parse_args(["--state", "s", "wallet", "status"]).wallet_op,
+                         "status")
+        for op in ("pending", "balance"):
+            with self.subTest(op=op):
+                self.assertEqual(parser.parse_args(["wallet", op]).wallet_op, op)
+        request = parser.parse_args(["wallet", "request", self.ADDRESS, "1000", "memo text"])
+        self.assertEqual((request.to, request.satoshis, request.memo),
+                         (self.ADDRESS, 1000, "memo text"))
+        self.assertEqual(parser.parse_args(["wallet", "request", self.ADDRESS, "1000"]).memo, "")
+        self.assertEqual(parser.parse_args(["wallet", "approve", "abc"]).request_id, "abc")
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["wallet"])
+
+    def test_helper_is_off_by_default(self):
+        from qwen_learning.__main__ import wallet_command
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            for op in ("status", "balance", "pending"):
+                with self.subTest(op=op):
+                    result = wallet_command(tmp, op)
+                    self.assertEqual(json.dumps(result, allow_nan=False),
+                                     json.dumps({"enabled": False,
+                                                 "reason": "HELIX_WALLET_ENABLED is not on"}))
+            self.assertFalse((Path(tmp) / "wallet-audit.jsonl").exists())
+
+    def test_helper_request_pending_approve_flow_with_mocked_network(self):
+        from qwen_learning.__main__ import wallet_command
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, self.ARMED, clear=False):
+            status = wallet_command(tmp, "status")
+            self.assertEqual(status["address"], self.ADDRESS)
+            self.assertEqual(wallet_command(tmp, "pending")["requests"], [])
+            requested = wallet_command(tmp, "request", to=self.ADDRESS, satoshis=1000,
+                                       memo="cli")
+            self.assertEqual(requested["status"], "pending_approval")
+            pending = wallet_command(tmp, "pending")
+            self.assertEqual(pending["count"], 1)
+            unknown = wallet_command(tmp, "approve", request_id="missing")
+            self.assertEqual(unknown["status"], "rejected")
+            self.assertIn("unknown request_id", unknown["error"])
+            with mock.patch("qwen_learning.wallet._http_json",
+                            side_effect=[self.FAKE_UTXOS, {"1": 2}]):
+                approved = wallet_command(tmp, "approve",
+                                          request_id=requested["request_id"])
+            self.assertEqual(approved["status"], "signed_awaiting_operator")
+            for result in (status, requested, pending, unknown, approved):
+                self.assertNotIn(self.WIF, json.dumps(result, allow_nan=False))
+            with self.assertRaises(ValueError):
+                wallet_command(tmp, "transfer")
+
+    def test_main_dispatches_wallet_commands_as_json(self):
+        import contextlib
+        import io
+        import sys
+        from qwen_learning.__main__ import main
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv",
+                                  ["qwen_learning", "--state", tmp, "wallet", "status"]):
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                main()
+        self.assertEqual(json.loads(captured.getvalue()),
+                         {"enabled": False, "reason": "HELIX_WALLET_ENABLED is not on"})
+
+
 if __name__ == "__main__":
     unittest.main()

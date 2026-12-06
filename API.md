@@ -50,9 +50,13 @@ X-Qwen-Token header.
 | POST | /api/restore | {archive} | Restore a backup archive. |
 | POST | /api/schedule | {op, name, job, mode, seconds, at_hhmm} | Scheduled jobs: list, add. |
 | POST | /api/game-study | {} | Replay the game learner strategies with exact verified scores. |
+| GET | /api/wallet | — | Operator wallet status: enabled/network/address; no network call and never the WIF. Honest {"enabled": false, ...} unless HELIX_WALLET_ENABLED=on. |
+| POST | /api/wallet | {op, to, satoshis, memo, request_id} | Operator-only wallet: op in status, pending, balance, request, approve. Token-gated, OFF by default, testnet by default; request is bounded by dust (546 sat) and the cap (HELIX_WALLET_MAX_SATOSHIS, default 10000); approve signs in ask mode and returns signed_hex (no broadcast unless HELIX_WALLET_AUTO_SPEND=on). No harness tool or chat command reaches it. |
 | GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
 
 The exec trio drives scripts/ui_exec_agent.py, the operator-side terminal bridge: it runs on the operator's machine, polls /api/exec/poll?target=ui, runs each ask-mode request only after the operator's y/N (mode=auto requests run without a prompt, and the bridge's --auto flag skips the prompt for ask requests), and posts the outcome to /api/exec/result. The harness itself never runs target=ui commands and never connects to the operator machine. Model-issued auto requests are downgraded to ask unless the serve has HELIX_REMOTE_EXEC_AUTO=on; direct API callers are not downgraded.
+
+The wallet endpoint is the one money surface: it is operator-only, OFF unless HELIX_WALLET_ENABLED=on, testnet by default, token-gated, and deliberately has no harness tool, chat command, or autocommand. Ask mode stays the default: approve returns the signed raw transaction for the operator to broadcast; only HELIX_WALLET_AUTO_SPEND=on lets the module broadcast. See docs/WALLET.md.
 
 The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
@@ -162,3 +166,6 @@ dashboard shows them live.
   checked.
 - The exec endpoints only queue work for the operator-run bridge; the
   harness will not run a target=ui command on its own.
+- The wallet endpoint is operator-only and off by default: it requires
+  the serve token like every API route, and no harness tool or chat
+  command can reach it.

@@ -35,7 +35,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/agent/goals", "/api/agent/action",
               "/api/neverending", "/api/autopilot", "/api/converse",
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
-               "/api/projects"}
+               "/api/projects", "/api/wallet"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -148,6 +148,14 @@ class ServiceApp:
                 return self._json(200, ledger(self.workflow.state_dir))
             except (OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Learned ledger could not be read."})
+        if method == "GET" and path == "/api/wallet":
+            from .wallet import Wallet
+            try:
+                return self._json(200, Wallet(Path(self.workflow.state_dir)).address())
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)[:300]})
+            except OSError:
+                return self._json(503, {"error": "The wallet state dir could not be accessed."})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -232,7 +240,8 @@ class ServiceApp:
                    "/api/restore": {"archive"},
                    "/api/schedule": {"op", "name", "job", "mode", "seconds", "at_hhmm"},
                    "/api/game-study": set(),
-                    "/api/projects": {"op", "name", "folder_scopes", "access_mode"}}[path]
+                    "/api/projects": {"op", "name", "folder_scopes", "access_mode"},
+                    "/api/wallet": {"op", "to", "satoshis", "memo", "request_id"}}[path]
         if set(payload) - allowed:
             raise ValueError("Unexpected request fields")
         for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
@@ -378,6 +387,8 @@ class ServiceApp:
             return self._schedule(payload)
         if path == "/api/projects":
             return self._projects(payload)
+        if path == "/api/wallet":
+            return self._wallet(payload)
         if path == "/api/game-study":
             from .game import game_study
             return game_study()
@@ -996,6 +1007,40 @@ class ServiceApp:
                             (time.perf_counter() - started) * 1000)
         return {"record": record, "result": result}
 
+
+    def _wallet(self, payload):
+        """The operator-only wallet surface. Strictly token-gated, OFF
+        unless HELIX_WALLET_ENABLED=on, and never reachable from the model
+        loop: the only entry points are this endpoint and the wallet CLI.
+        Ask mode is unchanged - approve signs and returns the raw hex for
+        the operator to broadcast. Every response is the wallet's own honest
+        dict and never carries the WIF; a bad wallet config is a 400 and a
+        broken state dir is a 503 (no traceback ever leaks)."""
+        from .wallet import Wallet
+        op = payload.get("op")
+        if type(op) is not str or op not in {"status", "balance", "pending",
+                                             "request", "approve"}:
+            raise ValueError("wallet op must be status, balance, pending, request or approve")
+        wallet = Wallet(Path(self.workflow.state_dir))
+        if not wallet.enabled:
+            return wallet.address()  # the module's own honest OFF dict
+        if op == "status":
+            return wallet.address()
+        if op == "balance":
+            return wallet.balance()
+        if op == "pending":
+            return wallet.pending()
+        if op == "request":
+            satoshis = payload.get("satoshis")
+            if type(satoshis) is not int:
+                raise ValueError("satoshis must be an integer")
+            memo = payload.get("memo", "")
+            if type(memo) is not str:
+                raise ValueError("memo must be a string")
+            return wallet.request_spend(self._text(payload.get("to"), "to", 200),
+                                        satoshis, memo)
+        return wallet.approve_spend(self._text(payload.get("request_id"),
+                                               "request_id", 128))
 
     def _policy_proposal(self, payload):
         """The model proposes learned-weight changes; the verified gate

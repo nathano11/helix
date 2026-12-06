@@ -453,6 +453,26 @@ class TestArms(unittest.TestCase):
         budget2 = _Budget(16_000_000, _time.perf_counter() + 120)
         self.assertFalse(_bls75_certify(p * 3, budget2, 1 << 20))
 
+    def test_bls75_bounded_theorems_certify_beyond_theorem_one(self):
+        # n = 1180591620717411317671 (71-bit): Theorem 1 cannot factor
+        # n+-1 fully, and Pocklington/Morrison both return None, but
+        # Combined Theorems 2 and 3 with the factoring bound B certify
+        # primality exactly - the only classical certifier for this prime.
+        import time as _time
+        from qwen_learning.arms import (_bls75_bounded_certify, _bls75_certify,
+                                        _morrison_certify, _pocklington_certify,
+                                        _Budget)
+        p = 1180591620717411317671
+        for certifier in (_bls75_certify, _pocklington_certify,
+                          _morrison_certify):
+            budget = _Budget(16_000_000, _time.perf_counter() + 300)
+            self.assertIsNone(certifier(p, budget, 1 << 20))
+        budget = _Budget(16_000_000, _time.perf_counter() + 300)
+        self.assertTrue(_bls75_bounded_certify(p, budget, 1 << 20))
+        budget2 = _Budget(16_000_000, _time.perf_counter() + 300)
+        self.assertIn(_bls75_bounded_certify(p * 3, budget2, 1 << 20),
+                      (False, None))
+
     def test_jacobi_and_lucas_chain_match_definition(self):
         import time as _time
         from qwen_learning.arms import _Budget, _jacobi, _lucas_uv
@@ -594,6 +614,26 @@ class TestArms(unittest.TestCase):
         self.assertEqual(receipt["status"], "verified", receipt["errors"])
         self.assertEqual(receipt["candidate"]["factors"], sorted([p64, r66]))
         self.assertTrue(verify_receipt(receipt))
+
+    def test_verified_132_bit_receipt_double_large_prime(self):
+        # The double-large-prime band: the lp-sieve plus the CRT batch
+        # inversion extends the sieve past 130 bits - a 132-bit semiprime
+        # with a 66-bit prime factor carries a fully verified receipt in
+        # ~15 s (the 66-bit factor certified by the exact ladder).
+        import qwen_learning.arms as arms_mod
+        arms_mod._SIQS_DOUBLE_LP = True
+        try:
+            n = 73786976294838206421 * 73786976277658337269
+            self.assertEqual(n.bit_length(), 132)
+            job = {"kind": "integer_factorization", "problem": {"n": n},
+                   "budget": {"max_evaluations": 16_000_000, "timeout_ms": 600_000},
+                   "verify": "independent_prime_product"}
+            receipt = dispatch(job, strategy="siqs", compare_baseline=False)
+            self.assertEqual(receipt["status"], "verified", receipt["errors"])
+            self.assertIn(73786976277658337269, receipt["candidate"]["factors"])
+            self.assertTrue(verify_receipt(receipt))
+        finally:
+            arms_mod._SIQS_DOUBLE_LP = False
 
     def test_siqs_large_prime_variant_reaches_121_bits(self):
         # Single-large-prime variation: partial relations keyed by their

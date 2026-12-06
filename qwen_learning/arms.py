@@ -86,6 +86,7 @@ _ECM_MAX_CURVES = 8
 _ECM_SIGMA_START = 6
 _SIQS_THRESHOLD = 10.0
 _SMOOTHNESS_SCHEDULED = False
+_SIQS_DOUBLE_LP = False
 _ECM_B2_CAP = 1 << 22
 _RECEIPT_KEY = secrets.token_bytes(32)
 _KINDS = ("bounded_integer_minimization", "integer_factorization", PATTERN_KIND,
@@ -1041,7 +1042,7 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     factorization. numpy is required; without it the arm abstains.
     """
     bits = n.bit_length()
-    if not _SIQS or not 80 <= bits <= 130:
+    if not _SIQS or not 80 <= bits <= 132:
         return None
     if _SMOOTHNESS_SCHEDULED:
         try:
@@ -1058,7 +1059,8 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     else:
         factor_base, max_a, sieve_width = 16000, 2400, 1 << 17
     divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
-                         threshold=_SIQS_THRESHOLD)
+                         threshold=_SIQS_THRESHOLD,
+                         double_lp=_SIQS_DOUBLE_LP and bits > 120)
     if type(divisor) is not int or not 1 < divisor < n or n % divisor:
         return None
     return divisor
@@ -1303,27 +1305,10 @@ def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool 
     return None
 
 
-def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
-    """BLS75 Combined Theorem 1 (Brillhart-Lehmer-Selfridge 1975), as
-    stated in Caldwell's Primality Proving 3.3: with n-1 = F1*R1 and
-    n+1 = F2*R2, F1 and F2 completely factored, Conditions (I) and (II)
-    holding, and n < max(F1^2*F2/2, F1*F2^2/2), n is prime. The proof:
-    every prime divisor q of n satisfies q = k*F1 + 1 (Pocklington) and
-    q = k*F2 +- 1 (Morrison), so a composite n forces both
-    n > (1+F1)(1+F1*F2/2) and n > (F2-1)(1+F1*F2/2). Exact; None when
-    out of reach."""
-    if trial_limit < 2:
-        return None
-    parts_1, remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
-    parts_2, remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
-    if remaining_1 != 1 or remaining_2 != 1:
-        return None
-    f1 = math.prod(divisor ** count for divisor, count in parts_1.items())
-    f2 = math.prod(divisor ** count for divisor, count in parts_2.items())
-    if value >= max(f1 * f1 * f2 // 2, f1 * f2 * f2 // 2):
-        return None
-    # Condition I: one base witnessing every prime dividing F1.
-    condition_i = False
+def _condition_one(value: int, parts_1: dict, budget: _Budget) -> bool | None:
+    """BLS75 Condition I: one base witnessing every prime dividing F1.
+    False proves compositeness, True certifies the condition, None means
+    no witness found."""
     for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
         budget.tick()
         if pow(base, value - 1, value) != 1:
@@ -1338,11 +1323,14 @@ def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None
                 certified = False
                 break
         if certified:
-            condition_i = True
-            break
-    if not condition_i:
-        return None
-    # Condition II: one Lucas sequence witnessing every prime dividing F2.
+            return True
+    return None
+
+
+def _condition_two(value: int, parts_2: dict, budget: _Budget) -> bool | None:
+    """BLS75 Condition II: one Lucas sequence with (d|n) = -1 witnessing
+    every prime dividing F2. False proves compositeness, True certifies,
+    None means no witness found."""
     for q_parameter in (-1, 2, 3, 5, 7, 11, -2, -3, 13):
         if q_parameter % value == 0:
             continue
@@ -1372,6 +1360,136 @@ def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None
                     break
             if certified:
                 return True
+    return None
+
+
+def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """BLS75 Combined Theorem 1 (Brillhart-Lehmer-Selfridge 1975), as
+    stated in Caldwell's Primality Proving 3.3: with n-1 = F1*R1 and
+    n+1 = F2*R2, F1 and F2 completely factored, Conditions (I) and (II)
+    holding, and n < max(F1^2*F2/2, F1*F2^2/2), n is prime. The proof:
+    every prime divisor q of n satisfies q = k*F1 + 1 (Pocklington) and
+    q = k*F2 +- 1 (Morrison), so a composite n forces both
+    n > (1+F1)(1+F1*F2/2) and n > (F2-1)(1+F1*F2/2). Exact; None when
+    out of reach."""
+    if trial_limit < 2:
+        return None
+    parts_1, remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
+    parts_2, remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
+    if remaining_1 != 1 or remaining_2 != 1:
+        return None
+    f1 = math.prod(divisor ** count for divisor, count in parts_1.items())
+    f2 = math.prod(divisor ** count for divisor, count in parts_2.items())
+    if value >= max(f1 * f1 * f2 // 2, f1 * f2 * f2 // 2):
+        return None
+    condition_i = _condition_one(value, parts_1, budget)
+    if condition_i is None:
+        return None
+    if not condition_i:
+        return False
+    condition_ii = _condition_two(value, parts_2, budget)
+    if condition_ii is None:
+        return None
+    return True if condition_ii else False
+
+
+def _bls75_bounded_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None:
+    """BLS75 Combined Theorems 2 and 3 with the factoring bound B: when
+    the remainders R1, R2 only hold prime factors above B (B = the
+    factoring bound, so it holds by construction), Conditions (I)-(IV)
+    plus n < max(B*F1 + 1, B*F2 - 1) * (B^2*F1*F2/2 + 1) prove primality
+    (Theorem 2); otherwise Theorem 3 searches the candidates
+    k*F1*F2 + r*F1 + 1 (R1 = s*F2/2 + r, 0 < r < F2/2) for k < m where
+    n < (m*F1*F2 + r*F1 + 1) * (B^2*F1*F2/2 + 1) - a divisor proves
+    compositeness, its absence primality. Exact; None out of reach."""
+    if trial_limit < 2:
+        return None
+    parts_1, remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
+    parts_2, remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
+    if remaining_1 <= 1 or remaining_2 <= 1:
+        return None  # needs genuine remainders whose factors all exceed B
+    f1 = math.prod(divisor ** count for divisor, count in parts_1.items())
+    f2 = math.prod(divisor ** count for divisor, count in parts_2.items())
+    bound_B = trial_limit
+    condition_i = _condition_one(value, parts_1, budget)
+    if condition_i is None:
+        return None
+    if not condition_i:
+        return False
+    condition_ii = _condition_two(value, parts_2, budget)
+    if condition_ii is None:
+        return None
+    if not condition_ii:
+        return False
+    # Condition III: a^(n-1) == 1 with gcd(a^((n-1)/R1) - 1, n) == 1.
+    condition_iii = False
+    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        budget.tick()
+        if pow(base, value - 1, value) != 1:
+            return False
+        budget.tick()
+        common = math.gcd(pow(base, (value - 1) // remaining_1, value) - 1, value)
+        if 1 < common < value:
+            return False
+        if common == 1:
+            condition_iii = True
+            break
+    if not condition_iii:
+        return None
+    # Condition IV: U(n+1) == 0 with gcd(U((n+1)/R2), n) == 1, (d|n) = -1.
+    condition_iv = False
+    for q_parameter in (-1, 2, 3, 5, 7, 11, -2, -3, 13):
+        if q_parameter % value == 0:
+            continue
+        budget.tick()
+        if _jacobi(q_parameter, value) != -1:
+            continue
+        for parameter in range(1, 512):
+            discriminant = parameter * parameter - 4 * q_parameter
+            if discriminant % value == 0:
+                continue
+            budget.tick()
+            if _jacobi(discriminant, value) != -1:
+                continue
+            u_plus, _v_plus = _lucas_uv(value + 1, parameter, q_parameter, value, budget)
+            if u_plus % value != 0:
+                continue
+            budget.tick()
+            u_quotient, _v_quotient = _lucas_uv((value + 1) // remaining_2, parameter,
+                                               q_parameter, value, budget)
+            common = math.gcd(u_quotient, value)
+            if 1 < common < value:
+                return False
+            if common == 1:
+                condition_iv = True
+                break
+        if condition_iv:
+            break
+    if not condition_iv:
+        return None
+    # Theorem 2: the plain factoring-bound criterion.
+    bound2 = max(bound_B * f1 + 1, bound_B * f2 - 1) * (bound_B * bound_B * f1 * f2 // 2 + 1)
+    if value < bound2:
+        return True
+    # Theorem 3: R1 = s * F2/2 + r with 0 < r < F2/2; the divisor search.
+    half = f2 // 2
+    r = remaining_1 % half
+    if r == 0:
+        r = half
+    factor_term = bound_B * bound_B * f1 * f2 // 2 + 1
+    m = 1
+    while True:
+        budget.tick()
+        if value < (m * f1 * f2 + r * f1 + 1) * factor_term:
+            for k in range(m):
+                budget.tick()
+                divisor = k * f1 * f2 + r * f1 + 1
+                if 1 < divisor < value and value % divisor == 0:
+                    return False
+            return True
+        m += 1
+        if m > 100000:
+            return None  # the bound never catches: out of reach
     return None
 
 
@@ -1610,6 +1728,13 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
             continue
         trial_limit = min(1 << 20, max(1024, (budget.maximum - budget.evaluations) // 16))
         verdict = _bls75_certify(prime, budget, trial_limit)
+        if verdict is not None:
+            if not verdict:
+                return False, "composite factor"
+            continue
+        # Theorems 2 and 3: the factoring-bound rung when the remainders
+        # resist complete factorization but Conditions (I)-(IV) hold.
+        verdict = _bls75_bounded_certify(prime, budget, trial_limit)
         if verdict is not None:
             if not verdict:
                 return False, "composite factor"

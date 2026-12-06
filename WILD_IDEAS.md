@@ -43,6 +43,9 @@ the complexity. Rejected = measured or reasoned away.
 20. **Omni learner harness**: LANDED - one command runs the whole brain (constants + contributions + chains + organism + gene + meta-rebalance + int8-quantized brain.json + the gated model hook); brain.json is the single coherent weight state every consumer reads.
 21. **tiered_compact arm (round6 math)**: LANDED - the zero-Huffman 101^3 > 10^6 + 1-byte SPF engine vendored hash-pinned as the 16th strategy; verified receipt on 100160063 -> [10007, 10009]; the contribution study now measures it against every other arm.
 26. **Coppersmith partial_factor**: LANDED - the classic shortcut domain joins the harness: a factor within n^(1/4) of the guess is recovered exactly (LLL path for small n + nearest-first scan), never accepted without p | n; wrong guesses are rejected, never fabricated. The model's informed guesses now have a proof bridge.
+30. **BLS75 Theorems 2/3**: LANDED - the factoring-bound rung with Conditions III/IV and the k*F1*F2 + r*F1 + 1 divisor search; essential demo n = 1180591620717411317671 where T1, Pocklington and Morrison all return None and T2/3 certifies.
+31. **Double-large-prime SIQS**: LANDED - the lp-sieve + CRT batch inversion extends the verified frontier to 132 bits (13.4 s receipt, verify_receipt True). ECPP h>1 is data-blocked (Sutherland's ClassPolys URL moved); D=-3/-4 special-curve families documented as the next self-contained extension.
+
 28. **SAT tool kind**: LANDED - bounded deterministic DPLL with independent clause re-checking (three solver bugs found and fixed on the way: unseeded unit queue, signed-literal satisfied checks, sign-derived queue values).
 29. **Dickman-rho scheduler**: LANDED as a measured constant - rho(u) integrated exactly (verified at rho(2) = 0.3069, rho(3) = 0.0486), wired behind _SMOOTHNESS_SCHEDULED with the constants-study sweep gating adoption.
 

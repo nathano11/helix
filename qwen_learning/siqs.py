@@ -22,6 +22,23 @@ from .vendor.reimann_mpqs import (_gf2_kernel_combinations, is_prime, jacobi,
                                   primes_upto, tonelli)
 
 
+def batch_inverses(values: list[int], modulus: int) -> list[int]:
+    """Montgomery batch inversion: one modular inverse for the whole
+    list via prefix products; used for the large-prime a-inverses so the
+    double-large-prime sieve costs one pow per a, not one per prime."""
+    if not values:
+        return []
+    prefixes = [1]
+    for value in values:
+        prefixes.append(prefixes[-1] * (value % modulus) % modulus)
+    inverse = pow(prefixes[-1], -1, modulus)
+    inverses = [0] * len(values)
+    for i in range(len(values) - 1, -1, -1):
+        inverses[i] = inverse * prefixes[i] % modulus
+        inverse = inverse * (values[i] % modulus) % modulus
+    return inverses
+
+
 def _ith_odd_prime_like(n: int, start: int, index: int, skip: int = 0) -> int:
     """The index-th odd prime p >= start, p != skip, p % 4 == 3, (n / p) = 1."""
     cand = start | 1
@@ -55,27 +72,9 @@ def _b_roots(n: int, q1: int, q2: int) -> list[int]:
     return sorted(set(roots))
 
 
-def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None):
-    """Return a nontrivial factor of n, or None."""
-    if n % 2 == 0:
-        return 2
-    r = isqrt(n)
-    if r * r == n:
-        return r
-    fb = [p for p in primes_upto(B) if jacobi(n, p) == 1]
-    size = 2 * M + 1
-    idx = np.arange(-M, M + 1, dtype=np.int64)
-    target = max(isqrt(2 * n) // M, 7)
-    half = max(isqrt(target), 5)
-    rels = []
-    for a_no in range(max_a):
-        if tick is not None:
-            tick()
-        q1 = _ith_odd_prime_like(n, half, a_no)
-        q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
-        a = q1 * q2
 def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
-         large_bound: int | None = None, threshold: float = 10.0):
+         large_bound: int | None = None, threshold: float = 10.0,
+         double_lp: bool = False):
     """Return a nontrivial factor of n, or None.
 
     Single-large-prime variation: a candidate whose residual is one value
@@ -96,6 +95,17 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
     large_bound = min(large_bound, B * B)
     partial_cap = 1 << 16
     fb = [p for p in primes_upto(B) if jacobi(n, p) == 1]
+    lp_primes: list[int] = []
+    lp_roots: dict[int, int] = {}
+    if double_lp:
+        lp_bound = min(4 * B, 100000)
+        lp_primes = [p for p in primes_upto(lp_bound) if p > B and jacobi(n, p) == 1]
+        for p in lp_primes:
+            try:
+                lp_roots[p] = tonelli(n % p, p)
+            except ValueError:
+                continue
+        lp_primes = [p for p in lp_primes if p in lp_roots]
     size = 2 * M + 1
     idx = np.arange(-M, M + 1, dtype=np.int64)
     target = max(isqrt(2 * n) // M, 7)
@@ -109,6 +119,18 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
         q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
         a = q1 * q2
         active = [(i, p) for i, p in enumerate(fb) if a % p]
+        # Large-prime a-inverses: one inversion modulo the product of the
+        # lp primes, then per-prime reductions (the CRT batch trick).
+        lp_ainv: dict[int, int] = {}
+        if double_lp and lp_primes:
+            lp_coprime = [p for p in lp_primes if a % p]
+            if lp_coprime:
+                big_modulus = 1
+                for p in lp_coprime:
+                    big_modulus *= p
+                big_inverse = pow(a % big_modulus, -1, big_modulus)
+                for p in lp_coprime:
+                    lp_ainv[p] = big_inverse % p
         c0s = {}
         for b in _b_roots(n, q1, q2):
             if tick is not None:
@@ -142,6 +164,24 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             weights = np.concatenate([np.full((size - start + _p - 1) // _p, quant, dtype=np.int64)
                                       for start, _p, quant in seeds])
             logs = np.bincount(indices, weights=weights, minlength=size)
+            lp_hits = None
+            if double_lp and lp_ainv:
+                lp_seeds = []
+                for p in lp_ainv:
+                    rp = lp_roots[p]
+                    ainv = lp_ainv[p]
+                    for sgn in (1, -1):
+                        x0 = ((-b + sgn * rp) * ainv) % p
+                        if x0 > M:
+                            x0 -= p
+                        start = x0 + M
+                        if 0 <= start < size:
+                            lp_seeds.append((start, p))
+                if lp_seeds:
+                    lp_indices = np.concatenate([np.arange(s, size, p, dtype=np.int64)
+                                                 for s, p in lp_seeds])
+                    lp_hits = np.zeros(size, dtype=bool)
+                    lp_hits[lp_indices] = True
             value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * LOG_SCALE))
             # Provable catch-all: every term rounds within half a unit,
             # so a candidate's quantized sum is within len(seeds)/2 units
@@ -169,6 +209,32 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                         tick()
                     e.append(1 if sign < 0 else 0)
                     rels.append(([x], [a], [b], e))
+                elif double_lp and v < large_bound * B and lp_hits is not None and lp_hits[xi]:
+                    # Two-large-prime band: the lp-sieve marked this
+                    # candidate, so one lp prime divides the residual;
+                    # stripping it leaves a single-large-prime partial.
+                    for p in lp_primes:
+                        if p * p > v:
+                            break
+                        if v % p == 0:
+                            v //= p
+                            break
+                    if v < large_bound:
+                        if tick is not None:
+                            tick()
+                        e.append(1 if sign < 0 else 0)
+                        stored = partials.get(v)
+                        if stored is None:
+                            if len(partials) < partial_cap:
+                                partials[v] = ([x], [a], [b], e)
+                        else:
+                            if tick is not None:
+                                tick()
+                            combined = ([x] + stored[0], [a] + stored[1],
+                                        [b] + stored[2],
+                                        [e[i] + stored[3][i] for i in range(len(e))])
+                            rels.append(combined)
+                            del partials[v]
                 elif v < large_bound:
                     if tick is not None:
                         tick()

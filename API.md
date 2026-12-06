@@ -19,8 +19,8 @@ X-Qwen-Token header.
 | POST | /api/organism | {job, generations, branching, max_nodes, seed, timeout_ms} | One organism episode; every node carries its own verified receipt. |
 | POST | /api/solve | {prompt, learn, explore, meta} | Model-proposed pattern fit with held-out verification. |
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
-| POST | /api/chat | {messages} | Chat through the upstream model; rollback on divergence. | An optional model field routes the chat when HELIX_MODEL_ROUTES is armed. |
-| POST | /api/chat-stream | {messages} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate). |
+| POST | /api/chat | {messages, model?, chat_id?} | Chat through the upstream model; rollback on divergence. An optional model field routes the chat when HELIX_MODEL_ROUTES is armed. With a local user session the turn is saved to that user's chat history and the response carries chat_id + user; chat-stream does the same (the SSE start/stats events carry chat_id). |
+| POST | /api/chat-stream | {messages, model?, chat_id?} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate), plus chat_id/user when a local user session is active. |
 | POST | /api/vision | {prompt, images, source} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The optional source URL fetches one live camera frame through the observe action (http, local/LAN hosts, 8 MiB cap) and chains it into the call automatically - observe -> vision in one command; the response carries vision_source. |
 | POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
 | POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |
@@ -54,6 +54,19 @@ X-Qwen-Token header.
 | POST | /api/game-study | {} | Replay the game learner strategies with exact verified scores. |
 | GET | /api/wallet | — | Operator wallet status: enabled/network/address; no network call and never the WIF. Honest {"enabled": false, ...} unless HELIX_WALLET_ENABLED=on. |
 | POST | /api/wallet | {op, to, satoshis, memo, request_id} | Operator-only wallet: op in status, pending, balance, request, approve. Token-gated, OFF by default, testnet by default; request is bounded by dust (546 sat) and the cap (HELIX_WALLET_MAX_SATOSHIS, default 10000); approve signs in ask mode and returns signed_hex (no broadcast unless HELIX_WALLET_AUTO_SPEND=on). No harness tool or chat command reaches it. |
+| GET | /api/user/me | — | Local identity: {logged_in, name, role, legacy}; login_required when accounts exist, multiuser is on and no valid session was sent. Token-only requests are the legacy "operator" while no accounts exist. |
+| POST | /api/user/login | {name, password} | Local username/password login: PBKDF2-HMAC-SHA256 verified, returns {ok, user, role, token, expires_at}. The token is sent back as X-Qwen-Session with X-Qwen-User; 401 on bad credentials. Accounts are state-scoped and created by the operator CLI (python -m qwen_learning users add NAME). |
+| POST | /api/user/logout | {} | Revoke the current X-Qwen-Session token. |
+| GET | /api/chats?limit=N | — | The logged-in user's saved chats (newest first, 1-100, default 20); 401 when a login is required. |
+| POST | /api/chats | {op, chat_id?, limit?} | op list | new | get | delete on the calling user's own chats. New chats are empty; a chat is created automatically by the first chat turn when none is supplied. |
+| GET | /api/settings | — | Every runtime feature switch with effective value, source (override/env/default), kind, scope and description. Read-only for members; secrets only ever show "set"/"unset". |
+| POST | /api/settings | {op, name, value?} | Operator-only: op set | toggle | reset on a registered switch (validated kind/bounds, atomic <state>/settings.json, audited, applied to the running process). |
+| GET | /api/company | — | Company coordination state: effective/stored mode, boss, hierarchy members (instance/role/tier/parent/raw), assignments and counts. |
+| POST | /api/company | {op, ...} | Operator-only: set_mode {mode}, spawn {name?, parent?, tier?} (raw named worker instance), assign {to, task} (delivered via the mailbox), tick (advance progress). |
+| GET | /api/autonomy | — | Full-autonomy status: enabled/mode/cycles/sleep from the settings registry plus the last night-autonomy log line. |
+| POST | /api/autonomy | {op, enabled?, mode?, cycles?, sleep?} | Operator-only: status or set the autonomy switches (full|menu, 0 cycles = unlimited, sleep 10-3600 s). The driver reads them each cycle. |
+| GET | /api/tool-policy | — | The learned tool-selection policy summary: buckets, observations and the top measured (bucket -> tool) preferences. |
+| POST | /api/tool-policy | {op} | Operator-only: summary or reset of the learned tool policy. |
 | GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
 
 The agent can declare its own tools, skills and dashboard panels through
@@ -65,6 +78,15 @@ panels textContent-only — never innerHTML — so declared labels and values
 are displayed as text; each item's value comes from the fixed read-only
 GET allowlist above (never an arbitrary URL) with a 5–600 s refresh cadence
 (default 60 s) and bounded panel/item counts.
+
+New instances are named **raw (unlearned)** organisms: the operator API
+POST /api/projects with {op:"create"} accepts no name (a unique readable
+name is suggested, also returned by GET /api/projects as suggested_name)
+or an explicit name; the same naming option exists for the agent through
+harness_instance_create and the company hierarchy through
+harness_company_spawn. Multi-user accounts are local attribution, not
+internet auth: the serve session token still gates transport, and
+docs/USERS.md documents the threat model.
 
 The exec trio drives scripts/ui_exec_agent.py, the operator-side terminal bridge: it runs on the operator's machine, polls /api/exec/poll?target=ui, runs each ask-mode request only after the operator's y/N (mode=auto requests run without a prompt, and the bridge's --auto flag skips the prompt for ask requests), and posts the outcome to /api/exec/result. The harness itself never runs target=ui commands and never connects to the operator machine. Model-issued auto requests are downgraded to ask unless the serve has HELIX_REMOTE_EXEC_AUTO=on; direct API callers are not downgraded.
 

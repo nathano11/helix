@@ -197,6 +197,82 @@ def build_parser():
     stage.add_argument("--step-norm", type=float, default=0.01)
     check = sub.add_parser("router-check", help="Verify candidate bytes and bounded tensor content")
     check.add_argument("manifest", type=Path)
+    settings = sub.add_parser("settings",
+                              help="Inspect and toggle runtime feature switches "
+                                   "(list, set, reset, toggle)")
+    settings_sub = settings.add_subparsers(dest="settings_op", required=True)
+    settings_sub.add_parser("list",
+                            help="Every registered switch with its effective value and source")
+    settings_set = settings_sub.add_parser("set",
+                                           help="Persist a validated override in <state>/settings.json")
+    settings_set.add_argument("name", help="settings key, e.g. company_mode")
+    settings_set.add_argument("value", help="on/off, a number, or text (coerced by kind)")
+    settings_reset = settings_sub.add_parser("reset",
+                                             help="Remove one persisted override")
+    settings_reset.add_argument("name")
+    settings_toggle = settings_sub.add_parser("toggle",
+                                              help="Flip one boolean setting's effective value")
+    settings_toggle.add_argument("name")
+
+    users = sub.add_parser("users",
+                           help="Local accounts (state-scoped): add, list, passwd, delete")
+    users_sub = users.add_subparsers(dest="users_op", required=True)
+    users_add = users_sub.add_parser("add", help="Create a local account")
+    users_add.add_argument("name")
+    users_add.add_argument("--role", choices=["operator", "member"], default="member")
+    users_add.add_argument("--password-stdin", action="store_true",
+                           help="Read the password from stdin (automation; otherwise prompt)")
+    users_sub.add_parser("list", help="List accounts (never passwords or hashes)")
+    users_passwd = users_sub.add_parser("passwd", help="Change an account password")
+    users_passwd.add_argument("name")
+    users_passwd.add_argument("--password-stdin", action="store_true")
+    users_del = users_sub.add_parser("delete", help="Delete an account and its saved chats")
+    users_del.add_argument("name")
+
+    company = sub.add_parser("company",
+                             help="Company-mode coordination: boss + distributed hierarchy")
+    company_sub = company.add_subparsers(dest="company_op", required=True)
+    company_sub.add_parser("status")
+    company_sub.add_parser("tick")
+    company_sub.add_parser("mode")
+    company_mode = company_sub.add_parser("set-mode")
+    company_mode.add_argument("mode", choices=["company", "flat"])
+    company_conf = company_sub.add_parser("configure")
+    company_conf.add_argument("--boss", default="helix")
+    company_conf.add_argument("--tiers", type=int, default=2)
+    company_conf.add_argument("--fanout", type=int, default=2)
+    company_spawn = company_sub.add_parser("spawn")
+    company_spawn.add_argument("--name")
+    company_spawn.add_argument("--parent")
+    company_spawn.add_argument("--tier", type=int)
+    company_assign = company_sub.add_parser("assign")
+    company_assign.add_argument("to")
+    company_assign.add_argument("task")
+
+    instances = sub.add_parser("instances",
+                               help="Named raw (unlearned) instances: create and list")
+    instances_sub = instances.add_subparsers(dest="instances_op", required=True)
+    instances_create = instances_sub.add_parser("create")
+    instances_create.add_argument("name", nargs="?",
+                                  help="optional; a readable unique name is generated")
+    instances_create.add_argument("--access-mode", choices=["ask", "full"], default="ask")
+    instances_sub.add_parser("list")
+
+    tool_policy = sub.add_parser("tool-policy",
+                                 help="Learned tool-selection policy: summary or reset")
+    tool_policy_sub = tool_policy.add_subparsers(dest="tool_policy_op", required=True)
+    tool_policy_sub.add_parser("summary")
+    tool_policy_sub.add_parser("reset")
+
+    autonomy = sub.add_parser("autonomy",
+                              help="Full autonomy driver switches: status or set")
+    autonomy_sub = autonomy.add_subparsers(dest="autonomy_op", required=True)
+    autonomy_sub.add_parser("status")
+    autonomy_set = autonomy_sub.add_parser("set")
+    autonomy_set.add_argument("--enabled", choices=["on", "off"])
+    autonomy_set.add_argument("--mode", choices=["full", "menu"])
+    autonomy_set.add_argument("--cycles", type=int)
+    autonomy_set.add_argument("--sleep", type=int)
     return parser
 
 
@@ -220,8 +296,182 @@ def wallet_command(state, op, to=None, satoshis=None, memo="", request_id=None):
     raise ValueError("wallet op must be status, pending, balance, request or approve")
 
 
+def settings_command(state, op, name=None, value=None):
+    """The operator settings CLI: list / set / reset / toggle. Returns the
+    settings module's own honest dicts (JSON-safe; secrets stay redacted)."""
+    from .settings import list_settings, reset, set as set_setting, toggle
+    if op == "list":
+        return list_settings(state)
+    if op == "set":
+        return set_setting(name, value, state, actor="operator")
+    if op == "reset":
+        return reset(name, state, actor="operator")
+    if op == "toggle":
+        return toggle(name, state, actor="operator")
+    raise ValueError("settings op must be list, set, reset or toggle")
+
+
+def users_command(state, op, name=None, role="member", password=None):
+    """Local account administration (operator CLI). Returns JSON-safe dicts;
+    passwords are never echoed or stored in the result."""
+    from . import users
+    if op == "list":
+        return {"users": users.list_users(state_dir=state)}
+    if op == "add":
+        if not password:
+            raise ValueError("a password is required (prompt or --password-stdin)")
+        if role == "operator":
+            # Bootstrap path: create-or-keep the operator account (never
+            # silently resets an existing password).
+            return users.ensure_operator(name, password, state_dir=state)
+        return users.create_user(name, password, role=role, state_dir=state,
+                                 actor="operator")
+    if op == "passwd":
+        if not password:
+            raise ValueError("a password is required (prompt or --password-stdin)")
+        return users.change_password(name, password, state_dir=state, actor="operator")
+    if op == "delete":
+        return users.delete_user(name, state_dir=state, actor="operator")
+    raise ValueError("users op must be list, add, passwd or delete")
+
+
+def company_command(state, op, *, mode=None, boss="helix", tiers=2, fanout=2,
+                    name=None, parent=None, tier=None, to=None, task=None):
+    from . import company
+    if op == "status":
+        return company.status(state)
+    if op == "tick":
+        return company.tick(state)
+    if op == "mode":
+        return {"mode": company.mode(state)}
+    if op == "set-mode":
+        return company.set_mode(state, mode, actor="operator")
+    if op == "configure":
+        return company.configure(state, boss=boss, tiers=tiers, fanout=fanout,
+                                 actor="operator")
+    if op == "spawn":
+        return company.spawn_worker(state, name=name, parent=parent, tier=tier,
+                                    actor="operator")
+    if op == "assign":
+        return company.assign(state, to=to, task=task, actor="operator")
+    raise ValueError("company op must be status, tick, mode, set-mode, configure, "
+                     "spawn or assign")
+
+
+def instances_command(state, op, name=None, access_mode="ask"):
+    from .instances import create_instance, list_instances
+    if op == "list":
+        return {"instances": list_instances()}
+    if op == "create":
+        return {"instance": create_instance(name, access_mode=access_mode,
+                                            raw=True, created_by="operator"),
+                "note": "a named raw (unlearned) instance; the name is optional"}
+    raise ValueError("instances op must be create or list")
+
+
+def tool_policy_command(state, op):
+    from . import tool_policy
+    if op == "summary":
+        return tool_policy.summary(state)
+    if op == "reset":
+        if not hasattr(tool_policy, "reset"):
+            raise ValueError("this build has no tool-policy reset")
+        return tool_policy.reset(state)
+    raise ValueError("tool-policy op must be summary or reset")
+
+
+def autonomy_command(state, op, *, enabled=None, mode=None, cycles=None, sleep=None):
+    from .settings import get, set as set_setting, summary
+    if op == "status":
+        return {"enabled": bool(get("autonomy_enabled", state)),
+                "mode": str(get("autonomy_mode", state)),
+                "cycles": int(get("autonomy_cycles", state)),
+                "sleep": int(get("autonomy_sleep", state))}
+    if op != "set":
+        raise ValueError("autonomy op must be status or set")
+    mapping = {"autonomy_enabled": enabled, "autonomy_mode": mode,
+               "autonomy_cycles": cycles, "autonomy_sleep": sleep}
+    changed = {name: set_setting(name, value, state, actor="operator")
+               for name, value in mapping.items() if value is not None}
+    if not changed:
+        raise ValueError("set needs at least one of --enabled, --mode, --cycles, --sleep")
+    return {"updated": changed, "settings": summary(state)["settings"] and None} if False else {"updated": changed}
+
+
+def _read_password(stdin_flag):
+    """Password input for the CLI: stdin in automation, hidden prompt otherwise."""
+    import sys
+    if stdin_flag:
+        return sys.stdin.readline().rstrip("\n")
+    import getpass
+    return getpass.getpass("password: ")
+
+
+def _apply_settings_to_environment(state):
+    """Best-effort: persisted settings overrides reach this process's env.
+
+    Never raises - a corrupt or missing settings file must not break a
+    command. Code that read its environment at import time still needs a
+    restart to see a changed value (documented in docs/SETTINGS.md)."""
+    try:
+        from .settings import apply_to_environ
+        apply_to_environ(state)
+    except Exception:  # noqa: BLE001 - startup must survive a bad settings file
+        return
+
+
 def main():
     args = build_parser().parse_args()
+    _apply_settings_to_environment(args.state)
+    if args.command == "settings":
+        try:
+            output(settings_command(args.state, args.settings_op,
+                                    name=getattr(args, "name", None),
+                                    value=getattr(args, "value", None)))
+        except ValueError as exc:
+            output({"error": str(exc)})
+            raise SystemExit(1) from None
+        return
+    if args.command in ("users", "company", "instances", "tool-policy", "autonomy"):
+        try:
+            if args.command == "users":
+                result = users_command(args.state, args.users_op,
+                                       name=getattr(args, "name", None),
+                                       role=getattr(args, "role", "member"),
+                                       password=_read_password(
+                                           getattr(args, "password_stdin", False))
+                                       if getattr(args, "users_op", "") in ("add", "passwd")
+                                       else None)
+            elif args.command == "company":
+                result = company_command(
+                    args.state, args.company_op,
+                    mode=getattr(args, "mode", None),
+                    boss=getattr(args, "boss", "helix"),
+                    tiers=getattr(args, "tiers", 2),
+                    fanout=getattr(args, "fanout", 2),
+                    name=getattr(args, "name", None),
+                    parent=getattr(args, "parent", None),
+                    tier=getattr(args, "tier", None),
+                    to=getattr(args, "to", None),
+                    task=getattr(args, "task", None))
+            elif args.command == "instances":
+                result = instances_command(args.state, args.instances_op,
+                                           name=getattr(args, "name", None),
+                                           access_mode=getattr(args, "access_mode", "ask"))
+            elif args.command == "tool-policy":
+                result = tool_policy_command(args.state, args.tool_policy_op)
+            else:
+                result = autonomy_command(
+                    args.state, args.autonomy_op,
+                    enabled=getattr(args, "enabled", None),
+                    mode=getattr(args, "mode", None),
+                    cycles=getattr(args, "cycles", None),
+                    sleep=getattr(args, "sleep", None))
+            output(result)
+        except ValueError as exc:
+            output({"error": str(exc)})
+            raise SystemExit(1) from None
+        return
     if args.command == "wallet":
         output(wallet_command(args.state, args.wallet_op,
                               to=getattr(args, "to", None),

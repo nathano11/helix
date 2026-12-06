@@ -16,7 +16,10 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "doc", "http", "browse", "exec", "learned", "tool_define",
               "tool_remove", "tool_list", "skill_save", "skill_list",
               "skill_get", "ui_panel_define", "ui_panel_remove",
-              "ui_panel_list")
+              "ui_panel_list", "setting_list", "setting_set", "setting_toggle",
+              "instance_create", "instance_list", "instance_select",
+              "company_status", "company_spawn", "company_assign",
+              "company_tick", "tool_policy_summary")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -68,6 +71,30 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"objective": {"type": "string"}, "max_rounds": {"type": "integer", "minimum": 1, "maximum": 100}},
              ["objective"]),
         tool("harness_learned", "Read the learned-artifact ledger: what this harness has actually learned in its state directory, with each artifact's gate.",
+             {}, []),
+        tool("harness_setting_list", "List every runtime feature switch with its effective value and source.",
+             {}, []),
+        tool("harness_setting_set", "Set a runtime feature switch (validated and audited); use it to turn features on or off.",
+             {"name": {"type": "string"}, "value": {"description": "the new value (bool/int/float/str)"}},
+             ["name", "value"]),
+        tool("harness_setting_toggle", "Flip a boolean runtime feature switch on or off.",
+             {"name": {"type": "string"}}, ["name"]),
+        tool("harness_instance_create", "Create a NEW named raw (unlearned) harness instance; omit name to auto-name it.",
+             {"name": {"type": "string"}, "access_mode": {"type": "string", "enum": ["ask", "full"]}}, []),
+        tool("harness_instance_list", "List the harness instances (name, raw/unlearned, state dir, access mode).",
+             {}, []),
+        tool("harness_instance_select", "Select a named harness instance (advisory for the boot workflow).",
+             {"name": {"type": "string"}}, ["name"]),
+        tool("harness_company_status", "Read the company coordination state: mode, boss, hierarchy members, assignments.",
+             {}, []),
+        tool("harness_company_spawn", "Spawn a named raw worker instance and add it to the company hierarchy.",
+             {"name": {"type": "string"}, "parent": {"type": "string"},
+              "tier": {"type": "integer", "minimum": 1, "maximum": 3}}, []),
+        tool("harness_company_assign", "Assign a bounded task to a company member (delivered through the mailbox).",
+             {"to": {"type": "string"}, "task": {"type": "string"}}, ["to", "task"]),
+        tool("harness_company_tick", "Advance the company coordination one step and report progress.",
+             {}, []),
+        tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
         tool("harness_tool_define", "Declare a bounded extension tool composed only of existing gated harness calls and read-only commands (no code). It becomes callable as ext_<name>.",
              {"name": {"type": "string", "description": "Lowercase name matching ^[a-z][a-z0-9_]{1,31}$; exposed to you as ext_<name>."},
@@ -320,6 +347,81 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             panels = ui_panels(state_dir)
             return {"panels": panels, "count": len(panels),
                     "summary": summary(state_dir)}
+        if short in ("setting_list", "setting_set", "setting_toggle"):
+            try:
+                from .settings import (set as setting_set, summary as settings_summary,
+                                       toggle as setting_toggle)
+            except ImportError:
+                return {"error": "the settings registry is not installed"}
+            name = str(arguments.get("name", ""))
+            if short == "setting_list":
+                return settings_summary(state_dir)
+            if not name:
+                return {"error": "setting name is required"}
+            if short == "setting_set":
+                if "value" not in arguments:
+                    return {"error": "value is required"}
+                return setting_set(name, arguments.get("value"), state_dir, actor="agent")
+            return setting_toggle(name, state_dir, actor="agent")
+        if short in ("instance_create", "instance_list", "instance_select"):
+            try:
+                from .instances import create_instance, get_instance, list_instances
+            except ImportError:
+                return {"error": "the instance registry is not installed"}
+            if short == "instance_list":
+                return {"instances": list_instances()}
+            if short == "instance_select":
+                name = str(arguments.get("name", ""))
+                entry = get_instance(name)
+                return {"selected": name, "instance": entry}
+            raw_name = arguments.get("name")
+            company_on = True
+            try:
+                from .settings import enabled as setting_enabled
+                company_on = bool(setting_enabled("company_mode", state_dir))
+            except (ImportError, OSError, ValueError, TypeError):
+                pass
+            if company_on:
+                try:
+                    from . import company
+                    return company.spawn_worker(state_dir, name=raw_name, actor="agent")
+                except ImportError:
+                    company_on = False
+                except (ValueError, OSError) as exc:
+                    return {"error": str(exc)[:200]}
+            try:
+                mode = str(arguments.get("access_mode", "ask"))
+                return {"instance": create_instance(raw_name, access_mode=mode,
+                                                    raw=True, created_by="agent"),
+                        "note": "a named raw (unlearned) instance created by the agent"}
+            except TypeError:  # older instances module
+                return {"instance": create_instance(raw_name),
+                        "note": "a named raw (unlearned) instance created by the agent"}
+        if short in ("company_status", "company_spawn", "company_assign", "company_tick"):
+            try:
+                from . import company
+            except ImportError:
+                return {"error": "company coordination is not installed"}
+            if short == "company_status":
+                return company.status(state_dir)
+            if short == "company_spawn":
+                return company.spawn_worker(state_dir,
+                                            name=arguments.get("name"),
+                                            parent=arguments.get("parent"),
+                                            tier=arguments.get("tier"),
+                                            actor="agent")
+            if short == "company_assign":
+                return company.assign(state_dir,
+                                      to=str(arguments.get("to", "")),
+                                      task=str(arguments.get("task", "")),
+                                      actor="agent")
+            return company.tick(state_dir)
+        if short == "tool_policy_summary":
+            try:
+                from . import tool_policy
+            except ImportError:
+                return {"error": "the tool policy is not installed"}
+            return tool_policy.summary(state_dir)
         return {"error": "unhandled harness tool"}
     except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError) as exc:
         return {"error": str(exc)[:200]}

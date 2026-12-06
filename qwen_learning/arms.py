@@ -1148,6 +1148,7 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 3000, 1 << 17
     else:
         factor_base, max_a, sieve_width = _SIQS_TOP_B, 4000, 1 << 17
+    tuned_values = None
     if os.environ.get("HELIX_SELF_TUNE") == "on":
         try:
             from .self_tune import SelfTune
@@ -1157,6 +1158,9 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
                 band_key = "bits:133-144"
                 max_a = int(tune.current("siqs.max_a", "integer_factorization", band_key))
                 factor_base = int(tune.current("siqs.factor_base", "integer_factorization", band_key))
+                # Record the knob values actually in effect so the sealed
+                # receipt can feed per-candidate self-tuning measurements.
+                tuned_values = {"siqs.max_a": max_a, "siqs.factor_base": factor_base}
         except (OSError, ValueError):
             pass  # the self-tuning store can never break a run
     # Failure-adaptive parameters (env-gated, OFF by default): the
@@ -1171,6 +1175,10 @@ def _siqs_split(n: int, budget: _Budget) -> int | None:
     if adaptive_directory is not None and bits >= 133:
         from .adaptive_params import current_max_a
         max_a = current_max_a(adaptive_directory)
+    if tuned_values is not None:
+        tuned_values["siqs.max_a"] = int(max_a)
+        tuned_values["siqs.factor_base"] = int(factor_base)
+        budget.tuned = tuned_values
     divisor = _siqs_impl(n, B=factor_base, M=sieve_width, max_a=max_a, tick=budget.tick,
                           threshold=_SIQS_THRESHOLD,
                           double_lp=_SIQS_DOUBLE_LP and bits > 120)
@@ -2011,6 +2019,13 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
         receipt["status"] = "rejected"
         receipt["errors"].append(str(exc))
     receipt["cost"].update(budget.cost())
+    tuned = getattr(budget, "tuned", None)
+    if isinstance(tuned, dict) and tuned:
+        # Bounded attribution of the self-tuning knobs actually used. The
+        # sealed receipt carries it so a measured outcome can be recorded AT
+        # the value that produced it (never inferred afterwards).
+        receipt["tuned"] = {str(key): int(value) for key, value in tuned.items()
+                            if type(value) in (int, float)}
     if receipt["candidate"] is not None:
         checker_budget = _Budget(CHECKER_MAX_EVALUATIONS, deadline)
         receipt["verification"]["setup_included"] = kind == _KINDS[1] and _VERIFIER_PRIMES is None

@@ -192,3 +192,43 @@ Every feature a serious harness needs, with its status.
       (2.83 GB) for the Spark
 - [ ] Honest note: the HF LFS CDN is unresolvable from both networks;
       the weights grind via hf-mirror.com in the background (resumable)
+
+## Multi-user, company and self-direction wave (2026-12-06)
+- [x] Local multi-user accounts: PBKDF2-HMAC-SHA256 (240k iterations, per-account
+      salt) operator/member roles, last-operator protection, opaque session
+      tokens stored only as digests (12 h TTL, prune/revoke), CLI bootstrap
+      (users add|list|passwd|delete) and a dashboard login card. Local
+      attribution, not internet auth - the serve token still gates transport.
+- [x] Per-user saved chats: every chat turn (and streamed reply) persists to
+      state/users/<name>/chats/ with bounded sizes; Chat tab lists, reopens and
+      deletes chats; commands/context are per-user; `multiuser` setting turns
+      the account requirement off (legacy shared-token operator path).
+- [x] Named raw instances: optional/auto-generated readable names
+      (adjective-noun-NN), raw/unlearned marker, parent/tier/create provenance;
+      operator API + CLI + agent harness_instance_create with the same naming
+      option.
+- [x] Company mode (default on, togglable off -> flat peers): boss + bounded
+      distributed hierarchy (<=3 tiers, <=8 members), spawn named raw workers,
+      bounded task assignment through instance mailboxes, tick/progress, audits;
+      /api/company, company CLI, harness_company_* tools.
+- [x] Full self-directed autonomy (default): the driver lets the model choose
+      the most useful next action with the whole harness each cycle, may
+      delegate through company tools when company mode is on, cycles 0 =
+      unlimited; autonomy_enabled/mode/cycles/sleep are runtime settings; the
+      old rotating-menu mode remains selectable (autonomy_mode=menu).
+- [x] Central settings registry: 39 switches (every HELIX_* env read) with
+      override > env > default precedence, validated/atomic/audited runtime
+      toggles, redacted secrets, in-process apply, CLI + /api/settings + Settings
+      tab. docs/SETTINGS.md is the single table.
+- [x] Learned tool-selection policy: deterministic intent buckets collect
+      measured outcomes (verified/useful/error/denied) per (bucket, tool) with
+      decay; a bounded measured-preference hint rides the harness loop only with
+      >=4 observations and a margin; advisory, never a gate; togglable.
+- [x] Self-tune evidence feed: verified 133-144-bit factorization receipts feed
+      the knob values actually used into SelfTune.observe(values=...), so the
+      strict value-sensitive apply gate has real per-candidate measurements;
+      receipt["tuned"] carries the attribution inside the sealed receipt.
+- [x] Learned-artifact ledger now also reports the tool-selection policy.
+- [x] Mailbox ordering fix: newest-first within one-second ties (a stable sort
+      on whole-second timestamps could drop the newest messages under the
+      limit); regression tests added.

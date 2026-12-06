@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 from .client import MAX_PROMPT_CHARS
 
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
+import re as _re
+_CHAT_ID_RE = _re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _env_context_tokens():
@@ -36,7 +38,9 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/agent/goals", "/api/agent/action",
               "/api/neverending", "/api/autopilot", "/api/converse",
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
-               "/api/projects", "/api/wallet"}
+               "/api/projects", "/api/wallet",
+              "/api/user/login", "/api/user/logout", "/api/chats",
+              "/api/settings", "/api/company", "/api/autonomy", "/api/tool-policy"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -54,6 +58,27 @@ def _no_duplicate_keys(pairs):
             raise ValueError("Duplicate JSON fields are not supported")
         result[key] = value
     return result
+
+
+class _LoginRequired(Exception):
+    """The request needs a valid local user session."""
+
+
+class _LoginFailed(Exception):
+    """The supplied username/password did not match."""
+
+
+class _Forbidden(Exception):
+    """The current session role cannot perform this action."""
+
+
+def _header_value(headers, name):
+    """Case-insensitive header lookup for the in-process handler."""
+    target = str(name).lower()
+    for key, value in (headers or {}).items():
+        if str(key).lower() == target:
+            return str(value)
+    return ""
 
 
 class ServiceApp:
@@ -138,9 +163,16 @@ class ServiceApp:
                 from .instances import list_instances, get_instance
                 entries = list(list_instances())
                 entries.append(get_instance("helix", default_state_dir=str(self.workflow.state_dir)))
+                suggested = None
+                try:
+                    from .instances import name_suggestion
+                    suggested = name_suggestion()
+                except (ImportError, OSError, ValueError, TypeError):
+                    suggested = None
                 return self._json(200, {"instances": entries,
                                         "active": self._active_instance,
-                                        "note": "fresh instances start blank; selection affects state resolution for agent/memory/audit endpoints"})
+                                        "suggested_name": suggested,
+                                        "note": "a new instance is a named raw (unlearned) organism; omit the name to accept the suggested one. Fresh instances start blank; selection affects state resolution for agent/memory/audit endpoints"})
             except (OSError, ValueError):
                 return self._json(503, {"error": "Instance registry could not be read."})
         if method == "GET" and path == "/api/learned":
@@ -171,6 +203,38 @@ class ServiceApp:
                 return self._json(400, {"error": str(exc)[:300]})
             except OSError:
                 return self._json(503, {"error": "The wallet state dir could not be accessed."})
+        if method == "GET" and path == "/api/user/me":
+            return self._json(200, self._me(headers))
+        if method == "GET" and path.split("?")[0] == "/api/chats":
+            limit = 20
+            for part in urlsplit(path).query.split("&"):
+                if part.startswith("limit="):
+                    try:
+                        limit = int(part[len("limit="):])
+                    except ValueError:
+                        limit = 20
+            return self._json(200, self._chats(headers, {"op": "list",
+                                                         "limit": limit}))
+        if method == "GET" and path == "/api/settings":
+            try:
+                from .settings import summary as settings_summary
+                return self._json(200, settings_summary(Path(self.workflow.state_dir)))
+            except (ImportError, OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Settings registry unavailable."})
+        if method == "GET" and path == "/api/company":
+            try:
+                from . import company
+                return self._json(200, company.status(Path(self.workflow.state_dir)))
+            except (ImportError, OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Company coordination unavailable."})
+        if method == "GET" and path == "/api/autonomy":
+            return self._json(200, self._autonomy_status())
+        if method == "GET" and path == "/api/tool-policy":
+            try:
+                from . import tool_policy
+                return self._json(200, tool_policy.summary(Path(self.workflow.state_dir)))
+            except (ImportError, OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Tool policy unavailable."})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
@@ -208,12 +272,21 @@ class ServiceApp:
             payload = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
             if not isinstance(payload, dict):
                 raise ValueError("Request must be a JSON object")
-            result = self._execute(path, payload)
+            result = self._execute(path, payload, headers)
             if hasattr(result, "__next__"):
                 self._metric("streams_total")
                 streamed = True
                 return 200, "text/event-stream; charset=utf-8", self._guarded_stream(result)
             return self._json(200, result)
+        except _LoginRequired:
+            self._metric("failures_total")
+            return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
+        except _LoginFailed as exc:
+            self._metric("failures_total")
+            return self._json(401, {"error": str(exc)[:200]})
+        except _Forbidden:
+            self._metric("failures_total")
+            return self._json(403, {"error": "This account is not an operator."})
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError) as exc:
             self._metric("failures_total")
             return self._json(400, {"error": str(exc)[:300]})
@@ -227,12 +300,20 @@ class ServiceApp:
             if not streamed:
                 self.lock.release()
 
-    def _execute(self, path, payload):
+    def _execute(self, path, payload, headers=None):
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages", "model"}, "/api/chat-stream": {"messages", "model"},
+                   "/api/chat": {"messages", "model", "chat_id"},
+                   "/api/chat-stream": {"messages", "model", "chat_id"},
+                   "/api/user/login": {"name", "password"},
+                   "/api/user/logout": set(),
+                   "/api/chats": {"op", "chat_id", "limit"},
+                   "/api/settings": {"op", "name", "value"},
+                   "/api/company": {"op", "name", "parent", "tier", "task", "to", "mode", "boss", "fanout", "tiers"},
+                   "/api/autonomy": {"op", "enabled", "mode", "cycles", "sleep"},
+                   "/api/tool-policy": {"op"},
                    "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
                    "/api/exec/request": {"command", "target", "mode"}, "/api/exec/result": {"id", "result"},
@@ -408,8 +489,14 @@ class ServiceApp:
             from .game import game_study
             return game_study()
         if path == "/api/chat-stream":
+            identity = self._require_identity(headers)
+            chat_id = payload.get("chat_id")
+            if chat_id is not None and (not isinstance(chat_id, str)
+                                        or not _CHAT_ID_RE.match(chat_id)):
+                raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
             return self._chat_stream(self._validate_messages(payload["messages"]),
-                                     client=self._client_for(path, payload))
+                                     client=self._client_for(path, payload),
+                                     identity=identity, chat_id=chat_id)
         if path == "/api/vision":
             return self._vision(payload)
         if path == "/api/mcp":
@@ -430,7 +517,29 @@ class ServiceApp:
             return self._voice_speak(payload)
         if path == "/api/tool-doc":
             return self._tool_doc(payload)
+        if path == "/api/user/login":
+            return self._user_login(payload)
+        if path == "/api/user/logout":
+            return self._user_logout(headers)
+        if path == "/api/chats":
+            return self._chats(headers, payload)
+        if path == "/api/settings":
+            return self._settings_action(headers, payload)
+        if path == "/api/company":
+            return self._company_action(headers, payload)
+        if path == "/api/autonomy":
+            return self._autonomy_action(headers, payload)
+        if path == "/api/tool-policy":
+            return self._tool_policy_action(headers, payload)
         messages = self._validate_messages(payload["messages"])
+        # Local multi-user identity: a valid session resolves the user whose
+        # saved chats get the turn; while no accounts exist (or multiuser is
+        # off) the token-only request is the legacy operator identity.
+        identity = self._require_identity(headers)
+        chat_id = payload.get("chat_id")
+        if chat_id is not None and (not isinstance(chat_id, str)
+                                    or not _CHAT_ID_RE.match(chat_id)):
+            raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
         # Commands: /clear, /compact, /learn, /policy, /brain, /status,
         # /bench, /dataset, /goals, /act - intercepted before any upstream
         # call, so the model can run them by emitting them in the
@@ -438,16 +547,24 @@ class ServiceApp:
         # ordinary chat path (never an error).
         try:
             from .commands import append_turn, handle_command
-            state_dir = Path(self.workflow.state_dir)
-            for message in reversed(messages):
-                command = handle_command(message.get("content", ""), state_dir,
-                                         memory=self._get_memory(),
-                                         allow_writes=self.allow_model_weight_writes)
-                if command is not None:
-                    return {"command_result": command, "status": "command"}
-            for message in messages:
-                append_turn(state_dir, message.get("role", "user"), message.get("content", ""))
-        except (TypeError, ValueError, OSError):
+            state_dir = self._chat_state_dir(identity)
+            if state_dir is not None:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                for message in reversed(messages):
+                    command = handle_command(message.get("content", ""), state_dir,
+                                             memory=self._get_memory(),
+                                             allow_writes=self.allow_model_weight_writes)
+                    if command is not None:
+                        chat_id = self._persist_chat(identity, chat_id, "user",
+                                                     message.get("content", ""))
+                        chat_id = self._persist_chat(identity, chat_id, "assistant",
+                                                     json.dumps(command)[:4000])
+                        return {"command_result": command, "status": "command",
+                                "user": identity["name"], "chat_id": chat_id}
+                for message in messages:
+                    append_turn(state_dir, message.get("role", "user"),
+                                message.get("content", ""))
+        except (TypeError, ValueError, OSError, AttributeError):
             pass  # no state dir: the ordinary chat path still works
         # The ordinary chat path never calls the learner or receipt writer.
         started = time.perf_counter()
@@ -462,9 +579,19 @@ class ServiceApp:
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             message = choices[0].get("message") or {}
             reply = message.get("content") if isinstance(message, dict) else ""
+        # Save the turn to the user's chat history (best-effort: a broken
+        # user store must never lose the reply).
+        for message in messages:
+            chat_id = self._persist_chat(identity, chat_id, message.get("role", "user"),
+                                         message.get("content", ""))
+        if isinstance(reply, str) and reply:
+            chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
         estimated_tokens = max(1, len(reply) // 4)
         response["tokens_per_second"] = round(estimated_tokens / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
+        response["user"] = identity["name"]
+        if chat_id:
+            response["chat_id"] = chat_id
         return response
 
     def _validate_messages(self, messages):
@@ -539,33 +666,51 @@ class ServiceApp:
         yield format_sse(event="stats", data=json.dumps({
             "elapsed_seconds": round(time.perf_counter() - started, 3)}))
 
-    def _chat_stream(self, messages, client=None):
+    def _chat_stream(self, messages, client=None, *, identity=None, chat_id=None):
         """Server-Sent Events over the real upstream token stream: one
         delta event per content delta, heartbeats, and a final stats
         event with the true wall time and tokens per second. When the
         upstream reports usage tokens they win over the chars/4 estimate.
-        messages are validated eagerly at dispatch so 400s stay HTTP 400s."""
+        messages are validated eagerly at dispatch so 400s stay HTTP 400s.
+        With a local user identity the turn is also saved to that user's
+        chat history (command results included)."""
         from .sse import format_sse
         try:
             from .commands import handle_command
-            state_dir = Path(self.workflow.state_dir)
-            for message in reversed(messages):
-                command = handle_command(message.get("content", ""), state_dir,
-                                         memory=self._get_memory(),
-                                         allow_writes=self.allow_model_weight_writes)
-                if command is not None:
-                    yield format_sse(event="command",
-                                     data=json.dumps({"command_result": command, "status": "command"}))
-                    return
-        except (TypeError, ValueError, OSError):
+            state_dir = self._chat_state_dir(identity) if identity else self._state_path()
+            if state_dir is not None:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                for message in reversed(messages):
+                    command = handle_command(message.get("content", ""), state_dir,
+                                             memory=self._get_memory(),
+                                             allow_writes=self.allow_model_weight_writes)
+                    if command is not None:
+                        if identity is not None:
+                            chat_id = self._persist_chat(identity, chat_id, "user",
+                                                         message.get("content", ""))
+                            chat_id = self._persist_chat(identity, chat_id, "assistant",
+                                                         json.dumps(command)[:4000])
+                        yield format_sse(event="command",
+                                         data=json.dumps({"command_result": command, "status": "command",
+                                                          "chat_id": chat_id,
+                                                          "user": identity["name"] if identity else None}))
+                        return
+        except (TypeError, ValueError, OSError, AttributeError):
             pass  # no state dir: the streaming path still works
+        if identity is not None:
+            for message in messages:
+                chat_id = self._persist_chat(identity, chat_id, message.get("role", "user"),
+                                             message.get("content", ""))
         started = time.perf_counter()
         total_chars = 0
+        reply_parts = []
         usage = None
         finish = None
         streamed = False
         heartbeat = 0
-        yield format_sse(event="start", data=json.dumps({"status": "streaming"}))
+        yield format_sse(event="start", data=json.dumps({"status": "streaming",
+                                                         "chat_id": chat_id,
+                                                         "user": identity["name"] if identity else None}))
         try:
             for event in (client or self.workflow.client).chat_stream(messages, max_tokens=None):
                 if not isinstance(event, dict):
@@ -579,6 +724,7 @@ class ServiceApp:
                     yield format_sse(event="budget", data=json.dumps(event["context_budget"]))
                 if delta:
                     total_chars += len(delta)
+                    reply_parts.append(delta)
                     heartbeat += 1
                     yield format_sse(event="delta", data=delta)
                     if heartbeat % 8 == 0:
@@ -590,11 +736,16 @@ class ServiceApp:
         tokens = (int(usage["completion_tokens"])
                   if isinstance(usage, dict) and usage.get("completion_tokens")
                   else max(1, total_chars // 4))
+        reply_text = "".join(reply_parts)
+        if identity is not None and reply_text:
+            chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text)
         yield format_sse(event="stats", data=json.dumps({
             "tokens": tokens, "chars": total_chars,
             "elapsed_seconds": round(elapsed, 3),
             "tokens_per_second": round(tokens / elapsed, 2),
-            "stream_used": streamed, "finish_reason": finish}))
+            "stream_used": streamed, "finish_reason": finish,
+            "chat_id": chat_id,
+            "user": identity["name"] if identity else None}))
 
     def _vision(self, payload):
         """Vision chat: base64 images plus a prompt, sent as OpenAI-style
@@ -842,6 +993,298 @@ class ServiceApp:
                 executed.append({"command": command, "error": str(exc)[:200]})
         return executed
 
+    # ---- local users, per-user chats, settings, company, autonomy ----
+    _SETTING_ENV = {"multiuser": "HELIX_MULTIUSER",
+                    "company_mode": "HELIX_COMPANY_MODE",
+                    "autonomy_enabled": "HELIX_AUTONOMY_ENABLED",
+                    "tool_policy": "HELIX_TOOL_POLICY",
+                    "extensions": "HELIX_EXTENSIONS"}
+
+    def _state_path(self):
+        """The workflow state dir, or None for test doubles without a real
+        filesystem path (Path(Mock) must not become a chat failure)."""
+        try:
+            return Path(self.workflow.state_dir)
+        except (TypeError, ValueError):
+            return None
+
+    def _setting_on(self, name, state_dir):
+        try:
+            from .settings import enabled
+            return bool(enabled(name, state_dir))
+        except (ImportError, OSError, ValueError, TypeError):
+            flag = self._SETTING_ENV.get(name)
+            if flag is None:
+                return True
+            return os.environ.get(flag, "on").strip().lower() not in ("off", "0", "false", "no")
+
+    def _user_module(self):
+        try:
+            from . import users
+            return users
+        except ImportError:
+            return None
+
+    def _identity(self, headers):
+        """Resolve the local user for this request. None means a login is
+        required: accounts exist and multiuser is on, but no valid session
+        was presented. Token-only requests stay the legacy operator while
+        no accounts exist (or multiuser is off), so the existing surfaces
+        keep working before anyone registers."""
+        state_dir = self._state_path()
+        if state_dir is None:
+            return {"name": "operator", "role": "operator", "legacy": True}
+        users = self._user_module()
+        if users is not None:
+            token = _header_value(headers, "X-Qwen-Session")
+            if token:
+                try:
+                    name = users.verify_session(token, state_dir=state_dir)
+                    entry = users.get_user(name, state_dir=state_dir) if name else None
+                except (OSError, ValueError, TypeError):
+                    name, entry = None, None
+                if name:
+                    return {"name": name, "role": (entry or {}).get("role", "member"),
+                            "legacy": False}
+        try:
+            registered = users.list_users(state_dir=state_dir) if users is not None else []
+        except (OSError, ValueError, TypeError):
+            registered = []
+        try:
+            multiuser = (users.multiuser_enabled(state_dir=state_dir)
+                         if users is not None
+                         else self._setting_on("multiuser", state_dir))
+        except (OSError, ValueError, TypeError):
+            multiuser = self._setting_on("multiuser", state_dir)
+        if not multiuser or not registered:
+            return {"name": "operator", "role": "operator", "legacy": True}
+        return None
+
+    def _require_identity(self, headers):
+        identity = self._identity(headers)
+        if identity is None:
+            raise _LoginRequired()
+        return identity
+
+    def _require_operator(self, headers):
+        identity = self._require_identity(headers)
+        if identity.get("role") != "operator":
+            raise _Forbidden()
+        return identity
+
+    def _chat_state_dir(self, identity):
+        """Commands and rolling context live beside the user's saved chats
+        when a real account is active; the legacy shared state dir
+        otherwise."""
+        base = self._state_path()
+        if base is None:
+            return None
+        if identity is not None and not identity.get("legacy"):
+            users = self._user_module()
+            if users is not None:
+                try:
+                    return users.user_chat_dir(base, identity["name"])
+                except (OSError, ValueError, TypeError):
+                    return base
+        return base
+
+    def _persist_chat(self, identity, chat_id, role, content):
+        """Best-effort save: a broken user store never loses a reply."""
+        if identity is None or not isinstance(content, str) or not content:
+            return chat_id
+        users = self._user_module()
+        state_dir = self._state_path()
+        if users is None or state_dir is None:
+            return chat_id
+        try:
+            saved = users.append_turn(state_dir, identity["name"],
+                                      str(role), content, chat_id=chat_id)
+            if isinstance(saved, dict) and isinstance(saved.get("chat_id"), str):
+                return saved["chat_id"]
+        except (OSError, ValueError, TypeError):
+            pass
+        return chat_id
+
+    def _user_login(self, payload):
+        users = self._user_module()
+        if users is None:
+            raise ValueError("the local user store is not available")
+        name = self._text(payload.get("name"), "name", 32)
+        password = payload.get("password")
+        if not isinstance(password, str) or not 8 <= len(password) <= 200:
+            raise ValueError("password must be 8-200 characters")
+        result = users.login(name, password, state_dir=Path(self.workflow.state_dir))
+        if not isinstance(result, dict):
+            raise ValueError("login failed")
+        if not result.get("ok"):
+            raise _LoginFailed(str(result.get("error", "invalid name or password")))
+        return result
+
+    def _user_logout(self, headers):
+        users = self._user_module()
+        token = _header_value(headers, "X-Qwen-Session")
+        if users is not None and token:
+            try:
+                users.logout(token, state_dir=Path(self.workflow.state_dir))
+            except (OSError, ValueError, TypeError):
+                pass
+        return {"logged_out": True}
+
+    def _me(self, headers):
+        identity = self._identity(headers)
+        if identity is None:
+            return {"logged_in": False, "login_required": True}
+        return {"logged_in": True, **identity}
+
+    def _chats(self, headers, payload):
+        identity = self._require_identity(headers)
+        users = self._user_module()
+        if users is None:
+            raise ValueError("the local user store is not available")
+        state_dir = self._state_path()
+        if state_dir is None:
+            raise ValueError("no usable state directory")
+        op = payload.get("op", "list")
+        if op == "list":
+            limit = payload.get("limit", 20)
+            if type(limit) is not int or not 1 <= limit <= 100:
+                raise ValueError("limit must be an integer 1-100")
+            return {"user": identity["name"],
+                    "chats": users.list_chats(state_dir, identity["name"], limit=limit)}
+        if op == "new":
+            created = users.new_chat(state_dir, identity["name"])
+            chat_id = created.get("chat_id") if isinstance(created, dict) else None
+            return {"user": identity["name"], "chat_id": chat_id, "chat": created}
+        chat_id = payload.get("chat_id")
+        if not isinstance(chat_id, str) or not 1 <= len(chat_id) <= 64:
+            raise ValueError("chat_id must be a 1-64 character string")
+        if op == "get":
+            chat = users.get_chat(state_dir, identity["name"], chat_id)
+            if chat is None:
+                raise ValueError("unknown chat")
+            return {"user": identity["name"], "chat": chat}
+        if op == "delete":
+            deleted = users.delete_chat(state_dir, identity["name"], chat_id)
+            return {"user": identity["name"], "deleted": bool(deleted), "chat_id": chat_id}
+        raise ValueError("op must be list, new, get or delete")
+
+    def _settings_action(self, headers, payload):
+        try:
+            from .settings import reset, set as set_setting, summary, toggle
+        except ImportError:
+            raise ValueError("the settings registry is not available")
+        state_dir = self._state_path()
+        if state_dir is None:
+            raise ValueError("no usable state directory")
+        op = payload.get("op", "list")
+        if op == "list":
+            return summary(state_dir)
+        identity = self._require_operator(headers)
+        name = payload.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("name is required")
+        if op == "set":
+            return {"setting": set_setting(name, payload.get("value"), state_dir,
+                                           actor=identity["name"])}
+        if op == "toggle":
+            return {"setting": toggle(name, state_dir, actor=identity["name"])}
+        if op == "reset":
+            return {"setting": reset(name, state_dir, actor=identity["name"])}
+        raise ValueError("op must be list, set, toggle or reset")
+
+    def _company_action(self, headers, payload):
+        try:
+            from . import company
+        except ImportError:
+            raise ValueError("company coordination is not available")
+        state_dir = self._state_path()
+        if state_dir is None:
+            raise ValueError("no usable state directory")
+        op = payload.get("op", "status")
+        if op == "status":
+            return company.status(state_dir)
+        identity = self._require_operator(headers)
+        if op == "set_mode":
+            return company.set_mode(state_dir, str(payload.get("mode", "company")),
+                                    actor=identity["name"])
+        if op == "spawn":
+            return company.spawn_worker(state_dir, name=payload.get("name"),
+                                        parent=payload.get("parent"),
+                                        tier=payload.get("tier"),
+                                        actor=identity["name"])
+        if op == "assign":
+            return company.assign(state_dir, to=str(payload.get("to", "")),
+                                  task=str(payload.get("task", "")),
+                                  actor=identity["name"])
+        if op == "tick":
+            return company.tick(state_dir)
+        raise ValueError("op must be status, set_mode, spawn, assign or tick")
+
+    def _autonomy_status(self):
+        state_dir = Path(self.workflow.state_dir)
+        status = {"enabled": self._setting_on("autonomy_enabled", state_dir),
+                  "mode": "full", "cycles": 0, "sleep": 180, "last": None}
+        try:
+            from .settings import get
+            status["mode"] = str(get("autonomy_mode", state_dir))
+            status["cycles"] = int(get("autonomy_cycles", state_dir))
+            status["sleep"] = int(get("autonomy_sleep", state_dir))
+        except (ImportError, OSError, ValueError, TypeError):
+            pass
+        try:
+            path = state_dir / "night-autonomy.jsonl"
+            if path.is_file():
+                with path.open("rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    size = stream.tell()
+                    stream.seek(max(0, size - 2000))
+                    lines = stream.read().decode("utf-8", "replace").strip().splitlines()
+                if lines:
+                    import json as _json
+                    status["last"] = _json.loads(lines[-1])
+        except (OSError, ValueError):
+            pass
+        return status
+
+    def _autonomy_action(self, headers, payload):
+        try:
+            from .settings import set as set_setting
+        except ImportError:
+            raise ValueError("the settings registry is not available")
+        state_dir = Path(self.workflow.state_dir)
+        op = payload.get("op", "status")
+        if op == "status":
+            return self._autonomy_status()
+        identity = self._require_operator(headers)
+        if op != "set":
+            raise ValueError("op must be status or set")
+        mapping = {"enabled": "autonomy_enabled", "mode": "autonomy_mode",
+                   "cycles": "autonomy_cycles", "sleep": "autonomy_sleep"}
+        updated = {}
+        for key, setting_name in mapping.items():
+            if key in payload:
+                updated[key] = set_setting(setting_name, payload[key], state_dir,
+                                           actor=identity["name"])
+        if not updated:
+            raise ValueError("set needs at least one of enabled, mode, cycles, sleep")
+        return {"updated": updated, **self._autonomy_status()}
+
+    def _tool_policy_action(self, headers, payload):
+        try:
+            from . import tool_policy
+        except ImportError:
+            raise ValueError("the tool policy is not available")
+        state_dir = Path(self.workflow.state_dir)
+        op = payload.get("op", "summary")
+        if op == "summary":
+            return tool_policy.summary(state_dir)
+        identity = self._require_operator(headers)
+        if op == "reset":
+            if not hasattr(tool_policy, "reset"):
+                raise ValueError("this build has no reset")
+            return tool_policy.reset(state_dir)
+        raise ValueError("op must be summary or reset")
+
     def _activity_snapshot(self):
         """The computer-use indicator for /api/status. Never raises: a
         missing/odd state dir or a corrupt ledger reads as idle."""
@@ -852,12 +1295,27 @@ class ServiceApp:
             return {"active": False}
 
     def _projects(self, payload):
-        """Create or select a named instance. Strictly additive: the
+        """Create or select an instance. A created instance is a named RAW
+        (unlearned) organism; the name is optional and a readable unique
+        name is suggested when it is omitted. Strictly additive: the
         existing endpoints keep working against the active instance."""
-        from .instances import (create_instance, get_instance)
+        from .instances import create_instance, get_instance
+        try:
+            from .instances import name_suggestion
+        except ImportError:
+            name_suggestion = None
         op = payload.get("op")
         if op == "create":
-            name = self._text(payload.get("name"), "name", 32)
+            raw_name = payload.get("name")
+            if raw_name in (None, ""):
+                if name_suggestion is None:
+                    raise ValueError("supply a name for the new instance")
+                try:
+                    name = name_suggestion()
+                except (OSError, ValueError, TypeError):
+                    raise ValueError("could not suggest an instance name; supply one")
+            else:
+                name = self._text(raw_name, "name", 32)
             scopes = payload.get("folder_scopes")
             if scopes is not None and (not isinstance(scopes, list) or len(scopes) > 16
                                        or any(not isinstance(s, str) or len(s) > 512 for s in scopes)):
@@ -865,8 +1323,15 @@ class ServiceApp:
             mode = payload.get("access_mode", "ask")
             if mode not in ("full", "ask"):
                 raise ValueError("access_mode must be 'full' or 'ask'")
-            return {"instance": create_instance(name, folder_scopes=scopes,
-                                                access_mode=mode)}
+            try:
+                instance = create_instance(name, folder_scopes=scopes,
+                                           access_mode=mode, raw=True,
+                                           created_by="operator")
+            except TypeError:  # older instances module without the raw/naming fields
+                instance = create_instance(name, folder_scopes=scopes,
+                                           access_mode=mode)
+            return {"instance": instance,
+                    "note": "a named raw instance: fresh, blank state, learning from scratch"}
         if op == "select":
             name = self._text(payload.get("name"), "name", 32)
             entry = get_instance(name, default_state_dir=str(self.workflow.state_dir))
@@ -1216,6 +1681,13 @@ def serve(state_dir, host="127.0.0.1", port=8092, base_url="http://127.0.0.1:809
         raise ValueError("The sidecar cannot connect to itself as the model endpoint")
     from .client import LocalClient
     from .workflow import Workflow
+    # Persisted runtime overrides must reach the env-reading gates before
+    # anything serves; a broken settings file never blocks startup.
+    try:
+        from .settings import apply_to_environ
+        apply_to_environ(state_dir)
+    except Exception:  # noqa: BLE001 - settings are optional for serving
+        pass
     client = LocalClient(base_url, model)
     workflow = Workflow(state_dir, client=client)
     app = ServiceApp(workflow, port=port, token=token, remote_ok=remote_ok,

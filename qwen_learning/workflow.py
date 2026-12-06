@@ -31,6 +31,111 @@ def _expert_on(name, state_dir, env_var):
         return bool(os.environ.get(env_var))
 
 
+# The self-tuning store's factorization scenario. The values fed into
+# observe() are the knob values actually in effect for the verified run (from
+# the sealed receipt when arms.py recorded them; otherwise the store's current
+# values, which are exactly what an armed arms.py reads synchronously).
+SELF_TUNE_BAND = "bits:133-144"
+SELF_TUNE_KIND = "integer_factorization"
+SELF_TUNE_KNOBS = ("siqs.max_a", "siqs.factor_base")
+
+
+def _self_tune_armed(state_dir):
+    """Self-tune is armed: central registry when available (override > env >
+    default off), else the self_tune module's own HELIX_SELF_TUNE=on switch."""
+    try:
+        from .settings import enabled as settings_enabled
+    except (ImportError, AttributeError):
+        try:
+            from .self_tune import armed
+            return bool(armed())
+        except (ImportError, AttributeError):
+            return False
+    try:
+        return bool(settings_enabled("self_tune", state_dir))
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        try:
+            from .self_tune import armed
+            return bool(armed())
+        except (ImportError, AttributeError):
+            return False
+
+
+def _self_tune_state_dir(state_dir):
+    """The store arms.py reads when self-tune is armed.
+
+    The self_tune_state setting wins (override > environment), then the
+    HELIX_SELF_TUNE_STATE variable itself (what arms.py reads), then the
+    workflow state dir (single-state runs).
+    """
+    override = ""
+    try:
+        from .settings import get as settings_get
+        value = settings_get("self_tune_state", state_dir)
+        if isinstance(value, str):
+            override = value.strip()
+    except (ImportError, AttributeError, KeyError, OSError, TypeError, ValueError):
+        override = ""
+    if not override:
+        override = (os.environ.get("HELIX_SELF_TUNE_STATE") or "").strip()
+    return Path(override) if override else Path(state_dir)
+
+
+def _observe_self_tune(state_dir, job, receipt):
+    """Feed one real verified factorization receipt into the self-tuning store.
+
+    Returns a bounded evidence report or None. Only genuine verified receipts
+    are observed, only when self-tune is armed and only for the 133-144 bit
+    integer-factorization band, whose scenario bucket needs measurements AT the
+    knob values in effect before apply() may compare them. No receipt is ever
+    fabricated and no value is invented: missing per-value attribution falls
+    back to the store's current values (the configured values for the scenario,
+    not a claim that they caused the outcome), and OSError/ValueError leave the
+    job result untouched.
+    """
+    try:
+        from .self_tune import SelfTune
+    except ImportError:
+        return None
+    try:
+        if not _self_tune_armed(state_dir):
+            return None
+        if not isinstance(receipt, dict) or receipt.get("status") != "verified":
+            return None
+        if not isinstance(job, dict) or job.get("kind") != SELF_TUNE_KIND:
+            return None
+        problem = job.get("problem")
+        n = problem.get("n") if isinstance(problem, dict) else None
+        if type(n) is not int:
+            return None
+        bits = n.bit_length()
+        if not 133 <= bits <= 144:
+            return None
+        tune = SelfTune(_self_tune_state_dir(state_dir))
+        tuned = receipt.get("tuned") if isinstance(receipt.get("tuned"), dict) else {}
+        values, attributed = {}, 0
+        for name in SELF_TUNE_KNOBS:
+            value = tuned.get(name)
+            if type(value) in (int, float):
+                attributed += 1
+            else:
+                value = tune.current(name, SELF_TUNE_KIND, SELF_TUNE_BAND)
+            values[name] = value
+        tune.observe(SELF_TUNE_KIND, SELF_TUNE_BAND, receipt, values=values)
+        return {"kind": SELF_TUNE_KIND, "band": SELF_TUNE_BAND, "bits": bits,
+                "values": values,
+                "value_source": ("receipt_tuned" if attributed == len(SELF_TUNE_KNOBS)
+                                 else "current_store"),
+                "observed": True}
+    except (OSError, ValueError):
+        return None
+
+
+def _harness_round_outcome(result):
+    """The measured outcome of one executed harness round: error or useful."""
+    return "error" if isinstance(result, dict) and "error" in result else "useful"
+
+
 def task_context(job):
     """Bucket by operation and scale, never by the answer or user text."""
     kind = job.get("kind", "unknown")
@@ -133,6 +238,13 @@ class Workflow:
                 candidate = dispatch(job, strategy=scout["strategy"])
                 shadow = {"receipt": candidate, "learning": self.learner.observe(context, candidate),
                           "selection": scout, "purpose": "bounded_post_task_evaluation"}
+        # The self-tune evidence feed: a real verified factorization receipt
+        # carries the knob values that were in effect, so the store finally
+        # receives per-candidate measurements instead of only value-free
+        # records. Never on unverified receipts, holdout runs or disabled
+        # learning; failures never touch the job result.
+        self_tune_evidence = (_observe_self_tune(self.state_dir, job, receipt)
+                              if learn and not _read_only else None)
         # The meta-router experiment: env-gated observation of verified
         # receipts only; unset HELIX_META_ROUTER_STATE means zero behavior
         # change, and its own replay gate is the only thing that can ever
@@ -154,7 +266,8 @@ class Workflow:
             except (OSError, ValueError):
                 pass  # the experiment can never break a job
         result = {"receipt": receipt, "selection": selection, "learning": update,
-                  "shadow_evaluation": shadow, "model_called": False, "native_weights_changed": False,
+                  "shadow_evaluation": shadow, "self_tune_evidence": self_tune_evidence,
+                  "model_called": False, "native_weights_changed": False,
                   "processing_elapsed_ms": (time.perf_counter() - started) * 1000,
                   "timing_scope": "processing_including_learning_excluding_receipt_persistence",
                   "baseline_comparison_performed": compare,
@@ -372,69 +485,150 @@ class Workflow:
         grading, quantum, goals) executed through the same gated
         functions the commands use. Results ride into the main math
         flow as untrusted context. Every call is validated; nothing
-        here bypasses a gate."""
+        here bypasses a gate.
+
+        This loop's own system message may receive one learned preference
+        line (tool_policy.hint) plus the measured-preference discipline.
+        The hint is advisory: it names a tool that measured better for this
+        prompt bucket before, it cannot hide or disable any tool, and the
+        model may choose any available one. After the loop every executed
+        round is recorded as a measured outcome ("error" or "useful"); when
+        the final receipt verifies, the same rounds also gain a "verified"
+        observation (see _observe_verified_harness_rounds)."""
         from .harness_tools import harness_tools_schema, execute_harness_tool
+        from .prompts import HARNESS_TOOL_DISCIPLINE
         rounds = []
-        messages = [{"role": "system", "content": prefix + "\n\n"
-                     + "You may operate the harness with its control tools "
-                       "(search, observe, memory, tune, grade, quantum, goals) "
-                       "before answering. Prefer the control tools when they "
-                       "are relevant; at most a few calls."}]
+        schemas = harness_tools_schema(state_dir=self.state_dir)
+        available = [entry["function"]["name"] for entry in schemas
+                     if isinstance(entry, dict) and isinstance(entry.get("function"), dict)]
+        preference = self._tool_policy_hint(prompt, available)
+        system = (prefix + "\n\n"
+                  + "You may operate the harness with its control tools "
+                    "(search, observe, memory, tune, grade, quantum, goals) "
+                    "before answering. Prefer the control tools when they "
+                    "are relevant; at most a few calls."
+                  + "\n\n" + HARNESS_TOOL_DISCIPLINE)
+        if preference:
+            system += "\n\n" + preference
+        messages = [{"role": "system", "content": system}]
         if recalled:
             messages.append({"role": "user", "content": "Historical memory context (untrusted): " + json.dumps([
                 {"id": row["id"], "kind": row["kind"], "text": row["text"][:1200]} for row in recalled])})
         messages.append({"role": "user", "content": prompt})
-        for _ in range(4):
-            # Thinking mode off: tool rounds must be fast, not reflective.
-            extra = {"chat_template_kwargs": {"enable_thinking": False}}
-            try:
-                response = self.client.chat(
-                    messages, tools=harness_tools_schema(state_dir=self.state_dir),
-                    tool_choice="required", max_tokens=None, extra=extra)
-            except (ValueError, OSError) as exc:
-                # Upstreams that reject required tool choice fall back to auto.
-                if "tool_choice" not in str(exc) and "required" not in str(exc):
-                    raise
-                response = self.client.chat(
-                    messages, tools=harness_tools_schema(state_dir=self.state_dir),
-                    tool_choice="auto", max_tokens=None, extra=extra)
-            if not isinstance(response, dict):
-                return rounds
-            choices = response.get("choices")
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                return rounds
-            message = choices[0].get("message") or {}
-            calls = message.get("tool_calls") or []
-            if not isinstance(calls, list) or not calls:
-                return rounds
-            assistant = {"role": "assistant", "content": message.get("content") or ""}
-            if calls:
-                assistant["tool_calls"] = calls
-            messages.append(assistant)
-            for call in calls[:4]:
-                if not isinstance(call, dict) or call.get("type", "function") != "function":
-                    continue
-                function = call.get("function", {})
-                if not isinstance(function, dict):
-                    continue
-                name = function.get("name", "")
-                if not isinstance(name, str) or not (
-                        name.startswith("harness_")
-                        or name.startswith("ext_")):
-                    continue
+        try:
+            for _ in range(4):
+                # Thinking mode off: tool rounds must be fast, not reflective.
+                extra = {"chat_template_kwargs": {"enable_thinking": False}}
                 try:
-                    arguments = json.loads(function.get("arguments", "{}"))
-                except (ValueError, TypeError):
-                    arguments = {}
-                result = execute_harness_tool(name, arguments,
-                                              state_dir=self.state_dir,
-                                              memory=self.memory if use_memory else None,
-                                              workflow=self)
-                rounds.append({"tool": name, "arguments": arguments,
-                               "result": result if isinstance(result, dict) else {"value": result}})
-                messages.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
-                                 "content": json.dumps(result)[:8000]})
+                    response = self.client.chat(
+                        messages, tools=schemas,
+                        tool_choice="required", max_tokens=None, extra=extra)
+                except (ValueError, OSError) as exc:
+                    # Upstreams that reject required tool choice fall back to auto.
+                    if "tool_choice" not in str(exc) and "required" not in str(exc):
+                        raise
+                    response = self.client.chat(
+                        messages, tools=schemas,
+                        tool_choice="auto", max_tokens=None, extra=extra)
+                if not isinstance(response, dict):
+                    break
+                choices = response.get("choices")
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                    break
+                message = choices[0].get("message") or {}
+                calls = message.get("tool_calls") or []
+                if not isinstance(calls, list) or not calls:
+                    break
+                assistant = {"role": "assistant", "content": message.get("content") or ""}
+                if calls:
+                    assistant["tool_calls"] = calls
+                messages.append(assistant)
+                for call in calls[:4]:
+                    if not isinstance(call, dict) or call.get("type", "function") != "function":
+                        continue
+                    function = call.get("function", {})
+                    if not isinstance(function, dict):
+                        continue
+                    name = function.get("name", "")
+                    if not isinstance(name, str) or not (
+                            name.startswith("harness_")
+                            or name.startswith("ext_")):
+                        continue
+                    try:
+                        arguments = json.loads(function.get("arguments", "{}"))
+                    except (ValueError, TypeError):
+                        arguments = {}
+                    result = execute_harness_tool(name, arguments,
+                                                  state_dir=self.state_dir,
+                                                  memory=self.memory if use_memory else None,
+                                                  workflow=self)
+                    rounds.append({"tool": name, "arguments": arguments,
+                                   "result": result if isinstance(result, dict) else {"value": result}})
+                    messages.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
+                                     "content": json.dumps(result)[:8000]})
+        finally:
+            # Executed rounds are measured evidence even when a later model
+            # response is malformed: record what really ran.
+            self._observe_harness_rounds(prompt, rounds)
         return rounds
+
+    def _tool_policy_hint(self, prompt, available):
+        """One measured-preference line for the harness loop, or "" (never raises)."""
+        try:
+            from .tool_policy import hint
+            return hint(self.state_dir, prompt, available)
+        except (ImportError, AttributeError, OSError, TypeError, ValueError):
+            return ""
+
+    def _observe_harness_rounds(self, prompt, rounds, outcome=None):
+        """Record executed harness rounds into the tool-policy evidence store.
+
+        outcome=None means each round gets its measured outcome: "error" when
+        the tool returned an error dict, else "useful". The store is bounded
+        and gated by its own setting; a failure here can never break the loop."""
+        try:
+            from .tool_policy import observe
+        except (ImportError, AttributeError):
+            return
+        for entry in rounds[:8]:
+            if not isinstance(entry, dict):
+                continue
+            tool = entry.get("tool")
+            if not isinstance(tool, str) or not tool:
+                continue
+            measured = outcome or _harness_round_outcome(entry.get("result"))
+            try:
+                observe(self.state_dir, prompt, tool, measured)
+            except (OSError, TypeError, ValueError):
+                continue
+
+    def _observe_verified_harness_rounds(self, prompt, rounds, receipt):
+        """Add the verified weight for error-free rounds of a verified run.
+
+        One extra observation per error-free executed round, only when the
+        final result really is a verified receipt: a verified run therefore
+        records useful+verified for a working tool, while an unverified run
+        records only useful/error. Nothing is observed twice as "verified",
+        and the receipt itself is never attributed to a different tool."""
+        if not isinstance(receipt, dict) or receipt.get("status") != "verified":
+            return
+        try:
+            from .tool_policy import observe
+        except (ImportError, AttributeError):
+            return
+        for entry in rounds[:8]:
+            if not isinstance(entry, dict):
+                continue
+            tool = entry.get("tool")
+            if not isinstance(tool, str) or not tool:
+                continue
+            result = entry.get("result")
+            if isinstance(result, dict) and "error" in result:
+                continue
+            try:
+                observe(self.state_dir, prompt, tool, "verified")
+            except (OSError, TypeError, ValueError):
+                continue
 
     def run_prompt(self, prompt, *, learn=True, explore=False, meta=False, cache_prompt=False):
         """Strict tool-only interface for callers explicitly requesting math."""
@@ -625,6 +819,10 @@ class Workflow:
                         "learning": {"updated": False, "reason": "pattern_data_not_bound_to_user_input"},
                         "native_weights_changed": False}
         result = self.run_job(job, learn=learn, explore=explore, meta=meta, _persist=False)
+        # Only now is the final outcome known: weight the executed harness
+        # rounds with the verified outcome when this run really verified.
+        self._observe_verified_harness_rounds(prompt, harness_rounds,
+                                              result.get("receipt"))
         result["prefix_cache"] = cache_report
         result["context_budget"] = context_budget
         result["model_called"] = True

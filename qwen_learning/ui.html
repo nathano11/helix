@@ -51,7 +51,7 @@ main{max-width:1180px;margin:0 auto;padding:22px 20px 60px;display:grid;gap:16px
 .panel.on{display:block}
 
 label{display:block;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--dim);margin:10px 0 5px}
-input[type=text],textarea,select{width:100%;background:var(--panel2);border:1px solid var(--line2);
+input[type=text],input[type=password],textarea,select{width:100%;background:var(--panel2);border:1px solid var(--line2);
   color:var(--text);border-radius:7px;padding:9px 11px;font:13px/1.5 var(--mono);outline:none}
 input:focus,textarea:focus{border-color:var(--gold2)}
 textarea{min-height:120px;resize:vertical}
@@ -85,6 +85,37 @@ pre.receipt{background:var(--panel2);border:1px solid var(--line);border-radius:
 .inst .meta{font-size:11px;color:var(--dim);margin-top:3px;word-break:break-word}
 .inst .state{font:10.5px/1.4 var(--mono);color:var(--faint);margin-top:3px;word-break:break-all}
 .inst button{margin-top:0;padding:5px 12px;font-size:12px;flex-shrink:0}
+/* Local accounts, saved chats, settings and company panels */
+[hidden]{display:none!important}
+.identity{display:flex;align-items:center;gap:8px}
+.identity .who{font:11px/1.4 var(--mono);color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:4px 9px;background:var(--panel);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.identity .who.on{color:var(--gold);border-color:rgba(212,169,78,.35)}
+.identity button{margin-top:0;padding:4px 10px;font-size:11px}
+.kv.fields > div{flex:1;min-width:0}
+.chatgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,290px);gap:16px;align-items:start}
+@media (max-width:860px){.chatgrid{grid-template-columns:1fr}}
+.chat-side{border:1px solid var(--line);border-radius:8px;background:var(--panel2);padding:10px;min-width:0}
+.chat-side h3{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);font-weight:600;margin-bottom:8px}
+.chat-item{display:flex;align-items:center;gap:6px;padding:6px 8px;border-radius:6px;background:var(--panel);border:1px solid var(--line);margin-bottom:6px;min-width:0}
+.chat-item .body{flex:1;min-width:0;cursor:pointer}
+.chat-item .title{display:block;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-item .sub{display:block;font-size:10.5px;color:var(--faint);font-family:var(--mono)}
+.chat-item .open{background:none;border:1px solid var(--line2);color:var(--dim);padding:3px 8px;font-size:10.5px;border-radius:5px;cursor:pointer}
+.chat-item .open:hover{color:var(--gold);border-color:rgba(212,169,78,.4)}
+.setting{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;background:var(--panel2);border-radius:6px;margin-bottom:7px;border:1px solid var(--line)}
+.setting .info{flex:1;min-width:0}
+.setting .name{font:11.5px/1.4 var(--mono);color:var(--text);word-break:break-word}
+.setting .value{font:11.5px/1.4 var(--mono);color:var(--gold);margin-top:3px;word-break:break-all}
+.setting .meta{font-size:10.5px;color:var(--faint);margin-top:3px;word-break:break-word}
+.setting .controls{display:flex;gap:5px;align-items:center;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;max-width:56%}
+.setting .controls input{width:120px;padding:5px 8px;font-size:11px}
+.setting .controls button{padding:4px 9px;font-size:10.5px;margin-top:0}
+.setting.off{opacity:.75}
+.company-block{border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:10px;background:var(--panel2)}
+.company-block h3{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim);font-weight:600;margin-bottom:8px}
+.controls-row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:8px}
+.controls-row > div{flex:1;min-width:130px}
+.controls-row button{margin-top:0}
 footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-top:1px solid var(--line)}
 </style>
 </head>
@@ -93,6 +124,7 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
   <div class="brand"><h1><span class="mark">◇</span>HELIX</h1><span class="sub">organism harness</span></div>
   <span class="tag gold">verified only</span>
   <span class="spacer"></span>
+  <span class="identity"><span class="who" id="userBadge">not signed in</span><button id="logoutBtn" hidden>Logout</button></span>
   <span class="endpoint" id="endpoint">—</span>
   <span class="dot" id="statusDot" title="harness status"></span>
 </header>
@@ -110,6 +142,21 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
     <div class="card"><h2>Memory</h2><div id="memoryStats" class="hint">—</div></div>
     <div class="card"><h2>Learned artifacts</h2><div id="learnedList" class="hint">—</div>
       <button id="learnedRefresh" style="margin-top:8px">Refresh ledger</button></div>
+  </section>
+
+  <section class="card" id="loginCard">
+    <h2>Local account</h2>
+    <div class="hint" id="loginHint">Checking the local account store…</div>
+    <div class="kv fields">
+      <div><label>Username</label><input type="text" id="loginUser" autocomplete="username" placeholder="alice" spellcheck="false"></div>
+      <div><label>Password</label><input type="password" id="loginPassword" autocomplete="current-password" placeholder="password"></div>
+    </div>
+    <div class="kv" style="align-items:center;margin-top:8px">
+      <button class="primary" id="loginSubmit">Sign in</button>
+      <button id="loginContinue" hidden>Continue as operator (shared token)</button>
+      <span class="hint" id="loginError" style="margin-top:0"></span>
+    </div>
+    <div class="hint">Passwords are stored only as PBKDF2-HMAC-SHA256 hashes; session tokens only as sha256 digests. This is per-user attribution and saved chats on the local machine, not internet authentication: the serve token still gates every request.</div>
   </section>
 
   <section class="card" id="panel-agent-extensions">
@@ -132,6 +179,8 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <button class="tab" data-panel="memory">Memory</button>
       <button class="tab" data-panel="geometry">Geometry</button>
       <button class="tab" data-panel="projects">Projects</button>
+      <button class="tab" data-panel="settings">Settings</button>
+      <button class="tab" data-panel="company">Company</button>
     </div>
     <div class="panel on" id="panel-run">
       <label>Job JSON — an exact factor, pattern, tower, sat, or partial job</label>
@@ -153,22 +202,37 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div id="orgResult" class="hint">No episode yet.</div>
     </div>
     <div class="panel" id="panel-chat">
-      <div class="chatlog" id="chatlog"><div class="hint">The model proposes; the harness verifies. Everything here passes through the verified gates.</div></div>
-      <label>Message</label>
-      <input type="text" id="chatInput" placeholder="Ask the organism...">
-      <div class="kv">
-        <button class="primary" id="chatSend">Send</button>
-        <label style="margin-left:14px;display:inline-block"><input type="checkbox" id="chatStream" checked style="width:auto"> stream · live tok/s</label>
+      <div class="chatgrid">
+        <div>
+          <div class="chatlog" id="chatlog"><div class="hint">The model proposes; the harness verifies. Everything here passes through the verified gates.</div></div>
+          <label>Message</label>
+          <input type="text" id="chatInput" placeholder="Ask the organism...">
+          <div class="kv">
+            <button class="primary" id="chatSend">Send</button>
+            <label style="margin-left:14px;display:inline-block"><input type="checkbox" id="chatStream" checked style="width:auto"> stream · live tok/s</label>
+          </div>
+          <div class="hint" id="chatTps">—</div>
+          <div class="kv">
+            <input type="text" id="searchQuery" placeholder="Search the web..." style="flex:1">
+            <button id="searchWeb">Search</button>
+            <label style="margin-left:14px;display:inline-block"><input type="file" id="transcribeFile" accept="audio/*,.wav,.mp3,.m4a,.ogg" style="width:auto;font-size:11px"> transcribe → chat</label>
+          </div>
+          <div class="rows" id="searchResults"></div>
+          <div class="hint">Commands (you or the model): /clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /tools · /tool KIND · /memory · /help</div>
+        </div>
+        <aside class="chat-side">
+          <h3>Saved chats</h3>
+          <div class="kv" style="gap:6px;margin-bottom:8px">
+            <button id="chatNew" style="margin-top:0;padding:5px 10px;font-size:11px">New chat</button>
+            <button id="chatRefresh" style="margin-top:0;padding:5px 10px;font-size:11px">Refresh</button>
+          </div>
+          <div class="hint" id="chatHint" style="margin-top:0">Sign in to save chats.</div>
+          <div id="chatHistory"></div>
+          <div class="hint">Saved per local account, bounded to 200 chats and 200 turns each. Loading a chat only fills this view; the next message continues it.</div>
+        </aside>
       </div>
-      <div class="hint" id="chatTps">—</div>
-      <div class="kv">
-        <input type="text" id="searchQuery" placeholder="Search the web..." style="flex:1">
-        <button id="searchWeb">Search</button>
-        <label style="margin-left:14px;display:inline-block"><input type="file" id="transcribeFile" accept="audio/*,.wav,.mp3,.m4a,.ogg" style="width:auto;font-size:11px"> transcribe → chat</label>
-      </div>
-      <div class="rows" id="searchResults"></div>
-      <div class="hint">Commands (you or the model): /clear · /compact · /learn · /policy LAYER DELTA · /brain · /status · /bench · /dataset · /goals · /act · /search · /tools · /tool KIND · /memory · /help</div>
     </div>
+
     <div class="panel" id="panel-memory">
       <label>Remember</label>
       <input type="text" id="noteText" placeholder="A fact the organism should keep">
@@ -196,9 +260,9 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div id="projectsHint" class="hint">Loading instances…</div>
       <label>Instances</label>
       <div class="rows" id="projectList"></div>
-      <label>Create instance</label>
-      <input type="text" id="projName" placeholder="mason" spellcheck="false">
-      <div class="hint">2–32 chars: lowercase letters, digits, dashes — must start with a letter; “helix” is reserved.</div>
+      <label>Create instance <span style="text-transform:none;letter-spacing:0;color:var(--faint)">· name optional</span></label>
+      <input type="text" id="projName" placeholder="optional — auto-named if blank" spellcheck="false">
+      <div class="hint" id="projNameHint">Leave blank to auto-name a raw instance (adjective-noun-NN). An explicit name must be 2–32 chars: lowercase letters, digits, dashes — must start with a letter; “helix” is reserved.</div>
       <label>Folder scopes <span style="text-transform:none;letter-spacing:0;color:var(--faint)">· one absolute path per line, optional</span></label>
       <textarea id="projScopes" spellcheck="false" style="min-height:72px" placeholder="C:\code\project-a&#10;C:\code\project-b"></textarea>
       <label>Access mode</label>
@@ -210,21 +274,191 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <div id="projFormHint" class="hint">Creating registers a fresh blank instance with its own state directory.</div>
       <div class="hint" id="projNote">Selecting an instance is advisory for the boot workflow; state resolution for agent/memory/audit endpoints follows the selected instance. Fresh instances start blank.</div>
     </div>
+    <div class="panel" id="panel-settings">
+      <div class="kv" style="align-items:center">
+        <h2 style="margin-bottom:0">Settings</h2>
+        <span class="spacer" style="flex:1"></span>
+        <button id="settingsRefresh" style="margin-top:0">Refresh</button>
+      </div>
+      <div class="hint" id="settingsHint">Loading settings…</div>
+      <div class="rows" id="settingsList" style="max-height:520px"></div>
+      <div class="hint">Effective value resolves override &gt; environment &gt; default. Operators can toggle, set or reset a switch; members get the same read-only view. Every change is audited.</div>
+    </div>
+    <div class="panel" id="panel-company">
+      <div class="kv" style="align-items:center">
+        <h2 style="margin-bottom:0">Company</h2>
+        <span class="spacer" style="flex:1"></span>
+        <button id="companyRefresh" style="margin-top:0">Refresh</button>
+      </div>
+      <div class="hint" id="companyHint">Loading company status…</div>
+      <div id="companyBody"></div>
+      <div class="company-block">
+        <h3>Operator controls</h3>
+        <div class="controls-row">
+          <div><label style="margin-top:0">mode</label><input type="text" id="companyMode" placeholder="company" spellcheck="false"></div>
+          <button id="companySetMode">Set mode</button>
+          <button id="companySpawn">Spawn member</button>
+          <button id="companyTick">Tick</button>
+        </div>
+        <div class="controls-row">
+          <div><label style="margin-top:0">assign to</label><input type="text" id="companyAssignTo" placeholder="instance name" spellcheck="false"></div>
+          <div><label style="margin-top:0">task</label><input type="text" id="companyAssignTask" placeholder="bounded task" spellcheck="false"></div>
+          <button id="companyAssignButton">Assign</button>
+        </div>
+        <div class="hint">Controls are enabled for the operator role and the shared-token operator; members see them disabled.</div>
+      </div>
+    </div>
   </section>
 </main>
 <footer>HELIX · every receipt independently verified · nothing probabilistic · the organism learns from what it proves</footer>
 <script>
 const TOKEN=__TOKEN__;
 const $=id=>document.getElementById(id);
+/* Local accounts. The serve session token (TOKEN) still gates the transport;
+   an account session only says which local person this tab belongs to and
+   namespaces saved chats. The account token lives in sessionStorage (per tab,
+   gone when the tab closes), never in persistent page storage. */
+const SESSION_KEY='helix.user.session';
+const CHAT_LIST_LIMIT=50;
+const MAX_RENDERED_MESSAGES=200;
+const MAX_MESSAGE_CHARS=20000;
+const MAX_SETTINGS_ROWS=80;
+const MAX_COMPANY_ROWS=32;
+const identity={loggedIn:false,legacy:false,user:null,role:null,token:null,expiresAt:0};
+let currentChatId=null;
+function authHeaders(){
+  if(!identity.loggedIn||!identity.token)return {};
+  return {'X-Qwen-User':String(identity.user||''),'X-Qwen-Session':String(identity.token)};
+}
+function storeSession(payload){
+  identity.loggedIn=true;identity.legacy=false;
+  identity.user=payload.user||null;identity.role=payload.role||null;
+  identity.token=payload.token||null;identity.expiresAt=Number(payload.expires_at||0);
+  try{
+    sessionStorage.setItem(SESSION_KEY,JSON.stringify({user:identity.user,role:identity.role,
+      token:identity.token,expires_at:identity.expiresAt}));
+  }catch(error){/* storage can be disabled; the tab still works this session */}
+  renderIdentity();
+}
+function loadStoredSession(){
+  try{
+    const raw=sessionStorage.getItem(SESSION_KEY);
+    if(!raw)return false;
+    const data=JSON.parse(raw);
+    if(!data||typeof data.token!=='string'||!data.token)return false;
+    if(Number(data.expires_at||0)>0&&Number(data.expires_at)*1000<=Date.now()){
+      sessionStorage.removeItem(SESSION_KEY);return false;
+    }
+    identity.loggedIn=true;identity.legacy=false;
+    identity.user=data.user||null;identity.role=data.role||null;
+    identity.token=data.token;identity.expiresAt=Number(data.expires_at||0);
+    return true;
+  }catch(error){return false}
+}
+function clearSession(){
+  identity.loggedIn=false;identity.legacy=false;
+  identity.user=null;identity.role=null;identity.token=null;identity.expiresAt=0;
+  try{sessionStorage.removeItem(SESSION_KEY)}catch(error){}
+}
+function operatorAllowed(){return identity.role==='operator'||identity.legacy}
+function renderIdentity(){
+  const who=$('userBadge');
+  if(identity.loggedIn&&identity.user){who.textContent=identity.user+' · '+(identity.role||'member');who.className='who on'}
+  else if(identity.legacy){who.textContent='operator (shared token)';who.className='who on'}
+  else{who.textContent='not signed in';who.className='who'}
+  $('logoutBtn').hidden=!(identity.loggedIn||identity.legacy);
+  $('loginCard').hidden=identity.loggedIn||identity.legacy;
+}
+function showLogin(message){
+  $('loginCard').hidden=false;
+  $('userBadge').textContent='not signed in';$('userBadge').className='who';
+  $('logoutBtn').hidden=true;
+  if(message){$('loginHint').textContent=message}
+}
 async function api(path,body){
+  const headers={'X-Qwen-Token':TOKEN,'Content-Type':'application/json'};
+  Object.assign(headers,authHeaders());
   const response=await fetch(path,{method:body===undefined?'GET':'POST',
-    headers:{'X-Qwen-Token':TOKEN,'Content-Type':'application/json'},
-    body:body===undefined?undefined:JSON.stringify(body)});
+    headers:headers,body:body===undefined?undefined:JSON.stringify(body)});
   const text=await response.text();
   let data;try{data=JSON.parse(text)}catch{data={error:text}}
-  if(!response.ok)throw new Error(data.error||('HTTP '+response.status));
+  if(!response.ok){
+    const error=new Error(data.error||('HTTP '+response.status));
+    error.status=response.status;
+    if(response.status===401&&identity.loggedIn){
+      clearSession();renderIdentity();showLogin('Session expired — sign in again.');
+    }
+    throw error;
+  }
   return data;
 }
+async function probeBackCompat(){
+  try{
+    const me=await api('/api/user/me');
+    if(me&&me.logged_in&&me.legacy){
+      identity.loggedIn=false;identity.legacy=true;
+      identity.user=me.name||null;identity.role=me.role||'operator';
+      renderIdentity();
+      $('loginHint').textContent='The shared serve token is acting as operator. Sign in to keep chats personal to an account.';
+      loadAccountSurfaces();
+      return;
+    }
+    if(me&&me.logged_in){
+      identity.loggedIn=true;identity.legacy=false;
+      identity.user=me.name||identity.user;identity.role=me.role||identity.role;
+      renderIdentity();loadAccountSurfaces();return;
+    }
+    showLogin('Sign in with a local account. Chats are saved per account.');
+    $('loginContinue').hidden=true;
+  }catch(error){
+    if(error&&error.status===401){showLogin('Sign in to use the dashboard.');return}
+    // A serve without the account API: probe whether the shared token still
+    // works and only then offer the explicit continue-as-operator path.
+    try{
+      await api('/api/settings');
+      showLogin('The serve does not expose the local account API; the shared operator token still works.');
+      $('loginContinue').hidden=false;
+    }catch(second){
+      showLogin('The account API is unavailable on this serve.');
+      $('loginContinue').hidden=true;
+    }
+  }
+}
+async function doLogin(){
+  const name=$('loginUser').value.trim();
+  const password=$('loginPassword').value;
+  if(!name||!password){notify('loginError','Enter a username and a password.','bad-text');return}
+  $('loginSubmit').disabled=true;notify('loginError','','');
+  try{
+    const result=await api('/api/user/login',{name:name,password:password});
+    $('loginPassword').value='';
+    storeSession(result);
+    $('loginContinue').hidden=true;
+    notify('loginHint','Signed in as '+identity.user+' · chats are saved to this account.','ok-text');
+    loadAccountSurfaces();
+  }catch(error){
+    notify('loginError',error.message||'sign in failed','bad-text');
+  }finally{$('loginSubmit').disabled=false}
+}
+async function doLogout(){
+  try{if(identity.loggedIn)await api('/api/user/logout',{})}catch(error){/* local state is cleared anyway */}
+  clearSession();currentChatId=null;
+  $('chatlog').replaceChildren();
+  renderIdentity();showLogin('Signed out.');
+  $('loginContinue').hidden=true;
+  renderChatList([],'Sign in to save and load your chats.');
+  $('settingsList').replaceChildren();
+  notify('settingsHint','Sign in to read settings.','');
+  $('companyBody').replaceChildren();
+  notify('companyHint','Sign in to read company status.','');
+  probeBackCompat();
+}
+function continueAsOperator(){
+  identity.legacy=true;identity.loggedIn=false;identity.user=null;identity.role='operator';
+  renderIdentity();
+  loadAccountSurfaces();
+}
+function loadAccountSurfaces(){loadChats();loadSettings();loadCompany()}
 function notify(el,msg,kind){const node=$(el);node.textContent=msg;node.className='hint '+(kind||'');}
 function renderReceipt(el,r){
   const node=$(el);
@@ -267,6 +501,9 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   t.classList.add('on');$('panel-'+t.dataset.panel).classList.add('on');
   if(t.dataset.panel==='projects')loadProjects();
+  if(t.dataset.panel==='settings')loadSettings();
+  if(t.dataset.panel==='company')loadCompany();
+  if(t.dataset.panel==='chat')loadChats();
 });
 $('runJob').onclick=async()=>{try{
   let job;try{job=JSON.parse($('jobJson').value)}catch{return notify('jobResult','Invalid job JSON','bad-text')}
@@ -297,9 +534,12 @@ function addMessage(role,content,meta){
   $('chatlog').appendChild(card);$('chatlog').scrollTop=$('chatlog').scrollHeight;
 }
 async function chatStream(value){
+  const headers={'X-Qwen-Token':TOKEN,'Content-Type':'application/json'};
+  Object.assign(headers,authHeaders());
+  const requestBody={messages:[{role:'user',content:value}]};
+  if(currentChatId)requestBody.chat_id=currentChatId;
   const response=await fetch('/api/chat-stream',{method:'POST',
-    headers:{'X-Qwen-Token':TOKEN,'Content-Type':'application/json'},
-    body:JSON.stringify({messages:[{role:'user',content:value}]})});
+    headers:headers,body:JSON.stringify(requestBody)});
   if(!response.ok){const text=await response.text();throw new Error(text.slice(0,220))}
   const reader=response.body.getReader();
   const decoder=new TextDecoder();
@@ -319,10 +559,12 @@ async function chatStream(value){
       const lines=frame.split('\n');
       const event=(lines.find(l=>l.startsWith('event: '))||'event: message').slice(7);
       const data=lines.filter(l=>l.startsWith('data: ')).map(l=>l.slice(6)).join('\n');
-      if(event==='delta'){text.textContent+=data}
+      if(event==='start'){try{const s=JSON.parse(data);if(s.chat_id)currentChatId=s.chat_id}catch(error){}}
+      else if(event==='delta'){text.textContent+=data}
       else if(event==='stats'&&!speakButton){speakButton=makeSpeakButton(text.textContent);card.appendChild(speakButton)}
       else if(event==='stats'){try{
           const s=JSON.parse(data);
+          if(s.chat_id)currentChatId=s.chat_id;
           meta.textContent='verified · '+s.tokens+' tok · '+s.elapsed_seconds+'s · '+s.tokens_per_second+' tok/s'+(s.stream_used?'':' · single-reply fallback');
           $('chatTps').textContent='last reply: '+s.tokens_per_second+' tok/s';
         }catch{meta.textContent=data}}
@@ -331,6 +573,7 @@ async function chatStream(value){
     }
     $('chatlog').scrollTop=$('chatlog').scrollHeight;
   }
+  if(identity.loggedIn)loadChats();
 }
 $('searchWeb').onclick=async()=>{const q=$('searchQuery').value.trim();if(!q)return;
   try{const r=await api('/api/agent/action',{action:'search',args:{query:q}});
@@ -352,9 +595,13 @@ $('chatSend').onclick=async()=>{const value=$('chatInput').value.trim();if(!valu
   $('chatInput').value='';addMessage('user',value);
   try{
     if($('chatStream').checked){await chatStream(value);return}
-    const r=await api('/api/chat',{messages:[{role:'user',content:value}]});
+    const body={messages:[{role:'user',content:value}]};
+    if(currentChatId)body.chat_id=currentChatId;
+    const r=await api('/api/chat',body);
+    if(r.chat_id)currentChatId=r.chat_id;
     const content=(r.reply&&r.reply.content)||(r.choices&&r.choices[0]&&r.choices[0].message&&r.choices[0].message.content)||JSON.stringify(r);
     addMessage('model',content,'verified'+(r.tokens_per_second?' · '+r.tokens_per_second+' tok/s':'')+(r.status==='truncated'?' · truncated':''));
+    if(identity.loggedIn)loadChats();
   }catch(e){addMessage('model',e.message,'error')}};
 $('chatInput').addEventListener('keydown',e=>{if(e.key==='Enter')$('chatSend').click()});
 $('rememberNote').onclick=async()=>{const value=$('noteText').value.trim();if(!value)return;
@@ -429,18 +676,20 @@ $('projCreate').onclick=async()=>{
   const name=$('projName').value.trim();
   const mode=$('projAccess').value;
   const scopes=$('projScopes').value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
-  if(!/^[a-z][a-z0-9-]{1,31}$/.test(name)){
-    return notify('projFormHint','Name must be 2–32 chars: lowercase letters, digits, dashes, starting with a letter.','bad-text');
+  if(name&&!/^[a-z][a-z0-9-]{1,31}$/.test(name)){
+    return notify('projFormHint','A name must be 2–32 chars: lowercase letters, digits, dashes, starting with a letter — or leave the field blank to auto-name.','bad-text');
   }
   if(scopes.length>16){return notify('projFormHint','At most 16 folder scopes.','bad-text')}
-  const body={op:'create',name:name,access_mode:mode};
+  const body={op:'create',access_mode:mode};
+  if(name)body.name=name;
   if(scopes.length)body.folder_scopes=scopes;
   $('projCreate').disabled=true;
   try{
     const r=await api('/api/projects',body);
     $('projName').value='';$('projScopes').value='';
     await loadProjects();
-    notify('projFormHint','Created '+(r.instance&&r.instance.name||name)+' — a fresh blank instance with its own state directory.','ok-text');
+    const created=(r.instance&&r.instance.name)||r.name||'a fresh instance';
+    notify('projFormHint','Created '+created+' — a raw instance with its own state directory.','ok-text');
   }catch(e){
     notify('projFormHint','Create failed: '+e.message,'bad-text');
   }finally{$('projCreate').disabled=false}
@@ -471,6 +720,350 @@ async function loadLearned(){
   }catch(e){node.textContent='Learned ledger unavailable: '+e.message;}
 }
 $('learnedRefresh').onclick=()=>loadLearned();
+/* Saved chats, Settings and Company. Every value below is rendered through
+   textContent; account controls are only enabled for the operator role (or the
+   shared-token operator), and rendering is bounded (50 chats, 200 messages,
+   20000 chars per message, 80 settings, 32 company rows). */
+function renderChatList(chats,emptyText){
+  const mount=$('chatHistory');mount.replaceChildren();
+  if(!chats.length){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent=emptyText||'No saved chats yet.';mount.appendChild(empty);return;
+  }
+  for(const chat of chats.slice(0,CHAT_LIST_LIMIT)){
+    const row=document.createElement('div');row.className='chat-item';
+    const body=document.createElement('div');body.className='body';
+    const id=String(chat.chat_id||'');
+    body.title='Open '+String(chat.title||'chat').slice(0,120);
+    body.onclick=()=>{if(id)openChat(id)};
+    const title=document.createElement('span');title.className='title';
+    title.textContent=String(chat.title||'Untitled chat').slice(0,120);
+    const sub=document.createElement('span');sub.className='sub';
+    sub.textContent=(Number(chat.turns)||0)+' turn(s)'+
+      (chat.updated_at?' · '+new Date(Number(chat.updated_at)*1000).toLocaleString():'');
+    body.appendChild(title);body.appendChild(sub);row.appendChild(body);
+    const remove=document.createElement('button');remove.className='open';
+    remove.textContent='Delete';remove.title='Delete this saved chat';
+    remove.onclick=(event)=>{if(event)event.stopPropagation();deleteSavedChat(id)};
+    row.appendChild(remove);mount.appendChild(row);
+  }
+}
+async function loadChats(){
+  const hint=$('chatHint');hint.className='hint';
+  if(!identity.loggedIn){
+    $('chatNew').disabled=true;
+    renderChatList([],'Sign in to save and load your chats.');
+    hint.textContent='Chats are saved per account when signed in.';
+    return;
+  }
+  $('chatNew').disabled=false;
+  hint.textContent='Loading saved chats…';
+  try{
+    const data=await api('/api/chats?limit='+CHAT_LIST_LIMIT);
+    const chats=Array.isArray(data.chats)?data.chats:[];
+    renderChatList(chats,chats.length?'':'No saved chats yet — send a message to start one.');
+    hint.textContent=chats.length
+      ?chats.length+' saved chat(s)'+(currentChatId?' · current '+currentChatId:'')
+      :'No saved chats yet.';
+  }catch(error){
+    $('chatNew').disabled=true;
+    renderChatList([],'Saved chats unavailable.');
+    hint.textContent='Saved chats: '+(error.message||'unavailable');
+    hint.className='hint bad-text';
+  }
+}
+function clearChatlog(){
+  $('chatlog').replaceChildren();
+  const hint=document.createElement('div');hint.className='hint';
+  hint.textContent='Loading a chat fills this view; the next message continues it.';
+  $('chatlog').appendChild(hint);
+}
+async function openChat(chatId){
+  if(!chatId)return;
+  try{
+    const data=await api('/api/chats',{op:'get',chat_id:chatId});
+    const chat=data.chat||null;
+    if(!chat){notify('chatHint','That chat is not available.','bad-text');return}
+    currentChatId=chat.chat_id||chatId;
+    $('chatlog').replaceChildren();
+    const turns=Array.isArray(chat.turns)?chat.turns:(Array.isArray(chat.messages)?chat.messages:[]);
+    const visible=turns.slice(-MAX_RENDERED_MESSAGES);
+    if(turns.length>visible.length){
+      addMessage('model','('+(turns.length-visible.length)+' earlier turn(s) not shown — bounded view.)','');
+    }
+    for(const turn of visible){
+      const role=turn&&turn.role==='user'?'user':'model';
+      let content=String((turn&&turn.content)||'');
+      if(content.length>MAX_MESSAGE_CHARS){
+        content=content.slice(0,MAX_MESSAGE_CHARS)+' … ('+(content.length-MAX_MESSAGE_CHARS)+' more chars not shown)';
+      }
+      addMessage(role,content,'saved chat');
+    }
+    notify('chatHint','Loaded '+String(chat.title||'chat').slice(0,120)+' · '+visible.length+' turn(s).','ok-text');
+    loadChats();
+  }catch(error){notify('chatHint','Load failed: '+error.message,'bad-text')}
+}
+async function newChat(){
+  if(!identity.loggedIn){notify('chatHint','Sign in to start a saved chat.','bad-text');return}
+  try{
+    const data=await api('/api/chats',{op:'new'});
+    currentChatId=data.chat_id||(data.chat&&data.chat.chat_id)||null;
+    clearChatlog();
+    notify('chatHint','New chat'+(currentChatId?' '+currentChatId:'')+' — the next message starts its saved history.','ok-text');
+    loadChats();
+  }catch(error){notify('chatHint','New chat failed: '+error.message,'bad-text')}
+}
+async function deleteSavedChat(chatId){
+  if(!chatId)return;
+  try{
+    await api('/api/chats',{op:'delete',chat_id:chatId});
+    if(currentChatId===chatId){currentChatId=null;clearChatlog()}
+    loadChats();
+  }catch(error){notify('chatHint','Delete failed: '+error.message,'bad-text')}
+}
+function settingKind(setting){
+  const kind=String((setting&&setting.kind)||'str').toLowerCase();
+  if(kind==='bool'||kind==='boolean')return 'bool';
+  if(kind==='int'||kind==='integer')return 'int';
+  if(kind==='float'||kind==='number')return 'float';
+  return 'str';
+}
+function settingValueText(setting){
+  const value=setting?setting.value:undefined;
+  if(value===undefined||value===null)return '—';
+  if(typeof value==='object'){
+    try{return JSON.stringify(value).slice(0,160)}catch(error){return '—'}
+  }
+  return String(value).slice(0,160);
+}
+function renderSettings(settings){
+  const mount=$('settingsList');mount.replaceChildren();
+  if(!settings.length){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent='No settings reported by the serve.';mount.appendChild(empty);return;
+  }
+  const canEdit=operatorAllowed();
+  for(const setting of settings.slice(0,MAX_SETTINGS_ROWS)){
+    const row=document.createElement('div');row.className='setting'+(canEdit?'':' off');
+    const info=document.createElement('div');info.className='info';
+    const name=document.createElement('div');name.className='name';
+    name.textContent=String(setting.name||'setting').slice(0,80);
+    name.title=String(setting.name||'').slice(0,80);
+    const value=document.createElement('div');value.className='value';
+    value.textContent=settingValueText(setting);
+    const meta=document.createElement('div');meta.className='meta';
+    meta.textContent='source: '+String(setting.source||'—').slice(0,40)+
+      ' · default: '+String(setting.default===undefined?'—':setting.default).slice(0,80)+
+      (setting.env?' · '+String(setting.env).slice(0,80):'');
+    if(setting.description)meta.title=String(setting.description).slice(0,300);
+    info.appendChild(name);info.appendChild(value);info.appendChild(meta);
+    row.appendChild(info);
+    const controls=document.createElement('div');controls.className='controls';
+    if(canEdit){
+      const kind=settingKind(setting);
+      if(kind==='bool'){
+        const toggle=document.createElement('button');
+        toggle.textContent=setting.value?'Turn off':'Turn on';
+        toggle.onclick=()=>mutateSetting('toggle',setting.name);
+        const reset=document.createElement('button');reset.textContent='Reset';
+        reset.onclick=()=>mutateSetting('reset',setting.name);
+        controls.appendChild(toggle);controls.appendChild(reset);
+      }else{
+        const input=document.createElement('input');input.type='text';
+        input.value=String(setting.value===undefined||setting.value===null?'':setting.value).slice(0,160);
+        input.setAttribute('aria-label','value for '+String(setting.name||'').slice(0,80));
+        const apply=document.createElement('button');apply.textContent='Set';
+        apply.onclick=()=>{
+          let value=input.value;
+          if(kind==='int'){
+            value=parseInt(value,10);
+            if(!Number.isFinite(value))return notify('settingsHint','Enter an integer for '+setting.name+'.','bad-text');
+          }else if(kind==='float'){
+            value=parseFloat(value);
+            if(!Number.isFinite(value))return notify('settingsHint','Enter a number for '+setting.name+'.','bad-text');
+          }
+          mutateSetting('set',setting.name,value);
+        };
+        const reset=document.createElement('button');reset.textContent='Reset';
+        reset.onclick=()=>mutateSetting('reset',setting.name);
+        controls.appendChild(input);controls.appendChild(apply);controls.appendChild(reset);
+      }
+    }
+    row.appendChild(controls);mount.appendChild(row);
+  }
+}
+async function loadSettings(){
+  const hint=$('settingsHint');hint.className='hint';hint.textContent='Loading settings…';
+  try{
+    const data=await api('/api/settings');
+    const settings=Array.isArray(data.settings)?data.settings:[];
+    renderSettings(settings);
+    hint.textContent=settings.length+' setting(s) · '+
+      (operatorAllowed()?'operator: toggle, set or reset':'member: read-only');
+  }catch(error){
+    $('settingsList').replaceChildren();
+    hint.textContent='Settings unavailable: '+(error.message||'unknown error');
+    hint.className='hint bad-text';
+  }
+}
+async function mutateSetting(op,name,value){
+  try{
+    const body={op:op,name:name};
+    if(op==='set')body.value=value;
+    await api('/api/settings',body);
+    notify('settingsHint','Updated '+name+'.','ok-text');
+    await loadSettings();
+  }catch(error){notify('settingsHint','Update failed: '+error.message,'bad-text')}
+}
+function companyText(value,limit){
+  if(value===undefined||value===null)return '—';
+  if(typeof value==='object'){
+    try{return JSON.stringify(value).slice(0,limit||200)}catch(error){return '—'}
+  }
+  return String(value).slice(0,limit||200);
+}
+function companyRow(label,value){
+  const row=document.createElement('div');row.className='row';
+  const key=document.createElement('span');key.textContent=String(label).slice(0,80);
+  const val=document.createElement('b');val.textContent=companyText(value);
+  row.appendChild(key);row.appendChild(val);return row;
+}
+function renderCompany(status){
+  const mount=$('companyBody');mount.replaceChildren();
+  if(!status||typeof status!=='object'){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent='No company status reported.';mount.appendChild(empty);return;
+  }
+  const block=document.createElement('div');block.className='company-block';
+  const heading=document.createElement('h3');heading.textContent='Mode';block.appendChild(heading);
+  block.appendChild(companyRow('mode',status.mode||status.company_mode));
+  block.appendChild(companyRow('boss',status.boss!==undefined?status.boss:(status.lead!==undefined?status.lead:status.owner)));
+  if(status.counts&&typeof status.counts==='object'){
+    for(const key of Object.keys(status.counts).slice(0,8))block.appendChild(companyRow(key,status.counts[key]));
+  }
+  mount.appendChild(block);
+  const members=Array.isArray(status.members)?status.members:(Array.isArray(status.roster)?status.roster:[]);
+  const membersBlock=document.createElement('div');membersBlock.className='company-block';
+  const membersHeading=document.createElement('h3');
+  membersHeading.textContent='Members ('+members.length+')';membersBlock.appendChild(membersHeading);
+  if(!members.length){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent='No members.';membersBlock.appendChild(empty);
+  }
+  for(const member of members.slice(0,MAX_COMPANY_ROWS)){
+    const row=document.createElement('div');row.className='row';
+    const label=document.createElement('b');
+    const name=member&&typeof member==='object'?(member.instance||member.name||member.id):member;
+    label.textContent=String(name||'member').slice(0,120);
+    const meta=document.createElement('span');
+    if(member&&typeof member==='object'){
+      meta.textContent='role: '+companyText(member.role||'—',60)+' · tier: '+
+        companyText(member.tier===undefined?'—':member.tier,20)+' · parent: '+
+        companyText(member.parent||'—',60)+(member.raw?' · raw':'');
+    }
+    row.appendChild(label);row.appendChild(meta);membersBlock.appendChild(row);
+  }
+  mount.appendChild(membersBlock);
+  const assignments=Array.isArray(status.assignments)?status.assignments:[];
+  const assignBlock=document.createElement('div');assignBlock.className='company-block';
+  const assignHeading=document.createElement('h3');
+  assignHeading.textContent='Assignments ('+assignments.length+')';assignBlock.appendChild(assignHeading);
+  if(!assignments.length){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent='No assignments.';assignBlock.appendChild(empty);
+  }
+  for(const task of assignments.slice(0,MAX_COMPANY_ROWS)){
+    const row=document.createElement('div');row.className='row';
+    const label=document.createElement('b');
+    label.textContent=String((task&&task.to)||'member').slice(0,120);
+    const meta=document.createElement('span');
+    meta.textContent=companyText(task&&task.task,180)+' · '+companyText(task&&task.status,40)+
+      (task&&task.at?' · '+companyText(task.at,40):'');
+    row.appendChild(label);row.appendChild(meta);assignBlock.appendChild(row);
+  }
+  mount.appendChild(assignBlock);
+  const known=['mode','company_mode','boss','lead','owner','counts','members','roster','assignments'];
+  const extra=Object.keys(status).filter(key=>!known.includes(key));
+  if(extra.length){
+    const blockExtra=document.createElement('div');blockExtra.className='company-block';
+    const extraHeading=document.createElement('h3');extraHeading.textContent='Other status fields';
+    blockExtra.appendChild(extraHeading);
+    for(const key of extra.slice(0,12))blockExtra.appendChild(companyRow(key,status[key]));
+    mount.appendChild(blockExtra);
+  }
+}
+function companyControlsEnabled(enabled){
+  for(const id of ['companyMode','companySetMode','companySpawn','companyTick',
+                   'companyAssignTo','companyAssignTask','companyAssignButton']){
+    const node=$(id);if(node)node.disabled=!enabled;
+  }
+}
+async function loadCompany(){
+  const hint=$('companyHint');hint.className='hint';hint.textContent='Loading company status…';
+  try{
+    const data=await api('/api/company');
+    const status=(data&&data.company)?data.company:data;
+    renderCompany(status);
+    companyControlsEnabled(operatorAllowed());
+    hint.textContent='Company mode: '+companyText(status&&status.mode,40)+
+      ' · operator controls '+(operatorAllowed()?'enabled':'disabled (read-only)');
+  }catch(error){
+    $('companyBody').replaceChildren();
+    companyControlsEnabled(false);
+    hint.textContent='Company unavailable: '+(error.message||'unknown error');
+    hint.className='hint bad-text';
+  }
+}
+async function companyOp(op){
+  if(!operatorAllowed()){notify('companyHint','Operator role required for company controls.','bad-text');return}
+  const body={op:op};
+  if(op==='set_mode'){
+    const mode=$('companyMode').value.trim();
+    if(!mode){notify('companyHint','Enter a mode such as company or flat.','bad-text');return}
+    body.mode=mode;
+  }else if(op==='assign'){
+    const to=$('companyAssignTo').value.trim();
+    const task=$('companyAssignTask').value.trim();
+    if(!to||!task){notify('companyHint','Assign needs a member and a task.','bad-text');return}
+    body.to=to;body.task=task;
+  }
+  $('companyHint').textContent='Running '+op+'…';
+  try{
+    const result=await api('/api/company',body);
+    notify('companyHint',op+' accepted'+(result&&result.mode?' · mode '+result.mode:''),'ok-text');
+    await loadCompany();
+  }catch(error){notify('companyHint',op+' failed: '+error.message,'bad-text')}
+}
+async function bootAccount(){
+  const hadSession=loadStoredSession();
+  renderIdentity();
+  if(hadSession){
+    try{
+      const me=await api('/api/user/me');
+      if(me&&me.logged_in){
+        identity.loggedIn=true;identity.legacy=false;
+        identity.user=me.name||identity.user;identity.role=me.role||identity.role;
+        renderIdentity();loadAccountSurfaces();return;
+      }
+    }catch(error){/* fall through to the sign-in card */}
+    clearSession();renderIdentity();
+  }
+  await probeBackCompat();
+}
+$('loginSubmit').onclick=()=>doLogin();
+$('loginUser').addEventListener('keydown',event=>{if(event.key==='Enter')doLogin()});
+$('loginPassword').addEventListener('keydown',event=>{if(event.key==='Enter')doLogin()});
+$('loginContinue').onclick=()=>continueAsOperator();
+$('logoutBtn').onclick=()=>doLogout();
+$('chatNew').onclick=()=>newChat();
+$('chatRefresh').onclick=()=>loadChats();
+$('settingsRefresh').onclick=()=>loadSettings();
+$('companyRefresh').onclick=()=>loadCompany();
+$('companySetMode').onclick=()=>companyOp('set_mode');
+$('companySpawn').onclick=()=>companyOp('spawn');
+$('companyTick').onclick=()=>companyOp('tick');
+$('companyAssignButton').onclick=()=>companyOp('assign');
+/* Agent-declared dashboard extensions. The agent declares panels through
 /* Agent-declared dashboard extensions. The agent declares panels through
    its bounded, audited registry; the loader renders them read-only.
    Security posture: endpoints must be same-origin /api/ paths, every value
@@ -629,7 +1222,7 @@ async function tickAgentExtensions(){
   await refreshDueExtensionPanels();
 }
 $('extensionsRefresh').onclick=()=>{extManifestDue=0;if(!extLoading)loadAgentExtensions();};
-refresh();loadProjects();loadLearned();loadAgentExtensions();setInterval(refresh,30000);setInterval(tickAgentExtensions,2000);
+refresh();loadProjects();loadLearned();loadAgentExtensions();bootAccount();setInterval(refresh,30000);setInterval(tickAgentExtensions,2000);
 </script>
 </body>
 </html>

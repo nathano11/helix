@@ -7,11 +7,19 @@ folder_scopes are canonical-path-checked (traversal escapes are blocked),
 and access_mode is full (allowed scopes are freely accessible) or ask
 (an approval is required per use). Nothing here ever deletes state
 files; delete_instance only drops the registry entry.
+
+Names are optional: create_instance() with no name generates a readable,
+unique adjective-noun-NN name (name_suggestion() exposes the same
+generator to the operator/UI). New entries also carry the raw/unlearned
+marker plus the optional parent/tier/created_by provenance used by the
+company hierarchy. Older registry files without those keys keep working:
+readers only ever use .get().
 """
 from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import tempfile
 import time
@@ -20,6 +28,24 @@ from pathlib import Path
 VERSION = 1
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 BUILTIN = "helix"
+AUTO_NAME_ATTEMPTS = 64
+MAX_CREATED_BY = 64
+MAX_TIER = 9
+
+# Readable auto-name material. Every combination is a valid _NAME_RE name,
+# so an auto-generated instance is as usable as an operator-typed one.
+ADJECTIVES = (
+    "amber", "brisk", "calm", "clever", "cosmic", "crimson", "eager", "fleet",
+    "gentle", "golden", "hidden", "humble", "jolly", "keen", "lively", "lunar",
+    "mellow", "nimble", "noble", "quiet", "rapid", "silver", "steady", "sunny",
+    "tidal", "vivid", "wandering", "witty",
+)
+NOUNS = (
+    "badger", "beacon", "comet", "crane", "delta", "ember", "falcon", "ferret",
+    "fox", "glacier", "harbor", "heron", "island", "jaguar", "kestrel", "lantern",
+    "marten", "meadow", "otter", "panda", "quartz", "raven", "river", "summit",
+    "thicket", "valley", "willow", "zephyr",
+)
 
 
 def instances_root() -> Path:
@@ -64,25 +90,88 @@ def _validate_name(name: str) -> str:
     return name
 
 
-def create_instance(name: str, folder_scopes=None, access_mode: str = "ask") -> dict:
-    """Register a NEW blank instance with its own fresh state dir."""
-    name = _validate_name(name)
+def _occupied_names(existing=None) -> set[str]:
+    """Normalize a list of names or registry entries into a name set."""
+    if existing is None:
+        existing = list_instances()
+    elif isinstance(existing, str):
+        existing = [existing]
+    names: set[str] = set()
+    for item in existing:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _generate_name(occupied: set[str]) -> str:
+    """A readable, unused adjective-noun-NN name. Bounded: random attempts,
+    then one deterministic sweep of the finite name space; ValueError only
+    when every generated name is taken (an honest exhaustion)."""
+    for _ in range(AUTO_NAME_ATTEMPTS):
+        candidate = (f"{random.choice(ADJECTIVES)}-{random.choice(NOUNS)}-"
+                     f"{random.randint(1, 99):02d}")
+        if candidate not in occupied and candidate != BUILTIN:
+            return candidate
+    for adjective in ADJECTIVES:
+        for noun in NOUNS:
+            for number in range(1, 100):
+                candidate = f"{adjective}-{noun}-{number:02d}"
+                if candidate not in occupied:
+                    return candidate
+    raise ValueError("no auto-name available: the generated name space is exhausted")
+
+
+def name_suggestion(existing=None) -> str:
+    """Suggest a readable, currently unused instance name (adjective-noun-NN).
+
+    The operator UI uses this for its "auto-name" option; create_instance()
+    with name=None uses the same generator. "existing" may be a list of
+    names or of registry entries (default: the current registry)."""
+    return _generate_name(_occupied_names(existing))
+
+
+def create_instance(name=None, *, folder_scopes=None, access_mode: str = "ask",
+                    parent=None, tier=None, raw: bool = True,
+                    created_by: str = "operator") -> dict:
+    """Register a NEW blank instance with its own fresh state dir.
+
+    name=None auto-generates a unique readable name. The entry records the
+    raw/unlearned marker (a fresh instance has learned nothing yet) and the
+    optional hierarchy provenance (parent name, tier, creator)."""
+    registry = _load()
+    if name is None:
+        name = _generate_name({item.get("name") for item in registry["instances"]
+                               if isinstance(item, dict)})
+    else:
+        name = _validate_name(name)
     if name == BUILTIN:
         raise ValueError("the builtin 'helix' instance is reserved")
     if access_mode not in ("full", "ask"):
         raise ValueError("access_mode must be 'full' or 'ask'")
+    if type(raw) is not bool:
+        raise ValueError("raw must be a boolean")
+    if (not isinstance(created_by, str) or not created_by.strip()
+            or len(created_by) > MAX_CREATED_BY):
+        raise ValueError(f"created_by must be 1-{MAX_CREATED_BY} characters")
+    parent_name = None
+    if parent is not None:
+        parent_name = _validate_name(parent)
+    if tier is not None and (type(tier) is not int or not 0 <= tier <= MAX_TIER):
+        raise ValueError(f"tier must be an integer from 0 through {MAX_TIER}")
     scopes = []
     if folder_scopes is not None:
         if not isinstance(folder_scopes, (list, tuple)):
             raise ValueError("folder_scopes must be a list of paths")
         scopes = [str(Path(scope)) for scope in folder_scopes]
-    registry = _load()
     if any(item.get("name") == name for item in registry["instances"]):
         raise ValueError(f"instance {name!r} already exists")
     root = instances_root()
     entry = {"name": name, "state_dir": str(root / f"{name}-state"),
              "folder_scopes": scopes, "access_mode": access_mode,
-             "created_at": round(time.time())}
+             "created_at": round(time.time()),
+             "raw": raw, "parent": parent_name, "tier": tier,
+             "created_by": created_by.strip()}
     registry["instances"].append(entry)
     _save(registry)
     return entry

@@ -80,6 +80,34 @@ Memory reality: the Q8 model + 1M KV takes most of the 121 GiB; the HF
 fine-tune needs the model server paused (the runner does that through
 systemd), and the 122B vLLM cannot coexist (it OOMs). One model at a time.
 
+## Accounts, settings and company (wave 2)
+
+Local accounts (state-scoped; the serve session token still gates transport):
+
+    cd ~/helix
+    python -m qwen_learning --state ~/helix-state users add nathan --role operator
+    python -m qwen_learning --state ~/helix-state users list
+    # passwd / delete are the other subcommands; the dashboard has a login card
+
+Runtime switches (every HELIX_* gate, 39 entries; applied live):
+
+    python -m qwen_learning --state ~/helix-state settings list
+    python -m qwen_learning --state ~/helix-state settings toggle company_mode
+    python -m qwen_learning --state ~/helix-state settings set autonomy_sleep 120
+    python -m qwen_learning --state ~/helix-state autonomy status
+    python -m qwen_learning --state ~/helix-state tool-policy summary
+
+Company structure and named raw instances (default company mode, togglable):
+
+    python -m qwen_learning --state ~/helix-state company status
+    python -m qwen_learning --state ~/helix-state company spawn --tier 1
+    python -m qwen_learning --state ~/helix-state instances create
+
+HTTP equivalents: GET/POST /api/settings, GET/POST /api/company, GET
+/api/autonomy, GET /api/tool-policy, POST /api/user/login, GET /api/user/me,
+GET/POST /api/chats. The dashboard has login, saved-chat history, Settings and
+Company tabs.
+
 ## Verified live
 
 - /props n_ctx = 1048576; smoke test 17+25 -> 42 (model qwen4-35b-a3b)

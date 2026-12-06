@@ -119,6 +119,13 @@ def _populate(root):
 
     propose_prompt(str(root), "Answer with exactly one integer.")
 
+    _write_json(root / "tool-policy.json", {
+        "version": 1,
+        "buckets": {"search_web": {
+            "harness_search": {"observations": 5, "score": 7.5, "last_at": 1},
+            "harness_browse": {"observations": 2, "score": 1.0, "last_at": 1}}},
+        "totals": {"observations": 7}})
+
     _write_json(root / "finetune-out" / "summary.json",
                 {"base_model": "Qwen/Qwen2.5-0.5B-Instruct",
                  "train_records": 3, "val_records": 1,
@@ -158,12 +165,12 @@ class LearnedLedgerTests(unittest.TestCase):
         self.assertEqual(result["state_dir"], str(Path(self.root)))
         self.assertEqual([a["name"] for a in result["artifacts"]],
                          list(ARTIFACT_NAMES))
-        self.assertEqual(len(result["artifacts"]), 15)
+        self.assertEqual(len(result["artifacts"]), len(ARTIFACT_NAMES))
         self.assertEqual(result["present"], 0)
-        self.assertEqual(result["absent"], 15)
+        self.assertEqual(result["absent"], len(ARTIFACT_NAMES))
         self.assertEqual(result["counts"],
-                         {"present": 0, "absent": 15, "unreadable": 0,
-                          "total": 15})
+                         {"present": 0, "absent": len(ARTIFACT_NAMES),
+                          "unreadable": 0, "total": len(ARTIFACT_NAMES)})
         for artifact in result["artifacts"]:
             self.assertEqual(artifact["status"], "absent")
             self.assertEqual(artifact["summary"], {})
@@ -179,14 +186,14 @@ class LearnedLedgerTests(unittest.TestCase):
         # A nonexistent directory is also reported, never raised.
         missing = ledger(self.root / "does-not-exist")
         self.assertEqual(missing["present"], 0)
-        self.assertEqual(missing["absent"], 15)
+        self.assertEqual(missing["absent"], len(ARTIFACT_NAMES))
 
     def test_required_artifacts_present_with_correct_counts(self):
         policy = _build_required_artifacts(self.root)
         result = ledger(self.root)
         artifacts = _by_name(result)
         self.assertEqual(result["present"], 5)
-        self.assertEqual(result["absent"], 10)
+        self.assertEqual(result["absent"], len(ARTIFACT_NAMES) - 5)
         self.assertEqual(result["counts"]["unreadable"], 0)
 
         strategy = artifacts["strategy_dispatch_policy"]
@@ -260,10 +267,10 @@ class LearnedLedgerTests(unittest.TestCase):
         for name in ("memory_policy", "champion_chains", "learner_receipts"):
             self.assertEqual(artifacts[name]["status"], "present", name)
         self.assertEqual(result["present"], 3)
-        self.assertEqual(result["absent"], 7)
+        self.assertEqual(result["absent"], len(ARTIFACT_NAMES) - 3 - 5)
         self.assertEqual(result["counts"]["unreadable"], 5)
         self.assertEqual(result["present"] + result["absent"]
-                         + result["counts"]["unreadable"], 15)
+                         + result["counts"]["unreadable"], len(ARTIFACT_NAMES))
         json.dumps(result, allow_nan=False)
 
     def test_oversized_artifact_is_unreadable_not_read(self):
@@ -291,12 +298,12 @@ class LearnedLedgerTests(unittest.TestCase):
         ledger(self.root)
         after = _snapshot(self.root)
         self.assertEqual(after, before)
-        self.assertEqual(result["present"], 15)
+        self.assertEqual(result["present"], len(ARTIFACT_NAMES))
 
     def test_all_summaries_are_bounded_and_json_safe(self):
         _populate(self.root)
         result = ledger(self.root)
-        self.assertEqual(result["present"], 15)
+        self.assertEqual(result["present"], len(ARTIFACT_NAMES))
         self.assertEqual(result["absent"], 0)
         self.assertEqual(result["counts"]["unreadable"], 0)
         by = _by_name(result)

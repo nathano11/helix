@@ -58,6 +58,27 @@ class MailboxTests(unittest.TestCase):
                 f.write("{not json}\n{\"to_instance\": 42}\n")
             self.assertEqual(mailbox.read_messages(tmp, to_instance="spark"), [])
 
+    def test_ties_return_the_newest_messages_first(self):
+        # "at" is whole-second resolution: under the limit, equal-second
+        # messages must still come back newest-first (regression: a stable
+        # ascending tie order dropped the newest 60 of 160 messages).
+        with tempfile.TemporaryDirectory() as tmp:
+            for index in range(160):
+                mailbox.send_message(tmp, "spark", "c", f"m{index}")
+            messages = mailbox.read_messages(tmp, to_instance="spark", limit=100)
+            self.assertEqual(len(messages), 100)
+            self.assertEqual(messages[0]["text"], "m159")
+            self.assertEqual(messages[-1]["text"], "m60")
+
+    def test_notes_ties_return_newest_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for index in range(160):
+                mailbox.leave_note(tmp, f"n{index}")
+            notes = mailbox.read_notes(tmp, limit=100)
+            self.assertEqual(len(notes), 100)
+            self.assertEqual(notes[0]["text"], "n159")
+            self.assertEqual(notes[-1]["text"], "n60")
+
     def test_notes_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             for index in range(300):

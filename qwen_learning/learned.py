@@ -568,6 +568,45 @@ def _self_tune(base, spec):
                   summary=summary)
 
 
+def _tool_policy(base, spec):
+    rel = "tool-policy.json"
+    path = base / rel
+    st = _stat_file(path)
+    if st is None:
+        return _absent(spec, rel)
+    payload, st = _json_payload(path, rel)
+    if not isinstance(payload, dict):
+        raise _Unreadable("invalid_shape", path=rel, updated_at=_mtime(st))
+    buckets = payload.get("buckets")
+    observations = 0
+    top = []
+    if isinstance(buckets, dict):
+        for bucket, tools in itertools.islice(buckets.items(), 32):
+            if not isinstance(tools, dict):
+                continue
+            best = None
+            for tool, cell in itertools.islice(tools.items(), 64):
+                if not isinstance(cell, dict):
+                    continue
+                count = _count(cell.get("observations"))
+                observations += count
+                score = _number(cell.get("score"))
+                if score is None:
+                    continue
+                if best is None or score > best[1]:
+                    best = (str(tool)[:64], score, count)
+            if best is not None:
+                top.append({"bucket": str(bucket)[:48], "tool": best[0],
+                            "score": best[1], "observations": best[2]})
+    top.sort(key=lambda item: (-item["score"], item["tool"]))
+    summary = {"version": _clip(payload.get("version"), 40),
+               "buckets": len(buckets) if isinstance(buckets, dict) else 0,
+               "observations": observations,
+               "top": top[:8]}
+    return _entry(spec, "present", path=rel, updated_at=_mtime(st),
+                  summary=summary)
+
+
 def _prompt_gate(base, spec):
     rel = "prompt-gate.jsonl"
     path = base / rel
@@ -764,6 +803,8 @@ _SPECS = (
      "gate": "bounded attempt drift", "builder": _adaptive},
     {"name": "self_tune_store", "kind": "policy", "mutable": True,
      "gate": "strict graded improvement", "builder": _self_tune},
+    {"name": "tool_selection_policy", "kind": "policy", "mutable": True,
+     "gate": "measured outcomes (verified/useful), decayed evidence", "builder": _tool_policy},
     {"name": "prompt_gate_candidates", "kind": "evidence", "mutable": True,
      "gate": "measured wins; promotion inert", "builder": _prompt_gate},
     {"name": "verified_dataset", "kind": "dataset", "mutable": True,

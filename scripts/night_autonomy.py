@@ -1,16 +1,36 @@
-"""Night autonomy: the model operates the harness through the gates.
+"""Night autonomy: the model decides what to do and drives the harness.
 
-Every cycle asks the live model to pick one bounded task from a rotating
-menu and drive it through the harness control tools (search, tune, grade,
-factor, study, observe). Every result is logged; every operation runs
-through the same validated, measured, strict-improvement gates as the
-daytime surface. Nothing here fabricates anything; cycles are bounded
-and the log is the honest record.
+Full self-directed mode (the default): every cycle the live model is told
+to decide the most useful next action itself, call the tools it needs, and
+keep working autonomously - no human in the loop, no fabrication. The menu
+mode is the old rotating bounded-task fallback. Both run through the same
+validated, measured, strict-improvement gates as the daytime surface.
+
+Settings drive the driver every cycle (lazy import of qwen_learning.settings,
+apply_to_environ first; HELIX_* env/default fallback when the module is
+unavailable):
+
+  autonomy_enabled  on by default; off logs {"paused":true} and sleeps 30s
+                    without any model calls until it is turned back on
+  autonomy_mode     "full" (default) or "menu"
+  autonomy_cycles   0 = unlimited (default); >0 runs that many cycles
+  autonomy_sleep    seconds between cycles, default 180, bounded 10..3600
+  company_mode      when on, the prompt carries the company contract: the
+                    model is the boss of a small distributed hierarchy and
+                    may delegate through the instance/company harness tools
+
+Every cycle appends one honest JSON line: at, mode, status, answer excerpt,
+the bounded harness_rounds from the workflow result, the receipt status, and
+whether any company/instance tool ran. Nothing here fabricates anything; the
+log is the record. The per-cycle block is crash-proof: a cycle failure is
+logged and the driver keeps going.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -30,37 +50,300 @@ MENU = [
     "Search the organism memory for 'verified' and summarize the top hit.",
 ]
 
+DEFAULT_SLEEP = 180
+MIN_SLEEP, MAX_SLEEP = 10, 3600
+PAUSED_SLEEP = 30
+MAX_CYCLES = 10000
+ANSWER_CHARS = 2000
+PROMPT_LOG_CHARS = 1200
+ROUND_CHARS = 600
+MAX_ROUNDS = 8
+ERROR_CHARS = 300
+COMPANY_TOOL_RE = re.compile(r"(instance|company|project)", re.IGNORECASE)
 
-def run(state_dir: Path, base_url: str, model: str, cycles: int, sleep_s: int) -> None:
-    from qwen_learning.workflow import Workflow
-    from qwen_learning.client import LocalClient
-    work = Workflow(str(state_dir), client=LocalClient(base_url, model))
-    log_path = state_dir / "night-autonomy.jsonl"
-    for cycle in range(1, cycles + 1):
-        task = MENU[(cycle - 1) % len(MENU)]
+FULL_DIRECTIVE = (
+    "Full self-directed autonomy. Decide the most useful next action for this "
+    "harness yourself, then call the tools you need and keep working "
+    "autonomously for as long as you choose. Do not ask the human for "
+    "instructions or permission; the human is not watching this cycle. Never "
+    "fabricate a tool result, a measurement, a verification, or a document: "
+    "every claim must come from a tool receipt or from files you actually read. "
+    "The whole harness is available: long-term goals, organism memory, web "
+    "search, the factorization band, self-tuning proposals and applications, "
+    "grading, the quantum wing, company/instances coordination, skills, "
+    "declared tools, extensions, and the docs (harness_doc reads them). If the "
+    "action you chose needs a tool that is not in your tool list, say so and "
+    "pick another useful action instead of inventing the result."
+)
+
+COMPANY_CONTRACT = (
+    "Company contract: you are the boss of a small distributed hierarchy. "
+    "When delegation helps, use the instance/company harness tools to spawn "
+    "workers and assign bounded tasks. Workers are named raw instances: each "
+    "is a blank organism with its own state directory that learns only from "
+    "its own verified receipts. Keep the company bounded (at most three tiers "
+    "and eight members), assign bounded tasks, and never claim a worker "
+    "finished something it did not report."
+)
+
+_TRUTHY = {"1", "true", "on", "yes", "enabled"}
+_FALSY = {"0", "false", "off", "no", "disabled", ""}
+_MISSING = object()
+
+
+# ---------------------------------------------------------------------------
+# Settings: lazy import of the fixed API (enabled/get, apply_to_environ when
+# present), with the HELIX_<SWITCH> environment/default fallback on ImportError.
+# ---------------------------------------------------------------------------
+def _settings_module():
+    """The registry module, or None when it is unavailable. A missing file is
+    the normal env/default fallback; a half-written one (SyntaxError during an
+    operator edit) falls back rather than crashing the driver."""
+    try:
+        return importlib.import_module("qwen_learning.settings")
+    except (ImportError, SyntaxError):
+        return None
+
+
+def _env_bool(name, default):
+    raw = os.environ.get("HELIX_" + name.upper())
+    if raw is None:
+        return default
+    value = str(raw).strip().lower()
+    if value in _TRUTHY:
+        return True
+    if value in _FALSY:
+        return False
+    return default
+
+
+def _setting_enabled(module, name, default, state_dir=None):
+    if module is not None:
+        getter = getattr(module, "enabled", None)
+        if callable(getter):
+            try:
+                return bool(getter(name, state_dir))
+            except TypeError:
+                try:
+                    return bool(getter(name))
+                except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                    pass
+            except (AttributeError, KeyError, ValueError, OSError):
+                pass
+    return _env_bool(name, default)
+
+
+def _setting_value(module, name, state_dir, default):
+    if module is not None:
+        getter = getattr(module, "get", None)
+        if callable(getter):
+            value = _MISSING
+            try:
+                value = getter(name, state_dir)
+            except TypeError:
+                try:
+                    value = getter(name)
+                except (AttributeError, KeyError, TypeError, ValueError, OSError):
+                    value = _MISSING
+            except (AttributeError, KeyError, ValueError, OSError):
+                value = _MISSING
+            if value is not _MISSING and value is not None:
+                return value
+    raw = os.environ.get("HELIX_" + name.upper())
+    if raw is not None:
+        return raw
+    return default
+
+
+def _as_int(value, default, low, high):
+    if type(value) is bool:
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(number, high))
+
+
+def settings_snapshot(state_dir) -> dict:
+    """The autonomy switches for the next cycle (settings first, env/default
+    fallback). qwen_learning.settings.apply_to_environ is called before any
+    read when that optional API exists."""
+    module = _settings_module()
+    if module is not None:
+        apply_to_environ = getattr(module, "apply_to_environ", None)
+        if callable(apply_to_environ):
+            try:
+                apply_to_environ(str(state_dir))
+            except (OSError, ValueError, TypeError):
+                pass  # the env/default fallback below still governs
+    enabled = _setting_enabled(module, "autonomy_enabled", True, state_dir)
+    mode_value = _setting_value(module, "autonomy_mode", state_dir, "full")
+    cycles_value = _setting_value(module, "autonomy_cycles", state_dir, 0)
+    sleep_value = _setting_value(module, "autonomy_sleep", state_dir, DEFAULT_SLEEP)
+    company_mode = _setting_enabled(module, "company_mode", True, state_dir)
+    mode_name = str(mode_value).strip().lower()
+    if mode_name not in ("full", "menu"):
+        mode_name = "full"
+    return {"enabled": enabled, "mode": mode_name,
+            "cycles": _as_int(cycles_value, 0, 0, MAX_CYCLES),
+            "sleep": _as_int(sleep_value, DEFAULT_SLEEP, MIN_SLEEP, MAX_SLEEP),
+            "company_mode": company_mode}
+
+
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+def build_prompt(cycle, *, mode="full", company_mode=False) -> str:
+    """The per-cycle instruction: self-directed full mode (default) or the
+    old bounded menu rotation; plus the company contract when company mode
+    is on."""
+    if mode == "menu":
+        task = MENU[(max(1, int(cycle)) - 1) % len(MENU)]
         prompt = (f"Night optimization cycle {cycle}: {task} "
                   "Call the relevant harness tool FIRST, then answer from its "
                   "result. Be terse and exact.")
+    else:
+        prompt = (f"Night autonomy cycle {cycle} (full self-directed mode). "
+                  + FULL_DIRECTIVE)
+    if company_mode:
+        prompt += " " + COMPANY_CONTRACT
+    return prompt
+
+
+# ---------------------------------------------------------------------------
+# Bounded logging helpers
+# ---------------------------------------------------------------------------
+def _bounded_result(payload):
+    try:
+        encoded = json.dumps(payload, default=str)
+    except (TypeError, ValueError, RecursionError):
+        encoded = "null"
+    if len(encoded) <= ROUND_CHARS:
+        return payload
+    return {"truncated": True, "text": encoded[:ROUND_CHARS]}
+
+
+def _bounded_rounds(rounds):
+    evidence = []
+    if not isinstance(rounds, list):
+        return evidence
+    for item in rounds[:MAX_ROUNDS]:
+        if not isinstance(item, dict):
+            continue
+        tool = item.get("tool")
+        evidence.append({"tool": str(tool)[:80] if tool is not None else None,
+                         "result": _bounded_result(item.get("result"))})
+    return evidence
+
+
+def _company_actions(rounds):
+    actions = set()
+    for item in rounds:
+        tool = item.get("tool")
+        if isinstance(tool, str) and COMPANY_TOOL_RE.search(tool):
+            actions.add(tool[:80])
+    return sorted(actions)
+
+
+def _cycle_fields(result) -> dict:
+    if not isinstance(result, dict):
+        return {"status": "tool_driven", "answer": "", "harness_rounds": [],
+                "receipt_status": None, "company_action": False,
+                "company_actions": []}
+    rounds = _bounded_rounds(result.get("harness_rounds"))
+    actions = _company_actions(rounds)
+    receipt = result.get("receipt")
+    receipt_status = receipt.get("status") if isinstance(receipt, dict) else None
+    status = result.get("status")
+    answer = result.get("answer")
+    return {"status": status if isinstance(status, str) else "tool_driven",
+            "answer": answer[:ANSWER_CHARS] if isinstance(answer, str) else "",
+            "harness_rounds": rounds, "receipt_status": receipt_status,
+            "company_action": bool(actions), "company_actions": actions}
+
+
+def _append_log(log_path, entry) -> None:
+    try:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        with Path(log_path).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, separators=(",", ":"),
+                                    sort_keys=True, default=str) + "\n")
+    except (OSError, TypeError, ValueError):
+        print(json.dumps({"log_error": True}), flush=True)
+
+
+def _sleep(seconds) -> None:
+    time.sleep(seconds)
+
+
+def _make_work(state_dir, base_url, model):
+    from qwen_learning.workflow import Workflow
+    from qwen_learning.client import LocalClient
+    return Workflow(str(state_dir), client=LocalClient(base_url, model))
+
+
+def _bounded_cycles(value):
+    return _as_int(value, 0, 0, MAX_CYCLES)
+
+
+# ---------------------------------------------------------------------------
+# The driver
+# ---------------------------------------------------------------------------
+def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None:
+    """Run autonomy cycles until a finite cycle budget ends or the process
+    stops. settings are re-read every cycle; the optional cycles/sleep
+    arguments are explicit operator overrides."""
+    state_dir = Path(state_dir)
+    work = _make_work(state_dir, base_url, model)
+    log_path = state_dir / "night-autonomy.jsonl"
+    override_cycles = None if cycles is None else _bounded_cycles(cycles)
+    override_sleep = (None if sleep_s is None
+                      else _as_int(sleep_s, DEFAULT_SLEEP, MIN_SLEEP, MAX_SLEEP))
+    cycle = 0
+    while True:
+        snapshot = settings_snapshot(state_dir)
+        cycle += 1
+        effective_cycles = (override_cycles if override_cycles is not None
+                            else snapshot["cycles"])
+        if not snapshot["enabled"]:
+            entry = {"at": int(time.time()), "cycle": cycle,
+                     "mode": snapshot["mode"], "status": "paused",
+                     "paused": True, "answer": "", "harness_rounds": [],
+                     "receipt_status": None, "company_action": False,
+                     "company_actions": []}
+            _append_log(log_path, entry)
+            print(json.dumps({"cycle": cycle, "status": "paused",
+                              "mode": snapshot["mode"]},
+                             separators=(",", ":")), flush=True)
+            if effective_cycles and cycle >= effective_cycles:
+                return
+            _sleep(PAUSED_SLEEP)
+            continue
+        prompt = build_prompt(cycle, mode=snapshot["mode"],
+                              company_mode=snapshot["company_mode"])
+        entry = {"at": int(time.time()), "cycle": cycle,
+                 "mode": snapshot["mode"], "status": "error",
+                 "prompt": prompt[:PROMPT_LOG_CHARS], "answer": "",
+                 "harness_rounds": [], "receipt_status": None,
+                 "company_action": False, "company_actions": []}
         try:
             result = work.run_auto(prompt)
-            if result.get("status") is None:
-                result["status"] = "tool_driven"
-            entry = {"at": int(time.time()), "cycle": cycle, "prompt": prompt,
-                     "status": result.get("status"), "answer": str(result.get("answer", ""))[:2000],
-                     "harness_rounds": [{"tool": r["tool"], "result": r["result"]}
-                                        for r in result.get("harness_rounds", [])][:8],
-                     "receipt_status": (result.get("receipt") or {}).get("status")
-                     if isinstance(result.get("receipt"), dict) else None}
-        except (OSError, ValueError, TimeoutError) as exc:
-            entry = {"at": int(time.time()), "cycle": cycle, "prompt": prompt,
-                     "status": "error", "error": str(exc)[:300]}
-        with log_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n")
+            entry.update(_cycle_fields(result))
+        except Exception as exc:  # noqa: BLE001 - a bad cycle is logged, never fatal
+            entry["status"] = "error"
+            entry["error"] = str(exc)[:ERROR_CHARS]
+        _append_log(log_path, entry)
         print(json.dumps({"cycle": cycle, "status": entry["status"],
-                          "tools": len(entry.get("harness_rounds", []))}, separators=(",", ":")),
-              flush=True)
-        if cycle < cycles:
-            time.sleep(max(10, min(int(sleep_s), 3600)))
+                          "mode": entry["mode"],
+                          "tools": len(entry["harness_rounds"]),
+                          "company": entry["company_action"]},
+                         separators=(",", ":")), flush=True)
+        if effective_cycles and cycle >= effective_cycles:
+            return
+        sleep_value = (override_sleep if override_sleep is not None
+                       else snapshot["sleep"])
+        _sleep(sleep_value)
 
 
 if __name__ == "__main__":
@@ -69,7 +352,10 @@ if __name__ == "__main__":
     parser.add_argument("--state", default=os.path.expanduser("~/helix-state"))
     parser.add_argument("--base-url", default="http://127.0.0.1:8091")
     parser.add_argument("--model", default="qwen4-35b-a3b")
-    parser.add_argument("--cycles", type=int, default=120)
-    parser.add_argument("--sleep", type=int, default=300)
+    parser.add_argument("--cycles", type=int, default=None,
+                        help="operator override; the autonomy_cycles setting is 0=unlimited by default")
+    parser.add_argument("--sleep", type=int, default=None,
+                        help="operator override; the autonomy_sleep setting (180s, bounded 10..3600) otherwise")
     args = parser.parse_args()
-    run(Path(args.state), args.base_url, args.model, args.cycles, args.sleep)
+    run(Path(args.state), args.base_url, args.model, cycles=args.cycles,
+        sleep_s=args.sleep)

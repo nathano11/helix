@@ -103,7 +103,11 @@ def read_messages(state_dir, *, to_instance="local", to_chat=None,
     """A chat's inbox: its own messages, newest first."""
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer from 1 through 100")
-    entries = _load(_mail_path(state_dir))
+    # "at" has one-second resolution and the file is append-ordered, so a
+    # stable sort on "at" alone would keep OLDEST-first order inside a tie
+    # and could drop the newest messages under the limit. Reverse first,
+    # then the stable descending sort is newest-first even for ties.
+    entries = list(reversed(_load(_mail_path(state_dir))))
     matches = [entry for entry in entries
                if entry.get("to_instance") == to_instance
                and (to_chat is None or entry.get("to_chat") == to_chat)
@@ -152,7 +156,9 @@ def leave_note(state_dir, text, *, tags=None, author="local") -> dict:
 def read_notes(state_dir, *, tags=None, include_pinned_first=True, limit=20) -> list[dict]:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer from 1 through 100")
-    entries = _load(_notes_path(state_dir))
+    # Same second-resolution tie rule as read_messages: reverse the
+    # append order first so equal-"at" notes stay newest-first.
+    entries = list(reversed(_load(_notes_path(state_dir))))
     if tags:
         wanted = set(tags)
         entries = [note for note in entries if wanted & set(note.get("tags", []))]

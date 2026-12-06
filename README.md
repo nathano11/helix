@@ -152,6 +152,57 @@ The boundary is deliberate: the agent gets declarative composition and text,
 not code. Any capability it composes is one it could already call directly, so
 every existing gate, bound and audit still applies.
 
+## Accounts, saved chats, company mode and runtime settings
+
+**Local accounts (state-scoped, operator-managed).** The harness can run for
+several local users on one machine: `python -m qwen_learning users add NAME
+--role operator` creates a PBKDF2-HMAC-SHA256 account (240k iterations,
+per-account salt; plaintext and hashes never appear in responses, audit events
+or the UI), `users passwd` / `users delete` maintain it, and the dashboard has
+a login card. A successful login issues an opaque session token (the store keeps
+only its digest, 12 h TTL); the chat endpoints then save each turn to that
+user's own bounded chat history, which the Chat tab can list, reopen and delete.
+Passwords/chat data live under `<state>/users/`; see [docs/USERS.md](docs/USERS.md)
+for the threat model (this is local attribution, not internet auth - the serve
+session token still gates transport). `HELIX_MULTIUSER` (settings key
+`multiuser`) turns the account requirement off; while no accounts exist the
+legacy shared-token "operator" path keeps working.
+
+**Named raw instances, company structure, full autonomy.** A newly created
+instance is a named **raw (unlearned)** organism: POST /api/projects accepts no
+name (a unique readable name like `calm-zephyr-91` is suggested and returned as
+suggested_name) or an explicit one, and the agent can create/name instances with
+`harness_instance_create`. When agents coordinate, the default structure is a
+**company**: one boss with a bounded distributed hierarchy (`company_mode`
+setting, on by default; flat peer mode when off). The boss can spawn named raw
+workers, assign bounded tasks through the instance mailboxes, and tick progress
+(`/api/company`, `python -m qwen_learning company ...`, harness_company_*).
+The autonomy driver (`helix-autonomy.service`) is **full self-directed by
+default**: each cycle the model chooses the most useful next action with the
+whole harness, may delegate through the company tools, and keeps working -
+`autonomy_enabled`, `autonomy_mode` (full|menu), `autonomy_cycles` (0 =
+unlimited) and `autonomy_sleep` are runtime toggles. See
+[docs/COMPANY.md](docs/COMPANY.md).
+
+**Every switch is toggleable at runtime.** A central registry
+([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (39 entries,
+including the new company/autonomy/tool-policy/multiuser/extensions gates) with
+kind, default and description. Effective value = state override
+(`<state>/settings.json`) > environment > default; operator mutations are
+validated, atomic, audited and applied to the running process immediately.
+Surfaces: `python -m qwen_learning settings list|set|reset|toggle`,
+`GET/POST /api/settings`, and the dashboard's Settings tab (members read-only).
+
+**Learning which tools to use, and when.** The model loop now carries a learned
+tool-selection policy ([docs/TOOL_POLICY.md](docs/TOOL_POLICY.md)): deterministic
+prompt-intent buckets collect measured outcomes (verified/useful/error) per
+(bucket, tool) with decay, and once a preference has at least four observations
+and a clear margin the harness-loop system message carries one bounded hint
+("measured preference for this request: ..."). It is advisory, never a gate, and
+`tool_policy` / HELIX_TOOL_POLICY can turn it off. The same loop feeds real
+per-candidate measurements into the self-tuning gate, so `/tune apply` now
+compares values that were actually measured on verified receipts.
+
 ## What executes and learns
 
 | Job | Installed approaches | Independent evidence |

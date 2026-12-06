@@ -34,7 +34,15 @@ helix_health() {
 }
 
 unit_active() {
-  sudo -n systemctl is-active --quiet "$1" 2>/dev/null
+  # No --quiet: the sudoers drop-in matches the exact argument list
+  # ("systemctl is-active <unit>"); "--quiet" would make sudo prompt and
+  # silently report the unit as inactive, which previously killed the live
+  # model process out from under systemd (which then auto-restarted it during
+  # training).
+  case "$(sudo -n systemctl is-active "$1" 2>/dev/null)" in
+    active) return 0 ;;
+  esac
+  return 1
 }
 
 unit_state() {

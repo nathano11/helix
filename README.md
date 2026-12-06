@@ -95,7 +95,7 @@ HELIX runs under systemd on the DGX Spark (port 8094, model qwen4-35b-a3b at the
 
 The page embeds the session token automatically - open the URL and it works, desktop or mobile. See docs/DEPLOY.md for the update cycle and the honest environment notes.
 
-One-command updates: `bash scripts/spark_deploy.sh` on the Spark (or `./scripts/spark_deploy.ps1` from Windows) pulls, installs the systemd units when they changed, restarts `llama.service`, `helix.service` and `helix-autonomy.service`, and verifies health. Add `--model` to also reinstall and restart the model server.
+One-command updates: `bash scripts/spark_deploy.sh` on the Spark (or `./scripts/spark_deploy.ps1` from Windows) pulls, installs the systemd units when they changed (including the `helix-worker@.service` template and the adapter-aware model launch script), restarts `llama.service`, `helix.service` and `helix-autonomy.service`, and verifies health. Add `--model` to also reinstall and restart the model server.
 
 ## Operator terminal bridge (exec)
 
@@ -183,6 +183,33 @@ whole harness, may delegate through the company tools, and keeps working -
 `autonomy_enabled`, `autonomy_mode` (full|menu), `autonomy_cycles` (0 =
 unlimited) and `autonomy_sleep` are runtime toggles. See
 [docs/COMPANY.md](docs/COMPANY.md).
+
+**Workers that actually work.** A worker-role member is not a label: each one
+runs as its own supervised `helix-worker@<name>.service` process, claims at
+most one assignment per cycle from its own mailbox, does bounded model +
+harness-tool work, and replies to the assigner with a reply tagged
+`[<assignment-id>] done: ...`; `company tick` only counts a completion when
+that tagged evidence exists. The autonomy driver reconciles the systemd roster
+to company.json each cycle (`scripts/company_reconcile.py`, bounded, honest on
+sudo/systemd failures), and the toggles `company_workers`,
+`company_worker_rounds`, `company_worker_sleep` and
+`company_worker_max_cycles` bound the whole thing.
+
+**Measured adapter lifecycle (the fine-tune loop, closed).**
+The trained peft LoRA can now become a serving change through an explicit,
+measured chain: convert with the pinned llama.cpp converter -> sha-pinned GGUF
+registry -> stage at scale 0.0 (base behaviour; `--lora-scaled`, no output
+change) -> paired live evaluation (per-request baseline scale 0.0 versus
+candidate scale, calibration selects, one frozen holdout) -> PromotionGate ->
+operator-run instant activation through llama.cpp's /lora-adapters -> recorded
+rollback. Nothing deploys automatically and the model has no mutation tool; a
+rejected gate is a recorded result that permits no activation.
+`scripts/adapter_lifecycle.sh` drives it, `GET /api/adapters` and the dashboard
+Adapters card are read-only, and the full contract is in
+[docs/ADAPTERS.md](docs/ADAPTERS.md). The real 20-step routing adapter was
+converted, registered and measured live; its first frozen-suite gate was
+**rejected** (equal quality, median cost ratio 1.027) and no activation was
+recorded - exactly the honest outcome the gate exists to produce.
 
 **Every switch is toggleable at runtime.** A central registry
 ([docs/SETTINGS.md](docs/SETTINGS.md)) lists every HELIX_* switch (47 entries,
@@ -301,7 +328,7 @@ python -B -m qwen_learning.adapter_trial evaluate --adapter-id 0 --experiment-la
 
 Use the server's actual adapter ID. A new file needs staged loading or a planned restart; per-request scale changes do not hot-load files. Confirm checkpoint identity, actual gate attachment, CUDA off/on/off restoration on identical fresh sequences, and held-out quality/cost retention before activation. `router.analyze_routing_probe()` reports membership and mixture-weight changes separately. Candidate header identity is explicitly not a full checkpoint hash; old Qwen2.5 adapters are incompatible with this Qwen4 base.
 
-**A real LoRA run has now completed** on the Spark (see [docs/FINETUNE_PLAN.md](docs/FINETUNE_PLAN.md)): 20/20 steps on the verified dataset, train_loss 5.812, eval_loss 3.729, 1.02M trainable params, the adapter saved to `~/helix/finetune-out/adapter_model.safetensors`, peak process RSS 4.8 GiB. The enabling fix was a targeted loader patch (`scripts/ngram_loader.py`): stream the fused PLE n-gram embedding straight to the GPU, disable transformers' throw-away warmup allocation, and force the safetensors reader to `pread` because the mmap backend accounted checkpoint pages as host anonymous memory while the GPU copy grew. That adapter is **not converted, registered or activated** - the serving model is unchanged, and the measured conversion/evaluation/activation/rollback chain (R4-R6 in docs/LEARNERS_AUDIT.md) is the next link.
+**A real LoRA run has now completed** on the Spark (see [docs/FINETUNE_PLAN.md](docs/FINETUNE_PLAN.md)): 20/20 steps on the verified dataset, train_loss 5.812, eval_loss 3.729, 1.02M trainable params, the adapter saved to `~/helix/finetune-out/adapter_model.safetensors`, peak process RSS 4.8 GiB. The enabling fix was a targeted loader patch (`scripts/ngram_loader.py`): stream the fused PLE n-gram embedding straight to the GPU, disable transformers' throw-away warmup allocation, and force the safetensors reader to `pread` because the mmap backend accounted checkpoint pages as host anonymous memory while the GPU copy grew. That adapter is now converted (pinned llama.cpp converter, a 2,051,360-byte f16 GGUF), sha-pinned in the adapter registry, staged at scale 0.0 and measured live with the paired frozen-suite protocol: equal quality and a median wall-time ratio of 1.027, so the PromotionGate **rejected** it (`no_repeatable_quality_or_cost_gain`) and no activation was recorded - the serving model is unchanged, which is the gate working as intended. The conversion -> staged evaluation -> gate -> instant activation/rollback chain itself is implemented, operator-run and documented in [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
 ## Validation and current limits
 

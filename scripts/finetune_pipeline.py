@@ -55,20 +55,24 @@ MIN_AVAIL_GIB = float(os.environ.get("FINETUNE_MIN_AVAIL_GIB", "100"))
 
 
 def _self_tuned():
-    """When HELIX_SELF_TUNE=on and a state dir is set, the finetune knobs
-    come from the learned per-scenario values; otherwise the defaults."""
+    """The step count comes from FINETUNE_MAX_STEPS unless the self-tuned
+    consumer is explicitly enabled (HELIX_SELF_TUNE=on + a state dir). The
+    runner exports FINETUNE_MAX_STEPS for the operator; before this fix the
+    env was silently ignored and every run used 20 steps."""
+    steps = MAX_STEPS
+    lr = TINY_CONFIG["learning_rate"]
     if os.environ.get("FINETUNE_SELF_TUNE") != "on":
-        return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
+        return steps, lr
     try:
         from qwen_learning.self_tune import SelfTune
         state = os.environ.get("FINETUNE_SELF_TUNE_STATE")
         if not state:
-            return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
+            return steps, lr
         tune = SelfTune(state)
         return (int(tune.current("finetune.max_steps", "finetune")),
                 float(tune.current("finetune.learning_rate", "finetune")))
     except (OSError, ValueError, ImportError):
-        return TINY_CONFIG["max_steps"], TINY_CONFIG["learning_rate"]
+        return steps, lr
 
 
 OUT_DIR = Path(os.environ.get("FINETUNE_OUT_DIR", "finetune-out"))

@@ -382,6 +382,31 @@ class LearnedLedgerTests(unittest.TestCase):
         self.assertEqual(by["adapter_reports"]["summary"]["reports"], 1)
         self.assertEqual(by["adapter_reports"]["summary"]["invalid"], 1)
 
+    def test_tool_policy_decayed_float_observations_are_tolerated(self):
+        _write_json(self.root / "tool-policy.json", {
+            "version": 1,
+            "buckets": {"search_web": {
+                "harness_search": {"observations": 2.6028, "score": 2.6028, "last_at": 1},
+                "harness_browse": {"observations": 1.5, "score": -0.8494, "last_at": 1}}},
+            "totals": {"observations": 4.1028}})
+        item = _by_name(ledger(self.root))["tool_selection_policy"]
+        self.assertEqual(item["status"], "present")
+        self.assertEqual(item["summary"]["observations"], 4)
+        self.assertEqual(item["summary"]["buckets"], 1)
+        # "top" is the best tool per bucket, not every tool cell.
+        self.assertEqual(len(item["summary"]["top"]), 1)
+        self.assertEqual(item["summary"]["top"][0]["tool"], "harness_search")
+
+    def test_finetune_candidates_include_variant_runs(self):
+        from qwen_learning import learned as learned_module
+        _write_json(self.root / "finetune-responses" / "summary.json",
+                    {"base_model": "b", "train_records": 1, "val_records": 0,
+                     "eval_loss": 0.5, "output_dir": "finetune-responses"})
+        found = learned_module._finetune_candidates(self.root)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0][1].name, "summary.json")
+        self.assertEqual(found[0][1].parent.name, "finetune-responses")
+
     def test_newest_finetune_variant_is_reported_when_primary_absent(self):
         _write_json(self.root / "finetune-responses" / "summary.json",
                     {"base_model": "Qwen4-35B-A3B-HF", "train_records": 64,

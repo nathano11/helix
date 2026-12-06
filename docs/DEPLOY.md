@@ -8,11 +8,12 @@ kept in ~/restart-nathan-llm.sh on the Spark.
 
 | Port | Process | Notes |
 |---|---|---|
-| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | llama.service; ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, -b 4096 -ub 1024, alias qwen4-35b-a3b |
+| 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | llama.service; ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, -b 4096 -ub 1024, alias qwen4-35b-a3b; optional staged LoRA preload at scale 0.0 from ~/qwen4-spark/preload-lora.txt |
 | 8094 | HELIX organism harness (systemd helix.service) | token spark-helix-token, 0.0.0.0 |
 | 8888 | searxng/searxng container | formats html+json, settings in ~/searxng/settings.yml (repo: deploy/searxng-settings.yml) |
 | 18030 | whisper_server (faster-whisper uvicorn) | raw-audio POST /transcribe |
-| — | helix-autonomy.service | the night autonomy driver: one model-driven, verified harness task every 180 s (Restart=always, ~/helix-state/night-autonomy.jsonl) |
+| — | helix-autonomy.service | the night autonomy driver: model-driven self-directed work, full mode by default (Restart=always, ~/helix-state/night-autonomy.jsonl); each cycle reconciles the company worker roster |
+| — | helix-worker@<name>.service | one supervised autonomy worker per named company worker (template unit; started/stopped by scripts/company_reconcile.py or the operator, never auto-enabled) |
 | 8080 | open-webui (owner's) | NOT SearXNG — do not point HELIX_SEARXNG_URL here |
 
 HELIX environment (in /etc/systemd/system/helix.service, source:
@@ -38,15 +39,17 @@ What runs under systemd (all `Restart=always`, all enabled at boot):
 
 | Unit | Role |
 | --- | --- |
-| `llama.service` | the model server; `Nice=-5`, 600 s start timeout (loads ~55 GB) |
+| `llama.service` | the model server; `Nice=-5`, 600 s start timeout; ExecStartPost re-applies a recorded adapter activation (safe no-op when inactive) |
 | `helix.service` | the harness/dashboard on 8094; starts after the model unit |
-| `helix-autonomy.service` | the night autonomy driver (model-driven verified tasks every 180 s) |
+| `helix-autonomy.service` | the night autonomy driver (full self-directed mode; reconciles company workers each cycle) |
+| `helix-worker@.service` | template unit for named company workers; instances are started from the roster, not enabled by deploy |
 
 `deploy/helix-sudoers` grants the harness account NOPASSWD stop/start/
-restart/is-active for exactly those three units, so the fine-tune runner can
-pause the model for memory and resume it on any exit path without an
-operator password. Unit installation and `daemon-reload` still require the
-operator password.
+restart/is-active for exactly those units (the worker rule is a
+`helix-worker@*` glob), so the fine-tune runner can pause the model for
+memory, the worker reconcile can converge the roster, and the adapter
+lifecycle can restart the model for staging without an operator password.
+Unit installation and `daemon-reload` still require the operator password.
 
 Manual equivalent (still valid):
 
@@ -107,6 +110,51 @@ HTTP equivalents: GET/POST /api/settings, GET/POST /api/company, GET
 /api/autonomy, GET /api/tool-policy, POST /api/user/login, GET /api/user/me,
 GET/POST /api/chats. The dashboard has login, saved-chat history, Settings and
 Company tabs.
+
+## Company workers (wave 3)
+
+Workers are supervised processes, one per named worker-role company member:
+
+    cd ~/helix
+    python -m qwen_learning --state ~/helix-state company spawn --tier 1
+    python scripts/company_reconcile.py --state ~/helix-state --dry-run
+    python scripts/company_reconcile.py --state ~/helix-state   # start/stop to match roster
+    journalctl -u helix-worker@<name>.service -n 50
+
+The autonomy driver runs the reconcile each cycle, so a roster change converges
+without manual unit work. Deploy installs the template and `daemon-reload`s;
+instances are not enabled at boot - the driver's first reconcile starts them.
+One assignment per cycle, bounded model/tool rounds, and completion requires a
+tagged mailbox reply (`[assignment-id] done: ...`) that `company tick`
+observes. Settings: `company_workers`, `company_worker_rounds`,
+`company_worker_sleep`, `company_worker_max_cycles`.
+
+Manual worker debug cycle (no systemd):
+
+    python -m qwen_learning.worker --state ~/helix-state --instance <name> --once
+
+## Adapter lifecycle (wave 3)
+
+`scripts/adapter_lifecycle.sh` is operator-run only. It converts a peft
+adapter with the pinned llama.cpp converter, registers the GGUF, stages it as a
+scale-0.0 preload (base behaviour), evaluates it against the frozen suite with
+the measured PromotionGate, and only after a pass applies the selected scale
+through llama.cpp's own registry (instant, no restart), confirms it, and can
+roll it back with recorded evidence:
+
+    cd ~/helix
+    bash scripts/adapter_lifecycle.sh convert
+    bash scripts/adapter_lifecycle.sh stage <artifact-id>       # restart, scale 0.0
+    bash scripts/adapter_lifecycle.sh evaluate <artifact-id>    # paired, gated
+    bash scripts/adapter_lifecycle.sh activate <artifact-id>    # only after a pass
+    bash scripts/adapter_lifecycle.sh rollback                  # scale 0.0 + evidence
+    bash scripts/adapter_lifecycle.sh unstage                   # base server again
+
+`preload-lora.txt` in ~/qwen4-spark selects the staged GGUF; a missing file
+falls back to the base model. The recorded activation is re-applied after a
+llama.service restart by `scripts/apply_activated_lora.sh` (ExecStartPost,
+best effort, never fails the unit). Full contract and honesty limits:
+[docs/ADAPTERS.md](ADAPTERS.md).
 
 ## Verified live
 

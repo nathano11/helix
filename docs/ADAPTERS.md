@@ -186,9 +186,9 @@ benchmark for evidence.
 ## 6. Honesty limits
 
 - The 20-step adapter was trained on ~30 verified routing records; the
-  evaluation suite is four public benchmark cases plus two calibration cases.
-  A pass is a small measured signal about that suite, not a general capability
-  gain.
+  evaluation suite is three frozen public benchmark cases plus two calibration
+  cases. A pass is a small measured signal about that suite, not a general
+  capability gain.
 - deployed: false on every report is literal: the harness did not deploy, load
   or enable the adapter. Only the operator shell script applies a scale, and
   only after the stored gate passes.

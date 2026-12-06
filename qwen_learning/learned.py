@@ -578,7 +578,7 @@ def _tool_policy(base, spec):
     if not isinstance(payload, dict):
         raise _Unreadable("invalid_shape", path=rel, updated_at=_mtime(st))
     buckets = payload.get("buckets")
-    observations = 0
+    observations = 0.0
     top = []
     if isinstance(buckets, dict):
         for bucket, tools in itertools.islice(buckets.items(), 32):
@@ -588,8 +588,11 @@ def _tool_policy(base, spec):
             for tool, cell in itertools.islice(tools.items(), 64):
                 if not isinstance(cell, dict):
                     continue
-                count = _count(cell.get("observations"))
-                observations += count
+                # Live evidence stores decayed float observation counts; tolerate
+                # both integers and floats instead of failing the whole ledger.
+                count = _number(cell.get("observations"))
+                if count is not None and count > 0:
+                    observations += count
                 score = _number(cell.get("score"))
                 if score is None:
                     continue
@@ -601,7 +604,7 @@ def _tool_policy(base, spec):
     top.sort(key=lambda item: (-item["score"], item["tool"]))
     summary = {"version": _clip(payload.get("version"), 40),
                "buckets": len(buckets) if isinstance(buckets, dict) else 0,
-               "observations": observations,
+               "observations": int(min(round(observations), MAX_COUNT)),
                "top": top[:8]}
     return _entry(spec, "present", path=rel, updated_at=_mtime(st),
                   summary=summary)
@@ -695,31 +698,42 @@ def _receipts(base, spec):
                   summary=summary)
 
 
-def _finetune(base, spec):
-    rel = "finetune-out/summary.json"
-    path = base / rel
-    st = _stat_file(path)
-    if st is None:
-        # Newer operator runs may write finetune-<variant>/summary.json; report
-        # the newest one instead of claiming the artifact is absent.
-        candidates = []
-        try:
-            for directory in base.glob("finetune-*"):
-                try:
-                    if directory.is_symlink() or not directory.is_dir():
-                        continue
-                except OSError:
+def _finetune_candidates(root):
+    """finetune-out plus finetune-<variant> summaries under one root."""
+    found = []
+    primary = root / "finetune-out" / "summary.json"
+    primary_st = _stat_file(primary)
+    if primary_st is not None:
+        found.append((_mtime(primary_st) or 0.0, primary, primary_st))
+    try:
+        for directory in root.glob("finetune-*"):
+            try:
+                if directory.is_symlink() or not directory.is_dir():
                     continue
-                candidate = directory / "summary.json"
-                candidate_st = _stat_file(candidate)
-                if candidate_st is not None:
-                    candidates.append((_mtime(candidate_st) or 0.0, candidate, candidate_st))
-        except (OSError, ValueError):
-            candidates = []
-        if not candidates:
-            return _absent(spec, rel)
-        _mtime_value, path, st = max(candidates, key=lambda item: item[0])
-        rel = _rel(base, path)
+            except OSError:
+                continue
+            candidate = directory / "summary.json"
+            candidate_st = _stat_file(candidate)
+            if candidate_st is not None:
+                found.append((_mtime(candidate_st) or 0.0, candidate, candidate_st))
+    except (OSError, ValueError):
+        pass
+    return found
+
+
+def _finetune(base, spec):
+    # The guarded runner writes ./finetune-out (or FINETUNE_OUT_DIR) in the
+    # repo checkout, while a copied summary may live under the state dir. Look
+    # in the state dir first, then the checkout this module ships in, and report
+    # the newest summary found (the path says which root it came from).
+    repo = Path(__file__).resolve().parents[1]
+    candidates = [item for item in _finetune_candidates(base)]
+    if not candidates and repo != Path(base):
+        candidates = [item for item in _finetune_candidates(repo)]
+    if not candidates:
+        return _absent(spec, "finetune-out/summary.json")
+    _mtime_value, path, st = max(candidates, key=lambda item: item[0])
+    rel = _rel(base, path)
     payload, st = _json_payload(path, rel)
     if not isinstance(payload, dict):
         raise _Unreadable("invalid_shape", path=rel, updated_at=_mtime(st))

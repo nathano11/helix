@@ -150,3 +150,44 @@ rollback). docs/ADAPTERS.md is the full contract. Honest status: nothing was
 converted, activated or claimed in this checkout; the live Spark run is the
 operator's next step and only a stored candidate_for_staged_retest report
 permits it.
+
+## 2026-12-06: the lifecycle measured live (routing adapter: rejected)
+
+The original 20-step adapter went through the real R4-R6 chain on the Spark:
+
+- **Converted** with the pinned llama.cpp-b12994 converter
+  (`convert_lora_to_gguf.py finetune-out --base ~/models/Qwen4-35B-A3B-HF
+  --outtype f16`): a 2,051,360-byte LoRA GGUF, sha256
+  `ea45be5d565f93721692d3bf0b08abcef2c332b114fa895a287a76be1115ced4`,
+  registered as `lora-ea45be5d565f9372` in `~/helix-state/adapters/`.
+- **Staged** through `scripts/adapter_lifecycle.sh stage`: the live server
+  restarted with `--lora-scaled <gguf>:0.0`, /lora-adapters reported scale
+  0.0, /health 200, n_ctx 1048576 - base behaviour, no output change.
+- **Evaluated** with `adapter evaluate --full-scale --repeats 3`: two-case
+  calibration selected scale 1.0 (both candidates quality 1.0); the frozen
+  benchmark suite measured quality [1.0, 0.0, 1.0] for both baseline and
+  candidate, median wall-time ratio 1.027, PromotionGate reasons
+  `no_repeatable_quality_or_cost_gain` -> **rejected**. Report
+  `1796592626186187139-57c531f288116596`, deployed=false.
+- **No activation was recorded.** A rejected gate permits none; the registry
+  status shows no active artifact and the server stayed at base behaviour.
+  This is the honest first measured answer: routing behavioural cloning did not
+  improve this frozen suite.
+
+## 2026-12-06: a verified response-capability dataset
+
+Because the routing adapter had no measured effect on response quality, a
+second, response-focused dataset was generated with
+`scripts/export_verified_responses.py`: 96 records whose answers are computed
+by the Python interpreter (integer arithmetic, exhaustive small-domain
+minimization, literal squares arrays) and rendered as chat messages through
+the base model's own chat template. The frozen benchmark suite in
+`qwen_learning/benchmark.py` is explicitly held out (no frozen expression,
+coefficient set or range is generated), so its holdout interpretation stands.
+Dataset: `~/helix-state/dataset-responses.jsonl`, 51,984 bytes, sha256
+`55474ca3cad8fdccaad86adbc619c4fec80ba88040584ddc823bedfb8573c19b`,
+96 records; it trains the model to answer directly in the same task formats
+instead of a long chain of thought. Training uses the same guarded pipeline
+(`FINETUNE_DATASET` + `FINETUNE_OUT_DIR=finetune-responses`), so the routing
+adapter in `finetune-out/` is untouched. The result of that run and its gate
+are recorded below once measured - no claim is made before then.

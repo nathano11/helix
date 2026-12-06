@@ -123,6 +123,15 @@ def test_pipeline_load_records_filters_and_bounds(tmp_path, monkeypatch):
     assert [row["task"] for row in records] == ["a", "c"]
 
 
+def test_pipeline_step_count_respects_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("FINETUNE_MAX_STEPS", "80")
+    monkeypatch.setenv("FINETUNE_SELF_TUNE", "off")
+    pipeline = _load("helix_finetune_pipeline4", "finetune_pipeline.py")
+    steps, learning_rate = pipeline._self_tuned()
+    assert steps == 80
+    assert learning_rate > 0
+
+
 def test_pipeline_out_dir_is_env_overridable(tmp_path, monkeypatch):
     pytest.importorskip("pytest")
     # The module reads FINETUNE_OUT_DIR at import time; load a fresh copy.

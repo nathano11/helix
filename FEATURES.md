@@ -232,3 +232,46 @@ Every feature a serious harness needs, with its status.
 - [x] Mailbox ordering fix: newest-first within one-second ties (a stable sort
       on whole-second timestamps could drop the newest messages under the
       limit); regression tests added.
+
+## Adapter lifecycle and real workers wave (2026-12-06)
+- [x] GGUF LoRA adapter registry: sha-pinned artifact registry, per-artifact
+      bounded evaluation-report store (envelopes, deployed=false enforced),
+      activation/rollback history that records only observed evidence; atomic,
+      audited, tolerant; `python -m qwen_learning adapter
+      list|status|register|record-report|evaluate|mark-activated|mark-rolledback`.
+- [x] Full-scale paired adapter evaluation: per-request baseline scale 0.0 vs
+      candidate scales (default 0.5 and 1.0), two-case calibration selects one
+      scale, one frozen benchmark suite is gated once by PromotionGate;
+      evaluation-only (never deploys), blocked/rejected outcomes recorded.
+- [x] Operator-run lifecycle shell: convert with the pinned llama.cpp
+      convert_lora_to_gguf.py, stage as a scale-0.0 `--lora-scaled` preload
+      (base behaviour), evaluate live, apply the measured scale through
+      llama.cpp's /lora-adapters after a pass, post-activation confirmation,
+      recorded rollback, unstage; missing preload file falls back to base.
+- [x] Activated-scale re-apply: llama.service ExecStartPost runs
+      scripts/apply_activated_lora.sh after a restart (best effort, no-op when
+      inactive, never fails the unit).
+- [x] Read-only adapter surfaces: GET /api/adapters, harness_adapters tool,
+      dashboard Adapters card; no mutation API/tool for the model.
+- [x] Real company workers: each worker-role member runs as
+      helix-worker@<name>.service (template unit), claims one assignment per
+      cycle, does bounded model+harness-tool work, replies tagged
+      `[assignment-id] done: ...`; completion requires that tagged mailbox
+      evidence; failures release the claim and stay retryable.
+- [x] Worker reconcile: scripts/company_reconcile.py converges systemd to the
+      company roster (bounded, dry-run, injectable runner, honest sudo/systemd
+      errors); the autonomy driver reconciles each cycle and logs a bounded
+      company_workers summary; settings company_workers/rounds/sleep/max
+      cycles; NOPASSWD rules for helix-worker@* units.
+- [x] Verified-response fine-tune path: scripts/export_verified_responses.py
+      generates exact Python-verifiable direct-answer records (chat messages)
+      with the frozen benchmark suite explicitly held out; the pipeline renders
+      chat messages through the base chat template and supports
+      FINETUNE_OUT_DIR/FINETUNE_DATASET plus dataset sha256 +
+      activation=not_activated in summary.json.
+- [x] Learned ledger now inventories adapter registry report envelopes and
+      finetune-<variant> summaries (new layout, bounded reads).
+- [x] Live evidence: the real 20-step routing adapter was converted,
+      registered, staged and measured on the Spark; the frozen-suite gate
+      rejected it (equal quality, median cost ratio 1.027) and no activation
+      was recorded; docs/ADAPTERS.md and docs/HANDOFF.md carry the details.

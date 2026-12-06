@@ -112,6 +112,18 @@ footer{color:var(--faint);font-size:11px;text-align:center;padding:14px;border-t
       <button id="learnedRefresh" style="margin-top:8px">Refresh ledger</button></div>
   </section>
 
+  <section class="card" id="panel-agent-extensions">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h2 style="margin-bottom:0">Agent extensions</h2>
+      <span class="spacer"></span>
+      <button id="extensionsRefresh" style="margin-top:0">Refresh</button>
+    </div>
+    <div class="hint" id="extensionsHint">Loading agent-declared panels…</div>
+    <div class="hint" id="extensionsSummary">—</div>
+    <div class="grid" id="agentExtensions" style="margin-top:12px"></div>
+    <div class="hint">Panels are declared by the agent through its bounded, audited registry and read back through the same token-gated API; every value here is rendered as text, never markup.</div>
+  </section>
+
   <section class="card">
     <div class="tabs">
       <button class="tab on" data-panel="run">Run</button>
@@ -459,7 +471,165 @@ async function loadLearned(){
   }catch(e){node.textContent='Learned ledger unavailable: '+e.message;}
 }
 $('learnedRefresh').onclick=()=>loadLearned();
-refresh();loadProjects();loadLearned();setInterval(refresh,30000);
+/* Agent-declared dashboard extensions. The agent declares panels through
+   its bounded, audited registry; the loader renders them read-only.
+   Security posture: endpoints must be same-origin /api/ paths, every value
+   is set through textContent (never markup), refresh cadence is clamped to
+   5..600 seconds (default 60), and all calls reuse the token-bearing api()
+   helper. A missing value is an em dash; a failed fetch reads unavailable. */
+const EXT_DEFAULT_REFRESH=60;
+const EXT_MIN_REFRESH=5;
+const EXT_MAX_REFRESH=600;
+const EXT_MAX_PANELS=12;
+const EXT_MAX_ITEMS=12;
+let extPanels=[];
+let extManifestDue=0;
+let extLoading=false;
+function extClampRefresh(value){
+  const seconds=Number(value);
+  if(!isFinite(seconds)||seconds<=0)return EXT_DEFAULT_REFRESH;
+  return Math.min(EXT_MAX_REFRESH,Math.max(EXT_MIN_REFRESH,Math.round(seconds)));
+}
+function extRefreshSeconds(panel){
+  if(panel&&panel.refresh_seconds!==undefined)return extClampRefresh(panel.refresh_seconds);
+  const items=panel&&Array.isArray(panel.items)?panel.items:[];
+  for(const item of items){
+    if(item&&item.refresh_seconds!==undefined)return extClampRefresh(item.refresh_seconds);
+  }
+  return EXT_DEFAULT_REFRESH;
+}
+function extEndpointAllowed(endpoint){
+  return typeof endpoint==='string'
+    &&/^\/api\/[A-Za-z0-9_\/?=&.\-]*$/.test(endpoint)
+    &&!endpoint.includes('..')&&!endpoint.includes('\\');
+}
+function extDotGet(data,path){
+  if(typeof path!=='string')return undefined;
+  if(path==='')return data;
+  let node=data;
+  for(const key of path.split('.')){
+    if(node===null||node===undefined||typeof node!=='object'||
+       !Object.prototype.hasOwnProperty.call(node,key))return undefined;
+    node=node[key];
+  }
+  return node;
+}
+function extValueText(value){
+  if(value===undefined||value===null)return '—';
+  if(typeof value==='object'){
+    try{return JSON.stringify(value).slice(0,200)}catch(error){return '—'}
+  }
+  return String(value).slice(0,300);
+}
+async function fetchExtensionPanel(state){
+  if(state.busy)return;
+  state.busy=true;
+  try{
+    for(const entry of state.values){
+      const item=entry.item||{};
+      if(!extEndpointAllowed(item.endpoint)){
+        entry.node.textContent='unavailable';
+        entry.node.title='endpoint is not a same-origin /api/ path';
+        continue;
+      }
+      try{
+        const data=await api(item.endpoint);
+        const value=extDotGet(data,item.path);
+        if(value===undefined||value===null){
+          entry.node.textContent='—';
+          entry.node.title='missing path: '+String(item.path||'').slice(0,120);
+        }else{
+          entry.node.textContent=extValueText(value);
+          entry.node.removeAttribute('title');
+        }
+      }catch(error){
+        entry.node.textContent='unavailable';
+        entry.node.title=String(error&&error.message||'fetch failed').slice(0,140);
+      }
+    }
+  }finally{
+    state.due=Date.now()+state.refresh*1000;
+    state.busy=false;
+  }
+}
+function renderExtensionPanels(panels){
+  const mount=$('agentExtensions');
+  mount.replaceChildren();
+  extPanels=[];
+  for(const panel of panels.slice(0,EXT_MAX_PANELS)){
+    const card=document.createElement('div');card.className='card';
+    const heading=document.createElement('h2');
+    heading.textContent=String(panel.title||panel.id||'Panel').slice(0,120);
+    card.appendChild(heading);
+    const rows=document.createElement('div');rows.className='rows';
+    const items=Array.isArray(panel.items)?panel.items.slice(0,EXT_MAX_ITEMS):[];
+    const state={refresh:extRefreshSeconds(panel),due:0,values:[],busy:false};
+    for(const item of items){
+      const row=document.createElement('div');row.className='row';
+      const label=document.createElement('span');
+      label.textContent=String((item&&item.label)||(item&&item.path)||'value').slice(0,120);
+      const value=document.createElement('b');value.textContent='—';
+      row.appendChild(label);row.appendChild(value);rows.appendChild(row);
+      state.values.push({node:value,item:item});
+    }
+    if(!items.length){
+      const empty=document.createElement('div');empty.className='hint';
+      empty.textContent='No items declared.';rows.appendChild(empty);
+    }
+    card.appendChild(rows);mount.appendChild(card);extPanels.push(state);
+  }
+  if(!panels.length){
+    const empty=document.createElement('div');empty.className='hint';
+    empty.textContent='No agent-declared panels yet.';mount.appendChild(empty);
+  }
+}
+async function refreshDueExtensionPanels(){
+  const now=Date.now();
+  const due=extPanels.filter(state=>!state.busy&&now>=state.due);
+  if(!due.length)return;
+  await Promise.all(due.map(state=>fetchExtensionPanel(state)));
+}
+async function loadExtensionSummary(){
+  try{
+    const s=await api('/api/extensions');
+    const count=value=>Number.isFinite(Number(value))?Number(value):0;
+    $('extensionsSummary').textContent='registry: '+count(s.tools)+' tool(s) · '+
+      count(s.skills)+' skill(s) · '+count(s.ui_panels)+' panel(s)';
+  }catch(error){
+    $('extensionsSummary').textContent='registry summary unavailable';
+  }
+}
+async function loadAgentExtensions(){
+  if(extLoading)return;
+  extLoading=true;
+  const hint=$('extensionsHint');
+  try{
+    const data=await api('/api/ui-extensions');
+    const panels=Array.isArray(data.panels)?data.panels:[];
+    renderExtensionPanels(panels);
+    extManifestDue=Date.now()+60000;
+    hint.textContent=panels.length
+      ?panels.length+' agent-declared panel(s) · read-only · token-gated'
+      :'No agent-declared panels.';
+    hint.className='hint';
+    await refreshDueExtensionPanels();
+    await loadExtensionSummary();
+  }catch(error){
+    extPanels=[];
+    $('agentExtensions').replaceChildren();
+    extManifestDue=Date.now()+60000;
+    hint.textContent='Agent extensions unavailable: '+(error&&error.message||'unknown error');
+    hint.className='hint bad-text';
+    $('extensionsSummary').textContent='registry summary unavailable';
+  }finally{extLoading=false}
+}
+async function tickAgentExtensions(){
+  if(extLoading)return;
+  if(Date.now()>=extManifestDue){await loadAgentExtensions();return}
+  await refreshDueExtensionPanels();
+}
+$('extensionsRefresh').onclick=()=>{extManifestDue=0;if(!extLoading)loadAgentExtensions();};
+refresh();loadProjects();loadLearned();loadAgentExtensions();setInterval(refresh,30000);setInterval(tickAgentExtensions,2000);
 </script>
 </body>
 </html>

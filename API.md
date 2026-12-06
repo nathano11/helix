@@ -31,6 +31,8 @@ X-Qwen-Token header.
 | GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
 | GET | /api/tools | — | One-line catalog of all seven tool kinds (the context-free default). |
 | GET | /api/learned | — | The learned-artifact ledger: every policy/evidence/dataset/adapter artifact in the state directory with status, gate, bounded summary and counts. Read-only and tolerant (absent/corrupt files are reported, never raised). |
+| GET | /api/ui-extensions | — | Agent-declared dashboard panels from the bounded, audited extension registry: sanitized id/title/refresh_seconds plus items {label, endpoint, path}. Read-only and token-gated; each endpoint is one of the fixed read-only allowlist (/api/status, /api/learned, /api/projects, /api/audit, /api/memory/stats, /api/metrics), path is a dotted field extractor (e.g. counts.total; empty means the whole response), and the dashboard renders every value as text. Missing/corrupt declarations are honestly absent; a missing registry module or unexpected failure is a 503 JSON error. |
+| GET | /api/extensions | — | Read-only operator summary of the extension registry: tools/skills/ui_panels counts plus tool_names, skill_names and panel_ids. Same token gate and 503 contract as /api/ui-extensions. |
 | POST | /api/job-stream | {job, learn, explore, meta} | SSE progress around a job: start/heartbeats, then the full receipt as a receipt event (the busy lock is held for the whole stream). |
 | GET | /api/audit?tail=N | — | The policy audit trail (weight updates, memory policy accepts, router validation); 1-1000 events, honest empty when absent. |
 | POST | /api/tool-doc | {kind} | The deep documentation for one tool kind; 400 on unknown kinds. |
@@ -53,6 +55,16 @@ X-Qwen-Token header.
 | GET | /api/wallet | — | Operator wallet status: enabled/network/address; no network call and never the WIF. Honest {"enabled": false, ...} unless HELIX_WALLET_ENABLED=on. |
 | POST | /api/wallet | {op, to, satoshis, memo, request_id} | Operator-only wallet: op in status, pending, balance, request, approve. Token-gated, OFF by default, testnet by default; request is bounded by dust (546 sat) and the cap (HELIX_WALLET_MAX_SATOSHIS, default 10000); approve signs in ask mode and returns signed_hex (no broadcast unless HELIX_WALLET_AUTO_SPEND=on). No harness tool or chat command reaches it. |
 | GET | /metrics | — | Prometheus-style learner metrics plus the helix_service_* counters. |
+
+The agent can declare its own tools, skills and dashboard panels through
+a bounded, audited, state-scoped registry (qwen_learning/extensions.py):
+names and sizes are capped, writes are atomic and policy-audited, and a
+declared tool recipe can only call existing gated harness tools (the
+registry never executes arbitrary code). The dashboard reads declared
+panels textContent-only — never innerHTML — so declared labels and values
+are displayed as text; each item's value comes from the fixed read-only
+GET allowlist above (never an arbitrary URL) with a 5–600 s refresh cadence
+(default 60 s) and bounded panel/item counts.
 
 The exec trio drives scripts/ui_exec_agent.py, the operator-side terminal bridge: it runs on the operator's machine, polls /api/exec/poll?target=ui, runs each ask-mode request only after the operator's y/N (mode=auto requests run without a prompt, and the bridge's --auto flag skips the prompt for ask requests), and posts the outcome to /api/exec/result. The harness itself never runs target=ui commands and never connects to the operator machine. Model-issued auto requests are downgraded to ask unless the serve has HELIX_REMOTE_EXEC_AUTO=on; direct API callers are not downgraded.
 

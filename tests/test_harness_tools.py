@@ -41,6 +41,30 @@ class HarnessToolsTests(unittest.TestCase):
                 "harness_grade", {"id": "r1", "label": 1}, state_dir=tmp, memory=None)
             self.assertTrue(graded["recorded"])
 
+    def test_extension_control_surface_is_bounded_by_declarations(self):
+        from qwen_learning import extensions
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = harness_tools.harness_tools_schema()
+            self.assertEqual(len(plain), len(harness_tools.SAFE_KINDS))
+            self.assertEqual(len(plain), len({schema["function"]["name"]
+                                              for schema in plain}))
+            extensions.save_tool(tmp, {
+                "name": "cost_probe",
+                "description": "Estimate the Shor cost of a small number.",
+                "parameters": {"n": {"type": "integer"}},
+                "steps": [{"op": "harness", "name": "harness_quantum",
+                           "arguments": {"sub": "cost", "n": "${n}"}}]})
+            with_declared = harness_tools.harness_tools_schema(state_dir=tmp)
+            self.assertEqual(len(with_declared), len(plain) + 1)
+            declared = {schema["function"]["name"] for schema in with_declared}
+            self.assertIn("ext_cost_probe", declared)
+            result = harness_tools.execute_harness_tool(
+                "ext_cost_probe", {"n": 15}, state_dir=tmp, memory=None)
+            self.assertEqual(result["extension_tool"], "cost_probe")
+            self.assertIn("qubits_estimate", result["steps"][0]["result"])
+            self.assertIn("error", harness_tools.execute_harness_tool(
+                "ext_missing", {}, state_dir=tmp, memory=None))
+
     def test_quantum_and_goals_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             shor = harness_tools.execute_harness_tool(

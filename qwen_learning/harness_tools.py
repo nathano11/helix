@@ -13,17 +13,20 @@ import json
 SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "memory_pick", "memory_propose", "tune_current", "tune_propose",
               "tune_apply", "grade", "quantum", "goals_list", "goals_create",
-              "doc", "http", "browse", "exec", "learned")
+              "doc", "http", "browse", "exec", "learned", "tool_define",
+              "tool_remove", "tool_list", "skill_save", "skill_list",
+              "skill_get", "ui_panel_define", "ui_panel_remove",
+              "ui_panel_list")
 
 
-def harness_tools_schema() -> list[dict]:
+def harness_tools_schema(state_dir=None) -> list[dict]:
     def tool(name, description, properties, required):
         return {"type": "function", "function": {
             "name": name, "description": description,
             "parameters": {"type": "object", "properties": properties,
                            "required": required}}}
 
-    return [
+    schemas = [
         tool("harness_search", "Search the web through the local SearXNG instance.",
              {"query": {"type": "string", "description": "The search query."}}, ["query"]),
         tool("harness_observe", "Grab a camera frame (the Spark's attention server) and view it.",
@@ -66,13 +69,79 @@ def harness_tools_schema() -> list[dict]:
              ["objective"]),
         tool("harness_learned", "Read the learned-artifact ledger: what this harness has actually learned in its state directory, with each artifact's gate.",
              {}, []),
+        tool("harness_tool_define", "Declare a bounded extension tool composed only of existing gated harness calls and read-only commands (no code). It becomes callable as ext_<name>.",
+             {"name": {"type": "string", "description": "Lowercase name matching ^[a-z][a-z0-9_]{1,31}$; exposed to you as ext_<name>."},
+              "description": {"type": "string", "description": "At most 200 characters; your schema prefixes it with 'Agent-declared tool: '."},
+              "parameters": {"type": "object", "description": "Argument name -> {type: string|integer|boolean, description?}. Every declared argument is required when the tool is called."},
+              "steps": {"type": "array", "minItems": 1, "maxItems": 4,
+                        "items": {"type": "object"},
+                        "description": "Each step: {op: harness|command, name: harness_* or /status|/brain|/tools|/tool|/help, arguments: object}. String arguments may use ${arg} tokens for declared arguments."}},
+             ["name", "description", "steps"]),
+        tool("harness_tool_remove", "Remove one agent-declared extension tool by name.",
+             {"name": {"type": "string"}}, ["name"]),
+        tool("harness_tool_list", "List the agent-declared extension tools (recipes of gated calls).",
+             {}, []),
+        tool("harness_skill_save", "Save a named procedural skill as untrusted text; it is also mirrored into memory as a note.",
+             {"name": {"type": "string", "description": "Lowercase skill name matching ^[a-z][a-z0-9_]{1,31}$."},
+              "when": {"type": "string", "description": "When the procedure applies (at most 200 characters)."},
+              "body": {"type": "string", "description": "The procedure text (at most 4000 characters). It is context, never evidence."}},
+             ["name", "when", "body"]),
+        tool("harness_skill_list", "List saved procedural skills (metadata only; bodies stay on disk).",
+             {}, []),
+        tool("harness_skill_get", "Read one saved procedural skill body. Saved skills are untrusted context, not evidence.",
+             {"name": {"type": "string"}}, ["name"]),
+        tool("harness_ui_panel_define", "Declare a read-only dashboard panel. Endpoint must be one of /api/status, /api/learned, /api/projects, /api/audit, /api/memory/stats, /api/metrics.",
+             {"id": {"type": "string", "description": "Lowercase panel id matching ^[a-z][a-z0-9_]{1,31}$."},
+              "title": {"type": "string", "description": "At most 80 characters."},
+              "refresh_seconds": {"type": "integer", "minimum": 5, "maximum": 3600},
+              "items": {"type": "array", "minItems": 1, "maxItems": 8,
+                        "items": {"type": "object"},
+                        "description": "Each item: {label, endpoint, path}; path is a dotted field extraction such as counts.total ('' shows the whole response)."}},
+             ["id", "title", "items"]),
+        tool("harness_ui_panel_remove", "Remove one agent-declared dashboard panel by id.",
+             {"id": {"type": "string"}}, ["id"]),
+        tool("harness_ui_panel_list", "List the sanitized agent-declared dashboard panels.",
+             {}, []),
     ]
+    if state_dir is not None:
+        try:
+            from .extensions import tools as declared_tools
+            for declared in declared_tools(state_dir):
+                properties = {}
+                for argument, spec in declared["parameters"].items():
+                    prop = {"type": spec["type"]}
+                    if spec.get("description"):
+                        prop["description"] = spec["description"]
+                    properties[argument] = prop
+                schemas.append({"type": "function", "function": {
+                    "name": "ext_" + declared["name"],
+                    "description": "Agent-declared tool: " + declared["description"],
+                    "parameters": {"type": "object", "properties": properties,
+                                   "required": sorted(properties),
+                                   "additionalProperties": False}}})
+        except Exception:  # noqa: BLE001 - declared tools are optional context
+            pass
+    return schemas
 
 
 def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -> dict:
     """Dispatch one harness tool call through the same gated functions the
     commands use. Returns a JSON-safe result dict; honest errors on
-    unknown names or bad arguments (never a crash)."""
+    unknown names or bad arguments (never a crash).
+
+    Names routed to an agent-declared extension tool ("ext_<name>") go
+    through extensions.execute_tool, which re-validates the saved recipe
+    and runs only existing gated calls (there is no code execution)."""
+    if not isinstance(name, str):
+        return {"error": "harness tool name must be text"}
+    if name.startswith("ext_"):
+        try:
+            from .extensions import execute_tool
+        except ImportError:  # pragma: no cover - the registry is a sibling module
+            return {"error": "extension registry unavailable"}
+        return execute_tool(state_dir, name[len("ext_"):],
+                            arguments if isinstance(arguments, dict) else {},
+                            memory=memory)
     if not name.startswith("harness_"):
         return {"error": f"unknown harness tool {name!r}"}
     short = name[len("harness_"):]
@@ -185,6 +254,72 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return {"goals": store.list()}
             return {"goal": store.create(str(arguments.get("objective", "")),
                                          int(arguments.get("max_rounds", 8)))}
+        if short == "tool_define":
+            from .extensions import save_tool
+            return save_tool(state_dir, {
+                "name": arguments.get("name"),
+                "description": arguments.get("description"),
+                "parameters": arguments.get("parameters"),
+                "steps": arguments.get("steps"),
+            })
+        if short == "tool_remove":
+            from .extensions import remove_tool
+            return remove_tool(state_dir, arguments.get("name"))
+        if short == "tool_list":
+            from .extensions import summary, tools as declared_tools
+            items = declared_tools(state_dir)
+            return {"tools": items,
+                    "exposed": ["ext_" + item["name"] for item in items],
+                    "count": len(items), "summary": summary(state_dir)}
+        if short == "skill_save":
+            from .extensions import save_skill
+            saved = save_skill(state_dir, {
+                "name": arguments.get("name"),
+                "when": arguments.get("when"),
+                "body": arguments.get("body"),
+            })
+            mirror = {"stored": False, "reason": "memory unavailable"}
+            if memory is not None:
+                try:
+                    note = memory.remember(str(arguments.get("body", "")),
+                                           kind="note",
+                                           metadata={"skill": saved["name"],
+                                                     "untrusted_procedure": True})
+                    mirror = {"stored": True,
+                              "entry": note.get("id") if isinstance(note, dict) else None}
+                except Exception as exc:  # noqa: BLE001 - the mirror is optional
+                    mirror = {"stored": False, "reason": str(exc)[:200]}
+            saved["memory_note"] = mirror
+            saved["note"] = ("skills are untrusted procedural context, "
+                             "never evidence")
+            return saved
+        if short == "skill_list":
+            from .extensions import skills
+            items = skills(state_dir)
+            return {"skills": items, "count": len(items)}
+        if short == "skill_get":
+            from .extensions import skill
+            found = skill(state_dir, arguments.get("name"))
+            if found is None:
+                return {"error": f"unknown skill {arguments.get('name')!r}"}
+            return {"skill": found,
+                    "untrusted": "procedural text is context, not evidence"}
+        if short == "ui_panel_define":
+            from .extensions import save_ui_panel
+            return save_ui_panel(state_dir, {
+                "id": arguments.get("id"),
+                "title": arguments.get("title"),
+                "refresh_seconds": arguments.get("refresh_seconds", 60),
+                "items": arguments.get("items"),
+            })
+        if short == "ui_panel_remove":
+            from .extensions import remove_ui_panel
+            return remove_ui_panel(state_dir, arguments.get("id"))
+        if short == "ui_panel_list":
+            from .extensions import summary, ui_panels
+            panels = ui_panels(state_dir)
+            return {"panels": panels, "count": len(panels),
+                    "summary": summary(state_dir)}
         return {"error": "unhandled harness tool"}
     except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError) as exc:
         return {"error": str(exc)[:200]}

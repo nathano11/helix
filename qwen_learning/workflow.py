@@ -388,16 +388,16 @@ class Workflow:
             # Thinking mode off: tool rounds must be fast, not reflective.
             extra = {"chat_template_kwargs": {"enable_thinking": False}}
             try:
-                response = self.client.chat(messages, tools=harness_tools_schema(),
-                                            tool_choice="required", max_tokens=None,
-                                            extra=extra)
+                response = self.client.chat(
+                    messages, tools=harness_tools_schema(state_dir=self.state_dir),
+                    tool_choice="required", max_tokens=None, extra=extra)
             except (ValueError, OSError) as exc:
                 # Upstreams that reject required tool choice fall back to auto.
                 if "tool_choice" not in str(exc) and "required" not in str(exc):
                     raise
-                response = self.client.chat(messages, tools=harness_tools_schema(),
-                                            tool_choice="auto", max_tokens=None,
-                                            extra=extra)
+                response = self.client.chat(
+                    messages, tools=harness_tools_schema(state_dir=self.state_dir),
+                    tool_choice="auto", max_tokens=None, extra=extra)
             if not isinstance(response, dict):
                 return rounds
             choices = response.get("choices")
@@ -418,7 +418,9 @@ class Workflow:
                 if not isinstance(function, dict):
                     continue
                 name = function.get("name", "")
-                if not name.startswith("harness_"):
+                if not isinstance(name, str) or not (
+                        name.startswith("harness_")
+                        or name.startswith("ext_")):
                     continue
                 try:
                     arguments = json.loads(function.get("arguments", "{}"))

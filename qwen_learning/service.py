@@ -149,6 +149,20 @@ class ServiceApp:
                 return self._json(200, ledger(self.workflow.state_dir))
             except (OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Learned ledger could not be read."})
+        if method == "GET" and path == "/api/ui-extensions":
+            try:
+                from . import extensions
+                panels = extensions.ui_panels(Path(self.workflow.state_dir))
+            except (ImportError, OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Agent extension registry could not be read."})
+            return self._json(200, {"panels": panels})
+        if method == "GET" and path == "/api/extensions":
+            try:
+                from . import extensions
+                summary = extensions.summary(Path(self.workflow.state_dir))
+            except (ImportError, OSError, ValueError, TypeError):
+                return self._json(503, {"error": "Agent extension registry could not be read."})
+            return self._json(200, summary)
         if method == "GET" and path == "/api/wallet":
             from .wallet import Wallet
             try:

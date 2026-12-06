@@ -1,179 +1,158 @@
-# HANDOFF — session state (2026-12-06 ~10:35 America/Chicago)
+# HANDOFF — session state (2026-12-06 ~12:40 America/Chicago)
 
-This file is the current delta. DOT_HANDOFF.md is the old 0.3 release note;
-the previous handoff (git 7b124c9) is superseded by this one.
+Goal this session: a zero-caveat, easy-to-operate Spark deployment plus an agent
+that can extend its own tools, skills, notes and dashboard. Everything below is
+committed, pushed, deployed and verified unless explicitly marked otherwise.
 
-## Shipped this session (one commit on top of 7b124c9)
+## What landed
 
-- **Wallet bech32 fixed for real.** `qwen_learning/wallet.py` now has a
-  two-layer codec: raw BIP173 (bech32) / BIP350 (bech32m) encode+decode
-  (`_bech32_encode_generic`/`_bech32_decode_generic`), and the wallet gate
-  `bech32_encode`/`bech32_decode` (v0 -> bech32, 20/32 bytes; v1-v16 ->
-  bech32m, 2-40 bytes; reference `_convertbits` rejects invalid padding;
-  BC/TB HRPs only). The old tests' expected program bytes were fabricated
-  (no decode+encode round trip could satisfy them); they were replaced with
-  the BIP173/BIP350 vectors parsed from the BIP text. `ecdsa` is now a
-  declared dependency (CI installs it; the wallet is its only user).
-  `docs/WALLET.md` documents the safety contract, the fix, limits and the
-  "not wired into chat/API" status. Tests: 20 passed / 77 subtests.
-- **Computer-use activity indicator works end to end.** It was dead:
-  `/api/status.activity` was an `if "activity" in dir()` lambda that always
-  returned idle, the UI never rendered it, and the exec bridge never marked
-  it. Now `service._activity_snapshot()` reads the real ledger, agent
-  actions and `/api/exec` handoff/result mark active/idle (with expiry of a
-  dead bridge's in-flight request after `IN_FLIGHT_TIMEOUT`), the dashboard
-  shows a `computer` row, and `tests/test_computer.py` covers it.
-- **Projects tab** in the dashboard (`ui.html`): list/create/select named
-  instances via the existing `/api/projects` API, active-instance display,
-  error surfaces. No delete (the HTTP API has no delete op).
-- **Exec bridge documented** in README (security model, start commands,
-  limits, honest gaps) and API.md (three endpoints + security bullet).
-- **Weight-write door made real (audit R1).** `weight_gate.py` had a stub
-  gate: chat always failed validation, the API "accepted" without
-  persisting, and the gate never tested the proposed weights. Now a bounded
-  delta is accepted only when the four combo weights keep every stored
-  per-bucket strategy ordering identical (decision invariance, the int8
-  quantizer's contract) and any caller-supplied verify jobs still verify;
-  accepted changes persist atomically to `combo-policy.json` (previous copy
-  kept as `.prev`), are audited, and roll back via `/policy rollback` or
-  `POST /api/policy {"op":"rollback"}`. `python -m qwen_learning serve
-  --allow-model-weight-writes` finally wires the flag.
-- **Self-tune replay gate made value-sensitive (audit R2).**
-  `SelfTune.replay_grade` ignored the candidate value, so `apply` compared
-  a value with itself and could never apply. Now per-value measurements are
-  recorded explicitly (`record_measurement(name, kind, band, value, grade)`
-  or `observe(..., values={name: value})`), `apply` compares the measured
-  means at the current and candidate values and refuses honestly when
-  either side has fewer than `MIN_EVIDENCE` measurements; accepted moves
-  append a `self_tune_applied` audit event. Remaining gap: automatic
-  per-dispatch observation/trial is not wired yet, so measurements are an
-  explicit hook.
-- **Learned-artifact ledger (audit R3).** `qwen_learning/learned.py` +
-  `GET /api/learned` + the `harness_learned` harness tool + a "Learned
-  artifacts" dashboard card: 15 fixed artifacts (strategy policy, memory
-  policy, residue policy, priors, chains, combo policy, int8 artifact,
-  adaptive params, self-tune store, prompt-gate candidates, dataset,
-  receipts, finetune output, adapter reports, brain report) with status,
-  gate, bounded summary; read-only, never raises.
-- **Audit delivered**: `docs/LEARNERS_AUDIT.md` answers the "learners as
-  editable weights / learners on the frozen model" question with a
-  status table (implemented/partial/missing + file:line), the two learning
-  loops, docs-vs-code claim checks and ranked recommendations R1-R9. R1/R2/R3
-  of those recommendations are implemented this session; R4-R9 remain.
-- **Docs honesty pass**: README/FEATURES/WILD_IDEAS claims corrected where
-  the code disagreed (brain.json/combo/int8 are report artifacts, not a
-  consumed weight store; live A/B records a label but changes no behavior;
-  action_learning/torch_bench/options/curriculum/calibration are scaffolding
-  without a runtime caller; prompt promotion is inert; the weight-gate and
-  self-tune bullets now describe the real contracts; broken
-  HARNESS_REPORT.md / runs/acceptance links replaced with LIVE_ACCEPTANCE.md).
-- **Spark fine-tune runner hardened** (`scripts/spark_finetune_run.sh`,
-  `scripts/finetune_pipeline.py`): rootless CPython headers for Triton
-  (~/python-dev, three include roots), TRITON_CACHE_DIR, llama resumes on
-  ANY catchable exit (EXIT trap + `trap 'exit 143' TERM INT HUP`; verified
-  twice on real failures), health/n_ctx wait, timeout 2400, stray
-  llama-server cleanup, device_map streaming attempt.
+### 1. Spark operations (caveat removed: no manual process, no sudo dance)
+- Three systemd units, all `Restart=always` and enabled at boot:
+  `llama.service` (model server, Nice=-5, 600 s start), `helix.service` (8094,
+  after llama), `helix-autonomy.service` (the night autonomy driver: one
+  model-driven verified harness task every 180 s, `HELIX_HARNESS_TOOLS=on`,
+  `HELIX_SELF_TUNE=on`).
+- `deploy/helix-sudoers` (installed to `/etc/sudoers.d/helix-services`) grants
+  NOPASSWD stop/start/restart/is-active for exactly those three units, so the
+  fine-tune runner can pause/resume the model unattended.
+- One-command deploy: `bash scripts/spark_deploy.sh` on the Spark or
+  `./scripts/spark_deploy.ps1` from Windows (prompts once; password goes over ssh
+  stdin and is never stored). `--model` also installs/restarts the model server.
+  It fast-forwards, installs changed units, installs the validated sudoers
+  drop-in, restarts services, waits for health and prints DEPLOY_OK/FAIL.
+- Model launch script is versioned as `deploy/serve-1m-vision.sh`.
 
-## Spark (ssh nathanPC; fallback nollspark@192.168.68.63)
+### 2. Measured serving optimizations
+- llama.cpp flags adopted after an A/B (3 fresh 7000-token prompts/config,
+  medians): `-b 4096 -ub 1024` processes prompts at **2638 t/s vs 2501 t/s**
+  stock (+5.5%); generation stays **~39 t/s** (bandwidth-bound by the Q8
+  weights); a repeated prompt is a ~0.25 s KV-cache hit either way.
+- HELIX HTTP transport: `protocol_version = "HTTP/1.1"` (keep-alive; every
+  non-stream response already sets Content-Length, streams force close) plus
+  TCP_NODELAY. Measured on /api/status: fresh connection 2.33 -> **1.08 ms**,
+  reused connection 1.20 -> **0.18 ms** (6.7x) before/after.
 
-- llama vision server: **healthy on 8091** (`/health` 200, `/props`
-  n_ctx 1048576), single llama-server process. HELIX systemd on 8094 active
-  (token spark-helix-token); SearXNG 8888; whisper 18030.
-- **Fine-tune is NOT training — honest blocker, two layers fixed, one
-  remains.** Progress this session: (1) the Python.h/Triton crash is fixed
-  rootlessly; (2) a new `scripts/ngram_loader.py` (imported by
-  `scripts/finetune_pipeline.py` before `from_pretrained`) monkeypatches
-  the transformers 5.26 loader for only the fused PLE n-gram embedding: the
-  38.15 GiB `(160003584, 128)` bf16 tensor is allocated once directly on
-  cuda:0 and the 128 checkpoint shards are copied into row slices and
-  freed (peak transient = one 320 MiB shard instead of a ~76 GiB CPU
-  concat), and `caching_allocator_warmup` (a throw-away ~105.8 GiB
-  pre-reservation that instantly OOMs this unified-memory box) is
-  disabled. That moved the load from OOM at 58/975 tensors in ~30 s to
-  409/975 (~42% of params) in ~6 min.
-  **Remaining blocker (measured):** the transformers sync loader grows
-  *host anon* memory ~1:1 with the GPU allocation on this box (trace:
-  n=10 anon 2.8 GiB vs gpu_alloc 1.9; n=50 anon 5.9 vs 5.1; OOM at anon
-  52 GiB with ~66 GiB device-side, journal `oom-kill ... task=python
-  pid=3214542 ... anon-rss:54246852kB` at 10:38:44 plus `NVRM
-  NV_ERR_NO_MEMORY`). With 105.8 GiB of weights that is ~2x physical, so
-  the load cannot finish as-is. **Next step:** eliminate that host-anon
-  shadow (load params device-side without host materialisation, or find
-  why the `.to("cuda")` from safetensors views retains host memory on
-  GB10), then run `FINETUNE_PHASE=load` -> `step` -> `full`.
-  No training step has ever run, no `finetune-out/summary.json` exists;
-  nothing is claimed. The pipeline now supports FINETUNE_PHASE,
-  FINETUNE_NGRAM_MODE, FINETUNE_DISABLE_ALLOC_WARMUP, FINETUNE_MIN_AVAIL_GIB,
-  FINETUNE_LOG/TIMEOUT and an env-gated FINETUNE_TRACE_LOAD diagnostic;
-  final script hashes are recorded in the commit message/audit trail.
-- Local runner scripts were mirrored to the Spark byte-identically (LF,
-  `bash -n`/`py_compile` verified); Spark `~/helix` has local
-  modifications in scripts/ only, so the next `git pull --ff-only` needs
-  `git checkout -- scripts/` first (or commit the same changes, which this
-  commit does).
-- **UPDATE APPLIED (2026-12-06 ~10:56):** `~/helix` is at
-  `cd46db9` (fast-forward from the old `fa9cf97`) and HELIX 8094 is
-  running the new code. Verified live over the LAN/tailnet token:
-  `/health` 200; `/api/status` returns `activity: {"active": false}`
-  (the fixed computer-use indicator), correct model/upstream and 7
-  capabilities; `/api/projects` works; `/api/learned` returns 15
-  artifacts (4 present: strategy policy, self-tune store, dataset,
-  receipts; 11 absent); llama 8091 health 200 with n_ctx 1048576.
-  **Caveat:** sudo needs a password on the Spark, so the systemd unit could
-  not be restarted normally. Stopping its process via SIGTERM did NOT
-  trigger `Restart=on-failure` (systemd treats its own stop signal as a
-  clean exit), so HELIX is currently a manual `setsid nohup` process
-  (log `~/helix-manual.log`) and the unit shows `inactive`. To hand it
-  back to systemd next time an operator with sudo is on the box:
-  `pkill -f "qwen_learning.*8094"` then
-  `sudo systemctl start helix.service` (or reboot, which starts the unit
-  normally).
-- Night autonomy: driver pid in `helix-state/night-autonomy.pid` is on
-  cycles ~102/118; some cycles errored with connection-refused during the
-  fine-tune attempts (llama paused), and right after the llama restart one
-  long request occupied the single model slot, so the first chat calls can
-  queue for a while. That is live state, not a deployment failure.
-- NEVER touch psychbot/hermes; nathan-llm.service stays disabled.
+### 3. Fine-tune: REAL RUN COMPLETED (caveat removed)
+- Root cause of the loader OOM: transformers 5.26 reads shards through
+  safetensors' **mmap** backend, and on this GB10/ext4 kernel the H2D copy of a
+  mmap-backed tensor leaves the source pages resident as ANONYMOUS host memory
+  permanently (measured: 6 x 320 MiB slices -> +1.82 GiB host anon that no gc /
+  empty_cache frees; the same slices via **pread** -> no growth). Host anon grew
+  ~1:1 with checkpoint bytes read, overlapping the 105.8 GiB GPU copy.
+- `scripts/ngram_loader.py` now forces the reader to **pread**, streams the
+  fused PLE n-gram embedding straight from the checkpoint (one 320 MiB host
+  tensor at a time, worker materialisations cancelled), disables transformers'
+  throw-away warmup allocation (~105.8 GiB), and verifies the fused embedding
+  bit-identical against re-read shards (NGRAM_VERIFY_OK).
+- Proof: load **109.1 s**, peak process RSS **4.8 GiB**; `FINETUNE_PHASE=step`
+  -> STEP_LOSS 5.392791; full run **20/20 steps in 169.5 s** (train_loss
+  **5.812**, eval_loss **3.729**, 1,024,000 trainable params), adapter written
+  to `~/helix/finetune-out/adapter_model.safetensors` (+ adapter_config.json,
+  checkpoint-20, summary.json with dataset sha256 ea5147de...).
+- **Not converted, registered or activated** - the serving model is unchanged.
+  Next link: docs/LEARNERS_AUDIT.md R4-R6 (peft -> llama.cpp LoRA GGUF,
+  registration, PromotionGate evaluation, staged activation, rollback).
 
-## Open items (priority order)
+### 4. Agent self-extension (new capability)
+- `qwen_learning/extensions.py`: bounded, audited registry under
+  `<state>/extensions/` for
+  - **tools** composed only of existing gated harness calls + a read-only
+    command allowlist (max 16 tools, <=4 steps, no recursion, recipes cannot
+    mutate the registry; exposed to the model as `ext_<name>`),
+  - **skills** (named procedural text mirrored into memory as an untrusted
+    note; context, never evidence),
+  - **dashboard panels** (allowlisted read-only GET endpoints + dotted JSON
+    extraction, rendered textContent-only).
+  Data only: no import/eval/exec/subprocess anywhere; atomic writes; policy
+  audit events for every mutation; `docs/EXTENSIONS.md` has the full contract.
+- New harness tools: `harness_tool_define/remove/list`,
+  `harness_skill_save/list/get`, `harness_ui_panel_define/remove/list`;
+  `harness_tools_schema(state_dir)` appends `ext_*`; workflow passes state_dir.
+- Service: `GET /api/extensions` (registry summary), `GET /api/ui-extensions`
+  (sanitized panels). Dashboard has an "Agent extensions" card that renders the
+  declared panels (textContent only, bounded refresh).
+- Notes already existed (memory notes, mailbox, `harness_memory_remember`);
+  `docs/EXTENSIONS.md` documents all three new surfaces plus notes.
 
-1. ~~Spark pull + HELIX restart~~ **DONE** (see Spark: `cd46db9` deployed,
-   HELIX reloaded with the new code; hand the manual process back to
-   systemd when sudo is available).
-2. **Fine-tune: finish the loader** (above): remove the host-anon shadow so
-   the 105.8 GiB model loads device-side, then `FINETUNE_PHASE=load` ->
-   `step` -> `full` -> dataset hash/eval_loss summary -> adapter
-   conversion/registration/activation (audit R4-R6). R7 (one measured
-   frozen-weight efficiency experiment) and R8 (learn router directions from
-   verified evidence) follow R6.
-3. **R2 evidence feed**: wire `SelfTune.observe(..., values=...)` /
-   `record_measurement` into the dispatch path and a measured sweep so the
-   (now real) gate accumulates evidence automatically.
-4. **R1 follow-ups**: a combo-policy version history UI beyond `.prev`, and
-   `/brain` could show `weight_history`.
-5. **Wallet**: still library-only by design; a token-gated `/api/wallet`
-   with ask-mode operator approval is the intended next step (docs/WALLET.md).
-6. **Projects**: no delete endpoint/UI; instance selection is advisory.
-7. Dead-module triage (calibration/curriculum/options/action_learning/
-   torch_bench) - either wire or mark removed, per audit R9.
+### 5. Autonomy and harness-tool evidence
+- `workflow.py` computed harness_* tool rounds but dropped them from every
+  result path, so the autonomy log always said `tools: 0`. Results now carry
+  `harness_rounds` (bounded tool/arguments/result), and a workflow test pins a
+  scripted two-round harness loop. Verified live: the managed driver logs
+  cycles with `tools: 4` after the deploy.
+- Deploy bug fixed: `systemctl start` on an already-active autonomy unit was a
+  no-op that left old code running; the deploy now always restarts it.
 
-## Long-standing gotchas
+### 6. Other fixes this session
+- Wallet bech32/BIP350 fix + docs/WALLET.md + ecdsa dependency (earlier commit).
+- Wallet now has a token-gated operator surface: `GET/POST /api/wallet`
+  (status/balance/pending/request/approve) and
+  `python -m qwen_learning wallet ...`; still operator-only (no model-facing
+  tool/chat command), OFF by default, ask mode.
+- Computer-use activity indicator actually works end-to-end (status endpoint,
+  exec-bridge handoff/result lifecycle, agent actions, dashboard row).
+- Projects tab in the dashboard; exec bridge documented in README/API.md.
+- Weight-write gate made real (decision-invariance + atomic persist + rollback)
+  and self-tune replay made value-sensitive (audit R1/R2); learned-artifact
+  ledger + `/api/learned` + `harness_learned` (R3); docs honesty pass.
+- Fixed `omni.run_omni` returning a tuple instead of its report dict.
 
-- Run python/pytest ONLY via tools.pwsh (node-spawned pythons break).
-- PowerShell mangles native stderr; capture via `cmd /c "... 1> o 2> e"` or
-  files.
-- The Windows worktree is CRLF (git autocrlf); shell scripts for the Spark
-  MUST be LF — push with base64 (`echo <b64> | ssh host "base64 -d > file"`)
-  or the `Get-Content -Raw | ssh 'tr -d "\r" | bash -s'` pattern, then
-  verify `bash -n`.
-- scp stalls when DNS flaps; prefer the pipe/base64 path; ssh alias
-  `nathanPC` may need `nollspark@192.168.68.63`.
-- Forks are flaky; unique names on retry; do critical paths yourself.
+## Spark live state (verified)
+- `llama.service` active, 8091 `/health` 200, `/props` n_ctx 1048576 with the
+  measured flags; `helix.service` active, 8094 `/health` 200,
+  `/api/learned` 200, `/api/extensions`/`/api/ui-extensions` available;
+  `helix-autonomy.service` active and logging harness tool rounds.
+- `~/helix` at the final commit of this session (check `git log -1`).
+- Fine-tune artifacts: `~/helix/finetune-out/` (see above; not activated).
+- NOPASSWD: `sudo -n systemctl stop|start|restart|is-active
+  llama|helix|helix-autonomy.service`.
+
+## Reproduction / operations
+- Update everything: `bash ~/helix/scripts/spark_deploy.sh --model` (or from
+  Windows: `./scripts/spark_deploy.ps1 -Model`); sudo password from
+  `HELIX_SUDO_PASS` or the prompt.
+- Fine-tune: `bash ~/helix/scripts/spark_finetune_run.sh` (stops both units,
+  waits for memory, trains under timeout, restores both on any exit and
+  self-verifies health). `FINETUNE_PHASE=load|step|full`,
+  `FINETUNE_MAX_STEPS`, `FINETUNE_LOG`, `FINETUNE_TIMEOUT`.
+- Health snapshot: `systemctl status llama.service helix.service
+  helix-autonomy.service`; `curl 127.0.0.1:8094/health`;
+  `curl 127.0.0.1:8091/health`.
+
+## Remaining roadmap (honest, not caveats)
+1. Adapter conversion/registration/staged activation/rollback (R4-R6) - the
+   trained adapter now exists, so this is the next real step.
+2. Self-tune evidence feed: wire `SelfTune.observe(..., values=...)` /
+   `record_measurement` into dispatch and/or a measured sweep (R2 follow-up).
+3. R7 frozen-weight efficiency experiment; R8 learn router directions from
+   verified evidence; R9 dead-module triage.
+4. Projects delete endpoint/UI; wallet mainnet testing remains an operator
+   decision (only testnet is exercised).
+5. Extension layer is new: curated example tools/skills/panels are not shipped
+   by default (empty registry until the agent declares some).
+
+## Environment gotchas (hard-won)
+- **safetensors mmap on this GB10 leaks host anon on H2D copy** - use
+  `backend="pread"` for any big checkpoint load (the fix exists in
+  scripts/ngram_loader.py).
+- A systemd unit that is already active ignores `systemctl start`; use
+  `restart` to deploy new code (the deploy script does).
+- Logs from python through a pipe can sit in block buffers; the units set
+  PYTHONUNBUFFERED=1, and the fine-tune uses a tee'd log.
+- Run python/pytest ONLY via tools.pwsh on the Windows box. PowerShell mangles
+  native stderr; use files or cmd /c redirection.
+- The Windows worktree is CRLF (git autocrlf); shell scripts for the Spark must
+  be LF - push with base64 or `tr -d '\r'`, verify with bash -n.
+- scp stalls when DNS flaps; ssh alias `nathanPC` may need
+  `nollspark@192.168.68.63`.
+- Never commit the sudo password: pass it via `HELIX_SUDO_PASS` or the deploy
+  prompt/stdin path.
+- NEVER touch psychbot/hermes; nathan-llm.service stays disabled; one model at
+  a time (fine-tune pauses llama + autonomy).
 
 ## Live endpoints
-
-- LAN: http://192.168.68.63:8094/ · Tailscale: http://100.75.213.125:8094/
-  (token embedded in the served page; serve token `spark-helix-token`).
-- llama: http://127.0.0.1:8091 (alias qwen4-35b-a3b, 1M context, vision
-  mmproj) · SearXNG 8888 · whisper 18030.
-- `~/` (literal tilde dir) is gitignored — never commit it.
+- LAN http://192.168.68.63:8094/ - Tailscale http://100.75.213.125:8094/
+  (token spark-helix-token, embedded in the served page).
+- llama 8091 (qwen4-35b-a3b, 1M ctx, vision) - SearXNG 8888 - whisper 18030.
+- `~/` (literal tilde dir) is gitignored; `runs/` and `finetune-out/` are
+  gitignored working artifacts.

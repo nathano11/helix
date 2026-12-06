@@ -50,3 +50,16 @@ Ubuntu 24.04 aarch64, NVIDIA GB10, driver 580.196.07).
   full 1M window). The window keeps turns until the fill limit (90% of
   the usable budget after a 10% output margin) and only then archives
   the oldest turns.
+
+
+## Correction (verified 2026-12-05, after deploy)
+
+- The earlier "SearXNG: UP at localhost:8080" probe was a false positive:
+  port 8080 is open-webui, which answers any path with its SPA shell
+  (HTTP 200 but no search results). No SearXNG existed on the Spark.
+- A real SearXNG now runs as a docker container (searxng/searxng,
+  --restart unless-stopped) on 127.0.0.1:8888 with formats html+json;
+  HELIX_SEARXNG_URL points there and the /search action returns live
+  JSON results end-to-end.
+- Whisper STT verified end-to-end through the harness: a 1s silent wav
+  returned {"ok": true, "text": "", "elapsed_ms": 2517}.

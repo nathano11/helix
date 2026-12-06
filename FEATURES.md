@@ -110,10 +110,15 @@ Every feature a serious harness needs, with its status.
       an HTTP bridge endpoint
 - [x] Auto-flow commands: /api/auto executes the safe learning/inspection
       commands the model emits; world-mutating ones refused
-- [x] Fine-tune pipeline: guarded LoRA script + honest FINETUNE_PLAN.md
-      - operator-manual only (spark_finetune_run.sh calls it; nothing in
-      the service/UI/auto flow does), nothing trained on this box and no
-      finetune-out artifact in the checkout, the Spark path is documented
+- [x] Fine-tune pipeline: guarded LoRA script + honest FINETUNE_PLAN.md.
+      A REAL 20-step LoRA run completed on the Spark (2026-12-06):
+      train_loss 5.812, eval_loss 3.729, 1.02M trainable params, adapter
+      saved at ~/helix/finetune-out/adapter_model.safetensors, peak process
+      RSS 4.8 GiB. Operator-manual only (spark_finetune_run.sh; nothing in
+      the service/UI/auto flow calls it); the adapter is NOT converted,
+      registered or activated, and no finetune-out artifact is in the
+      checkout. See docs/FINETUNE_PLAN.md for the loader fixes (safetensors
+      pread backend, streaming fused embedding, warmup disabled)
 - [x] pyproject.toml (helix-qwen-harness 2.1.0, pip installable, gmpy2/
       pycosat as optional extras) + GitHub Actions CI (Windows + Linux)
 - [x] Service metrics counters (requests, streams, failures, receipts,

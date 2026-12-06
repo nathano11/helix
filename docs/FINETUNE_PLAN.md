@@ -98,3 +98,38 @@ torch 2.11.0+cu128, transformers 5.26.0, peft, accelerate, datasets):
   (EXIT trap plus `trap 'exit 143' TERM INT HUP`), waiting for health 200
   and n_ctx 1048576; verified twice on real failures (status 137 -> llama
   back to 200).
+
+## 2026-12-06: the real LoRA run landed (20 steps, adapter saved, NOT activated)
+
+Same day, after the two loader failures above were fixed: a real measured
+LoRA fine-tune of Qwen4-35B-A3B ran to completion on the Spark.
+
+- **Root cause of the host-anon shadow (fixed):** the HuggingFace loader
+  opened the safetensors shards through the default **mmap** backend, whose
+  checkpoint pages were accounted as host anonymous memory while the tensors
+  were copied to the GPU - so host anon grew ~1:1 with the 105.8 GiB device
+  copy and the box OOM-killed at ~42% of params. `scripts/ngram_loader.py`
+  now forces the safetensors reader backend to **pread** (plus its earlier
+  fixes: the fused PLE n-gram embedding streams straight to cuda:0, and
+  `caching_allocator_warmup` is disabled). Peak process RSS during the whole
+  load+train was **4.8 GiB**; host available stayed above ~10 GiB.
+- **Load:** 113.6 GiB BF16 model to cuda:0 in **109.1 s**; the fused
+  embedding was verified bit-identical against 4 re-read checkpoint shards
+  (NGRAM_VERIFY_OK).
+- **Train:** LoRA r=8 on q_proj/v_proj = **1,024,000 trainable params**;
+  24 train / 6 val records; **20/20 steps in 169.5 s** (~8.5 s/step);
+  train_loss 5.812 (logs 6.263 -> 5.213 -> 5.871 -> 5.903, the expected
+  small-sample tail), eval_loss **3.729**.
+- **Artifacts (on the Spark, not in this checkout):**
+  `~/helix/finetune-out/adapter_model.safetensors` (4.1 MB),
+  `adapter_config.json`, `checkpoint-20/`, and `summary.json` with the
+  config, losses, split sizes and peak-memory telemetry.
+- **Not activated.** The adapter is a peft directory; converting it to a
+  llama.cpp LoRA GGUF, registering it, evaluating it behind the measured
+  gate and rolling it back is the next, separate link in the chain
+  (docs/LEARNERS_AUDIT.md R4-R6). No serving-model weight was changed.
+- Reproduce: `bash scripts/spark_finetune_run.sh` (it stops
+  `llama.service` + `helix-autonomy.service` through the NOPASSWD
+  sudoers drop-in for memory, trains under a timeout, and restores both
+  services on every exit path), or `FINETUNE_PHASE=step` / `load` for a
+  bounded check.

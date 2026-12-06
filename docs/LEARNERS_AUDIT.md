@@ -320,3 +320,13 @@ remain the historical answer, this addendum records the delta:
 - **R9 LANDED (docs)** — README/FEATURES/WILD_IDEAS corrected per section 5;
   API.md updated for the new `/api/policy` contract and `/api/learned`.
 - R4-R8 remain open; the §6 rankings still stand.
+- **Loop B moved forward (same session, later):** a REAL 20-step LoRA
+  fine-tune of Qwen4-35B-A3B completed on the Spark (train_loss 5.812,
+  eval_loss 3.729, 1.02M trainable params, adapter saved at
+  ~/helix/finetune-out/adapter_model.safetensors, peak process RSS
+  4.8 GiB). The loader root cause - safetensors' mmap backend accounting
+  checkpoint pages as host anon alongside the GPU copy - is fixed in
+  scripts/ngram_loader.py (pread backend + streaming fused embedding +
+  warmup disabled). Still missing, unchanged: peft -> llama.cpp LoRA
+  conversion, registration, staged activation and adapter rollback
+  (R4-R6). Nothing has been activated and no serving weight changed.

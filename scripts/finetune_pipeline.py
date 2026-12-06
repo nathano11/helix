@@ -18,6 +18,16 @@ target device and each shard is copied into its row slice in place
 (~320 MiB of transient memory). Everything else goes through stock
 transformers.
 
+2026-12-06 (second loader fix, the host-anon shadow): it was NOT retained CPU
+parameter copies. transformers reads the checkpoint through safetensors with
+backend="mmap", and on this kernel the H2D copy of a mmap-backed shard makes the
+file pages resident as ANONYMOUS host memory that is never released (measured with
+smaps_rollup: 6 distinct 320 MiB shards -> proc Anonymous +1.8 GiB, nothing freed
+after dropping every tensor; the same shards read with backend="pread" return to
+baseline after each copy). install() now forces the pread backend on transformers'
+safetensors reader and streams the fused n-gram embedding straight from the
+checkpoint, so the whole model loads without the ~105.8 GiB shadow.
+
 FINETUNE_PHASE=load  -> load, verify the fused embedding, print memory, stop
 FINETUNE_PHASE=step  -> load + one real forward/backward/optimizer step (loss printed)
 FINETUNE_PHASE=full  -> load + Trainer run (20 steps) + eval + finetune-out/summary.json
@@ -263,7 +273,12 @@ def main() -> int:
         try:
             import ngram_loader as _ngram_loader
             ngram_loader = _ngram_loader
-            loader = _ngram_loader.install(device)
+            checkpoint_dir = Path(base_model) if Path(base_model).is_dir() else None
+            safetensors_backend = os.environ.get("FINETUNE_SAFETENSORS_BACKEND", "pread")
+            loader = _ngram_loader.install(
+                device, checkpoint_dir=checkpoint_dir,
+                safetensors_backend=safetensors_backend,
+            )
         except Exception as exc:  # noqa: BLE001 - a loader patch failure must be loud
             print(f"fine-tune pipeline: WARNING ngram streaming loader not installed: {exc!r}",
                   flush=True)

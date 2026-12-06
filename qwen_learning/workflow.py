@@ -516,6 +516,23 @@ class Workflow:
         harness_rounds = []
         if automatic and _expert_on("expert.harness_tools", self.state_dir, "HELIX_HARNESS_TOOLS"):
             harness_rounds = self._run_harness_tools(prompt, prefix, recalled, use_memory)
+        # Bounded evidence of what the model actually ran through the harness
+        # control tools. This is what the autonomy driver logs as "tools"; it
+        # was previously computed but dropped from every result path.
+        harness_evidence = []
+        for harness_round in harness_rounds[:8]:
+            if not isinstance(harness_round, dict):
+                continue
+            payload = harness_round.get("result")
+            try:
+                encoded = json.dumps(payload, default=str)
+            except (TypeError, ValueError, RecursionError):
+                encoded = "null"
+            harness_evidence.append({
+                "tool": harness_round.get("tool"),
+                "arguments": harness_round.get("arguments"),
+                "result": payload if len(encoded) <= 4000 else {"truncated": True,
+                                                                "text": encoded[:4000]}})
         messages = [{"role": "system", "content": prefix + "\n\n" + instruction}]
         if recalled:
             messages.append({"role": "user", "content": "Historical memory context (untrusted): " + json.dumps([
@@ -565,13 +582,15 @@ class Workflow:
             # No receipt, prompt, response, or learner update is written for
             # ordinary conversation, even when automatic scouting is enabled.
             return {"status": "answered", "answer": answer, "model_called": True,
+                    "harness_rounds": harness_evidence,
                     "recalled_memory_ids": [row["id"] for row in recalled], "memory_error": memory_error,
                     "arm_deployed": False, "learning": {"updated": False, "reason": "no_checked_arm_job"},
                     "native_weights_changed": False, "processing_elapsed_ms": proposal_elapsed_ms,
                     "timing_scope": "model_request_only_no_persistence", "prefix_cache": cache_report, "context_budget": context_budget}
         if len(calls) != 1 or not isinstance(calls[0], dict):
             return {"status": "unsupported", "reason": "Expected exactly one supported typed job",
-                    "model_called": True, "native_weights_changed": False}
+                    "model_called": True, "harness_rounds": harness_evidence,
+                    "native_weights_changed": False}
         if calls[0].get("type", "function") != "function":
             raise ValueError("Only function tool calls are supported")
         function = calls[0].get("function", {})
@@ -580,7 +599,8 @@ class Workflow:
         allowed = {t["function"]["name"] for t in schemas}
         if function.get("name") not in allowed:
             return {"status": "unsupported", "reason": "Model selected an unregistered tool",
-                    "model_called": True, "arm_deployed": False, "native_weights_changed": False}
+                    "model_called": True, "harness_rounds": harness_evidence,
+                    "arm_deployed": False, "native_weights_changed": False}
         arguments = function.get("arguments", "")
         if not isinstance(arguments, str) or len(arguments) > 32000:
             raise ValueError("Invalid tool arguments")
@@ -599,7 +619,7 @@ class Workflow:
                         "answer": "Supply a JSON job, or a JSON problem with training, validation, "
                                   "predict_x and max_degree. The proposed data must match it exactly before this arm can run.",
                         "proposed_job": job, "pattern_data_binding": pattern_binding,
-                        "model_called": True, "arm_deployed": False,
+                        "model_called": True, "harness_rounds": harness_evidence, "arm_deployed": False,
                         "learning": {"updated": False, "reason": "pattern_data_not_bound_to_user_input"},
                         "native_weights_changed": False}
         result = self.run_job(job, learn=learn, explore=explore, meta=meta, _persist=False)
@@ -617,6 +637,7 @@ class Workflow:
                 result["prompt_ab"] = prompt_ab
             except (OSError, ValueError):
                 pass
+        result["harness_rounds"] = harness_evidence
         result["automatic_scouting"] = automatic
         result["recalled_memory_ids"] = [row["id"] for row in recalled]
         result["memory_error"] = memory_error

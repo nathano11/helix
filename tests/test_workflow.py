@@ -37,6 +37,21 @@ class StaticClient:
         return copy.deepcopy(self.response)
 
 
+class ScriptedClient:
+    """Client that replays a fixed response queue (for multi-round flows)."""
+    model = "scripted-test-model"
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def chat(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        if not self.responses:
+            raise AssertionError("scripted client ran out of responses")
+        return copy.deepcopy(self.responses.pop(0))
+
+
 def pattern_job():
     return {"kind": "numeric_pattern_fit", "problem": {
         "training": [{"x": x, "y": 2 * x + 3} for x in (0, 1, 2)],
@@ -71,6 +86,30 @@ class WorkflowTests(unittest.TestCase):
             between_audits = reloaded.run_job(make_job([2, 9, 16]))
             self.assertFalse(between_audits["baseline_comparison_performed"])
             self.assertEqual(between_audits["receipt"]["cost"]["total_evaluations"], 23)
+
+    def test_harness_tool_rounds_are_reported_in_the_result(self):
+        tool_call = {"choices": [{"finish_reason": "tool_calls", "message": {
+            "content": "",
+            "tool_calls": [{"type": "function", "function": {
+                "name": "harness_quantum",
+                "arguments": json.dumps({"sub": "cost", "n": 15})}}]}}]}
+        tool_done = {"choices": [{"finish_reason": "stop",
+                                  "message": {"content": "the tool answered"}}]}
+        final = {"choices": [{"finish_reason": "stop",
+                              "message": {"content": "done from harness evidence"}}]}
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+                "os.environ", {"HELIX_HARNESS_TOOLS": "on"}, clear=False):
+            client = ScriptedClient([tool_call, tool_done, final])
+            result = Workflow(root, client).run_auto(
+                "Estimate the Shor cost for n=15 through the harness control tool.")
+            self.assertEqual(result["status"], "answered")
+            rounds = result.get("harness_rounds") or []
+            self.assertEqual(len(rounds), 1)
+            self.assertEqual(rounds[0]["tool"], "harness_quantum")
+            self.assertIn("qubits_estimate", json.dumps(rounds[0]["result"]))
+            # the tool result rides into the final model call as untrusted context
+            self.assertIn("Harness operation results",
+                          json.dumps(client.calls[-1][0]))
 
     def test_system_prompt_prefix_rides_on_prompt_and_auto(self):
         from qwen_learning.prompts import SYSTEM_PROMPT

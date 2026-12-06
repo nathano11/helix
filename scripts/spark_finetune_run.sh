@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # The guarded LoRA fine-tune on the Spark, exactly as the pipeline intends.
 # Run AFTER the HF weights exist at ~/models/Qwen4-35B-A3B-HF and the
-# ~/ft-venv training stack imports. Pauses llama (memory), trains a tiny
-# measured LoRA, records the summary, and resumes serving on ANY exit path.
+# ~/ft-venv training stack imports. Pauses llama + the autonomy loop (memory),
+# trains a tiny measured LoRA, records the summary, and restores BOTH services
+# on ANY exit path.
 #
 # 2026-12-06: Triton's CUDA backend JIT-compiles cuda_utils.c, which #includes
 # <Python.h>. This image has no python3.12-dev and sudo needs a password, so
 # the CPython headers are extracted rootlessly from the Ubuntu noble arm64
 # .debs into ~/python-dev and exported through C_INCLUDE_PATH/CPLUS_INCLUDE_PATH
-# before torch can load Triton. The llama server is managed by llama.service
-# (systemd); the deploy installs a NOPASSWD sudoers drop-in so this script can
-# stop/start that unit without an operator password. Without systemd it falls
-# back to the old bare-process pause/resume.
+# before torch can load Triton. The llama server is managed by llama.service and
+# the background model loop by helix-autonomy.service (systemd); the deploy
+# installs a NOPASSWD sudoers drop-in so this script can stop/start those units
+# without an operator password. Without systemd it falls back to the old
+# bare-process pause/resume for llama.
 set -uo pipefail
 
 FINETUNE_LOG=${FINETUNE_LOG:-$HOME/finetune-run.log}
@@ -27,13 +29,25 @@ llama_nctx() {
     | grep -o '"n_ctx":[0-9]*' | head -n 1 || true
 }
 
-model_unit_active() {
-  sudo -n systemctl is-active --quiet llama.service 2>/dev/null
+helix_health() {
+  curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8094/health 2>/dev/null || true
+}
+
+unit_active() {
+  sudo -n systemctl is-active --quiet "$1" 2>/dev/null
+}
+
+unit_state() {
+  sudo -n systemctl is-active "$1" 2>/dev/null || true
 }
 
 pause_model() {
-  echo "=== pause llama (memory) ==="
-  if model_unit_active; then
+  echo "=== pause helix-autonomy + llama (memory) ==="
+  if unit_active helix-autonomy.service; then
+    echo "stopping helix-autonomy.service"
+    sudo -n systemctl stop helix-autonomy.service 2>/dev/null || echo "WARN: could not stop helix-autonomy.service"
+  fi
+  if unit_active llama.service; then
     echo "stopping llama.service"
     sudo -n systemctl stop llama.service 2>/dev/null || echo "WARN: could not stop llama.service"
   else
@@ -47,36 +61,49 @@ pause_model() {
   fi
 }
 
-resume_llama() {
-  local rc=$? code i props
+resume_services() {
+  local rc=$? code i props hcode nctx_ok
   set +e
   echo "=== resume serving (EXIT trap, training status $rc) ==="
-  if model_unit_active; then
-    echo "llama.service already active"
-  elif [ "$(llama_health)" != "200" ]; then
+  if ! unit_active llama.service; then
     if sudo -n systemctl start llama.service 2>/dev/null; then
       echo "llama.service start requested"
     else
-      echo "starting the bare vision server"
-      cd "$HOME/qwen4-spark" || true
-      umask 077
-      setsid nohup bash ./serve-1m-vision.sh > server-vision.log 2>&1 </dev/null &
-      echo $! > server.pid
+      echo "WARN: could not start llama.service (NOPASSWD systemd rule missing?)"
     fi
   fi
-  for i in $(seq 1 120); do
+  if ! unit_active helix-autonomy.service; then
+    if sudo -n systemctl start helix-autonomy.service 2>/dev/null; then
+      echo "helix-autonomy.service start requested"
+    else
+      echo "WARN: could not start helix-autonomy.service"
+    fi
+  fi
+  for i in $(seq 1 180); do
     [ "$(llama_health)" = "200" ] && break
     sleep 2
   done
   code=$(llama_health)
   props=$(llama_nctx)
-  echo "=== final llama health: http=$code ${props:-n_ctx absent} ==="
-  if [ "$code" = "200" ]; then echo "LLAMA_HEALTH_OK"; else echo "LLAMA_HEALTH_FAIL"; fi
+  nctx_ok=no
+  [ "$props" = '"n_ctx":1048576' ] && nctx_ok=yes
+  for i in $(seq 1 60); do
+    [ "$(helix_health)" = "200" ] && break
+    sleep 2
+  done
+  hcode=$(helix_health)
+  echo "=== final llama health: http=$code ${props:-n_ctx absent} (${nctx_ok}); HELIX 8094 health: http=$hcode ==="
+  echo "=== units: llama=$(unit_state llama.service) helix-autonomy=$(unit_state helix-autonomy.service) ==="
+  if [ "$code" = "200" ] && [ "$hcode" = "200" ]; then
+    echo "SERVICES_RESTORED_OK"
+  else
+    echo "SERVICES_RESTORE_FAIL llama=$code helix=$hcode"
+  fi
   echo "done - see $FINETUNE_LOG and finetune-out/summary.json"
   exit "$rc"
 }
 
-trap resume_llama EXIT
+trap resume_services EXIT
 trap 'exit 143' TERM INT HUP
 
 # --- rootless CPython header fix for Triton -------------------------------
@@ -103,6 +130,7 @@ export FINETUNE_DTYPE="bfloat16"
 export FINETUNE_GRAD_CHECKPOINT="1"
 export FINETUNE_MAX_STEPS="${FINETUNE_MAX_STEPS:-20}"
 export FINETUNE_DEVICE_MAP="${FINETUNE_DEVICE_MAP:-cuda:0}"
+export FINETUNE_SAFETENSORS_BACKEND="${FINETUNE_SAFETENSORS_BACKEND:-pread}"
 timeout --signal=TERM --kill-after=120 "$FINETUNE_TIMEOUT" \
   "$HOME/ft-venv/bin/python" -B scripts/finetune_pipeline.py 2>&1 | tee "$FINETUNE_LOG"
 echo "=== training finished cleanly; seeing trainer summary above ==="

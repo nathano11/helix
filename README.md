@@ -95,6 +95,8 @@ HELIX runs under systemd on the DGX Spark (port 8094, model qwen4-35b-a3b at the
 
 The page embeds the session token automatically - open the URL and it works, desktop or mobile. See docs/DEPLOY.md for the update cycle and the honest environment notes.
 
+One-command updates: `bash scripts/spark_deploy.sh` on the Spark (or `./scripts/spark_deploy.ps1` from Windows) pulls, installs the systemd units when they changed, restarts `llama.service`, `helix.service` and `helix-autonomy.service`, and verifies health. Add `--model` to also reinstall and restart the model server.
+
 ## Operator terminal bridge (exec)
 
 The harness does not run `target=ui` terminal commands itself. When the model requests one for the operator's machine (`harness_exec` with `target=ui`), the request waits in a queue until the operator-side bridge - a small stdlib-only Python process (`scripts/ui_exec_agent.py`) on the machine that should run it - picks it up, executes it there in the operator's session, and posts the exit code, stdout and stderr back. Run the bridge on this Windows box for commands in your own session; run it on the Spark only if you want Spark-side execution:
@@ -219,9 +221,11 @@ python -B -m qwen_learning.adapter_trial evaluate --adapter-id 0 --experiment-la
 
 Use the server's actual adapter ID. A new file needs staged loading or a planned restart; per-request scale changes do not hot-load files. Confirm checkpoint identity, actual gate attachment, CUDA off/on/off restoration on identical fresh sequences, and held-out quality/cost retention before activation. `router.analyze_routing_probe()` reports membership and mixture-weight changes separately. Candidate header identity is explicitly not a full checkpoint hash; old Qwen2.5 adapters are incompatible with this Qwen4 base.
 
+**A real LoRA run has now completed** on the Spark (see [docs/FINETUNE_PLAN.md](docs/FINETUNE_PLAN.md)): 20/20 steps on the verified dataset, train_loss 5.812, eval_loss 3.729, 1.02M trainable params, the adapter saved to `~/helix/finetune-out/adapter_model.safetensors`, peak process RSS 4.8 GiB. The enabling fix was a targeted loader patch (`scripts/ngram_loader.py`): stream the fused PLE n-gram embedding straight to the GPU, disable transformers' throw-away warmup allocation, and force the safetensors reader to `pread` because the mmap backend accounted checkpoint pages as host anonymous memory while the GPU copy grew. That adapter is **not converted, registered or activated** - the serving model is unchanged, and the measured conversion/evaluation/activation/rollback chain (R4-R6 in docs/LEARNERS_AUDIT.md) is the next link.
+
 ## Validation and current limits
 
-The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark now runs the harness live (see Deploy above); the old launch scripts were superseded by the systemd unit and ~/qwen4-spark/serve-1m.sh.
+The current execution session was denied WSL access (`Wsl/E_ACCESSDENIED`) and localhost model access (`WinError 10013`). **No attachment to the running GPU model, GPU speedup, or trained native router improvement is claimed.** The DGX Spark now runs the harness live (see Deploy above); the old launch scripts were superseded by the systemd units (`llama.service`, `helix.service`, `helix-autonomy.service`) and the versioned `deploy/serve-1m-vision.sh`.
 
 See [LIVE_ACCEPTANCE.md](LIVE_ACCEPTANCE.md) for the final executed checks, measurements, skipped live probes and remaining limitations; the raw artifacts it cites live under a local, git-ignored `runs/` directory, so they are not part of the checkout. The older README linked HARNESS_REPORT.md and runs/acceptance/report.json - neither file exists here. The `test-all` example probes the reachable Qwen endpoint; add `--offline` only to intentionally skip model/GPU checks. Use a fresh output directory on every run: evaluation creates isolated learner/routing states inside it and refuses an existing directory. Optional `--probe`, `--adapter-id` and `--decoding-mode` supply explicit runtime evidence. Full test discovery is `python -B -m unittest discover -s tests -v`.
 

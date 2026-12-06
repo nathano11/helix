@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted loader fix for the Qwen4 PLE n-gram embedding on the DGX Spark.
+"""Targeted loader fixes for the Qwen4 PLE n-gram embedding on the DGX Spark.
 
 transformers 5.26 loads the parameter '...ple_embedding.ngram_embedding.weight',
 a 38.15 GiB BF16 embedding stored as 128 'shard_*.weight' checkpoint tensors,
@@ -7,45 +7,37 @@ through a WeightConverter(source_patterns="ngram_embedding.shard_*.weight",
 target_patterns="ngram_embedding.weight", operations=[Concatenate(dim=0)],
 force_cpu=True).
 
-The stock flow is:
+Finding 1 (2026-12-06 10:00-10:25 OOMs): the stock flow materialises every
+checkpoint shard on the CPU before concatenating, then torch.cat-s a 38.15 GiB
+CPU destination and finally copies that to the GPU, peaking around 76 GiB of
+host memory. install() patches only that conversion so the fused tensor is
+allocated once directly on the target device and each checkpoint row slice is
+streamed into place.
 
-  1. every checkpoint shard is materialised as a CPU copy by the reader
-     (force_cpu=True forces param_device="cpu"), so all 128 shards (~38.15 GiB)
-     accumulate in anonymous host memory before anything else;
-  2. Concatenate then allocates the fused destination (~38.15 GiB) and
-     torch.cat-s the 128 inputs into it, so the converter alone needs ~76.3 GiB
-     of host memory;
-  3. accelerate copies the fused tensor to the GPU afterwards
-     (param.to(device_map)), so a second ~38.15 GiB copy is transiently live.
+Finding 2 (10:25 OOM at 55/975): modeling_utils.caching_allocator_warmup()
+allocates a throw-away tensor of the full device-side model size (~105.8 GiB)
+to pre-reserve the caching allocator. On the GB10 unified-memory box that
+commits the shared CPU+GPU pool instead of merely reserving an HBM allocator
+block, so install() also no-ops the warmup by default.
 
-On the GB10 Spark (121.7 GiB of *unified* CPU+GPU memory, 105.8 GiB of model
-weights) loading the remaining weights at the same time pushes peak demand past
-144 GiB and the kernel OOM-kills the loader (journal: 2026-12-06 10:00/10:03/
-10:07; pids 3193751/3195557/3196978).
+Finding 3 (11:5x, THIS was the remaining ~1:1 host-anon shadow). The loader did
+NOT retain CPU copies of the parameters: the shadow came from the *safetensors
+mmap reader itself*. /proc/self/smaps_rollup showed that copying a
+mmap-backed ('backend="mmap"') checkpoint tensor to cuda:0 makes the file pages
+resident as ANONYMOUS memory (ext4, GB10 kernel) and they are never released:
+6 distinct 320 MiB shard slices grew proc Anonymous 0.26 -> 2.08 GiB while the
+GPU held 1.79 GiB, and dropping every tensor (plus gc + empty_cache) returned
+nothing. The same slices read with backend="pread" behave correctly: the
+materialised CPU tensor is real anonymous memory that is freed right after the
+H2D copy (0.26 -> 0.59 during, -> 0.29 after; three shards, no growth). So
+install() forces the pread backend on transformers' safetensors reader and
+streams the fused n-gram embedding straight from the checkpoint, one 320 MiB
+CPU shard at a time, instead of letting the loader materialise all 128 shards
+(38.15 GiB) in the thread-pool futures.
 
-install() monkeypatches core_model_loading.WeightTransform.add_tensor and
-WeightConverter.convert for *only* this conversion:
-
-  * shard tensors are collected together with their checkpoint key, then
-    resolved one at a time instead of being bulk-materialised;
-  * the fused tensor is allocated once, directly on the target device, and each
-    shard is copied into its contiguous row slice and released immediately.
-
-Peak extra memory during the conversion drops from ~76 GiB to one shard
-(~320 MiB); the result is bit-identical to torch.cat (same shard order, same
-dtype, same shape). verify_fused() re-reads shard slices from the checkpoint
-and compares them against the loaded parameter.
-
-Second finding (2026-12-06 10:22 OOM): before any conversion, transformers
-calls modeling_utils.caching_allocator_warmup(), which allocates a throw-away
-tensor of the full on-device model size (~105.8 GiB) to pre-reserve the caching
-allocator. On a normal HBM GPU that is just a reservation and the later weights
-fill it; on the GB10 unified-memory box the reservation commits ~105.8 GiB of
-the 121.7 GiB shared pool immediately, leaving ~4-14 GiB for the safetensors
-page cache and the loader's transient buffers, so the kernel starts swapping and
-then OOM-kills the loader at 58/975 (journal 10:00/10:03/10:07) and again at
-55/975 (journal 10:25:52, anon-rss 14.1 GiB). install() therefore also no-ops the
-warmup by default (disable_alloc_warmup=True); it is only a speed optimisation.
+Everything else continues to go through stock transformers: each parameter is
+materialised through the stock converter machinery and copied to the device,
+but now from pread-owned buffers instead of mmap pages.
 """
 from __future__ import annotations
 
@@ -69,6 +61,23 @@ def _resolver(obj):
     return obj
 
 
+def _drop_future_result(future):
+    """Release the tensor a resolved concurrent.futures.Future keeps alive.
+
+    A Future keeps its worker result in its result slot for as long as the
+    Future object lives; for the fused n-gram conversion that is a 320 MiB CPU
+    shard copy held len(shards) times (38.15 GiB). Clearing the slot is what
+    actually frees it.
+    """
+    if not isinstance(future, Future):
+        return
+    try:
+        if future.done() and not future.cancelled():
+            future._result = None  # noqa: SLF001 - stdlib Future result slot
+    except AttributeError:
+        pass
+
+
 def _is_ngram_converter(conv) -> bool:
     target_patterns = getattr(conv, "target_patterns", ()) or ()
     return bool(getattr(conv, "force_cpu", False)) and any(
@@ -79,11 +88,14 @@ def _is_ngram_converter(conv) -> bool:
 class _Installed:
     """Handle returned by install(); holds the patched globals."""
 
-    def __init__(self, dest_device, original_add, original_convert, original_warmup):
+    def __init__(self, dest_device, original_add, original_convert, original_warmup,
+                 original_safe_open, modeling_utils_module):
         self.dest_device = dest_device
         self._original_add = original_add
         self._original_convert = original_convert
         self._original_warmup = original_warmup
+        self._original_safe_open = original_safe_open
+        self._modeling_utils = modeling_utils_module
         self._active = True
 
     def uninstall(self):
@@ -96,6 +108,8 @@ class _Installed:
         cml.WeightConverter.convert = self._original_convert
         if self._original_warmup is not None:
             modeling_utils.caching_allocator_warmup = self._original_warmup
+        if self._original_safe_open is not None:
+            modeling_utils.safe_open = self._original_safe_open
         self._active = False
 
     def __enter__(self):
@@ -111,7 +125,7 @@ def _mem_line(tag: str) -> str:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             key, _, rest = line.partition(":")
-            if key in ("MemAvailable", "MemFree", "SwapFree", "SwapTotal"):
+            if key in ("MemAvailable", "MemFree", "SwapFree", "SwapTotal", "AnonPages"):
                 parts.append((key, int(rest.split()[0]) if rest.split() else 0))
     except OSError:
         return ""
@@ -119,23 +133,26 @@ def _mem_line(tag: str) -> str:
     swap_used = (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / 1048576.0
     return (
         f"[ngram-loader {tag}] host_avail={info.get('MemAvailable', 0) / 1048576.0:.1f}GiB "
-        f"host_free={info.get('MemFree', 0) / 1048576.0:.1f}GiB swap_used={swap_used:.2f}GiB"
+        f"host_free={info.get('MemFree', 0) / 1048576.0:.1f}GiB "
+        f"anon={info.get('AnonPages', 0) / 1048576.0:.1f}GiB "
+        f"swap_used={swap_used:.2f}GiB"
     )
 
 
-def _stream_fused(conv, layer_name, dest_device):
-    """Allocate the fused embedding on dest_device and copy shards in place."""
-    import torch
-
+def _collect_entries(conv, layer_name):
+    """Pop (shard_index, source_key, pending) triples from the converter."""
     entries = []
     for pattern in list(conv.collected_tensors):
         for item in conv.collected_tensors.pop(pattern):
-            if not (isinstance(item, tuple) and len(item) == 2):
+            if isinstance(item, tuple) and len(item) == 2:
+                source_key, pending = item
+            elif isinstance(item, str):
+                source_key, pending = item, None
+            else:
                 raise RuntimeError(
                     "ngram_loader: unexpected collected tensor for "
-                    f"{layer_name!r}: {type(item)!r} (expected (source_key, future))"
+                    f"{layer_name!r}: {type(item)!r}"
                 )
-            source_key, pending = item
             match = _SHARD_RE.search(source_key)
             if match is None:
                 raise RuntimeError(
@@ -145,24 +162,112 @@ def _stream_fused(conv, layer_name, dest_device):
     entries.sort(key=lambda entry: entry[0])
     if not entries:
         raise RuntimeError(f"ngram_loader: no shards collected for {layer_name!r}")
+    return entries
+
+
+def _stream_fused_from_checkpoint(entries, layer_name, dest_device, checkpoint_dir, weight_map):
+    """Read the shards with the pread backend and fill the fused tensor on device.
+
+    pread (instead of mmap) is what removes the host-anon shadow: each shard is a
+    real anonymous 320 MiB CPU buffer that dies right after its H2D copy, instead
+    of leaving the mmap pages charged as anonymous memory forever.
+    """
+    import torch
+    from safetensors import safe_open
 
     n_shards = len(entries)
-    first = _resolver(entries[0][2])
-    if first is None:
-        raise RuntimeError(f"ngram_loader: shard 0 of {layer_name!r} resolved to None")
-    rows, dim = (int(first.shape[0]), int(first.shape[1]))
-    total_rows = rows * n_shards
+    handles = {}
 
+    def read(source_key):
+        shard_file = weight_map[source_key]
+        handle = handles.get(shard_file)
+        if handle is None:
+            path = str(Path(checkpoint_dir) / shard_file)
+            handle = safe_open(path, framework="pt", device="cpu", backend="pread")
+            handles[shard_file] = handle
+        return handle.get_tensor(source_key)
+
+    first_index, first_key, _ = entries[0]
+    first = read(first_key)
+    rows, dim = int(first.shape[0]), int(first.shape[1])
+    total_rows = rows * n_shards
     print(_mem_line("before-alloc"), flush=True)
     print(
         f"[ngram-loader] allocating fused embedding {layer_name} "
         f"shape=({total_rows}, {dim}) dtype={first.dtype} device={dest_device} "
         f"({total_rows * dim * first.element_size() / 2**30:.2f}GiB) from {n_shards} shards "
-        f"({rows} rows each)",
+        f"({rows} rows each, pread)",
+        flush=True,
+    )
+    seen = set()
+    try:
+        fused = torch.empty((total_rows, dim), dtype=first.dtype, device=dest_device)
+        for index, source_key, _pending in entries:
+            if index in seen:
+                raise RuntimeError(f"ngram_loader: duplicate shard index {index} ({source_key!r})")
+            seen.add(index)
+            if index >= n_shards:
+                raise RuntimeError(f"ngram_loader: shard index {index} out of range {n_shards}")
+            tensor = first if index == first_index else read(source_key)
+            if tensor is None:
+                raise RuntimeError(f"ngram_loader: {source_key!r} resolved to None")
+            if tuple(tensor.shape) != (rows, dim):
+                raise RuntimeError(
+                    f"ngram_loader: {source_key!r} has shape {tuple(tensor.shape)}, "
+                    f"expected {(rows, dim)}"
+                )
+            begin = index * rows
+            fused[begin : begin + rows].copy_(tensor)
+            del tensor
+            if index % 32 == 0:
+                print(
+                    f"[ngram-loader]   shard {index:3d}/{n_shards} copied "
+                    f"({(index + 1) * rows * dim * first.element_size() / 2**30:.1f}GiB fused so far)",
+                    flush=True,
+                )
+    finally:
+        for handle in handles.values():
+            try:
+                handle.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001 - closing a read handle must not mask errors
+                pass
+    del first
+    expected = set(range(n_shards))
+    if seen != expected:
+        raise RuntimeError(
+            f"ngram_loader: collected shards {sorted(seen)} are not 0..{n_shards - 1}"
+        )
+    if dest_device != "cpu" and hasattr(torch, "cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize()
+    print(_mem_line("after-fused"), flush=True)
+    print(
+        f"[ngram-loader] fused embedding ready on {fused.device} "
+        f"shape={tuple(fused.shape)} dtype={fused.dtype}",
+        flush=True,
+    )
+    return fused
+
+
+def _stream_fused_from_futures(entries, layer_name, dest_device):
+    """Fallback used when the checkpoint index is unavailable (never in production)."""
+    import torch
+
+    first_index, first_key, first_pending = entries[0]
+    first = _resolver(first_pending)
+    if first is None:
+        raise RuntimeError(f"ngram_loader: shard 0 of {layer_name!r} resolved to None")
+    rows, dim = int(first.shape[0]), int(first.shape[1])
+    n_shards = len(entries)
+    total_rows = rows * n_shards
+    print(_mem_line("before-alloc"), flush=True)
+    print(
+        f"[ngram-loader] allocating fused embedding {layer_name} "
+        f"shape=({total_rows}, {dim}) dtype={first.dtype} device={dest_device} "
+        f"({total_rows * dim * first.element_size() / 2**30:.2f}GiB) from {n_shards} shards "
+        f"({rows} rows each, futures)",
         flush=True,
     )
     fused = torch.empty((total_rows, dim), dtype=first.dtype, device=dest_device)
-
     seen = set()
     for index, source_key, pending in entries:
         if index in seen:
@@ -170,7 +275,7 @@ def _stream_fused(conv, layer_name, dest_device):
         seen.add(index)
         if index >= n_shards:
             raise RuntimeError(f"ngram_loader: shard index {index} out of range {n_shards}")
-        tensor = first if pending is entries[0][2] else _resolver(pending)
+        tensor = first if index == first_index else _resolver(pending)
         if tensor is None:
             raise RuntimeError(f"ngram_loader: {source_key!r} resolved to None")
         if tuple(tensor.shape) != (rows, dim):
@@ -181,6 +286,7 @@ def _stream_fused(conv, layer_name, dest_device):
         begin = index * rows
         fused[begin : begin + rows].copy_(tensor)
         del tensor
+        _drop_future_result(pending)
         if index % 32 == 0:
             print(
                 f"[ngram-loader]   shard {index:3d}/{n_shards} copied "
@@ -199,13 +305,17 @@ def _stream_fused(conv, layer_name, dest_device):
     return fused
 
 
-def install(dest_device=None, disable_alloc_warmup=True):
-    """Patch the transformers loader so the Qwen4 n-gram embedding streams in place.
+def install(dest_device=None, disable_alloc_warmup=True, checkpoint_dir=None,
+            safetensors_backend="pread"):
+    """Patch the transformers loader for the Qwen4 n-gram embedding and the mmap shadow.
 
     dest_device is where the fused parameter must end up (usually the device_map
     target, e.g. "cuda:0"). disable_alloc_warmup no-ops the pre-load
     caching-allocator reservation, which on a 121.7 GiB unified-memory GB10
-    commits ~105.8 GiB before any weight is loaded. Nothing else changes.
+    commits ~105.8 GiB before any weight is loaded. safetensors_backend forces
+    the checkpoint reader backend; "pread" avoids the mmap host-anon shadow
+    described in the module docstring ("mmap", the stock behaviour, leaks the
+    checkpoint pages as anonymous memory on this kernel). Nothing else changes.
     """
     import transformers.core_model_loading as cml
 
@@ -214,6 +324,18 @@ def install(dest_device=None, disable_alloc_warmup=True):
     cml._ngram_loader_installed = True
 
     device = dest_device if dest_device is not None else "cpu"
+
+    checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
+    weight_map = {}
+    if checkpoint_dir is not None:
+        index_path = checkpoint_dir / "model.safetensors.index.json"
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {}) or {}
+            print(
+                f"[ngram-loader] checkpoint index: {len(weight_map)} keys from {index_path}",
+                flush=True,
+            )
+    can_stream = bool(weight_map)
 
     original_add_tensor = cml.WeightTransform.add_tensor
     original_convert = cml.WeightConverter.convert
@@ -235,11 +357,40 @@ def install(dest_device=None, disable_alloc_warmup=True):
 
             modeling_utils.caching_allocator_warmup = _no_alloc_warmup
 
+    # Force the safetensors reader backend. This is Finding 3: with the stock
+    # mmap backend every H2D copy of a checkpoint tensor leaves the source file
+    # pages charged as anonymous host memory (never released), which is the
+    # ~1:1 host shadow that OOM-killed the loader at 409/975.
+    from transformers import modeling_utils as _modeling_utils
+
+    original_safe_open = getattr(_modeling_utils, "safe_open", None)
+    if safetensors_backend and original_safe_open is not None:
+        def _safe_open_forced_backend(*args, **kwargs):
+            kwargs["backend"] = safetensors_backend
+            return original_safe_open(*args, **kwargs)
+
+        _modeling_utils.safe_open = _safe_open_forced_backend
+        print(
+            f"[ngram-loader] forcing safetensors reader backend={safetensors_backend} "
+            "(mmap backend leaks checkpoint pages as host anon)",
+            flush=True,
+        )
+
     def add_tensor(self, target_key, source_key, source_pattern, future):
         if _TARGET_HINT in str(target_key) and _is_ngram_converter(self):
-            # Defer resolution: keep the checkpoint key next to the pending tensor
-            # so the fused destination can be filled by shard index, not by luck.
-            self.collected_tensors[source_pattern].append((source_key, future))
+            if can_stream and isinstance(future, Future):
+                # We read the shards from the checkpoint ourselves in convert();
+                # cancel the queued materialisation so the worker pool never
+                # holds 128 x 320 MiB = 38.15 GiB of CPU shard copies.
+                try:
+                    future.cancel()
+                except Exception:  # noqa: BLE001 - already running, GC will drop it
+                    pass
+                self.collected_tensors[source_pattern].append(source_key)
+            else:
+                # Defer resolution: keep the checkpoint key next to the pending
+                # tensor so the fused destination is filled by shard index.
+                self.collected_tensors[source_pattern].append((source_key, future))
             self.layer_targets[target_key].add(source_key)
             return
         return original_add_tensor(self, target_key, source_key, source_pattern, future)
@@ -250,7 +401,19 @@ def install(dest_device=None, disable_alloc_warmup=True):
             and _is_ngram_converter(self)
             and self.quantization_operation is None
         ):
-            fused = _stream_fused(self, layer_name, device)
+            entries = _collect_entries(self, layer_name)
+            if can_stream:
+                missing = [key for _i, key, _p in entries if key not in weight_map]
+                if missing:
+                    raise RuntimeError(
+                        "ngram_loader: checkpoint index does not cover "
+                        f"{len(missing)} shard keys, e.g. {missing[0]!r}"
+                    )
+                fused = _stream_fused_from_checkpoint(
+                    entries, layer_name, device, checkpoint_dir, weight_map
+                )
+            else:
+                fused = _stream_fused_from_futures(entries, layer_name, device)
             # Stock WeightConverter.convert() expands the op's target-pattern key
             # back to the full parameter name (prefix + pattern + suffix). Our
             # streaming op skips that machinery, so hand back the full name
@@ -271,7 +434,10 @@ def install(dest_device=None, disable_alloc_warmup=True):
         f"[ngram-loader] installed streaming converter (fused embedding -> {device})",
         flush=True,
     )
-    return _Installed(device, original_add_tensor, original_convert, original_warmup)
+    return _Installed(
+        device, original_add_tensor, original_convert, original_warmup,
+        original_safe_open, _modeling_utils,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +494,7 @@ def verify_fused(model, checkpoint_dir, shard_checks=(0, 1, 64, 127)) -> bool:
             failures.append(f"shard {shard} missing from index")
             continue
         key = shard_keys[shard]
-        with safe_open(checkpoint_dir / index[key], framework="pt") as handle:
+        with safe_open(checkpoint_dir / index[key], framework="pt", backend="pread") as handle:
             reference = handle.get_tensor(key)
         if tuple(reference.shape) != (rows_per_shard, dim):
             failures.append(f"shard {shard} shape {tuple(reference.shape)} != {(rows_per_shard, dim)}")

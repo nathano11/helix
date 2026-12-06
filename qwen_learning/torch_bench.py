@@ -31,7 +31,8 @@ def bench_matmul(device="cuda", seconds=0.3) -> dict:
         if device == "cuda" and not torch.cuda.is_available():
             device = "cpu"
         results = {}
-        for size in MATMUL_SIZES:
+        sizes = MATMUL_SIZES if device == "cuda" else (256, 512, 1024)
+        for size in sizes:
             for dtype_name in DTYPES:
                 dtype = getattr(torch, dtype_name)
                 a = torch.randn(size, size, dtype=dtype, device=device)

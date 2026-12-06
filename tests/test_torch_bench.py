@@ -14,7 +14,7 @@ class TorchBenchTests(unittest.TestCase):
         self.assertEqual(report["model"], "measured matmul throughput (TFLOPS)")
         self.assertGreater(len(report["results"]), 0)
         best = torch_bench.best_config(report)
-        self.assertIn("reason", best if best["winner"] is None else {"winner": True})
+        self.assertTrue(best["winner"] is not None or "reason" in best)
 
     def test_absent_torch_is_honest(self):
         import sys

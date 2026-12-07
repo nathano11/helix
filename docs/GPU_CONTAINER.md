@@ -144,3 +144,10 @@ produces wasted runs. Each pass appends a history line; promotion stays advisory
 - GB10 has unified memory; `nvidia-smi` reports memory as N/A, so use process memory and
   measured latency, not fake VRAM numbers.
 
+
+## Foreground lease around the timer
+
+The systemd GPU timer writes `inference/foreground.json` before the container starts so
+autonomy, company workers and research stop starting new model turns while the bounded
+GPU pass measures; `ExecStopPost` removes it. This keeps the timer from starving behind
+background inference on the single shared model slot.

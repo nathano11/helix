@@ -18,7 +18,8 @@ class ResearchScheduler:
     def __init__(self, state_dir, chat, foreground_busy):
         from .research import ResearchCycle
 
-        self.path = Path(state_dir) / self.config_name
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / self.config_name
         self.lock = threading.Lock()
         self.cancel = threading.Event()
         self.thread = None
@@ -53,9 +54,12 @@ class ResearchScheduler:
         self.enabled, self.interval, self.seed = enabled, interval, seed
 
     def _background_chat(self, *args, **kwargs):
-        # Give foreground chats and benchmark calls priority before every
-        # model turn, including parallel swarm arms. Never hold the chat lock.
-        while self.foreground_busy() and not self.cancel.wait(0.2):
+        # Give foreground chats, benchmarks and GPU tuning priority before
+        # every model turn, including parallel swarm arms. Never hold the
+        # chat lock.
+        from . import foreground
+        while (foreground.active(self.state_dir) is not None
+               or self.foreground_busy()) and not self.cancel.wait(0.2):
             pass
         if self.cancel.is_set():
             raise InterruptedError("Research stopped")

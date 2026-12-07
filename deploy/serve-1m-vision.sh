@@ -4,6 +4,8 @@
 # ~/qwen4-spark/serve-1m-vision.sh by scripts/spark_deploy.sh --model and
 # managed by llama.service (/etc/systemd/system, Restart=always).
 #
+# 2 slots x full 1M context (2026-12-07 measured: total_slots=2, n_ctx_slot=1,048,576,
+# 8GiB available at idle; parallel requests both completed; MTP n-max2 retained).
 # Measured tuning (2026-12-06, 3 fresh 7000-token prompts per config,
 # medians, same box): -b 4096 -ub 1024 processes prompt tokens at
 # 2638 t/s vs 2501 t/s at the stock -b 2048 -ub 512 (~+5.5%).
@@ -41,7 +43,7 @@ fi
 exec "$HOME/qwen4-spark/build/bin/llama-server" \
   --host 127.0.0.1 --port 8091 --alias qwen4-35b-a3b \
   -m models/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
-  -c 1048576 -np 1 -ngl 99 -fa on -b 4096 -ub 1024 \
+  -c 2097152 -np 2 -ngl 99 -fa on -b 4096 -ub 1024 \
   --mmproj models/vision/mmproj-BF16.gguf \
   -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 2 \

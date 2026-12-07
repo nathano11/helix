@@ -44,5 +44,28 @@ class FrontierEpisodeTests(unittest.TestCase):
             self.assertEqual(json.loads(out.read_text())["split"], "train")
 
 
+    def test_validate_jsonl_detects_split_tampering_and_bad_certificates(self):
+        def make(n, factors):
+            problem = {"kind": "semiprime", "n": str(n)}
+            return {"schema": episodes.SCHEMA, "split": episodes.split_for(problem),
+                    "problem": problem, "engine": "test",
+                    "certificate": {"factors": [str(f) for f in factors], "verified": True},
+                    "reward": 1.0}
+        with tempfile.TemporaryDirectory() as root:
+            good = Path(root) / "good.jsonl"
+            episodes.write_jsonl(good, [make(15, (3, 5))])
+            report = episodes.validate_jsonl(good)
+            self.assertTrue(report["verified"], report)
+            tampered = Path(root) / "tampered.jsonl"
+            record = make(15, (3, 5))
+            record["split"] = "frozen_eval" if record["split"] != "frozen_eval" else "train"
+            tampered.write_text(json.dumps(record) + "\n")
+            self.assertFalse(episodes.validate_jsonl(tampered)["verified"])
+            bad = Path(root) / "bad.jsonl"
+            record = make(15, (3, 4))
+            bad.write_text(json.dumps(record) + "\n")
+            self.assertFalse(episodes.validate_jsonl(bad)["verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

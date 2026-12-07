@@ -232,3 +232,69 @@ def generate_semiprime(bits: int, seed: int = 0) -> int:
         n = _prime(half, rng) * _prime(bits - half, rng)
         if n.bit_length() == bits:
             return n
+
+
+def validate_jsonl(path: str | Path, *, max_invalid: int = 20) -> dict[str, Any]:
+    """Validate a dataset file, including split isolation and certificate truth."""
+    target = Path(path)
+    raw = target.read_bytes()
+    invalid: list[dict[str, Any]] = []
+    splits: dict[str, int] = {"train": 0, "val": 0, "frozen_eval": 0}
+    engines: dict[str, int] = {}
+    problems: dict[str, set[str]] = {}
+    seen: set[str] = set()
+    count = 0
+    rewards = 0.0
+    for line_number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        count += 1
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            invalid.append({"line": line_number, "reason": "not JSON"})
+            continue
+        if not isinstance(record, dict):
+            invalid.append({"line": line_number, "reason": "not an object"})
+            continue
+        key = canonical_problem(record.get("problem") or {})
+        if key in seen:
+            invalid.append({"line": line_number, "reason": "duplicate problem"})
+            problems.setdefault(key, set()).add(str(record.get("split")))
+            continue
+        seen.add(key)
+        expected_split = split_for(record.get("problem") or {})
+        if record.get("split") != expected_split:
+            invalid.append({"line": line_number, "reason": "split mismatch",
+                            "expected": expected_split, "got": record.get("split")})
+            continue
+        split = expected_split
+        splits[split] = splits.get(split, 0) + 1
+        engine = str(record.get("engine") or "unknown")
+        engines[engine] = engines.get(engine, 0) + 1
+        ok, reason = validate_episode(record)
+        if not ok:
+            invalid.append({"line": line_number, "reason": reason})
+            continue
+        if record.get("reward") != 1.0:
+            invalid.append({"line": line_number, "reason": "verified episode has non-positive reward"})
+            continue
+        rewards += 1.0
+        problems.setdefault(key, set()).add(split)
+    leaked = sorted(key for key, values in problems.items() if len(values) > 1)
+    return {"path": str(target), "sha256": hashlib.sha256(raw).hexdigest(),
+            "count": count, "valid": max(0, count - len(invalid) - len(leaked)),
+            "invalid": invalid[:max_invalid], "invalid_count": len(invalid),
+            "splits": splits, "engines": engines, "leaked_problems": leaked[:20],
+            "leaked_count": len(leaked), "reward_sum": rewards,
+            "verified": not invalid and not leaked}
+
+
+def dataset_manifest(path: str | Path) -> dict[str, Any]:
+    report = validate_jsonl(path)
+    target = Path(path)
+    report["bytes"] = target.stat().st_size
+    report["name"] = target.name
+    report["schema"] = SCHEMA
+    report["created_at"] = int(time.time())
+    return report

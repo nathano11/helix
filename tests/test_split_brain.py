@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from qwen_learning.split_brain import (
+from qwen_learning.split_brain_trainer import (
     FEATURE_DIM,
     SparkLearnerBridge,
     SparseSieveController,

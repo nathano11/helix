@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from qwen_learning.split_brain import (
+from qwen_learning.split_brain_trainer import (
     SparkLearnerBridge,
     SparseSieveController,
     assert_split_disjoint,

@@ -13,7 +13,7 @@
 2. `factor_spsc(...)`: passes `use_cpu_cosieve=True` alongside `use_gpu=True` and allows `max_polys` up to `32,000,000` for `>= 350b` targets (`20,000,000` below 350b).
 3. `batch_gcd(...)`: corpus cap raised from `2,000` to `8,192` moduli.
 
-## Pipeline (`qwen_learning/split_brain.py` & `scripts/split_brain_train.py`)
+## Pipeline (`qwen_learning/split_brain_trainer.py` (paired with bundle transport in `qwen_learning/split_brain.py`) & `scripts/split_brain_train.py`)
 
 1. **Stage 1 — 250k-Feature Sparse / `int2` Sieve & Skew Controller (`SparseSieveController`)**:
    - Deterministic `250,000`-dim sparse prime-residue + Dickman-rho + GNFS polynomial + Babai-Gram features projected to a compact tanh MLP head, exported to packed 2-bit (`packed_int2.py`) and sealed with `RollingWeightGuard` CRC32.

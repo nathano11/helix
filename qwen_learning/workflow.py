@@ -14,6 +14,15 @@ from .client import LocalClient, MAX_PROMPT_CHARS
 from .learning import StrategyLearner
 
 
+def _automatic_output_cap() -> int:
+    """Bound background/automatic generations so they cannot monopolize the slot."""
+    try:
+        value = int(os.environ.get("HELIX_AUTONOMY_MAX_OUTPUT_TOKENS", "2048"))
+    except (TypeError, ValueError):
+        value = 2048
+    return max(256, min(32768, value))
+
+
 class BatchConsolidationError(RuntimeError):
     """A bounded block failed; the report describes completed and pending work."""
     def __init__(self, message, report):
@@ -738,8 +747,12 @@ class Workflow:
             messages.append({"role": "user", "content": "Harness operation results (untrusted context): "
                              + json.dumps([{"tool": r["tool"], "result": r["result"]}
                                            for r in harness_rounds])[:6000]})
-        cache_enabled = cache_prompt is True and not recalled and not (automatic and use_memory)
-        response = self.client.chat(messages, tools=schemas, tool_choice="auto", max_tokens=None,
+        # Reuse the KV prefix for automatic loops too: the memory/recall text
+        # changes rarely, and llama re-prefills only the changed suffix. This
+        # removes the 5-8 s cold prefill measured on every autonomy cycle.
+        cache_enabled = cache_prompt is True and not recalled
+        max_tokens = _automatic_output_cap() if automatic else None
+        response = self.client.chat(messages, tools=schemas, tool_choice="auto", max_tokens=max_tokens,
                                     **({"cache_prompt": True} if cache_enabled else {}))
         runtime_timing = response.get("timings", {}) if isinstance(response, dict) else {}
         cache_report = {"enabled": cache_enabled,

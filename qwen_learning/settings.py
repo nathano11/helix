@@ -64,6 +64,7 @@ _PRESENCE_READ = frozenset({"harness_tools", "guided_budgets", "prompt_ab"})
 _BOUNDS = {
     "autonomy_cycles": (0, 10 ** 9),
     "autonomy_sleep": (10, 3600),
+    "autonomy_max_output_tokens": (256, 32768),
     "rate_limit_per_min": (0, 10 ** 6),
     "rate_limit_burst": (1, 10 ** 6),
     "chat_rate_limit_per_min": (1, 600),
@@ -105,6 +106,10 @@ REGISTRY = (
     {"name": "autonomy_cycles", "env": "HELIX_AUTONOMY_CYCLES", "kind": "int",
      "default": 0,
      "description": "autonomy cycles per run; 0 = run until stopped",
+     "scope": "feature", "persistable": True},
+    {"name": "autonomy_max_output_tokens", "env": "HELIX_AUTONOMY_MAX_OUTPUT_TOKENS", "kind": "int",
+     "default": 2048,
+     "description": "max output tokens for automatic/background model turns (256-32768)",
      "scope": "feature", "persistable": True},
     {"name": "autonomy_sleep", "env": "HELIX_AUTONOMY_SLEEP", "kind": "int",
      "default": 180,

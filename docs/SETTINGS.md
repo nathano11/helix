@@ -72,6 +72,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | autonomy_enabled | HELIX_AUTONOMY_ENABLED | bool | on | feature | yes | self-directed autonomy driver enabled (off = no autonomous cycles) |
 | autonomy_mode | HELIX_AUTONOMY_MODE | str | full | feature | yes | autonomy mode: full (the model picks its own work) or menu (rotating menu) |
 | autonomy_cycles | HELIX_AUTONOMY_CYCLES | int | 0 | feature | yes | autonomy cycles per run; 0 = run until stopped |
+| autonomy_max_output_tokens | HELIX_AUTONOMY_MAX_OUTPUT_TOKENS | int | 2048 | feature | yes | Max output tokens for automatic/background turns (256-32768). |
 | autonomy_sleep | HELIX_AUTONOMY_SLEEP | int | 180 | feature | yes | seconds slept between autonomy cycles (10-3600) |
 | tool_policy | HELIX_TOOL_POLICY | bool | on | feature | yes | learned tool-selection policy, armed only by measured outcomes |
 | open_registration | HELIX_OPEN_REGISTRATION | bool | off | feature | yes | Allow signed-out local users to self-register member accounts (off = operator-only). |

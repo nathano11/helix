@@ -191,3 +191,11 @@ for carry_pass1/carry_pass2, using far more of the RTX 5090 than the old 512-blo
 fixed size. This is entirely provider-internal; HELIX calls the same
 `mersenne_ll_ibdwt_gpu(exponent)` bridge function and inherits the speedup without
 changing its API or copying kernels.
+
+### Round 27 GNFS / sparse GF(2) / batch GCD (provider)
+
+- frontier_status reports gnfs (homonculus.gnfs_engine.gnfs_factor), gpu_block_lanczos (gf2_nullspace_gpu_block_lanczos), and batch_gcd capability.
+- factor_gnfs(n, budget_s, use_gpu, sieve_mode) calls the provider Special-q Lattice-Sieving GNFS with Couveignes Explicit-CRT sqrt; HELIX rechecks the returned factor by exact division and reports method/elapsed/sqrt/deps/relations.
+- Live bridge smoke: 40-bit semiprime factored in 1.66s (sqrt 0.266s, 128 deps, 27851 relations, degree 3), exact factors.
+- batch_gcd currently reports unavailable because the provider complexity_lab module fails to import lll_reduce from homonculus.helix_math_bridge; this is a provider-side fix, not a HELIX fallback. Capability honestly false until fixed.
+- The GPU Block Lanczos solver is capability-detected; HELIX does not vendor its kernels.

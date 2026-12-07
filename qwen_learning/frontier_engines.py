@@ -147,7 +147,8 @@ def frontier_status() -> dict[str, Any]:
         return {"available": False, "root": str(root), "reason": str(exc), "engines": {}}
     extra: dict[str, Any] = {"spsc_siqs": False, "gpu_siqs": False,
                              "ecpp_verifier": False, "ibdwt_watchdog": False,
-                             "gpu_ibdwt_ll": False}
+                             "gpu_ibdwt_ll": False, "gnfs": False,
+                             "gpu_block_lanczos": False, "batch_gcd": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
         fn = getattr(siqs_mod, "siqs_factor_spsc", None)
@@ -166,6 +167,16 @@ def frontier_status() -> dict[str, Any]:
         extra["gpu_ibdwt_ll"] = callable(getattr(gpu_ll, "mersenne_ll_ibdwt_gpu", None))
     except FrontierUnavailable:
         pass
+    for key, module_name, symbol in (
+            ("gnfs", "homonculus.gnfs_engine", "gnfs_factor"),
+            ("gpu_block_lanczos", "homonculus.gpu_block_lanczos",
+             "gf2_nullspace_gpu_block_lanczos"),
+            ("batch_gcd", "homonculus.complexity_lab",
+             "batch_gcd_product_remainder_tree")):
+        try:
+            extra[key] = callable(getattr(_provider_module(module_name), symbol, None))
+        except FrontierUnavailable:
+            pass
     report.update(extra)
     return {
         "available": True,
@@ -229,6 +240,56 @@ def mersenne_gpu(exponent: int, *, alt: bool = False) -> dict[str, Any]:
             "watchdog_sweeps": receipt.get("watchdog_sweeps"),
             "watchdog_rollbacks": receipt.get("watchdog_rollbacks"),
             "provenance": "external:homonculus; RTX GPU IBDWT proof, not adopted into HELIX learned artifacts"}
+
+
+def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
+                use_gpu: bool = True, sieve_mode: str = "hybrid") -> dict[str, Any]:
+    """Factor via the provider Special-q Lattice-Sieving GNFS engine, when present."""
+    if type(n) is not int or n < 2:
+        raise ValueError("n must be an exact integer >= 2")
+    if sieve_mode not in ("hybrid", "line", "special_q"):
+        raise ValueError("sieve_mode must be hybrid, line or special_q")
+    budget = min(1800.0, max(1.0, float(budget_s)))
+    if threads is not None:
+        threads = max(1, min(int(threads), 64))
+    module = _provider_module("homonculus.gnfs_engine")
+    fn = getattr(module, "gnfs_factor", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider gnfs_factor is unavailable")
+    factor_value, info = fn(n, threads=threads, use_gpu=bool(use_gpu),
+                            sieve_mode=sieve_mode, time_budget_s=budget)
+    ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
+    factors = ([str(min(factor_value, n // factor_value)),
+                str(max(factor_value, n // factor_value))] if ok else [])
+    return {"engine": "homonculus:gnfs", "n": str(n), "bits": n.bit_length(),
+            "complete": ok, "factors": factors,
+            "residuals": [] if ok else [str(n)],
+            "gpu_requested": bool(use_gpu), "sieve_mode": sieve_mode,
+            "gnfs_info": {k: info.get(k) for k in
+                           ("method", "elapsed_s", "sqrt_s", "deps_found",
+                            "relations", "polys", "degree", "sieve_mode")
+                           if isinstance(info, dict) and k in info},
+            "provenance": "external:homonculus; GNFS factor re-checked by exact division"}
+
+
+def batch_gcd(moduli: list[int]) -> dict[str, Any]:
+    """Provider Bernstein product/remainder-tree batch GCD (amortized shared factors)."""
+    if not isinstance(moduli, list) or not 2 <= len(moduli) <= 2000:
+        raise ValueError("moduli must be a list of 2..2000 integers")
+    clean: list[int] = []
+    for value in moduli:
+        if type(value) is not int or value < 4:
+            raise ValueError("every modulus must be an exact integer >= 4")
+        clean.append(value)
+    module = _provider_module("homonculus.complexity_lab")
+    fn = getattr(module, "batch_gcd_product_remainder_tree", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider batch_gcd_product_remainder_tree is unavailable")
+    factors, info = fn(clean)
+    return {"engine": "homonculus:batch_gcd", "keys": len(clean),
+            "factors": {str(index): str(value) for index, value in factors.items()},
+            "batch_info": info,
+            "provenance": "external:homonculus; batch-GCD shared-factor result"}
 
 
 def verify_ecpp(n: int, certificate: dict[str, Any]) -> dict[str, Any]:

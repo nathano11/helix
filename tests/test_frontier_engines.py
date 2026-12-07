@@ -27,6 +27,9 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertIsInstance(engines["spsc_siqs"], bool)
         self.assertIsInstance(engines["ecpp_verifier"], bool)
         self.assertIsInstance(engines["gpu_ibdwt_ll"], bool)
+        self.assertIsInstance(engines["gnfs"], bool)
+        self.assertIsInstance(engines["gpu_block_lanczos"], bool)
+        self.assertIsInstance(engines["batch_gcd"], bool)
 
     def test_mersenne_certificate_is_verified(self) -> None:
         out = frontier_engines.mersenne_certificate(2281)
@@ -112,6 +115,16 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertEqual(out["exponent"], 1279)
         self.assertIn("RTX", str(out.get("device") or ""))
         self.assertEqual(out["max_round_err"], 0.0)
+
+
+    def test_gnfs_small_semiprime(self) -> None:
+        status = frontier_engines.frontier_status()
+        if not status.get("engines", {}).get("gnfs"):
+            self.skipTest("provider GNFS is not available")
+        out = frontier_engines.factor_gnfs(1000003 * 1000033, budget_s=30.0)
+        self.assertTrue(out["complete"], out)
+        self.assertEqual(sorted(out["factors"]), ["1000003", "1000033"])
+        self.assertEqual(out["engine"], "homonculus:gnfs")
 
 
 if __name__ == "__main__":

@@ -62,6 +62,7 @@ def build_parser():
     gpu_tune.add_argument("--suite", choices=("small", "medium"), default="small")
     gpu_tune.add_argument("--repeats", type=int, default=3)
     gpu_tune.add_argument("--max-util", type=float, default=25.0, help="abort when GPU utilization exceeds this (percent); use 100 for a contended diagnostic")
+    gpu_tune.add_argument("--wait-idle", type=float, default=120.0, help="wait up to this many seconds for an idle GPU before abstaining")
     mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
     mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
@@ -704,7 +705,7 @@ def main():
     if args.command == "gpu-tune":
         from .gpu_tuner import run_suite
         output(run_suite(suite=args.suite, repeats=args.repeats, state_dir=Path(args.state),
-                         max_util=args.max_util))
+                         max_util=args.max_util, wait_idle_s=args.wait_idle))
         return
 
     if args.command == "mersenne":

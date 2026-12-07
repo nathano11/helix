@@ -56,7 +56,8 @@ promotion is advisory and requires a measured win under correctness.
 After the image exists, `scripts/spark_deploy.sh` installs and enables:
 
 - `deploy/helix-gpu-tune.service` - one bounded `gpu-tune --suite small --repeats 3` container run,
-- `deploy/helix-gpu-tune.timer` - first run 20 min after boot, then every 6 h (randomized).
+- `deploy/helix-gpu-tune.timer` - first run 20 min after boot, then every 2 h (randomized);
+  the service waits up to 300 s for an idle GPU before abstaining.
 
 The timer is enabled **only if `helix-gpu:local` exists**, so a failed/missing image never
 produces wasted runs. Each pass appends a history line; promotion stays advisory.
@@ -66,6 +67,9 @@ produces wasted runs. Each pass appends a history line; promotion stays advisory
 - `gpu-tuning/history.jsonl` - per-run best speedup, adoptable count, failure reason.
 - `contended` / `measurement_valid` - set from GPU utilization at start; contended
   runs are diagnostic only and can never mark a config adoptable.
+- `small_shape` - matmuls below 1024^3 are too noisy for adoption; they are reported
+  but never marked adoptable. The eager duplicate is not a candidate (it is baseline).
+- `--wait-idle SECONDS` - wait for utilization to drop before measuring (timer uses 300).
 - Receipt `env` block - proves whether a run was inside the container and on which
   torch/CUDA/driver; do not compare cross-environment numbers without this.
 - `gpu_before`/`gpu_after` - device, utilization, memory used, temperature.

@@ -109,7 +109,8 @@ def _utilization(gpu: dict[str, Any]) -> int:
 
 
 def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path = "state",
-              speedup_threshold: float = 1.05, max_util: float = 25.0) -> dict[str, Any]:
+              speedup_threshold: float = 1.05, max_util: float = 25.0,
+              wait_idle_s: float = 120.0) -> dict[str, Any]:
     """Run the fixed tuning suite and return a JSON-safe measured receipt."""
     repeats = max(1, min(int(repeats), 25))
     status = torch_status()
@@ -132,6 +133,12 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
         return receipt
     util = _utilization(receipt.get("gpu_before", {}))
     receipt["max_util"] = float(max_util)
+    if util > max_util and wait_idle_s > 0:
+        deadline = time.time() + min(float(wait_idle_s), 600.0)
+        while util > max_util and time.time() < deadline:
+            time.sleep(10)
+            tele = _gpu_telemetry()
+            util = _utilization(tele)
     receipt["gpu_util_at_start"] = util
     receipt["contended"] = bool(util > 20)
     receipt["measurement_valid"] = not receipt["contended"]
@@ -159,7 +166,7 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
 
         base_times = _bench(eager, repeats=repeats)
         base_ms = _stats(base_times)["mean_ms"]
-        configs: list[tuple[str, Callable[[], Any]]] = [("eager", eager)]
+        configs: list[tuple[str, Callable[[], Any]]] = []
         try:
             compiled = torch.compile(lambda x, y: x @ y, dynamic=False)
             configs.append(("torch.compile", lambda: compiled(a, b)))
@@ -183,6 +190,7 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
                 mean_ms = _stats(times)["mean_ms"]
                 speedup = base_ms / mean_ms if mean_ms > 0 else 0.0
                 correct = bool(rel_err <= tol)
+                small_shape = (m * k * n) < (1024 ** 3)
                 results.append({
                     "shape": [m, k, n],
                     "config": name,
@@ -193,7 +201,10 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
                     "rel_err": rel_err,
                     "tolerance": tol,
                     "correct": correct,
-                    "adoptable": bool(correct and speedup >= speedup_threshold and not receipt.get("contended", False)),
+                    "small_shape": small_shape,
+                    "adoptable": bool(correct and speedup >= speedup_threshold
+                                      and not small_shape
+                                      and not receipt.get("contended", False)),
                 })
             except Exception as exc:  # noqa: BLE001
                 results.append({"shape": [m, k, n], "config": name,

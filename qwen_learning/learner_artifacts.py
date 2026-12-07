@@ -24,17 +24,14 @@ _FORMAT = "helix-int2-v1"
 
 
 def _pack_codes(codes: np.ndarray) -> bytes:
-    packed = bytearray((codes.size + 3) // 4)
-    for i, code in enumerate(int(c) for c in codes):
-        packed[i >> 2] |= (code & 3) << ((i & 3) * 2)
-    return bytes(packed)
+    from .packed_int2 import _pack_2bit_codes
+    return _pack_2bit_codes(codes)
 
 
 def _unpack_codes(raw: bytes, count: int) -> np.ndarray:
-    codes = np.empty(count, dtype=np.uint8)
-    for i in range(count):
-        codes[i] = (raw[i >> 2] >> ((i & 3) * 2)) & 3
-    return codes
+    packed = np.frombuffer(raw, dtype=np.uint8)
+    shifts = np.arange(0, 8, 2, dtype=np.uint8)
+    return ((packed[:, None] >> shifts) & 3).ravel()[:count]
 
 
 def quantize_int2(values: Any) -> dict[str, Any]:
@@ -81,13 +78,21 @@ def quantize_int2(values: Any) -> dict[str, Any]:
     }
 
 
-def dequantize_int2(payload: dict[str, Any]) -> np.ndarray:
-    """Exact dequantization back to float64 from a helix-int2-v1 payload."""
+def dequantize_int2(payload: dict[str, Any], *, device: str | None = None):
+    """Restore float64 values as NumPy by default, or a torch tensor on device."""
     if payload.get("format") != _FORMAT:
         raise ValueError("unknown artifact quantization format")
     levels = np.asarray(payload["levels"], dtype=np.float64)
     count = int(payload["numel"])
     raw = bytes.fromhex(payload["q2_hex"])
+    if count < 0 or len(raw) != (count + 3) // 4 or levels.shape != (4,):
+        raise ValueError("invalid packed int2 length or codebook")
+    if device is not None:
+        import torch
+        from .torch_int2 import decode_int2
+        packed = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()).to(device)
+        table = torch.from_numpy(levels).to(device)
+        return decode_int2(packed, table, count).reshape(tuple(payload["shape"]))
     codes = _unpack_codes(raw, count)
     flat = levels[codes]
     return flat.reshape(tuple(payload["shape"]))

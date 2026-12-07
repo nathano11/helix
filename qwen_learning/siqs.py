@@ -2,9 +2,9 @@
 
 Extends the Reimann-tree single-polynomial sieve: each a is now the product
 of two primes near sqrt(2n)/M, giving four b roots per a via CRT, so the
-expensive a-selection runs once per four polynomials. Sieving, the exact
-candidate check and the GF(2) kernel follow the hash-pinned
-vendor.reimann_mpqs module (with its a-parity columns).
+expensive a-selection runs once per four polynomials. The packed GF(2)
+kernel yields dependencies in the frozen MPQS solver's order. The exact
+square congruence includes matched cofactors and polynomial coefficients.
 
 This is still the heuristic smooth-relations method. In pure Python + numpy
 it is practical to roughly 130-bit semiprimes; a random 2048-bit modulus is
@@ -13,63 +13,20 @@ out of reach, as for every classical method.
 from __future__ import annotations
 
 from math import gcd, isqrt, log2
+from typing import NamedTuple
 
 LOG_SCALE = 1 << 16
 
 import numpy as np
 
-from .vendor.reimann_mpqs import (_gf2_kernel_combinations, is_prime, jacobi,
-                                  primes_upto, tonelli)
+from .gf2 import dependency_masks, selected_indices
+from .vendor.reimann_mpqs import is_prime, jacobi, primes_upto, tonelli
 
 
 def fast_kernel_dependency(rows: list[list[int]], tick=None):
-    """One GF(2) dependency via packed-uint64 Gaussian elimination.
-
-    The matrix rows are augmented with the identity; row-reduction makes a
-    zero row whose identity part is a left null vector - a dependency. The
-    caller then runs the exact same gcd verification as the pure kernel,
-    so a wrong dependency can never produce a factor (gcd = 1 or n only).
-    Pure numpy word ops; one bounded step per elimination sweep.
-    """
-    import numpy as np
-    height = len(rows)
-    width = len(rows[0])
-    words = (width + 63) // 64
-    matrix = np.zeros((height, words), dtype=np.uint64)
-    for i, row in enumerate(rows):
-        for j, bit in enumerate(row):
-            if bit:
-                matrix[i, j >> 6] |= np.uint64(1) << (j & 63)
-    identity = np.eye(height, dtype=np.uint64)
-    pivot_row = 0
-    for column in range(width):
-        word, offset = column >> 6, column & 63
-        mask = np.uint64(1) << offset
-        chosen = None
-        for i in range(pivot_row, height):
-            if matrix[i, word] & mask:
-                chosen = i
-                break
-        if chosen is None:
-            continue
-        if chosen != pivot_row:
-            matrix[[pivot_row, chosen]] = matrix[[chosen, pivot_row]]
-            identity[[pivot_row, chosen]] = identity[[chosen, pivot_row]]
-        for i in range(height):
-            if tick is not None:
-                tick()
-            if i != pivot_row and matrix[i, word] & mask:
-                matrix[i] ^= matrix[pivot_row]
-                identity[i] ^= identity[pivot_row]
-        pivot_row += 1
-        if pivot_row == height:
-            break
-    for i in range(height):
-        if not np.any(matrix[i]):
-            dependency = identity[i].astype(bool)
-            if np.any(dependency):
-                return [int(j) for j, value in enumerate(dependency) if value]
-    return None
+    """Indices for the first left-null dependency; None for independent rows."""
+    mask = next(dependency_masks(rows, tick=tick), None)
+    return list(selected_indices(mask)) if mask is not None else None
 
 
 def batch_inverses(values: list[int], modulus: int) -> list[int]:
@@ -120,6 +77,63 @@ def _b_roots(n: int, q1: int, q2: int) -> list[int]:
     # Parity adjustments can collapse pairs of CRT combinations onto
     # the same odd b; keep each distinct polynomial once.
     return sorted(set(roots))
+
+
+class _Relation(NamedTuple):
+    lhs: int                         # product of (a*x+b), modulo n
+    factors: tuple[int, ...]         # polynomial a's and stripped large primes
+    exponents: list[int]             # factor base followed by the sign column
+    square_root: int                 # matched residual, whose square divides RHS
+
+
+def _collect_relation(rels, partials, cap, n, lhs, factors, exponents, residual, tick):
+    """Pair on the remaining cofactor and preserve every factor on both sides."""
+    if tick is not None:
+        tick()
+    if residual == 1:
+        rels.append(_Relation(lhs % n, factors, exponents, 1))
+        return
+    partner = partials.pop(residual, None)
+    if partner is None:
+        if len(partials) < cap:
+            partials[residual] = _Relation(lhs % n, factors, exponents, 1)
+        return
+    if tick is not None:
+        tick()
+    totals = [left + right for left, right in zip(partner.exponents, exponents)]
+    rels.append(_Relation(partner.lhs * lhs % n, partner.factors + factors, totals, residual))
+
+
+def _relation_rows(rels, columns):
+    rows = []
+    for rel in rels:
+        row = [e & 1 for e in rel.exponents] + [0] * len(columns)
+        for factor in rel.factors:
+            row[len(rel.exponents) + columns[factor]] ^= 1
+        rows.append(row)
+    return rows
+
+
+def _factor_from_dependency(mask, n, rels, fb, columns):
+    exponents = [0] * (len(fb) + 1 + len(columns))
+    left = right = 1
+    for index in selected_indices(mask):
+        rel = rels[index]
+        left = left * rel.lhs % n
+        right = right * rel.square_root % n
+        for i, exponent in enumerate(rel.exponents):
+            exponents[i] += exponent
+        for factor in rel.factors:
+            exponents[len(fb) + 1 + columns[factor]] += 1
+    for i, prime in enumerate(fb):
+        right = right * pow(prime, exponents[i] // 2, n) % n
+    for factor, col in columns.items():
+        right = right * pow(factor, exponents[len(fb) + 1 + col] // 2, n) % n
+    for difference in (left - right, left + right):
+        candidate = gcd(difference, n)
+        if 1 < candidate < n:
+            return candidate
+    return None
 
 
 def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
@@ -254,109 +268,37 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                         break  # v is a large prime (factor-base primes were
                         # all tested below p): the single-large-prime path
                         # handles it; v <= B keeps dividing factor-base primes
-                if v == 1:
-                    if tick is not None:
-                        tick()
-                    e.append(1 if sign < 0 else 0)
-                    rels.append(([x], [a], [b], e))
-                elif double_lp and v < large_bound * B and lp_hits is not None and lp_hits[xi]:
-                    # Two-large-prime band: the lp-sieve marked this
-                    # candidate, so one lp prime divides the residual;
-                    # stripping it leaves a single-large-prime partial.
+                factors = (a,)
+                if (v > 1 and double_lp and v < large_bound * B
+                        and lp_hits is not None and lp_hits[xi]):
+                    # Keep the stripped prime as an ordinary parity column.
+                    # A shared remaining cofactor alone cannot cancel two
+                    # different stripped primes.
                     for p in lp_primes:
                         if p * p > v:
                             break
                         if v % p == 0:
                             v //= p
+                            factors = (a, p)
                             break
-                    if v < large_bound:
-                        if tick is not None:
-                            tick()
-                        e.append(1 if sign < 0 else 0)
-                        stored = partials.get(v)
-                        if stored is None:
-                            if len(partials) < partial_cap:
-                                partials[v] = ([x], [a], [b], e)
-                        else:
-                            if tick is not None:
-                                tick()
-                            combined = ([x] + stored[0], [a] + stored[1],
-                                        [b] + stored[2],
-                                        [e[i] + stored[3][i] for i in range(len(e))])
-                            rels.append(combined)
-                            del partials[v]
-                elif v < large_bound:
-                    if tick is not None:
-                        tick()
-                    e.append(1 if sign < 0 else 0)
-                    stored = partials.get(v)
-                    if stored is None:
-                        if len(partials) < partial_cap:
-                            partials[v] = ([x], [a], [b], e)
-                    else:
-                        if tick is not None:
-                            tick()
-                        combined = ([x] + stored[0], [a] + stored[1],
-                                    [b] + stored[2],
-                                    [e[i] + stored[3][i] for i in range(len(e))])
-                        rels.append(combined)
-                        del partials[v]
-        if len(rels) >= len(fb) + 1 + len({a for _, a_list, _, _ in rels for a in a_list}) + 16:
+                if v == 1 or v < large_bound:
+                    e.append(int(sign < 0))
+                    _collect_relation(rels, partials, partial_cap, n, a * x + b,
+                                      factors, e, v, tick)
+        distinct = {factor for rel in rels for factor in rel.factors}
+        if len(rels) >= len(fb) + 1 + len(distinct) + 16:
             break
-    distinct_a = sorted({a for _, a_list, _, _ in rels for a in a_list})
-    if len(rels) < len(fb) + 1 + len(distinct_a) + 4:
+    distinct = sorted({factor for rel in rels for factor in rel.factors})
+    if len(rels) < len(fb) + 1 + len(distinct) + 4:
         return None
-    a_index = {a: i for i, a in enumerate(distinct_a)}
-    width = len(fb) + 1 + len(distinct_a)
-    rows = []
-    for _, a_list, _, e in rels:
-        row = [e[i] & 1 for i in range(len(fb) + 1)] + [0] * len(distinct_a)
-        for a in a_list:
-            row[len(fb) + 1 + a_index[a]] = 1
-        rows.append(row)
-
-    def evaluate_dependency(c):
-        """The exact square-root gcd check for one dependency vector; only
-        a genuine dependency can produce a factor, so this is the gate
-        every fast path must pass through (gcd = 1 or n otherwise)."""
-        X, tot = 1, [0] * width
-        for j, (x_list, a_list, b_list, e) in enumerate(rels):
-            if c[j]:
-                for x, a, b in zip(x_list, a_list, b_list):
-                    X = X * (a * x + b) % n
-                for i in range(len(fb) + 1):
-                    tot[i] += e[i]
-                for a in a_list:
-                    tot[len(fb) + 1 + a_index[a]] += 1
-        Y = 1
-        for i, p in enumerate(fb):
-            Y = Y * pow(p, tot[i] // 2, n) % n
-        for i, a in enumerate(distinct_a):
-            Y = Y * pow(a, tot[len(fb) + 1 + i] // 2, n) % n
-        g = gcd((X - Y) % n, n)
-        if 1 < g < n:
-            return g
-        g = gcd((X + Y) % n, n)
-        if 1 < g < n:
-            return g
-        return None
-
-    if fast_kernel:
-        # The packed-GF(2) elimination finds one dependency in word ops;
-        # the exact gcd gate above re-verifies it, and the pure kernel
-        # remains the fallback whenever the fast path misses.
-        dependency = fast_kernel_dependency(rows, tick=tick)
-        if dependency is not None:
-            vector = [False] * len(rels)
-            for j in dependency:
-                vector[j] = True
-            factor = evaluate_dependency(vector)
-            if factor is not None:
-                return factor
-    for c in _gf2_kernel_combinations(rows):
+    columns = {factor: index for index, factor in enumerate(distinct)}
+    rows = _relation_rows(rels, columns)
+    # fast_kernel is retained for callers. Both settings use one ordered
+    # basis, so a trivial gcd continues the existing reduction.
+    for c in dependency_masks(rows, tick=tick):
         if tick is not None:
             tick()
-        factor = evaluate_dependency(c)
+        factor = _factor_from_dependency(c, n, rels, fb, columns)
         if factor is not None:
             return factor
     return None

@@ -1,64 +1,834 @@
 <!doctype html>
 <html lang="en" data-theme="dark">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HELIX</title>
-<style>
-:root{--bg:#000;--fg:#fff;--muted:#888;--line:#262626;--panel:#0a0a0a;--chip:#171717}
-html[data-theme=light]{--bg:#fff;--fg:#000;--muted:#666;--line:#d5d5d5;--panel:#f4f4f4;--chip:#eee}
-*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,Arial,sans-serif;overflow:hidden}
-button,input{font:inherit;color:inherit}button{background:none;border:1px solid var(--line);border-radius:6px;padding:7px 10px;cursor:pointer}button:hover{border-color:var(--fg)}input{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:9px;outline:none;width:100%}
-#bar{height:50px;display:flex;align-items:center;gap:8px;padding:0 10px;border-bottom:1px solid var(--line)}#brand{font-weight:700;letter-spacing:.14em;font-size:12px}#who{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40vw}.sp{flex:1}
-#shell{display:flex;height:calc(100% - 50px)}#hist{width:250px;min-width:250px;border-right:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column}#hist.closed{display:none}.hhead{display:flex;justify-content:space-between;align-items:center;padding:9px;border-bottom:1px solid var(--line);color:var(--muted);font-size:11px;text-transform:uppercase}#list{overflow:auto;flex:1;padding:5px}
-.item{display:flex;gap:4px;align-items:center;padding:7px;border:1px solid transparent;border-radius:6px;cursor:pointer}.item:hover,.item.on{border-color:var(--line)}.item .b{flex:1;min-width:0}.item .t{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.item .s{display:block;color:var(--muted);font-size:11px}.item .d{border:0;color:var(--muted);padding:1px 5px}
-#main{flex:1;display:flex;flex-direction:column;min-width:0}#log{flex:1;overflow:auto;padding:20px max(14px,7vw)}.msg{max-width:min(800px,92%);margin:0 0 12px;padding:9px 12px;border:1px solid var(--line);border-radius:8px;white-space:pre-wrap;word-break:break-word}.msg.user{margin-left:auto;background:var(--chip)}.meta{color:var(--muted);font-size:11px;margin-top:5px;white-space:normal}
-#compose{display:flex;gap:8px;padding:10px max(14px,7vw);border-top:1px solid var(--line)}#compose input{flex:1}#status{padding:0 max(14px,7vw) 7px;color:var(--muted);font-size:11px}
-#set{position:fixed;top:50px;right:0;bottom:0;width:330px;max-width:92vw;background:var(--panel);border-left:1px solid var(--line);padding:12px;overflow:auto;z-index:25;transform:translateX(102%);transition:.15s}#set.open{transform:none}h3{font-size:11px;text-transform:uppercase;color:var(--muted);margin:16px 0 6px}.row{display:flex;gap:8px;align-items:center;margin:7px 0}.hint{color:var(--muted);font-size:12px}
-#menu{position:fixed;top:46px;left:54px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:5px;z-index:40;min-width:190px}#menu button{display:block;width:100%;text-align:left;border:0;padding:7px 9px}#menu button:hover{background:var(--chip)}
-#modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;z-index:60;padding:20px}#modal.open{display:flex}.box{width:min(1000px,96vw);height:min(740px,92vh);background:var(--bg);border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;overflow:hidden}.box header{display:flex;align-items:center;gap:8px;padding:9px 11px;border-bottom:1px solid var(--line)}.box header span{flex:1;font-weight:600}.box iframe{flex:1;border:0;width:100%;background:var(--bg)}
-#login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:80;padding:18px}#login.hide{display:none}.lb{width:min(370px,94vw);border:1px solid var(--line);border-radius:10px;padding:16px;background:var(--panel)}.lb h1{font-size:14px;letter-spacing:.12em;margin:0 0 8px}#err{min-height:16px;font-size:12px;margin-top:6px}
-@media(max-width:800px){#hist{position:fixed;top:50px;left:0;bottom:0;z-index:26}#hist.closed{display:none}}
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HELIX</title>
+<style id="styles">
+:root{color-scheme:dark;--bg:#131415;--panel:#1b1c1f;--input:#222428;--ink:#eeeeef;--muted:#a5a7ae;--line:#383a41;--accent:#c9c0fa;--action:#e7e1ff;--action-ink:#252030}
+:root[data-theme=light]{color-scheme:light;--bg:#f8f8f6;--panel:#fff;--input:#f0f0ee;--ink:#222326;--muted:#595d64;--line:#c9cacf;--accent:#594496;--action:#493b71;--action-ink:#fff}
+:root[data-theme=desert]{color-scheme:dark;--bg:#1e1812;--panel:#2a2118;--input:#34291e;--ink:#f3e7d3;--muted:#c3ad8e;--line:#52402d;--accent:#e0b070;--action:#e0b070;--action-ink:#2b1f12}
+:root[data-theme=forest]{color-scheme:dark;--bg:#101712;--panel:#18221a;--input:#1f2c23;--ink:#e3f0e5;--muted:#9db5a3;--line:#32473a;--accent:#8fc99a;--action:#8fc99a;--action-ink:#132016}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,"Segoe UI",system-ui,sans-serif}.data{border-collapse:collapse;width:100%;font-size:13px;margin:4px 0}.data th,.data td{border-bottom:1px solid var(--line);padding:5px 6px;text-align:left;vertical-align:top}.data th{color:var(--muted);font-weight:600;width:34%}.data dt{color:var(--muted);font-size:12px;margin-top:7px}.data dd{margin:1px 0 0 0}
+[hidden]{display:none!important}button,input,textarea,select{font:inherit;color:inherit}button{cursor:pointer;background:var(--input);border:1px solid var(--line);border-radius:9px;padding:.45rem .8rem}
+button:hover{border-color:var(--muted)}:focus-visible{outline:2px solid var(--accent);outline-offset:3px}button:disabled{opacity:.5;cursor:default}
+input,select,textarea{border:1px solid var(--line);border-radius:8px;background:var(--input);padding:.55rem .7rem;max-width:100%}
+button.primary{background:var(--action);color:var(--action-ink);border-color:transparent;font-weight:600}button.quiet{background:transparent;border-color:transparent}button.quiet:hover{background:var(--input)}
+#workspace{display:flex;flex-direction:column;height:100vh;height:100dvh}
+#bar{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:14px clamp(16px,4vw,50px);position:relative}
+#brand{letter-spacing:.16em;font-weight:720;font-size:14px}#menuBtn{font-size:14px}
+nav.menu{background:var(--panel);border:1px solid var(--line);padding:5px;border-radius:12px;box-shadow:0 12px 40px #0004;z-index:2}
+#menu{position:absolute;right:clamp(16px,4vw,50px);top:100%;max-height:70dvh;overflow:auto;min-width:185px}
+nav.menu button{display:block;text-align:left;width:100%;border:0;background:none}nav.menu button:hover,nav.menu button:focus-visible{background:var(--input)}
+#panel-chat{display:flex;flex:1;min-height:0;flex-direction:column}#log{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}
+.thread,.compose-wrap{width:min(800px,100%);padding:0 18px;margin:auto}.thread{padding-top:22px}
+#empty{width:100%;text-align:center;margin:auto 0 24px;font-size:clamp(2rem,5vw,3.1rem);letter-spacing:-.045em;font-weight:550;line-height:1.1}
+#panel-chat.empty #log{display:none}#panel-chat.empty .compose-wrap{margin:0 auto auto}
+.compose-wrap{margin:0 auto;padding-bottom:max(18px,env(safe-area-inset-bottom))}
+#compose{position:relative;border:1px solid var(--line);background:var(--panel);border-radius:16px;padding:10px 12px}
+#compose:focus-within{border-color:var(--muted)}#input{display:block;width:100%;min-height:66px;max-height:28vh;resize:vertical;border:0;padding:5px 4px;background:none;line-height:1.5}
+#input:focus-visible{outline:0}#input::placeholder{color:var(--muted)}.actions,.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.actions{margin-top:4px}.actions button{font-size:13px}#send{margin-left:auto}
+#commands{position:absolute;bottom:54px;left:12px;min-width:200px;max-height:42dvh;overflow:auto}#attachments{display:flex;flex-wrap:wrap;gap:5px}#attachments button{font-size:12px}
+.turn{margin:0 auto 22px;overflow-wrap:anywhere}.turn.user{width:fit-content;max-width:90%;margin-right:0;padding:.65rem 1rem;background:var(--input);border-radius:14px}
+.turn .content{white-space:pre-wrap}.turn.assistant{padding:.25rem 0}.turn small,.hint{color:var(--muted);font-size:13px}.turn small{display:block}
+#feedback{margin:6px 2px 0}dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:16px;padding:0;width:min(740px,calc(100vw - 28px));height:min(670px,85dvh);max-height:95dvh}
+dialog::backdrop{background:#0009}dialog[open]{display:flex;flex-direction:column}dialog header{display:flex;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--line);padding:10px 18px}
+dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0;flex:1;background:var(--panel)}dialog.wide{width:min(1100px,96vw);height:90dvh}
+.panel-body{padding:clamp(16px,4vw,28px);background:var(--panel);overflow-wrap:anywhere}
+.panel-body h3{font-size:15px;margin:1.4rem 0 .5rem}.panel-body h3:first-child{margin-top:0}.panel-body p{margin:.3rem 0 .85rem}
+.panel-body label.field{display:grid;gap:5px;font-size:14px;margin:.8rem 0}.panel-body label.field input,.panel-body label.field select{width:100%}
+.panel-body section+section{border-top:1px solid var(--line);margin-top:20px;padding-top:6px}.panel-body pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--input);padding:10px;border-radius:8px;font:12px/1.5 "Cascadia Code",monospace}
+.panel-body details{border-bottom:1px solid var(--line);padding:10px 0}.panel-body summary{cursor:pointer}.panel-body a{color:var(--accent)}
+.note,.chat-row{padding:12px 0;border-bottom:1px solid var(--line)}.chat-row{display:flex;align-items:center;gap:10px}.chat-row button:first-child{flex:1;text-align:left;overflow-wrap:anywhere}
+#researchFeed:empty{display:none}#panelError:not(:empty){margin:10px 0}.sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+@media(max-width:520px){#bar{padding:10px 16px}.thread,.compose-wrap{padding-left:12px;padding-right:12px}dialog{height:87dvh}}
 </style>
 </head>
 <body>
-<header id="bar"><button id="toggleHist">☰</button><div id="brand">HELIX</div><span id="who">starting…</span><div class="sp"></div><button id="theme">◐</button><button id="menuBtn">⋯</button><button id="setBtn">⚙</button></header>
-<div id="shell">
-<aside id="hist"><div class="hhead"><span>Chats</span><button id="new">+</button></div><div id="list"></div></aside>
-<main id="main"><div id="log"></div><form id="compose"><input id="input" placeholder="Ask HELIX…" spellcheck="false"><button id="send">Send</button></form><div id="status"></div></main>
+<div id="workspace">
+  <header id="bar"><div id="brand">HELIX</div><button type="button" id="menuBtn" aria-controls="menu" aria-expanded="false">Menu</button><nav class="menu" id="menu" aria-label="Workspace" hidden></nav></header>
+  <main id="panel-chat" class="empty">
+    <div id="log" role="log" aria-label="Conversation" aria-live="off"><div class="thread" id="thread"></div></div>
+    <h1 id="empty">Ask HELIX</h1>
+    <div class="compose-wrap"><form id="compose">
+      <div id="attachments"></div>
+      <label for="input" class="sr-only">Message</label><textarea id="input" rows="2" placeholder="Message HELIX or type a command"></textarea>
+      <div class="actions"><input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
+        <button type="button" class="quiet" id="attach" title="Attach images, text, or code files">Attach</button>
+        <button type="button" class="quiet" id="commandBtn" aria-expanded="false" aria-controls="commands">/ Commands</button>
+        <button class="primary" id="send" type="submit" disabled>Send</button>
+      </div><nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
+    </form><p id="feedback" class="hint" role="status" hidden></p></div>
+  </main>
 </div>
-<aside id="set"><div class="row"><b style="flex:1">Settings</b><button id="setClose">×</button></div><div class="row"><span id="setWho" class="hint">—</span></div><div class="row"><button id="logout" hidden>Sign out</button></div><h3>Session</h3><div class="row"><label class="hint" style="min-width:70px">Endpoint</label><span id="endpoint" class="hint">—</span></div><div class="row"><label class="hint" style="min-width:70px">Model</label><input id="model"></div><div class="row"><button id="theme2">Toggle theme</button></div><h3>Features</h3><div id="features"></div><p class="hint">The agent uses its tools directly; these windows are human inspection only.</p></aside>
-<div id="menu" hidden></div>
-<div id="modal"><div class="box"><header><span id="mtitle">Feature</span><button id="mclose">×</button></header><iframe id="frame"></iframe></div></div>
-<div id="login" class="hide"><div class="lb"><h1>HELIX</h1><p class="hint" id="lhint">Sign in, or continue with the operator token.</p><label>Username</label><input id="user" autocomplete="username"><label>Password</label><input id="pass" type="password" autocomplete="current-password"><div class="row"><button id="signin" style="flex:1">Sign in</button></div><div class="row"><button id="op" style="flex:1" hidden>Continue as operator</button></div><div id="err"></div></div></div>
+<dialog id="modal" aria-labelledby="mtitle"><header><h2 id="mtitle"></h2><button id="mclose" type="button" class="quiet">Close</button></header><iframe id="frame" title="Workspace panel"></iframe></dialog>
+
+<template id="settingsView">
+  <section><h3>Chat</h3>
+    <label class="field">Temperature<input id="temperature" type="number" min="0" max="2" step="any" placeholder="Model default"></label>
+    <label class="field">Model route<input id="model" placeholder="Default route" maxlength="160"></label>
+    <label class="field">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="desert">Desert</option><option value="forest">Forest</option></select></label>
+    <label class="row"><input type="checkbox" id="useResearch">Use research notebook</label>
+    <button id="savePrefs" type="button">Save chat settings</button>
+  </section>
+  <section><h3>Harness settings</h3>
+    <label class="field">Setting<select id="settingName"></select></label>
+    <p class="hint" id="settingInfo"></p><div id="settingEditor"></div>
+    <div class="row"><button type="button" id="settingSave">Apply</button><button type="button" id="settingReset">Reset override</button></div>
+  </section>
+  <section><h3>Account</h3><p id="identityInfo"></p><button id="signOut" type="button">Sign out</button></section>
+</template>
+<template id="chatsView"><button type="button" id="newChat">New chat</button><div id="chatHistory"></div></template>
+<template id="researchView">
+  <p>HELIX chooses a question, searches for sources, and consolidates its swarm’s findings. Research continues on the server until stopped.</p>
+  <section><h3>Autonomous research</h3><p id="researchState" role="status">Loading…</p>
+    <form id="researchForm"><label class="field">Starting topic (optional)<input id="researchTopic" maxlength="400" placeholder="Let the model choose"></label>
+    <label class="field">Seconds between cycles<input required id="researchInterval" type="number" min="10" max="86400" step="1" value="300"></label>
+    <div class="row"><button type="submit" id="researchStart" class="primary" disabled>Start research</button><button type="button" id="researchOnce" disabled>Run one cycle</button><button type="button" id="researchStop" disabled>Stop research</button></div></form>
+  </section>
+  <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button>Search</button></form><div id="researchFeed"></div></section>
+</template>
+<template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh">Refresh</button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
+<template id="benchmarksView"><h3>OpenAI-compatible harness endpoint</h3><p class="hint">Configure your runner with the harness base URL and its inference API key. The server reads HELIX_INFERENCE_API_KEY.</p><label class="field">Base URL<input id="benchBase" readonly></label><label class="field">Model<input value="helix" readonly></label><label class="field">Model with research notebook<input value="helix-research" readonly></label></template>
+<template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form></template>
 <script>
-const TOKEN=__TOKEN__,SKEY='helix.session',TKEY='helix.theme',MKEY='helix.model',$=function(i){return document.getElementById(i)};
-const S={id:{loggedIn:false,legacy:false,user:null,role:null,token:null},chat:null,busy:false};
-function ah(){const h={};if(S.id.loggedIn&&S.id.token){h['X-Qwen-User']=String(S.id.user||'');h['X-Qwen-Session']=String(S.id.token)}return h}
-async function api(p,b){const h={'X-Qwen-Token':TOKEN,'Content-Type':'application/json'};Object.assign(h,ah());const r=await fetch(p,{method:b===undefined?'GET':'POST',headers:h,body:b===undefined?undefined:JSON.stringify(b)});const t=await r.text();let d={};try{d=JSON.parse(t)}catch(e){d={error:t}}if(!r.ok){const e=new Error(d.error||('HTTP '+r.status));e.status=r.status;if(r.status===401&&S.id.loggedIn){clear();showLogin('Session expired — sign in again.')}throw e}return d}
-function theme(v){document.documentElement.dataset.theme=v==='light'?'light':'dark';try{sessionStorage.setItem(TKEY,document.documentElement.dataset.theme)}catch(e){}}
-function who(){let l='operator token';if(S.id.loggedIn)l=(S.id.user||'user')+(S.id.role?' · '+S.id.role:'');else if(!S.id.legacy)l='not signed in';$('who').textContent=l;$('setWho').textContent=l;$('logout').hidden=!(S.id.loggedIn||S.id.legacy)}
-function save(p){S.id.loggedIn=true;S.id.legacy=false;S.id.user=p.name||p.user||null;S.id.role=p.role||'member';S.id.token=p.token||null;try{sessionStorage.setItem(SKEY,JSON.stringify({user:S.id.user,role:S.id.role,token:S.id.token,expires_at:p.expires_at||0}))}catch(e){}who()}
-function restore(){try{const d=JSON.parse(sessionStorage.getItem(SKEY)||'null');if(d&&d.token){S.id.loggedIn=true;S.id.user=d.user;S.id.role=d.role;S.id.token=d.token;return true}}catch(e){}return false}
-function clear(){S.id={loggedIn:false,legacy:false,user:null,role:null,token:null};try{sessionStorage.removeItem(SKEY)}catch(e){}who()}
-function showLogin(m){$('login').classList.remove('hide');$('lhint').textContent=m||'Sign in, or continue with the operator token.'}
-function hideLogin(){$('login').classList.add('hide')}
-function add(role,text,meta){const n=document.createElement('div');n.className='msg '+(role==='user'?'user':'model');const s=document.createElement('span');s.textContent=String(text||'');n.appendChild(s);if(meta){const m=document.createElement('div');m.className='meta';m.textContent=meta;n.appendChild(m)}$('log').appendChild(n);$('log').scrollTop=$('log').scrollHeight;return n}
-function clearLog(){$('log').replaceChildren();const h=document.createElement('div');h.className='hint';h.textContent='The agent uses its tools directly — ask it to run a job, benchmark, GPU tune, or coding task.';$('log').appendChild(h)}
-function renderChats(rows,empty){const box=$('list');box.replaceChildren();if(!rows.length){const h=document.createElement('div');h.className='hint';h.style.padding='9px';h.textContent=empty||'No saved chats.';box.appendChild(h);return}rows.slice(0,50).forEach(function(c){const id=String(c.chat_id||''),r=document.createElement('div');r.className='item'+(id===S.chat?' on':'');const b=document.createElement('div');b.className='b';const t=document.createElement('span');t.className='t';t.textContent=String(c.title||'Untitled').slice(0,100);const s=document.createElement('span');s.className='s';s.textContent=(Number(c.turns)||0)+' turns';b.appendChild(t);b.appendChild(s);b.onclick=function(){openChat(id)};r.appendChild(b);const d=document.createElement('button');d.className='d';d.textContent='×';d.onclick=function(e){e.stopPropagation();delChat(id)};r.appendChild(d);box.appendChild(r)})}
-async function loadChats(){if(!S.id.loggedIn){$('new').disabled=true;renderChats([],S.id.legacy?'Sign in for saved chats; operator can chat unsaved.':'Sign in to save chats.');return}$('new').disabled=false;try{const d=await api('/api/chats?limit=50');renderChats(Array.isArray(d.chats)?d.chats:[],'No saved chats yet — send a message.')}catch(e){renderChats([],'Chats unavailable: '+e.message)}}
-async function newChat(){if(!S.id.loggedIn)return;try{const d=await api('/api/chats',{op:'new'});S.chat=d.chat_id||(d.chat&&d.chat.chat_id)||null;clearLog();await loadChats()}catch(e){add('model',e.message,'error')}}
-async function openChat(id){if(!id)return;try{const d=await api('/api/chats',{op:'get',chat_id:id});const c=d.chat;if(!c)return;S.chat=c.chat_id||id;$('log').replaceChildren();const turns=Array.isArray(c.turns)?c.turns:[];turns.slice(-200).forEach(function(t){add(t&&t.role==='user'?'user':'model',String((t&&t.content)||''),'saved')});if(!turns.length)clearLog();await loadChats()}catch(e){add('model',e.message,'error')}}
-async function delChat(id){try{await api('/api/chats',{op:'delete',chat_id:id});if(S.chat===id){S.chat=null;clearLog()}await loadChats()}catch(e){}}
-async function send(e){if(e)e.preventDefault();const text=$('input').value.trim();if(!text||S.busy)return;S.busy=true;$('send').disabled=true;$('input').value='';add('user',text,'');const ph=add('model','…','thinking');try{const b={messages:[{role:'user',content:text}]};if(S.chat)b.chat_id=S.chat;const m=$('model').value.trim();if(m)b.model=m;const d=await api('/api/chat',b);if(d.chat_id)S.chat=d.chat_id;const c=(d.reply&&d.reply.content)||(d.choices&&d.choices[0]&&d.choices[0].message&&d.choices[0].message.content)||JSON.stringify(d);ph.remove();add('model',c,d.tokens_per_second?d.tokens_per_second+' tok/s':'');if(S.id.loggedIn)await loadChats()}catch(err){ph.remove();add('model',err.message,'error')}finally{S.busy=false;$('send').disabled=false;$('input').focus()}}
-async function loadStatus(){try{const d=await api('/api/status');$('status').textContent='model '+(d.model||'—')+' · upstream '+(d.upstream||'—')+' · '+location.origin;if(!$('model').value)$('model').value=d.model||''}catch(e){$('status').textContent='status unavailable: '+e.message}}
-const FEATURES=[{t:'Status',paths:['/api/status','/api/metrics','/api/memory/stats']},{t:'Learning',paths:['/api/learned','/api/adapters','/api/tool-policy']},{t:'Settings',paths:['/api/settings']},{t:'Tools',paths:['/api/tools','/api/projects']},{t:'Company',paths:['/api/company','/api/autonomy']},{t:'Geometry lab',url:'/geometry'}];
-function esc(v){return String(v).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-function doc(f){const cfg=JSON.stringify({token:TOKEN,headers:ah(),paths:f.paths}).replace(/</g,'\\u003c');return '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;background:#000;color:#fff;font:13px/1.45 system-ui,Arial;padding:15px}h1{font-size:13px;text-transform:uppercase;letter-spacing:.08em;margin:0 0 10px}pre{white-space:pre-wrap;word-break:break-word;border:1px solid #262626;border-radius:6px;padding:9px;margin:0 0 14px;background:#0a0a0a}h2{font-size:11px;color:#888;margin:0 0 4px}</style></head><body><h1>'+esc(f.t)+'</h1><div id=out>loading…</div><script>const c='+cfg+';const out=document.getElementById("out");(async function(){out.textContent="";for(const p of c.paths){const r=await fetch(p,{headers:Object.assign({},c.headers,{"X-Qwen-Token":c.token})});const h=document.createElement("h2");h.textContent=p+" · HTTP "+r.status;const pre=document.createElement("pre");pre.textContent=(await r.text()).slice(0,30000);out.appendChild(h);out.appendChild(pre)}})().catch(function(e){out.textContent="Error: "+e.message});<\/script></body></html>'}
-function open(f){$('mtitle').textContent=f.t;const fr=$('frame');if(f.url){fr.removeAttribute('srcdoc');fr.src=f.url}else{fr.removeAttribute('src');fr.srcdoc=doc(f)}$('modal').classList.add('open');$('menu').hidden=true}
-function close(){ $('modal').classList.remove('open');$('frame').removeAttribute('srcdoc');$('frame').removeAttribute('src')}
-function featureBtns(){const m=$('menu'),f=$('features');m.replaceChildren();f.replaceChildren();FEATURES.forEach(function(x){const a=document.createElement('button');a.textContent=x.t;a.onclick=function(){open(x)};m.appendChild(a);const b=document.createElement('button');b.textContent=x.t;b.style.display='block';b.style.width='100%';b.style.margin='3px 0';b.onclick=function(){open(x)};f.appendChild(b)})}
-async function login(){const n=$('user').value.trim(),p=$('pass').value;if(!n||!p){$('err').textContent='Enter username and password.';return}$('signin').disabled=true;try{const d=await api('/api/user/login',{name:n,password:p});$('pass').value='';save(d);hideLogin();await loadChats()}catch(e){$('err').textContent=e.message}finally{$('signin').disabled=false}}
-async function logout(){try{if(S.id.loggedIn)await api('/api/user/logout',{})}catch(e){}clear();S.chat=null;clearLog();await loadChats();showLogin('Signed out.')}
-async function boot(){theme((function(){try{return sessionStorage.getItem(TKEY)}catch(e){return null}})()||'dark');restore();who();clearLog();featureBtns();try{$('model').value=sessionStorage.getItem(MKEY)||''}catch(e){}try{const me=await api('/api/user/me');if(me&&me.logged_in){S.id.legacy=!!me.legacy;S.id.loggedIn=!me.legacy;S.id.user=me.name||null;S.id.role=me.role||'operator';who();hideLogin()}else showLogin()}catch(e){showLogin('Sign in, or continue with the operator token.');try{await api('/api/settings');$('op').hidden=false}catch(x){}}await loadChats();await loadStatus();setInterval(loadStatus,60000)}
-$('toggleHist').onclick=function(){$('hist').classList.toggle('closed')};$('theme').onclick=function(){theme(document.documentElement.dataset.theme==='light'?'dark':'light')};$('theme2').onclick=$('theme').onclick;$('menuBtn').onclick=function(){$('menu').hidden=!$('menu').hidden};$('setBtn').onclick=function(){$('set').classList.toggle('open')};$('setClose').onclick=function(){$('set').classList.remove('open')};$('mclose').onclick=close;$('modal').onclick=function(e){if(e.target===$('modal'))close()};$('new').onclick=newChat;$('compose').onsubmit=send;$('send').onclick=send;$('input').addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});$('signin').onclick=login;$('pass').addEventListener('keydown',function(e){if(e.key==='Enter')login()});$('op').onclick=function(){S.id.legacy=true;S.id.loggedIn=false;S.id.role='operator';who();hideLogin();loadChats()};$('logout').onclick=logout;$('model').onchange=function(){try{sessionStorage.setItem(MKEY,$('model').value.trim())}catch(e){}};document.addEventListener('keydown',function(e){if(e.key==='Escape'){close();$('menu').hidden=true;$('set').classList.remove('open')}});document.addEventListener('click',function(e){if(!$('menu').hidden&&!$('menu').contains(e.target)&&e.target!==$('menuBtn'))$('menu').hidden=true});boot();
-</script></body></html>
+const TOKEN=__TOKEN__;
+const chatConfig = __CHAT_LIMITS__;
+const $ = id => document.getElementById(id);
+const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:false, panel:null};
+const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', research:'helix.useResearch'};
+function stored(key, value) {
+  try {
+    if (value === undefined) return sessionStorage.getItem(key);
+    if (value === null || value === '') sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key,value);
+  } catch {}
+  return null;
+}
+const prefs = Object.fromEntries(Object.entries(PREFERENCE_KEYS).map(([key,id]) => [key, stored(id) || '']));
+function applyTheme() {
+  const theme = ['light','dark','desert','forest'].includes(prefs.theme) ? prefs.theme : 'dark';
+  document.documentElement.dataset.theme = theme;
+  if (state.panel?.doc) state.panel.doc.documentElement.dataset.theme = theme;
+}
+function feedback(message) {
+  $('feedback').textContent = message;
+  $('feedback').hidden = !message;
+}
+function syncComposer() {
+  $('send').disabled = !state.identity || state.busy || !($('input').value.trim() || state.files.length);
+  $('attach').disabled = $('commandBtn').disabled = $('input').disabled = state.busy;
+}
+function expireSession() {
+  state.session = null;
+  state.identity = null;
+  stored('helix.session',null);
+  resetChat();
+  syncComposer();
+}
+async function request(path, body, signal) {
+  const headers = {'X-Qwen-Token':TOKEN};
+  if (state.session) {
+    headers['X-Qwen-User'] = state.session.user;
+    headers['X-Qwen-Session'] = state.session.token;
+  }
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, {method:body === undefined ? 'GET' : 'POST', headers, signal,
+    body:body === undefined ? undefined : JSON.stringify(body)});
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && path !== '/api/user/login' && state.identity) {
+      expireSession();
+      openPanel('Sign in');
+    }
+    throw new Error(data.error || ('HTTP ' + res.status));
+  }
+  return res;
+}
+async function api(path,body,signal) {return (await request(path,body,signal)).json();}
+function node(doc,tag,text) {
+  const element = doc.createElement(tag);
+  if (text != null) element.textContent = text;
+  return element;
+}
+function addTurn(role, content, label) {
+  $('empty').hidden = true;
+  $('panel-chat').classList.remove('empty');
+  const turn = node(document,'article');
+  turn.className = 'turn ' + role;
+  turn.setAttribute('aria-label',role === 'user' ? 'You' : 'HELIX');
+  const body = node(document,'div',content);
+  body.className = 'content';
+  const meta = node(document,'small',label || '');
+  turn.append(body,meta);
+  $('thread').append(turn);
+  $('log').scrollTop = $('log').scrollHeight;
+  return {turn,body,meta};
+}
+function resetChat() {
+  state.chat = null;
+  state.turns = [];
+  state.files = [];
+  $('files').value = $('input').value = '';
+  $('attachments').replaceChildren();
+  $('thread').replaceChildren();
+  $('empty').hidden = false;
+  $('panel-chat').classList.add('empty');
+  feedback('');
+  syncComposer();
+}
+function setPopup(id,trigger,show) {
+  $(id).hidden = !show;
+  $(trigger).setAttribute('aria-expanded',String(show));
+  if (show && id === 'menu') {
+    const rect = $(trigger).getBoundingClientRect();
+    const menu = $(id);
+    menu.style.position = 'fixed';
+    menu.style.top = (rect.bottom + 6) + 'px';
+    menu.style.right = 'auto';
+    menu.style.left = Math.max(8, Math.min(window.innerWidth - menu.offsetWidth - 8, rect.left)) + 'px';
+  }
+  if (show) $(id).querySelector('button')?.focus();
+}
+function isImage(file) {return ['image/png','image/jpeg','image/webp'].includes(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);}
+function attachFiles(files) {
+  const selected = [...state.files,...files];
+  const images = selected.filter(isImage);
+  const textFiles = selected.filter(file => !isImage(file));
+  if (images.length > 4 || images.reduce((n,f) => n + f.size,0) > 4194304) {
+    feedback('Attach up to 4 PNG, JPEG or WebP images, totaling 4 MiB.'); return;
+  }
+  if (textFiles.length > 8 || textFiles.reduce((n,f) => n + f.size,0) > 512000) {
+    feedback('Attach up to 8 text files, totaling 500 KiB.'); return;
+  }
+  state.files = selected;
+  renderFiles();
+  feedback('');
+}
+function renderFiles() {
+  $('attachments').replaceChildren();
+  state.files.forEach((file,i) => {
+    const button = node(document,'button',file.name + ' ×');
+    button.type = 'button';
+    button.disabled = state.busy;
+    button.setAttribute('aria-label','Remove ' + file.name);
+    button.onclick = () => {state.files.splice(i,1); renderFiles();};
+    $('attachments').append(button);
+  });
+  syncComposer();
+}
+function encodeImage(file) {
+  return new Promise((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(new Error('Could not read ' + file.name));
+    reader.readAsDataURL(file);
+  });
+}
+async function messageText(draft, files) {
+  if (!files.length) return draft;
+  const sections = [];
+  for (const file of files) {
+    if (isImage(file)) {sections.push('[Image: ' + file.name + ']'); continue;}
+    try {
+      const content = new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+      if (content.includes('\0')) throw new Error();
+      sections.push('[Attachment: ' + file.name + ']\n' + content);
+    } catch {throw new Error(file.name + ' must be a UTF-8 text or code file.');}
+  }
+  return [draft || 'Describe the attached files.',...sections].join('\n\n');
+}
+const utf8 = new TextEncoder();
+const turnSizes = new WeakMap();
+function characters(text) {
+  if (!/[\uD800-\uDBFF]/.test(text)) return text.length;
+  let count = 0;
+  for (const character of text) count++;
+  return count;
+}
+function contextFor(content, options = {}) {
+  let size = characters(content);
+  if (size > chatConfig.max_chars) throw new Error('The message and attachments exceed ' + chatConfig.max_chars.toLocaleString() + ' characters.');
+  const messages = [{role:'user',content}];
+  // Base64 is ASCII that JSON never escapes. Count it without copying the images.
+  const envelope = {...options,messages};
+  let imageBytes = 0;
+  if (options.images) {
+    envelope.images = options.images.map(image => {imageBytes += image.length; return '';});
+  }
+  let bytes = utf8.encode(JSON.stringify(envelope)).length + imageBytes;
+  if (bytes > chatConfig.max_body_bytes) throw new Error('The encoded message and attachments exceed the request size limit.');
+  for (let i = state.turns.length - 1; i >= 0 && messages.length < chatConfig.max_messages; i--) {
+    const turn = state.turns[i];
+    let cost = turnSizes.get(turn);
+    if (!cost) {
+      cost = {chars:characters(turn.content),bytes:utf8.encode(JSON.stringify(turn)).length + 1};
+      turnSizes.set(turn,cost);
+    }
+    if (size + cost.chars > chatConfig.max_chars || bytes + cost.bytes > chatConfig.max_body_bytes) break;
+    size += cost.chars;
+    bytes += cost.bytes;
+    messages.unshift(turn);
+  }
+  while (messages[0].role === 'assistant') messages.shift();
+  return messages;
+}
+function resetsContext(result) {
+  return (result.command === '/clear' && result.cleared === true) ||
+    (result.command === '/compact' && Number.isInteger(result.archived_turns));
+}
+function restoredContext(turns) {
+  for (let i = turns.length - 1; i > 0; i--) {
+    const previous = turns[i-1];
+    if (turns[i].role !== 'assistant' || previous.role !== 'user' || !/^\/(clear|compact)(\s|$)/i.test(previous.content.trim())) continue;
+    try {if (resetsContext(JSON.parse(turns[i].content))) return turns.slice(i+1);} catch {}
+  }
+  return turns;
+}
+async function streamEvents(response, receive) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    for (;;) {
+      const {value,done} = await reader.read();
+      buffer += decoder.decode(value,{stream:!done});
+      let boundary;
+      while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+        const lines = buffer.slice(0,boundary.index).split(/\r?\n/);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+        if (event) receive(event, lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /,'')).join('\n'));
+      }
+      if (done) break;
+    }
+  } finally {reader.releaseLock();}
+}
+async function send(event) {
+  event.preventDefault();
+  if ($('send').disabled) return;
+  const draft = $('input').value.trim(), files = [...state.files], identity = state.identity;
+  state.busy = true;
+  feedback('');
+  renderFiles();
+  setPopup('commands','commandBtn',false);
+  let pending, reply = '', finished = false, cleared = false;
+  let deltas = '', paint = 0;
+  function flushText() {
+    if (paint) cancelAnimationFrame(paint);
+    paint = 0;
+    if (!deltas) return;
+    const log = $('log');
+    const pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 65;
+    if (!pending.body.firstChild) pending.body.append(document.createTextNode(''));
+    pending.body.firstChild.appendData(deltas);
+    pending.meta.textContent = '';
+    deltas = '';
+    if (pinned) log.scrollTop = log.scrollHeight;
+  }
+  try {
+    const content = await messageText(draft,files);
+    const payload = {};
+    const images = files.filter(isImage);
+    if (images.length) payload.images = await Promise.all(images.map(encodeImage));
+    if (chatConfig.model_routing && prefs.model) payload.model = prefs.model;
+    if (prefs.temperature !== '') payload.temperature = Number(prefs.temperature);
+    if (prefs.research === 'true') payload.use_research = true;
+    if (state.chat) payload.chat_id = state.chat;
+    payload.messages = contextFor(content,payload);
+    addTurn('user',[draft,...files.map(f => '📎 ' + f.name)].filter(Boolean).join('\n'));
+    pending = addTurn('assistant','','Thinking…');
+    const response = await request('/api/chat-stream',payload);
+    await streamEvents(response,(event,data) => {
+      if (event === 'delta') {
+        reply += data;
+        deltas += data;
+        if (!paint) paint = requestAnimationFrame(flushText);
+      } else {
+        const info = JSON.parse(data);
+        if (info.chat_id) state.chat = info.chat_id;
+        if (event === 'error') throw new Error(info.error);
+        if (event === 'stats' || event === 'command') {
+          flushText();
+          finished = true;
+          if (event === 'command') {
+            reply = info.command_result.command === '/help' ? info.command_result.help : JSON.stringify(info.command_result,null,2);
+            pending.body.textContent = reply;
+            cleared = resetsContext(info.command_result);
+          }
+          pending.meta.textContent = info.finish_reason === 'length' ? 'Reply reached the generation limit.' : '';
+        }
+      }
+    });
+    if (!finished) throw new Error('Connection closed before the reply finished.');
+    if (cleared) state.turns = [];
+    else state.turns.push({role:'user',content},{role:'assistant',content:reply});
+    $('input').value = '';
+    state.files = [];
+  } catch (err) {
+    flushText();
+    if (pending) pending.meta.textContent = err.message;
+    else feedback(err.message);
+  } finally {
+    state.busy = false;
+    renderFiles();
+    if (state.identity === identity && !$('modal').open) $('input').focus();
+  }
+}
+const panels = {
+  'Chats': {view:'chatsView',load:loadChats},
+  'Settings': {view:'settingsView',load:loadSettings},
+  'Research': {view:'researchView',load:loadResearch},
+  'Learning': {id:'panel-organism',sections:[['Learning ledger','/api/learned'],['Adapters','/api/adapters'],['Tool policy','/api/tool-policy']]},
+  'Memory': {id:'panel-memory',sections:[['Memory usage','/api/memory/stats']]},
+  'Status': {sections:[['Service status','/api/status'],['Request counters','/api/metrics']]},
+  'Benchmarks': {view:'benchmarksView',load:p => {p.get('benchBase').value = location.origin + '/v1';}},
+  'Tools': {sections:[['Tool catalog','/api/tools'],['Projects','/api/projects']]},
+  'Hierarchy': {sections:[['Hierarchy','/api/company'],['Autonomy','/api/autonomy']]},
+  'Extensions': {view:'extensionsView',load:loadAgentExtensions},
+  'Geometry lab': {url:'/geometry'},
+  'Sign in': {view:'accountView',load:loadAccount}
+};
+const panelShell = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body class="panel-body"><main id="panelContent"></main><p id="panelError" role="status"></p></body></html>';
+function disposePanel() {
+  if (state.panel) {
+    state.panel.controller.abort();
+    clearTimeout(state.panel.timer);
+    state.panel = null;
+  }
+}
+function closePanel() {
+  disposePanel();
+  if ($('modal').open) $('modal').close();
+  $('frame').onload = null;
+  $('frame').removeAttribute('srcdoc');
+  $('frame').removeAttribute('src');
+  $('menuBtn').focus();
+}
+function openPanel(name) {
+  const spec = panels[name];
+  disposePanel();
+  setPopup('menu','menuBtn',false);
+  setPopup('commands','commandBtn',false);
+  const p = {name,controller:new AbortController()};
+  state.panel = p;
+  p.signal = p.controller.signal;
+  p.api = (path,body) => api(path,body,p.signal);
+  p.get = id => p.doc.getElementById(id);
+  p.notice = message => {if (!p.signal.aborted) p.get('panelError').textContent = message;};
+  const frame = $('frame');
+  $('mtitle').textContent = frame.title = name;
+  $('modal').classList.toggle('wide',Boolean(spec.url));
+  if (!$('modal').open) $('modal').showModal();
+  frame.onload = async () => {
+    if (p.signal.aborted) return;
+    const doc = frame.contentDocument;
+    if (!doc) return;
+    doc.addEventListener('keydown',event => {
+      if (event.key === 'Escape') {event.preventDefault(); closePanel();}
+    },{signal:p.signal});
+    if (spec.url) {
+      for (const link of doc.querySelectorAll('a[href="/"]')) {
+        link.addEventListener('click',event => {event.preventDefault(); closePanel();},{signal:p.signal});
+      }
+      return;
+    }
+    if (!doc.getElementById('panelContent')) return;
+    p.doc = doc;
+    doc.title = name;
+    doc.head.append(doc.importNode($('styles'),true));
+    const main = p.get('panelContent');
+    if (spec.id) main.id = spec.id;
+    if (spec.view) main.append(doc.importNode($(spec.view).content,true));
+    applyTheme();
+    try {
+      if (spec.sections) await loadInspector(p,main,spec.sections);
+      else await spec.load(p);
+    } catch (error) {p.notice(error.message);}
+  };
+  if (spec.url) {
+    frame.removeAttribute('sandbox');
+    frame.removeAttribute('srcdoc');
+    frame.src = spec.url;
+  } else {
+    frame.setAttribute('sandbox','allow-same-origin allow-forms');
+    frame.removeAttribute('src');
+    frame.srcdoc = panelShell;
+  }
+}
+function renderData(p,parent,value,depth) {
+  const doc = p.doc;
+  if (depth > 5) { parent.append(node(doc,'span',JSON.stringify(value).slice(0,300))); return; }
+  if (value === null || typeof value !== 'object') { parent.append(node(doc,'span',String(value))); return; }
+  if (Array.isArray(value)) {
+    if (value.length && value.every(item => item && typeof item === 'object' && !Array.isArray(item))) {
+      const keys = [...new Set(value.flatMap(item => Object.keys(item)))].slice(0,12);
+      const table = node(doc,'table'); table.className = 'data';
+      const head = node(doc,'tr'); keys.forEach(key => head.append(node(doc,'th',key))); table.append(head);
+      value.slice(0,50).forEach(item => { const row = node(doc,'tr'); keys.forEach(key => {
+        const cell = node(doc,'td'); renderData(p,cell,item?.[key],depth+1); row.append(cell); }); table.append(row); });
+      parent.append(table); return;
+    }
+    const list = node(doc,'ul'); value.slice(0,50).forEach(item => { const li = node(doc,'li'); renderData(p,li,item,depth+1); list.append(li); });
+    parent.append(list); return;
+  }
+  const dl = node(doc,'dl'); dl.className = 'data';
+  Object.entries(value).slice(0,60).forEach(([key,item]) => { const dt = node(doc,'dt',key); const dd = node(doc,'dd'); renderData(p,dd,item,depth+1); dl.append(dt,dd); });
+  parent.append(dl);
+}
+async function loadInspector(p,main,sections) {
+  await Promise.all(sections.map(async ([title,path],i) => {
+    const details = node(p.doc,'details');
+    const result = node(p.doc,'div','Loading...');
+    details.append(node(p.doc,'summary',title),result);
+    details.open = i === 0;
+    main.append(details);
+    let loaded = false;
+    async function read() {
+      if (!details.open || loaded || p.signal.aborted) return;
+      loaded = true;
+      try {result.replaceChildren(); renderData(p,result,await p.api(path),0);}
+      catch (err) {result.textContent = err.message; loaded = false;}
+    }
+    details.ontoggle = read;
+    await read();
+  }));
+}
+
+function loadAccount(p) {
+  const form = p.get('loginForm');
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    button.disabled = true;
+    try {
+      const result = await p.api('/api/user/login',{name:p.get('username').value.trim(),password:p.get('password').value});
+      state.session = {user:result.user,token:result.token,expires_at:result.expires_at};
+      stored('helix.session',JSON.stringify(state.session));
+      state.identity = {name:result.user,role:result.role};
+      resetChat();
+      closePanel();
+      $('input').focus();
+    } catch (error) {p.notice(error.message);}
+    finally {button.disabled = false;}
+  };
+}
+async function loadChats(p) {
+  p.get('newChat').disabled = state.busy;
+  p.get('newChat').onclick = () => {if (!state.busy) {resetChat(); closePanel(); $('input').focus();}};
+  const list = p.get('chatHistory');
+  const {chats} = await p.api('/api/chats?limit=50');
+  if (!chats?.length) {list.textContent = 'Your saved chats will appear here.'; return;}
+  for (const chat of chats) {
+    const row = node(p.doc,'div');
+    row.className = 'chat-row';
+    const select = node(p.doc,'button',chat.title || 'Untitled chat'), remove = node(p.doc,'button','Delete');
+    select.disabled = remove.disabled = state.busy;
+    select.onclick = async () => {
+      if (state.busy) return;
+      try {
+        const {chat:saved} = await p.api('/api/chats',{op:'get',chat_id:chat.chat_id});
+        resetChat();
+        state.chat = saved.chat_id;
+        const turns = saved.turns.filter(t => ['user','assistant'].includes(t.role)).map(t => ({role:t.role,content:t.content}));
+        for (const turn of turns) addTurn(turn.role,turn.content);
+        state.turns = restoredContext(turns);
+        closePanel();
+        $('input').focus();
+      } catch (error) {p.notice(error.message);}
+    };
+    remove.setAttribute('aria-label','Delete ' + (chat.title || 'untitled chat'));
+    remove.onclick = async () => {
+      if (state.busy || !window.confirm('Delete this saved chat?')) return;
+      try {
+        await p.api('/api/chats',{op:'delete',chat_id:chat.chat_id});
+        if (state.chat === chat.chat_id) resetChat();
+        row.remove();
+        if (!list.children.length) list.textContent = 'Your saved chats will appear here.';
+      } catch (error) {p.notice(error.message);}
+    };
+    row.append(select,remove);
+    list.append(row);
+  }
+}
+async function loadSettings(p) {
+  const temp = p.get('temperature'), model = p.get('model'), theme = p.get('theme');
+  temp.value = prefs.temperature;
+  model.placeholder = chatConfig.default_model || 'Default route';
+  model.value = chatConfig.model_routing ? prefs.model : (chatConfig.default_model || '');
+  model.readOnly = !chatConfig.model_routing;
+  theme.value = prefs.theme || 'dark';
+  p.get('useResearch').checked = prefs.research === 'true';
+  p.get('savePrefs').onclick = () => {
+    if (!temp.reportValidity()) return;
+    prefs.temperature = temp.value;
+    if (chatConfig.model_routing) prefs.model = model.value.trim();
+    prefs.theme = theme.value;
+    prefs.research = String(p.get('useResearch').checked);
+    for (const [key,id] of Object.entries(PREFERENCE_KEYS)) stored(id,prefs[key]);
+    applyTheme();
+    p.notice('Chat settings saved for this tab.');
+  };
+  const identity = state.identity;
+  const operator = identity?.role === 'operator';
+  p.get('identityInfo').textContent = identity ? identity.name + (identity.legacy ? ' (shared token)' : ' · ' + identity.role) : 'Signed out';
+  p.get('signOut').hidden = !state.session;
+  p.get('signOut').disabled = state.busy;
+  p.get('signOut').onclick = async () => {
+    try {
+      await p.api('/api/user/logout',{});
+      expireSession();
+      openPanel('Sign in');
+    } catch (error) {p.notice(error.message);}
+  };
+  const select = p.get('settingName'), editor = p.get('settingEditor');
+  const apply = p.get('settingSave'), reset = p.get('settingReset');
+  apply.disabled = reset.disabled = true;
+  const {settings} = await p.api('/api/settings');
+  for (const setting of settings) select.add(new Option(setting.name,setting.name));
+  function current() {return settings[select.selectedIndex];}
+  function render() {
+    const setting = current();
+    if (!setting) return;
+    const editable = operator && setting.persistable && setting.scope !== 'secret';
+    p.get('settingInfo').textContent = setting.description + ' · ' + setting.source;
+    const field = node(p.doc,'label','Value');
+    field.className = 'field';
+    const input = node(p.doc,setting.kind === 'bool' ? 'select' : 'input');
+    if (setting.kind === 'bool') for (const value of ['true','false']) input.add(new Option(value,value));
+    if (setting.kind === 'int' || setting.kind === 'float') {input.type = 'number'; input.step = setting.kind === 'int' ? '1' : 'any'; input.required = true;}
+    input.id = 'settingValue';
+    input.value = String(setting.value);
+    input.disabled = !editable;
+    field.append(input);
+    editor.replaceChildren(field);
+    apply.disabled = !editable;
+    reset.disabled = !editable || setting.source !== 'override';
+  }
+  async function change(op) {
+    const setting = current(), input = p.get('settingValue');
+    if (!input.reportValidity()) return;
+    const payload = {op,name:setting.name};
+    if (op === 'set') payload.value = setting.kind === 'bool' ? input.value === 'true' :
+      ['float','int'].includes(setting.kind) ? Number(input.value) : input.value;
+    select.disabled = apply.disabled = reset.disabled = true;
+    try {
+      const response = await p.api('/api/settings',payload);
+      Object.assign(setting,response.setting);
+      p.notice(setting.name + ' updated.');
+    } catch (error) {p.notice(error.message);}
+    finally {select.disabled = false; render();}
+  }
+  select.onchange = render;
+  apply.onclick = () => change('set');
+  reset.onclick = () => change('reset');
+  render();
+}
+function safeLink(value) {
+  try {const url = new URL(value); if (['https:','http:'].includes(url.protocol)) return url.href;} catch {}
+  return null;
+}
+function renderNotes(p,notes) {
+  const feed = p.get('researchFeed');
+  feed.replaceChildren();
+  if (!notes.length) {feed.textContent = 'No research notes found.'; return;}
+  for (const note of notes) {
+    const entry = node(p.doc,'article');
+    entry.className = 'note';
+    entry.append(node(p.doc,'h3',note.question),node(p.doc,'p',note.summary));
+    for (const source of note.sources || []) {
+      const url = safeLink(source.url);
+      if (url) {
+        const a = node(p.doc,'a',source.title || url);
+        a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+        a.onclick = e => {e.preventDefault(); window.open(url,'_blank','noopener,noreferrer');};
+        entry.append(a,node(p.doc,'br'));
+      }
+    }
+    if (note.evidence?.length || note.arms?.length) {
+      const details = node(p.doc,'details');
+      details.append(node(p.doc,'summary','Evidence and swarm queries'));
+      for (const evidence of note.evidence || []) {
+        const source = note.sources?.find(source => source.id === evidence.source);
+        details.append(node(p.doc,'blockquote',evidence.quote),node(p.doc,'small',source?.title || evidence.source));
+      }
+      for (const arm of note.arms || []) details.append(node(p.doc,'p',arm.lens + ' · ' + arm.query));
+      if (note.follow_up) details.append(node(p.doc,'p','Follow-up: ' + note.follow_up));
+      entry.append(details);
+    }
+    feed.append(entry);
+  }
+}
+async function loadResearch(p) {
+  const stateLabel = p.get('researchState'), interval = p.get('researchInterval'), topic = p.get('researchTopic');
+  const start = p.get('researchStart'), stop = p.get('researchStop'), once = p.get('researchOnce');
+  const operator = Boolean(state.identity);
+  let pending = false, querying = false, initialized = false, queryVersion = 0;
+  function render(result) {
+    const active = result.enabled || result.running;
+    stateLabel.textContent = [result.phase || 'idle', (result.completed_cycles || 0) + ' completed cycles',
+      result.last_error, result.next_cycle_at ? 'Next cycle at ' + new Date(result.next_cycle_at*1000).toLocaleTimeString() : ''].filter(Boolean).join(' · ');
+    if (!initialized) {interval.value = result.interval_seconds || 300; initialized = true;}
+    start.disabled = once.disabled = !operator || active || pending;
+    stop.disabled = !operator || !active || pending;
+    interval.disabled = topic.disabled = !operator || active || pending;
+    if (!querying) renderNotes(p,result.latest ? [result.latest] : []);
+  }
+  function schedule() {
+    clearTimeout(p.timer);
+    if (!p.signal.aborted) p.timer = setTimeout(() => refresh(),10000);
+  }
+  async function refresh(op) {
+    if (pending || p.signal.aborted) return;
+    if (!op && document.hidden) {schedule(); return;}
+    clearTimeout(p.timer);
+    pending = true;
+    start.disabled = stop.disabled = once.disabled = true;
+    try {
+      let body;
+      if (op) {
+        body = {op};
+        if (op !== 'stop') {
+          if (op === 'start') body.interval_seconds = Number(interval.value);
+          if (topic.value.trim()) body.topic = topic.value.trim();
+        }
+      }
+      const result = await p.api('/api/research',body);
+      pending = false;
+      render(result);
+      p.notice('');
+    } catch (error) {p.notice(error.message);}
+    finally {pending = false; schedule();}
+  }
+  p.get('researchForm').onsubmit = e => {e.preventDefault(); refresh('start');};
+  once.onclick = () => refresh('once');
+  stop.onclick = () => refresh('stop');
+  p.get('researchFind').onsubmit = async e => {
+    e.preventDefault();
+    const query = p.get('researchQuery').value.trim();
+    const version = ++queryVersion;
+    querying = Boolean(query);
+    try {
+      const data = await p.api('/api/research' + (query ? '?q=' + encodeURIComponent(query) : ''));
+      if (queryVersion === version) renderNotes(p,query ? (data.notes || []) : (data.latest ? [data.latest] : []));
+    } catch (error) {p.notice(error.message);}
+  };
+  await refresh();
+}
+const EXT_DEFAULT_REFRESH=60, EXT_MIN_REFRESH=5, EXT_MAX_REFRESH=600;
+const extensionPaths = new Set(['/api/status','/api/learned','/api/projects','/api/audit','/api/memory/stats','/api/metrics']);
+async function loadAgentExtensions(p) {
+  const refresh = p.get('extensionsRefresh');
+  refresh.disabled = true;
+  clearTimeout(p.timer);
+  try {
+    const [{panels},summary] = await Promise.all([p.api('/api/ui-extensions'),p.api('/api/extensions')]);
+    p.get('extensionsSummary').textContent = summary.tools + ' tools · ' + summary.skills + ' skills';
+    p.get('extensionsHint').textContent = panels.length ? '' : 'No saved extension panels.';
+    const container = p.get('agentExtensions');
+    container.replaceChildren();
+    const cards = panels.map(panel => {
+      const section = node(p.doc,'section');
+      section.append(node(p.doc,'h3',panel.title));
+      container.append(section);
+      const items = panel.items.filter(item => extensionPaths.has(item.endpoint)).map(item => {
+        const output = node(p.doc,'pre');
+        section.append(node(p.doc,'strong',item.label),output);
+        return {item,output};
+      });
+      return {items,next:0,interval:1000 * Math.min(EXT_MAX_REFRESH,Math.max(EXT_MIN_REFRESH,Number(panel.refresh_seconds) || EXT_DEFAULT_REFRESH))};
+    });
+    await tickAgentExtensions(p,cards);
+  } finally {refresh.disabled = false; refresh.onclick = () => loadAgentExtensions(p).catch(e => p.notice(e.message));}
+}
+async function tickAgentExtensions(p,cards) {
+  if (p.signal.aborted || !cards.length) return;
+  const cache = new Map(), now = Date.now();
+  if (!document.hidden) {
+    await Promise.all(cards.filter(card => card.next <= now).map(async card => {
+      await Promise.all(card.items.map(async ({item,output}) => {
+        if (!cache.has(item.endpoint)) cache.set(item.endpoint,p.api(item.endpoint));
+        try {
+          let value = await cache.get(item.endpoint);
+          for (const key of (item.path || '').split('.').filter(Boolean)) value = value?.[key];
+          output.textContent = typeof value === 'string' ? value : (JSON.stringify(value,null,2) ?? 'Unavailable');
+        } catch (error) {output.textContent = error.message;}
+      }));
+      card.next = Date.now() + card.interval;
+    }));
+  }
+  const delay = document.hidden ? 10000 : Math.max(1000,Math.min(...cards.map(card => card.next)) - Date.now());
+  if (!p.signal.aborted) p.timer = setTimeout(() => tickAgentExtensions(p,cards),delay);
+}
+function wirePopup(id,trigger) {
+  $(trigger).onclick = () => {
+    const show = $(id).hidden;
+    setPopup('menu','menuBtn',false);
+    setPopup('commands','commandBtn',false);
+    setPopup(id,trigger,show);
+  };
+  $(id).onkeydown = event => {
+    const buttons = [...$(id).querySelectorAll('button')];
+    const ix = buttons.indexOf(document.activeElement);
+    if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
+      event.preventDefault();
+      const next = {ArrowDown:ix+1,ArrowUp:ix-1,Home:0,End:buttons.length-1}[event.key];
+      buttons[(next+buttons.length)%buttons.length].focus();
+    }
+  };
+  document.addEventListener('pointerdown',e => {
+    if (!$(id).hidden && !$(id).contains(e.target) && !$(trigger).contains(e.target)) setPopup(id,trigger,false);
+  });
+  document.addEventListener('keydown',e => {
+    if (!$(id).hidden && e.key === 'Escape') {setPopup(id,trigger,false); $(trigger).focus();}
+  });
+}
+async function boot() {
+  applyTheme();
+  wirePopup('menu','menuBtn');
+  wirePopup('commands','commandBtn');
+  for (const name of Object.keys(panels).filter(name => name !== 'Sign in')) {
+    const button = node(document,'button',name);
+    button.onclick = () => openPanel(state.identity ? name : 'Sign in');
+    $('menu').append(button);
+  }
+  for (const name of ['/help','/search','/explore','/learn','/status','/memory','/bench']) {
+    const button = node(document,'button',name);
+    button.onclick = () => {
+      $('input').value = name + ' ';
+      setPopup('commands','commandBtn',false);
+      $('input').focus();
+      syncComposer();
+    };
+    $('commands').append(button);
+  }
+  $('compose').onsubmit = send;
+  $('input').oninput = syncComposer;
+  $('input').onkeydown = e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {e.preventDefault(); $('compose').requestSubmit();}
+  };
+  $('attach').onclick = () => $('files').click();
+  $('files').onchange = () => {attachFiles([...$('files').files]); $('files').value = '';};
+  $('mclose').onclick = closePanel;
+  $('modal').oncancel = e => {e.preventDefault(); closePanel();};
+  $('modal').onclick = e => {
+    if (e.target !== $('modal')) return;
+    const box = $('modal').getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) closePanel();
+  };
+  try {state.session = JSON.parse(stored('helix.session') || 'null');} catch {}
+  try {
+    const me = await api('/api/user/me');
+    if (me.logged_in && !me.legacy) {
+      state.identity = me;
+    } else {
+      state.session = null; stored('helix.session',null);
+      expireSession(); openPanel('Sign in');
+    }
+  } catch (err) {feedback(err.message);}
+  syncComposer();
+}
+boot();
+</script>
+</body>
+</html>
 

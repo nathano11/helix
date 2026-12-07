@@ -1,6 +1,10 @@
 # HELIX — organism workspace
 
-HELIX is a local learning harness around an existing Qwen server: checked numerical arms, persistent strategy selection, bounded genetic experiments, scoped vector memory, a visual ancestry explorer, and reproducible evaluation. It is finite, local software; decentralized colonies and unrestricted universal solving are not implemented.
+HELIX wraps a local Qwen server with chat, a public-source research notebook, numerical solvers and an OpenAI-compatible inference API. The chat workspace keeps conversation, attachments, commands and the menu on screen. Open the menu for temperature, history, research, benchmarks and other tools.
+
+Choose **Menu → Research** to run one question or start continuous exploration. Leave the topic blank to let Qwen choose. Each cycle plans two searches, compares the retrieved excerpts and saves a cited finding and follow-up question. Continuous mode resumes after HELIX restarts and can be stopped from the same panel. Configure SearXNG with `HELIX_SEARXNG_URL`. The notebook and learned search-arm choices persist on disk. Qwen weights follow the separate adapter lifecycle.
+
+Benchmark clients use `/v1` on the HELIX port (8092 locally, 8094 on the Spark). The `helix` model accepts the runner's transcript and tools. The `helix-research` model can also attach relevant public notebook excerpts. The same option is available in chat settings. [Benchmark setup and run commands](docs/CODING_BENCH.md)
 
 Version 0.3 adds an exact geometry lab, packed modular filters, online integer policy weights, and bounded batch consolidation. See `GEOMETRY_RELEASE_REPORT.md` for the executed comparison and `GEOMETRY_SOURCE_AUDIT.md` for the Reimann source mapping. The previous 0.2 release ZIP and its acceptance report are preserved historical artifacts.
 

@@ -252,7 +252,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             status, _, _ = self.call("/api/chat", {"messages": [{"role": "user", "content": "x" * 600001}]})
             self.assertEqual(status, 200)
         status, _, _ = self.call("/api/chat", {"messages": [{"role": "user", "content": "hi"}] * 40})
-        self.assertEqual(status, 400)
+        self.assertEqual(status, 200)  # full 1M-context policy: no message-count cap
 
     def test_serve_cli_accepts_host_and_token(self):
         from qwen_learning.__main__ import build_parser

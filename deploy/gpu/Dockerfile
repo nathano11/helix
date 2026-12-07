@@ -1,7 +1,7 @@
 # HELIX GPU tuning image (aarch64 / NVIDIA GB10 Spark) - lean variant
 #
 # Base dominates size (~18 GB): it is the validated NGC CUDA 13 / torch 2.9
-# arm64 stack. This image adds only four HELIX modules (no pip install, no
+# arm64 stack. This image adds only the tuning modules (no pip install, no
 # package metadata, no build tools), runs unprivileged, and keeps every cache
 # in /tmp so the root filesystem can be mounted read-only.
 #
@@ -32,6 +32,7 @@ COPY --chown=${UID}:${GID} qwen_learning/__init__.py \
      qwen_learning/gpu_cli.py \
      qwen_learning/gpu_tuner.py \
      qwen_learning/gpu_autotune.py \
+     qwen_learning/torch_int2.py \
      ./qwen_learning/
 
 USER ${UID}:${GID}

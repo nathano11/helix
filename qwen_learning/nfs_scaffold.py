@@ -29,7 +29,8 @@ from math import gcd, isqrt
 
 import numpy as np
 
-from .vendor.reimann_mpqs import _gf2_kernel_combinations, primes_upto
+from .gf2 import dependency_masks, selected_indices
+from .vendor.reimann_mpqs import primes_upto
 
 
 def _integer_root(n: int, d: int) -> int:
@@ -364,10 +365,10 @@ def nfs(n: int, d: int = 3, rational_lim: int = 200, algebraic_lim: int = 400,
                               383, 389, 397, 401, 409, 419, 421, 431, 433, 439,
                               443, 449, 457, 461, 463, 467, 479, 487, 491, 499)
                   if p % 4 == 3]
-    for combo in _gf2_kernel_combinations(rows):
+    for combo in dependency_masks(rows, tick=tick):
         if tick is not None:
             tick()
-        chosen = [rel for keep, rel in zip(combo, relations) if keep]
+        chosen = [relations[i] for i in selected_indices(combo)]
         X, tot_r, tot_a = 1, [0] * len(rational_primes), [0] * len(algebraic_primes)
         for (a, b, e_r, e_a, s_r, s_a) in chosen:
             X = X * (a - b * m) % n

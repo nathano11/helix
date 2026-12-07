@@ -3,8 +3,12 @@
 The harness serves a single self-contained HTTP API (Windows and Linux).
 Bind loopback (--host 127.0.0.1, default) or --host 0.0.0.0 for remote
 hosts such as the Spark node. The session token is embedded in the
-served dashboard (GET /) as __TOKEN__; every API call sends it as the
-X-Qwen-Token header.
+served dashboard (GET /). Dashboard API calls send it in X-Qwen-Token.
+OpenAI-compatible clients use `Authorization: Bearer <key>` on `/v1`.
+Set `HELIX_INFERENCE_API_KEY` in the HELIX server environment and supply
+the same value as the runner's `OPENAI_API_KEY`. A dedicated key is required
+for a network-facing bind. Loopback also accepts the dashboard token when
+no dedicated key is configured, subject to the active user-session policy.
 
 ## Endpoints
 
@@ -13,14 +17,18 @@ X-Qwen-Token header.
 | GET | /health | — | Liveness (no token). |
 | GET | / | — | The dashboard (embeds the token). |
 | GET | /geometry | — | The geometry lab UI. |
+| GET | /v1/models | - | Advertises `helix` and `helix-research` to benchmark clients. |
+| POST | /v1/chat/completions | {model, messages, tools?, stream?, ...} | Caller-owned conversation and function tools with OpenAI JSON or SSE responses. `helix` passes the supplied messages to the configured local model. `helix-research` can attach relevant public-source quotations from the HELIX notebook. |
 | GET | /api/status | — | Learner snapshot, memory stats, capabilities. |
 | GET | /api/memory/stats | — | Memory statistics. |
 | POST | /api/job | {job, learn, explore, meta} | Run one exact job; the receipt is independently verified. |
 | POST | /api/organism | {job, generations, branching, max_nodes, seed, timeout_ms} | One organism episode; every node carries its own verified receipt. |
 | POST | /api/solve | {prompt, learn, explore, meta} | Model-proposed pattern fit with held-out verification. |
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
-| POST | /api/chat | {messages, model?, chat_id?} | Chat through the upstream model; rollback on divergence. An optional model field routes the chat when HELIX_MODEL_ROUTES is armed. With a local user session the turn is saved to that user's chat history and the response carries chat_id + user; chat-stream does the same (the SSE start/stats events carry chat_id). |
-| POST | /api/chat-stream | {messages, model?, chat_id?} | Server-Sent Events over the real upstream token stream: delta events, heartbeats, and a final stats event with true wall time and tokens/sec (upstream usage tokens when reported, else the chars/4 estimate), plus chat_id/user when a local user session is active. |
+| POST | /api/chat | {messages, model?, chat_id?, temperature?, images?, use_research?} | Send conversation history and the latest turn. Temperature ranges from 0 to 2. Supply up to four base64 PNG, JPEG or WebP attachments totaling 4 MiB for the latest turn. History stores text. Optional public notebook grounding adds relevant excerpts for this request. |
+| POST | /api/chat-stream | Same as /api/chat | SSE events carry the chat ID, text deltas, timing and token counts. A submitted slash command returns a command event. |
+| GET | /api/research?q=… | – | Current run state, latest cited finding and optional notebook matches. |
+| POST | /api/research | {op, topic?, interval_seconds?} | Operator actions are `once`, `start` and `stop`. A seed topic is optional. Continuous runs accept a 10–86,400 second interval, default 300, and resume across process restarts. |
 | POST | /api/vision | {prompt, images, source} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The optional source URL fetches one live camera frame through the observe action (http, local/LAN hosts, 8 MiB cap) and chains it into the call automatically - observe -> vision in one command; the response carries vision_source. |
 | POST | /api/mcp | {request} | HTTP bridge over the stdio MCP server (initialize / tools/list / tools/call / ping; single request or a batch of 1-16). The standard transport stays stdio: python -m qwen_learning.mcp. |
 | POST | /api/voice/transcribe | {audio_base64} | Speech-to-text through the Spark's whisper server (raw-audio POST; HELIX_VOICE_STT_URL). |

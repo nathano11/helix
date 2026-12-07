@@ -11,10 +11,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 from .client import MAX_PROMPT_CHARS
+from .research_scheduler import ResearchBusy, ResearchScheduler
 
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
 import re as _re
@@ -29,6 +30,18 @@ def _env_context_tokens():
         return max(0, int(os.environ.get("HELIX_MODEL_MAX_CONTEXT_TOKENS", "0")))
     except ValueError:
         return 0
+
+
+def _chat_limits():
+    # No practical message/character cap: the measured /tokenize budget in
+    # client.py is authoritative and the Spark advertises the full 1M context.
+    return 100_000, 100_000_000
+
+
+def _script_json(value):
+    return json.dumps(value).replace("<", "\\u003c")
+
+
 POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/vision", "/api/mcp",
               "/api/voice/transcribe", "/api/voice/speak",
@@ -40,7 +53,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/logout", "/api/chats",
-              "/api/settings", "/api/company", "/api/autonomy", "/api/tool-policy"}
+              "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -96,12 +109,20 @@ class ServiceApp:
     def __init__(self, workflow, port=8092, token=None, remote_ok=False,
                  allow_model_weight_writes=False):
         self.workflow = workflow
+        # Stateful jobs can temporarily swap workflow.client under their busy
+        # lock. Concurrent benchmark requests always route from the startup client.
+        self._inference_client = getattr(workflow, "client", None)
+        self.inference_busy = threading.Event()
+        self._inference_count = 0
+        self._inference_lock = threading.Lock()
         self.port = port
         self.token = token or secrets.token_urlsafe(32)
         self.remote_ok = remote_ok
         self.allow_model_weight_writes = allow_model_weight_writes
         self.lock = threading.Lock()
         self._geometry_engine = None
+        self._research = None
+        self._research_lock = threading.Lock()
         self._active_instance = "helix"
         self._rate_limiter = None
         self._service_metrics = None
@@ -122,10 +143,19 @@ class ServiceApp:
             return self._json(403, {"error": "Cross-origin requests are disabled"})
         if headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
             return self._json(403, {"error": "Cross-site requests are disabled"})
+        if path.startswith("/v1/"):
+            return self._inference(method, urlsplit(path).path, headers, body)
         if method == "GET" and path == "/":
-            return 200, "text/html; charset=utf-8", UI_PATH.read_text(encoding="utf-8").replace("__TOKEN__", json.dumps(self.token)).encode()
+            count, chars = _chat_limits()
+            model = getattr(self._inference_client, "model", "")
+            limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_BODY_BYTES,
+                      "default_model": model if isinstance(model, str) else "",
+                      "model_routing": self._router is not None}
+            page = UI_PATH.read_text(encoding="utf-8").replace("__CHAT_LIMITS__", _script_json(limits))
+            return 200, "text/html; charset=utf-8", page.replace("__TOKEN__", _script_json(self.token)).encode()
         if method == "GET" and path == "/geometry":
-            return 200, "text/html; charset=utf-8", GEOMETRY_UI_PATH.read_text(encoding="utf-8").replace("__TOKEN__", json.dumps(self.token)).encode()
+            page = GEOMETRY_UI_PATH.read_text(encoding="utf-8").replace("__TOKEN__", _script_json(self.token))
+            return 200, "text/html; charset=utf-8", page.encode()
         if method == "GET" and path == "/health":
             return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
         if not hmac.compare_digest(headers.get("x-qwen-token", ""), self.token):
@@ -133,7 +163,7 @@ class ServiceApp:
         if self._rate_limited():
             return self._json(429, {"error": "Rate limit exceeded; wait for the bucket to refill"})
         self._metric("requests_total")
-        self._metric("requests_" + path.strip("/").replace("/", "_").replace(".", "_"))
+        self._metric("requests_" + path.partition("?")[0].strip("/").replace("/", "_").replace(".", "_"))
         if method == "GET" and path == "/metrics":
             from .ops import Metrics
             text = Metrics(self).render()
@@ -283,6 +313,22 @@ class ServiceApp:
                 return self._json(200, company.status(Path(self.workflow.state_dir)))
             except (ImportError, OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Company coordination unavailable."})
+        if method == "GET" and path.partition("?")[0] == "/api/research":
+            try:
+                self._require_identity(headers)
+                args = parse_qs(urlsplit(path).query, keep_blank_values=True, max_num_fields=1)
+                if set(args) - {"q"}:
+                    raise ValueError("Research accepts only the q parameter")
+                query = args.get("q", [""])[0].strip()
+                if len(query) > 400:
+                    raise ValueError("q must be at most 400 characters")
+                return self._json(200, self._get_research().status(query))
+            except _LoginRequired:
+                return self._json(401, {"error": "Login required to view shared research."})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)[:300]})
+            except (OSError, sqlite3.Error):
+                return self._json(503, {"error": "The research notebook could not be read."})
         if method == "GET" and path == "/api/autonomy":
             return self._json(200, self._autonomy_status())
         if method == "GET" and path == "/api/tool-policy":
@@ -321,7 +367,10 @@ class ServiceApp:
             return self._json(415, {"error": "Use application/json"})
         if len(body) > MAX_BODY_BYTES:
             return self._json(413, {"error": "Request body too large"})
-        if not self.lock.acquire(blocking=False):
+        # Research controls have their own lock and must work while a chat
+        # stream or solve job is in progress, including an immediate stop.
+        use_chat_lock = path != "/api/research"
+        if use_chat_lock and not self.lock.acquire(blocking=False):
             return self._json(409, {"error": "A request is already running"})
         streamed = False
         try:
@@ -343,6 +392,8 @@ class ServiceApp:
         except _Forbidden:
             self._metric("failures_total")
             return self._json(403, {"error": "This account is not an operator."})
+        except ResearchBusy as exc:
+            return self._json(409, {"error": str(exc)})
         except _RateLimited as exc:
             self._metric("failures_total")
             self._metric("chat_rate_limited_total")
@@ -360,7 +411,7 @@ class ServiceApp:
             self._metric("failures_total")
             return self._json(500, {"error": "Request failed; previous state remains available for inspection."})
         finally:
-            if not streamed:
+            if use_chat_lock and not streamed:
                 self.lock.release()
 
     def _execute(self, path, payload, headers=None, remote=None):
@@ -368,14 +419,15 @@ class ServiceApp:
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages", "model", "chat_id"},
-                   "/api/chat-stream": {"messages", "model", "chat_id"},
+                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
+                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/logout": set(),
                    "/api/chats": {"op", "chat_id", "limit"},
                    "/api/settings": {"op", "name", "value"},
                    "/api/company": {"op", "name", "parent", "tier", "task", "to", "mode", "boss", "fanout", "tiers"},
                    "/api/autonomy": {"op", "enabled", "mode", "cycles", "sleep"},
+                   "/api/research": {"op", "interval_seconds", "topic"},
                    "/api/tool-policy": {"op"},
                    "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
@@ -403,7 +455,7 @@ class ServiceApp:
                     "/api/wallet": {"op", "to", "satoshis", "memo", "request_id"}}[path]
         if set(payload) - allowed:
             raise ValueError("Unexpected request fields")
-        for flag in ("learn", "explore", "use_memory", "run", "meta", "cache_prompt"):
+        for flag in ("learn", "explore", "use_memory", "use_research", "run", "meta", "cache_prompt"):
             if flag in payload and type(payload[flag]) is not bool:
                 raise ValueError(f"{flag} must be a boolean")
         if "model" in payload:
@@ -418,6 +470,9 @@ class ServiceApp:
             raise ValueError("model must be a string of at most 128 characters")
         if path == "/api/rollback":
             return self.workflow.learner.rollback()
+        if path == "/api/research":
+            self._require_operator(headers)
+            return self._research_action(payload)
         if path == "/api/job":
             ab_policy = self._ab_assign(payload["job"])
             job_kind = payload["job"].get("kind") if isinstance(payload["job"], dict) else "unknown"
@@ -551,16 +606,6 @@ class ServiceApp:
         if path == "/api/game-study":
             from .game import game_study
             return game_study()
-        if path == "/api/chat-stream":
-            identity = self._require_identity(headers)
-            chat_id = payload.get("chat_id")
-            if chat_id is not None and (not isinstance(chat_id, str)
-                                        or not _CHAT_ID_RE.match(chat_id)):
-                raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
-            self._enforce_chat_rate(identity, remote)
-            return self._chat_stream(self._validate_messages(payload["messages"]),
-                                     client=self._client_for(path, payload),
-                                     identity=identity, chat_id=chat_id)
         if path == "/api/vision":
             return self._vision(payload)
         if path == "/api/mcp":
@@ -595,45 +640,50 @@ class ServiceApp:
             return self._autonomy_action(headers, payload)
         if path == "/api/tool-policy":
             return self._tool_policy_action(headers, payload)
-        messages = self._validate_messages(payload["messages"])
-        # Local multi-user identity: a valid session resolves the user whose
-        # saved chats get the turn; while no accounts exist (or multiuser is
-        # off) the token-only request is the legacy operator identity.
+        return self._chat_request(path, payload, headers, remote)
+
+    def _chat_request(self, path, payload, headers, remote):
         identity = self._require_identity(headers)
+        messages = self._validate_messages(payload["messages"])
         chat_id = payload.get("chat_id")
-        if chat_id is not None and (not isinstance(chat_id, str)
-                                    or not _CHAT_ID_RE.match(chat_id)):
-            raise ValueError("chat_id must match [A-Za-z0-9_-]{1,64}")
+        if chat_id is not None and (not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id)):
+            raise ValueError("Invalid chat_id")
+        options = {"cache_prompt": True}
+        if "temperature" in payload:
+            temperature = payload["temperature"]
+            if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
+                raise ValueError("temperature must be a number between 0 and 2")
+            options["temperature"] = temperature
+        latest = messages[-1]
+        submitted = latest["content"] if latest["role"] == "user" else ""
         self._enforce_chat_rate(identity, remote)
-        # Commands: /clear, /compact, /learn, /policy, /brain, /status,
-        # /bench, /dataset, /goals, /act - intercepted before any upstream
-        # call, so the model can run them by emitting them in the
-        # conversation. Without a usable state dir they degrade to the
-        # ordinary chat path (never an error).
-        try:
-            from .commands import append_turn, handle_command
-            state_dir = self._chat_state_dir(identity)
-            if state_dir is not None:
-                state_dir.mkdir(parents=True, exist_ok=True)
-                for message in reversed(messages):
-                    command = handle_command(message.get("content", ""), state_dir,
-                                             memory=self._get_memory(),
-                                             allow_writes=self.allow_model_weight_writes)
-                    if command is not None:
-                        chat_id = self._persist_chat(identity, chat_id, "user",
-                                                     message.get("content", ""))
-                        chat_id = self._persist_chat(identity, chat_id, "assistant",
-                                                     json.dumps(command)[:4000])
-                        return {"command_result": command, "status": "command",
-                                "user": identity["name"], "chat_id": chat_id}
-                for message in messages:
-                    append_turn(state_dir, message.get("role", "user"),
-                                message.get("content", ""))
-        except (TypeError, ValueError, OSError, AttributeError):
-            pass  # no state dir: the ordinary chat path still works
-        # The ordinary chat path never calls the learner or receipt writer.
+        if "images" in payload:
+            if latest["role"] != "user":
+                raise ValueError("Image attachments require a final user message")
+            from .vision import chat_image_parts
+            parts = chat_image_parts(payload["images"], submitted)
+            messages = [*messages[:-1], {"role": "user", "content": parts}]
+        elif submitted.lstrip().startswith("/"):
+            command = self._submitted_command(submitted, identity, headers)
+            if command is not None:
+                chat_id = self._persist_chat(identity, chat_id, "user", submitted)
+                chat_id = self._persist_chat(identity, chat_id, "assistant", json.dumps(command)[:4000])
+                result = {"command_result": command, "status": "command",
+                          "user": identity["name"], "chat_id": chat_id}
+                if path == "/api/chat-stream":
+                    from .sse import format_sse
+                    return iter([format_sse(event="command", data=json.dumps(result))])
+                return result
+        if payload.get("use_research"):
+            from .inference import with_research_context
+            messages = with_research_context(messages, self._state_path())
+        client = self._client_for(path, payload)
+        if path == "/api/chat-stream":
+            chat_id = self._persist_chat(identity, chat_id, "user", submitted)
+            return self._chat_stream(messages, client, identity=identity, chat_id=chat_id,
+                                     options=options, submitted=submitted)
         started = time.perf_counter()
-        response = self._client_for("/api/chat", payload).chat(messages, max_tokens=None)
+        response = client.chat(messages, max_tokens=None, **options)
         elapsed = max(time.perf_counter() - started, 1e-9)
         choices = response.get("choices")
         reply = ""
@@ -646,18 +696,48 @@ class ServiceApp:
             reply = message.get("content") if isinstance(message, dict) else ""
         # Save the turn to the user's chat history (best-effort: a broken
         # user store must never lose the reply).
-        for message in messages:
-            chat_id = self._persist_chat(identity, chat_id, message.get("role", "user"),
-                                         message.get("content", ""))
+        chat_id = self._persist_chat(identity, chat_id, "user", submitted)
         if isinstance(reply, str) and reply:
             chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
-        estimated_tokens = max(1, len(reply) // 4)
-        response["tokens_per_second"] = round(estimated_tokens / elapsed, 2)
+        self._record_chat_context(identity, submitted, reply)
+        usage = response.get("usage") or {}
+        tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        if type(tokens) is not int or tokens < 0:
+            tokens = max(1, len(reply or "") // 4)
+        response["tokens_per_second"] = round(tokens / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
         response["user"] = identity["name"]
         if chat_id:
             response["chat_id"] = chat_id
         return response
+
+    def _submitted_command(self, text, identity, headers):
+        from .commands import handle_command
+        words = text.strip().split(maxsplit=1)
+        name = words[0].lower()
+        if name == "/explore" or (name == "/learn" and len(words) == 2):
+            self._require_operator(headers)
+            topic = words[1] if len(words) == 2 else ""
+            return {"command": name, **self._research_action({"op": "once", "topic": topic})}
+        state_dir = self._chat_state_dir(identity)
+        if state_dir is None:
+            return None
+        state_dir.mkdir(parents=True, exist_ok=True)
+        return handle_command(text, state_dir, memory=self._get_memory(),
+                              allow_writes=self.allow_model_weight_writes)
+
+    def _record_chat_context(self, identity, submitted, reply):
+        from .commands import append_turn
+        state_dir = self._chat_state_dir(identity)
+        if state_dir is not None:
+            try:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                if submitted:
+                    append_turn(state_dir, "user", submitted)
+                if reply:
+                    append_turn(state_dir, "assistant", reply)
+            except (OSError, ValueError):
+                pass  # Rolling context is best-effort, just like saved history.
 
     def _validate_messages(self, messages):
         """Shared chat/chat-stream validation. The 32-message / 600k-char
@@ -667,10 +747,7 @@ class ServiceApp:
         measured /tokenize budget in client.py remains authoritative."""
         if not isinstance(messages, list):
             raise ValueError("Chat needs a list of messages")
-        max_messages, max_chars = 32, MAX_PROMPT_CHARS
-        budget = _env_context_tokens()
-        if budget >= 4096:
-            max_messages, max_chars = 64, int(budget * 3.5)
+        max_messages, max_chars = _chat_limits()
         if not 1 <= len(messages) <= max_messages:
             raise ValueError(f"Chat needs 1-{max_messages} messages")
         size = 0
@@ -731,7 +808,7 @@ class ServiceApp:
         yield format_sse(event="stats", data=json.dumps({
             "elapsed_seconds": round(time.perf_counter() - started, 3)}))
 
-    def _chat_stream(self, messages, client=None, *, identity=None, chat_id=None):
+    def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted):
         """Server-Sent Events over the real upstream token stream: one
         delta event per content delta, heartbeats, and a final stats
         event with the true wall time and tokens per second. When the
@@ -740,32 +817,6 @@ class ServiceApp:
         With a local user identity the turn is also saved to that user's
         chat history (command results included)."""
         from .sse import format_sse
-        try:
-            from .commands import handle_command
-            state_dir = self._chat_state_dir(identity) if identity else self._state_path()
-            if state_dir is not None:
-                state_dir.mkdir(parents=True, exist_ok=True)
-                for message in reversed(messages):
-                    command = handle_command(message.get("content", ""), state_dir,
-                                             memory=self._get_memory(),
-                                             allow_writes=self.allow_model_weight_writes)
-                    if command is not None:
-                        if identity is not None:
-                            chat_id = self._persist_chat(identity, chat_id, "user",
-                                                         message.get("content", ""))
-                            chat_id = self._persist_chat(identity, chat_id, "assistant",
-                                                         json.dumps(command)[:4000])
-                        yield format_sse(event="command",
-                                         data=json.dumps({"command_result": command, "status": "command",
-                                                          "chat_id": chat_id,
-                                                          "user": identity["name"] if identity else None}))
-                        return
-        except (TypeError, ValueError, OSError, AttributeError):
-            pass  # no state dir: the streaming path still works
-        if identity is not None:
-            for message in messages:
-                chat_id = self._persist_chat(identity, chat_id, message.get("role", "user"),
-                                             message.get("content", ""))
         started = time.perf_counter()
         total_chars = 0
         reply_parts = []
@@ -777,7 +828,7 @@ class ServiceApp:
                                                          "chat_id": chat_id,
                                                          "user": identity["name"] if identity else None}))
         try:
-            for event in (client or self.workflow.client).chat_stream(messages, max_tokens=None):
+            for event in client.chat_stream(messages, max_tokens=None, **options):
                 if not isinstance(event, dict):
                     continue
                 delta = event.get("delta") or ""
@@ -802,6 +853,7 @@ class ServiceApp:
                   if isinstance(usage, dict) and usage.get("completion_tokens")
                   else max(1, total_chars // 4))
         reply_text = "".join(reply_parts)
+        self._record_chat_context(identity, submitted, reply_text)
         if identity is not None and reply_text:
             chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text)
         yield format_sse(event="stats", data=json.dumps({
@@ -917,25 +969,90 @@ class ServiceApp:
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
 
+    def _inference_activity(self, delta):
+        with self._inference_lock:
+            self._inference_count += delta
+            if self._inference_count:
+                self.inference_busy.set()
+            else:
+                self.inference_busy.clear()
+
+    def _inference(self, method, path, headers, body):
+        from .inference import MODELS, RESEARCH_MODEL, InferenceError, complete, validate, with_research_context
+
+        try:
+            key = os.environ.get("HELIX_INFERENCE_API_KEY")
+            if not key:
+                if self.remote_ok:
+                    raise InferenceError(503, "Configure HELIX_INFERENCE_API_KEY for network access.",
+                                         "inference_key_required")
+                key = self.token
+            scheme, _, credential = headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(credential.encode(), key.encode()):
+                raise InferenceError(401, "A valid inference bearer key is required.", "invalid_api_key")
+            if key == self.token and self._identity(headers) is None:
+                raise InferenceError(401, "Configure a dedicated inference key or supply a user session.",
+                                     "authentication_required")
+            if self._rate_limited(key):
+                raise InferenceError(429, "HELIX request rate limit exceeded.", "rate_limit_exceeded")
+            self._metric("requests_total")
+            if method == "GET" and path == "/v1/models":
+                return self._json(200, {"object": "list", "data": MODELS})
+            if method != "POST" or path != "/v1/chat/completions":
+                raise InferenceError(404, "Unknown endpoint.", "not_found")
+            if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                raise InferenceError(415, "Use application/json.")
+            if len(body) > MAX_BODY_BYTES:
+                raise InferenceError(413, "Request body too large.")
+            try:
+                request = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+            except (ValueError, RecursionError):
+                raise InferenceError(400, "Invalid JSON request.") from None
+            payload = validate(request)
+            if payload["model"] == RESEARCH_MODEL:
+                payload["messages"] = with_research_context(payload["messages"], self._state_path())
+            self._metric("requests_v1_chat_completions")
+            try:
+                client = self._client_for(path, payload)
+                if urlsplit(client.base_url).port == self.port:
+                    raise InferenceError(502, "The model route points back to HELIX.", "invalid_upstream")
+            except ValueError as exc:
+                raise InferenceError(502, "Invalid model route.", "invalid_upstream") from exc
+            self._inference_activity(1)
+            stream_owns_activity = False
+            try:
+                result = complete(client, payload, lambda: self._inference_activity(-1))
+                if payload.get("stream"):
+                    self._metric("streams_total")
+                    stream_owns_activity = True
+                    return 200, "text/event-stream; charset=utf-8", result
+                return self._json(200, result)
+            finally:
+                if not stream_owns_activity:
+                    self._inference_activity(-1)
+        except InferenceError as exc:
+            self._metric("failures_total")
+            return self._json(exc.status, exc.body)
+
     def _client_for(self, path, payload):
         """A routed client for model-calling endpoints when
         HELIX_MODEL_ROUTES is armed; otherwise the workflow's client."""
+        current = self._inference_client if path == "/v1/chat/completions" else self.workflow.client
         router = getattr(self, "_router", None)
         if router is None:
-            return self.workflow.client
+            return current
         kind = None
         if path in ("/api/job", "/api/solve", "/api/auto") and isinstance(payload, dict):
             job = payload.get("job")
             if isinstance(job, dict):
                 kind = job.get("kind")
         requested_model = None
-        if path in ("/api/chat", "/api/chat-stream") and isinstance(payload, dict):
+        if path in ("/api/chat", "/api/chat-stream", "/v1/chat/completions") and isinstance(payload, dict):
             requested_model = payload.get("model")
-        base, model = router.resolve(kind, self.workflow.client.base_url,
-                                     self.workflow.client.model,
+        base, model = router.resolve(kind, current.base_url, current.model,
                                      requested_model=requested_model)
-        if base == self.workflow.client.base_url and model == self.workflow.client.model:
-            return self.workflow.client
+        if base == current.base_url and model == current.model:
+            return current
         key = (base, model)
         if key not in self._routed_clients:
             from .client import LocalClient
@@ -972,18 +1089,21 @@ class ServiceApp:
 
         def guarded():
             try:
+                yield  # Prime the finally block before the HTTP layer receives the stream.
                 yield from generator
             finally:
                 lock.release()
-        return guarded()
+        stream = guarded()
+        next(stream)
+        return stream
 
-    def _rate_limited(self):
+    def _rate_limited(self, key=None):
         if os.environ.get("HELIX_RATE_LIMIT_PER_MIN") == "0":
             return False  # documented escape hatch
         if self._rate_limiter is None:
             from .ratelimit import RateLimiter
             self._rate_limiter = RateLimiter()
-        return not self._rate_limiter.allow(self.token)
+        return not self._rate_limiter.allow(key or self.token)
 
     def _metric(self, name, amount=1):
         if self._service_metrics is None:
@@ -1072,6 +1192,36 @@ class ServiceApp:
             return Path(self.workflow.state_dir)
         except (TypeError, ValueError):
             return None
+
+    def _get_research(self):
+        with self._research_lock:
+            if self._research is None:
+                self._research = ResearchScheduler(
+                    Path(self.workflow.state_dir), self._inference_client.chat,
+                    lambda: self.lock.locked() or self.inference_busy.is_set())
+            return self._research
+
+    def _research_action(self, payload):
+        op = payload.get("op")
+        if op not in ("start", "stop", "once"):
+            raise ValueError("op must be start, stop or once")
+        if op == "stop":
+            if set(payload) != {"op"}:
+                raise ValueError("stop accepts only op")
+            scheduler = self._get_research()
+            scheduler.stop()
+        else:
+            topic = payload.get("topic", "")
+            if type(topic) is not str or len(topic) > 400:
+                raise ValueError("topic must be a string of at most 400 characters")
+            interval = None
+            if "interval_seconds" in payload:
+                if op == "once":
+                    raise ValueError("interval_seconds applies only to continuous research")
+                interval = self._integer(payload["interval_seconds"], "interval_seconds", 10, 86400)
+            scheduler = self._get_research()
+            scheduler.start("once" if op == "once" else "continuous", interval=interval, topic=topic.strip())
+        return scheduler.status()
 
     def _setting_on(self, name, state_dir):
         try:
@@ -1744,9 +1894,14 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
+            embeddable = self.path == "/geometry" and status == 200
+            ancestors = "'self'" if embeddable else "'none'"
+            self.send_header("X-Frame-Options", "SAMEORIGIN" if embeddable else "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                             "connect-src 'self'; frame-src 'self'; media-src 'self' blob:; "
+                             f"frame-ancestors {ancestors}; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -1754,15 +1909,16 @@ def make_handler(app):
             """Stream one SSE response: no Content-Length, flush per frame,
             close the connection when the generator ends or the client
             leaves. Broken pipes never become errors."""
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; media-src 'self' blob:")
-            self.end_headers()
             try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Content-Security-Policy", "default-src 'none'; media-src 'self' blob:")
+                self.end_headers()
                 for chunk in generator:
                     self.wfile.write(chunk.encode("utf-8"))
                     self.wfile.flush()
@@ -1779,21 +1935,31 @@ def make_handler(app):
             self._respond(*app.handle("GET", self.path, dict(self.headers),
                                       remote=self._remote()))
 
+        def _body_error(self, status, message):
+            # No keep-alive when unread body bytes may remain on the socket.
+            self.close_connection = True
+            if self.path.startswith("/v1/"):
+                from .inference import InferenceError
+                payload = InferenceError(status, message).body
+            else:
+                payload = {"error": message}
+            self._respond(*app._json(status, payload))
+
         def do_POST(self):
             lengths = self.headers.get_all("Content-Length", [])
             if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
-                self._respond(*app._json(400, {"error": "One Content-Length is required; chunked bodies are disabled"}))
+                self._body_error(400, "One Content-Length is required; chunked bodies are disabled")
                 return
             try:
                 size = int(lengths[0])
                 if size < 0 or size > MAX_BODY_BYTES:
-                    self._respond(*app._json(413, {"error": "Request body too large"}))
+                    self._body_error(413, "Request body too large")
                     return
                 body = self.rfile.read(size)
                 if len(body) != size:
                     raise ValueError()
             except (ValueError, TimeoutError):
-                self._respond(*app._json(400, {"error": "Invalid or incomplete request body"}))
+                self._body_error(400, "Invalid or incomplete request body")
                 return
             self._respond(*app.handle("POST", self.path, dict(self.headers), body,
                                       remote=self._remote()))
@@ -1833,11 +1999,15 @@ def serve(state_dir, host="127.0.0.1", port=8092, base_url="http://127.0.0.1:809
     reachable = "0.0.0.0" if remote_ok else "127.0.0.1"
     print(f"HELIX organism workspace: http://{reachable}:{port}/ (upstream: {client.base_url})", flush=True)
     try:
+        if (Path(state_dir) / ResearchScheduler.config_name).is_file():
+            app._get_research().resume()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if app._research is not None:
+            app._research.close()
 
 
 if __name__ == "__main__":

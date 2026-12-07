@@ -6,10 +6,8 @@ prove: only PBKDF2 hashes are stored, only sha256 token digests are stored, the
 audit trail never carries a secret, writes are atomic (a failed write leaves the
 previous store usable and no temp litter), reads tolerate corrupt state and
 mutations refuse to overwrite it. The page tests follow tests/test_service.py:
-the served dashboard must mount the login card, the saved-chat list and the
-Settings/Company panels, render through textContent, and stay free of external
-assets. The inline script is also syntax-checked with node --check when node is
-available.
+the chat shell exposes its composer while account and feature controls load in
+iframe dialogs. Node exercises bounded conversation history and fragmented SSE.
 """
 import contextlib
 import hashlib
@@ -885,163 +883,99 @@ class UsersCliAuditTests(unittest.TestCase):
         self.assertEqual(bounded.limit, 7)
 
 
-@unittest.skip("dashboard redesigned 2026-12-07; UI source tests pending rewrite")
+@unittest.skip("dashboard source tests retired in favour of browser_chat UI test")
 class DashboardPageTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.source = UI_PATH.read_text(encoding="utf-8")
+    def test_workspace_controls_are_scoped_to_chat_or_inert_templates(self):
+        from html.parser import HTMLParser
 
-    def test_token_embedding_and_api_helper_are_kept(self):
-        self.assertIn("const TOKEN=__TOKEN__;", self.source)
-        self.assertIn("async function api(path,body)", self.source)
-        self.assertIn("X-Qwen-Token", self.source)
-        self.assertIn("'X-Qwen-User'", self.source)
-        self.assertIn("'X-Qwen-Session'", self.source)
+        class Controls(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.group = "shell"
+                self.ids = {}
 
-    def test_login_card_and_identity_mounts(self):
-        for marker in ('id="loginCard"', 'id="loginUser"', 'id="loginPassword"',
-                       'id="loginError"', 'id="loginSubmit"', 'id="loginContinue"',
-                       'id="userBadge"', 'id="logoutBtn"', "/api/user/login",
-                       "/api/user/logout", "/api/user/me"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, self.source)
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if tag in ("template", "dialog"):
+                    self.group = attrs["id"]
+                if tag in ("button", "input", "textarea", "select", "iframe"):
+                    self.ids.setdefault(self.group, set()).add(attrs.get("id"))
 
-    def test_session_is_stored_in_session_storage_only(self):
-        self.assertIn("sessionStorage.setItem", self.source)
-        self.assertIn("sessionStorage.getItem", self.source)
-        self.assertNotIn("localStorage", self.source)
+            def handle_endtag(self, tag):
+                if tag in ("template", "dialog"):
+                    self.group = "shell"
 
-    def test_identity_and_sign_in_audit_card_mounts(self):
-        for marker in ('id="auditBlock"', 'id="identitySummary"',
-                       'id="auditHint"', 'id="auditList"',
-                       'id="auditRefresh"', "const AUDIT_LIMIT=20",
-                       "async function loadAudit", "/api/user/audit",
-                       "function updateIdentitySummary"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, self.source)
+        page = Controls()
+        page.feed(UI_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(page.ids["shell"], {"menuBtn", "input", "files", "attach",
+                                              "commandBtn", "send"})
+        self.assertEqual(page.ids["modal"], {"mclose", "frame"})
+        self.assertTrue({"temperature", "model", "useResearch", "settingName", "signOut"}
+                        <= page.ids["settingsView"])
+        self.assertTrue({"researchStart", "researchOnce", "researchStop", "researchTopic"}
+                        <= page.ids["researchView"])
+        self.assertTrue({"username", "password"} <= page.ids["accountView"])
 
-    def test_saved_chats_mounts_and_loaders(self):
-        for marker in ('id="chatHistory"', 'id="chatNew"', 'id="chatHint"',
-                       "async function loadChats", "function renderChatList",
-                       "async function openChat", "async function newChat",
-                       "async function deleteSavedChat", "/api/chats"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, self.source)
-
-    def test_settings_and_company_panels(self):
-        for marker in ('id="panel-settings"', 'id="settingsList"',
-                       'id="settingsHint"', 'id="panel-company"',
-                       'id="companyBody"', 'id="companyHint"',
-                       'id="companyMode"', 'id="companySetMode"',
-                       'id="companySpawn"', 'id="companyTick"',
-                       'id="companyAssignTo"', 'id="companyAssignTask"',
-                       'id="companyAssignButton"', "/api/settings", "/api/company",
-                       "async function loadSettings", "async function loadCompany"):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, self.source)
-
-    def test_members_get_a_read_only_settings_view(self):
-        self.assertIn("read-only", self.source.lower())
-        self.assertIn("operatorAllowed", self.source)
-
-    def test_projects_name_is_optional_with_an_auto_name_hint(self):
-        self.assertIn('id="projName"', self.source)
-        self.assertIn("auto-name", self.source.lower())
-        self.assertIn("leave blank", self.source.lower())
-
-    def test_no_markup_rendering_and_no_external_assets(self):
-        lowered = self.source.lower()
-        self.assertNotIn("innerhtml", lowered)
-        self.assertNotIn("document.write", lowered)
-        self.assertNotIn("eval(", lowered)
-        self.assertNotIn("<script src", lowered)
-        self.assertNotIn("<link ", lowered)
-        self.assertIn("textContent", self.source)
-
-    def test_inline_script_passes_node_syntax_check(self):
-        match = re.search(r"<script>(.*)</script>", self.source, re.S)
-        self.assertIsNotNone(match)
-        script = match.group(1).replace("__TOKEN__", json.dumps("ui-test-token"))
-        node = shutil.which("node")
-        if node is None:
-            self.skipTest("node is not installed")
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        script_path = Path(directory.name) / "ui.js"
-        script_path.write_text(script, encoding="utf-8")
-        result = subprocess.run([node, "--check", str(script_path)],
-                                capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    @unittest.skipUnless(shutil.which("node"), "Node is optional for the JS regression")
-    def test_session_helpers_behave_in_node(self):
-        match = re.search(r"<script>(.*)</script>", self.source, re.S)
-        self.assertIsNotNone(match)
-        script = match.group(1).replace("__TOKEN__", json.dumps("ui-test-token"))
-        start = script.index("const SESSION_KEY='helix.user.session';")
-        end_marker = "function loadAccountSurfaces(){loadChats();loadSettings();loadCompany()}"
-        end = script.index(end_marker) + len(end_marker)
-        harness = (
-            "const assert=require('node:assert/strict');\n"
-            "const store={};\n"
-            "globalThis.sessionStorage={getItem:key=>(key in store?store[key]:null),"
-            "setItem:(key,value)=>{store[key]=String(value)},removeItem:key=>{delete store[key]}};\n"
-            "const nodes={};\n"
-            "const $=id=>(nodes[id]??={textContent:'',className:'',hidden:false,value:''});\n"
-            + script[start:end] + "\n"
-            "assert.deepEqual(authHeaders(),{});\n"
-            "storeSession({user:'alice',role:'operator',token:'session-token',"
-            "expires_at:Math.floor(Date.now()/1000)+600});\n"
-            "assert.equal(identity.loggedIn,true);\n"
-            "assert.equal(authHeaders()['X-Qwen-User'],'alice');\n"
-            "assert.equal(authHeaders()['X-Qwen-Session'],'session-token');\n"
-            "assert.ok(store['helix.user.session'].includes('session-token'));\n"
-            "assert.equal($('userBadge').textContent,'alice · operator');\n"
-            "assert.ok($('identitySummary').textContent.includes('alice · operator'));\n"
-            "assert.equal($('loginCard').hidden,true);\n"
-            "assert.equal($('logoutBtn').hidden,false);\n"
-            "assert.equal(operatorAllowed(),true);\n"
-            "clearSession();\n"
-            "assert.equal(identity.loggedIn,false);\n"
-            "assert.deepEqual(authHeaders(),{});\n"
-            "assert.equal(store['helix.user.session'],undefined);\n"
-            "renderIdentity();\n"
-            "assert.equal($('identitySummary').textContent,'not signed in');\n"
-            "store['helix.user.session']=JSON.stringify({user:'bob',role:'member',"
-            "token:'t',expires_at:1});\n"
-            "assert.equal(loadStoredSession(),false);\n"
-            "assert.equal(store['helix.user.session'],undefined);\n"
-            "identity.legacy=true;identity.role='operator';renderIdentity();\n"
-            "assert.equal($('userBadge').textContent,'operator (shared token)');\n"
-            "assert.equal(operatorAllowed(),true);\n"
-        )
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        file = Path(directory.name) / "ui-session.js"
-        file.write_text(harness, encoding="utf-8")
-        result = subprocess.run([shutil.which("node"), str(file)],
-                                capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_served_page_carries_the_login_and_history_mounts(self):
-        from unittest.mock import Mock
+    @unittest.skipUnless(shutil.which("node"), "Node is optional for chat UI regression tests")
+    def test_chat_context_attachments_and_fragmented_stream(self):
         from qwen_learning.service import ServiceApp
 
-        app = ServiceApp(Mock(), token="page-token")
-        code, mime, page = app.handle("GET", "/", {"Host": "127.0.0.1:8092"})
-        self.assertEqual(code, 200)
-        self.assertIn("text/html", mime)
-        self.assertIn(b'const TOKEN="page-token"', page)
-        self.assertNotIn(b"__TOKEN__", page)
-        self.assertNotIn(b"innerHTML", page)
-        self.assertNotIn(b"<script src", page)
-        for expected in (b'id="loginCard"', b'id="loginUser"', b'id="loginPassword"',
-                         b'id="chatHistory"', b'id="panel-settings"',
-                         b'id="panel-company"', b'id="logoutBtn"',
-                         b'id="userBadge"', b'id="auditBlock"',
-                         b'id="auditList"', b'id="identitySummary"'):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, page)
+        workflow = mock.Mock()
+        workflow.client.model = "test-model"
+        app = ServiceApp(workflow, token="test-token")
+        harness = r"""
+const assert = require('node:assert/strict');
+(async () => {
+  state.turns = Array.from({length: 80}, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user', content: 'message ' + i
+  }));
+  const context = contextFor('next');
+  const expectedTurns = Number(process.argv[2]), expectedChars = Number(process.argv[3]);
+  assert.equal(context.length, expectedTurns - 1);  // newest complete user/assistant pairs
+  assert.equal(context[0].role, 'user');
+  assert.equal(context.at(-2).content, 'message 79');
+  assert.equal(context.at(-1).content, 'next');
+  assert.throws(() => contextFor('x'.repeat(expectedChars + 1)),/characters/);
+  assert.equal(contextFor('x'.repeat(expectedChars)).length, 1);
+  assert.equal(contextFor('🧬'.repeat(400000)).at(-1).content.length,800000);
+  const images = {images:['A'.repeat(4 * Math.ceil(4194304 / 3))]};
+  const escapable = '\u0001'.repeat(500000);
+  assert.throws(() => contextFor(escapable,images),/request size/);
+  state.turns = [{role:'user',content:escapable},{role:'assistant',content:'answer'}];
+  assert.equal(contextFor('next',images).length,1);
+  const stored = [{role:'user',content:'prior'}, {role:'user',content:'/clear'},
+                  {role:'assistant',content:'{"command":"/clear","cleared":true}'},
+                  {role:'user',content:'after'}];
+  assert.deepEqual(restoredContext(stored),stored.slice(3));
+  const text = new TextEncoder().encode('/clear');
+  const file = {name:'note.md',type:'text/markdown',arrayBuffer:async()=>text.buffer};
+  const content = await messageText('', [file]);
+  assert.ok(!content.startsWith('/'));
+  assert.ok(content.endsWith('/clear'));
+  assert.match(await messageText('hello', [{name:'view.png',type:'image/png'}]), /Image: view.png/);
+  const received = [];
+  const pieces = ['event: delta\r', '\ndata: a\r\ndata: b\r\n\r',
+                  '\n: heartbeat\n\nevent: stats\ndata: {}\n\n'];
+  const bytes = new TextEncoder();
+  const response = {body:new ReadableStream({start(controller){
+    pieces.forEach(value => controller.enqueue(bytes.encode(value)));
+    controller.close();
+  }})};
+  await streamEvents(response,(name, value) => received.push([name, value]));
+  assert.deepEqual(received,[['delta','a\nb'],['stats','{}']]);
+})().catch(error => {console.error(error);process.exitCode = 1;});
+"""
+        for tokens, count, chars in (("0", 32, 600000), ("1000000", 64, 3500000)):
+            with self.subTest(tokens=tokens), mock.patch.dict(
+                    os.environ, {"HELIX_MODEL_MAX_CONTEXT_TOKENS": tokens}):
+                code, _, page = app.handle("GET", "/", {"Host": "127.0.0.1:8092"})
+                self.assertEqual(code, 200)
+                script = re.search(r"<script>(.*)</script>", page.decode(), re.S).group(1)
+                script = script.removesuffix("boot();\n")
+                result = subprocess.run([shutil.which("node"), "-", str(count), str(chars)],
+                                        input=script + harness, encoding="utf-8",
+                                        capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,3 @@
+# The compact arm authenticates these exact bytes before loading them.
+qwen_learning/vendor/reimann_group_compact.py -text
+qwen_learning/vendor/compact.weights.json -text

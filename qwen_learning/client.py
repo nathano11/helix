@@ -53,17 +53,28 @@ class LocalClient:
         self.timeout = timeout
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
+    def open_chat_completion(self, payload):
+        """Open the local chat endpoint; the caller owns and closes the response."""
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        req = Request(self.base_url + "/v1/chat/completions", body,
+                      {"Content-Type": "application/json"})
+        timeout = self.timeout
+        if type(payload.get("max_tokens")) is int:
+            timeout = max(timeout, min(900, 45 + payload["max_tokens"] / 60))
+        return self.opener.open(req, timeout=timeout)
+
     def request(self, path, payload=None):
         if path not in {"/health", "/v1/models", "/v1/chat/completions", "/lora-adapters", "/props", "/apply-template", "/tokenize"}:
             raise ValueError("Unsupported model endpoint")
         if path == "/lora-adapters" and payload is not None:
             raise ValueError("Global adapter changes are disabled")
-        body = None if payload is None else json.dumps(payload, allow_nan=False, ensure_ascii=False).encode()
-        req = Request(self.base_url + path, body, {"Content-Type": "application/json"})
-        timeout = self.timeout
-        if path == "/v1/chat/completions" and payload and type(payload.get("max_tokens")) is int:
-            timeout = max(timeout, min(900, 45 + payload["max_tokens"] / 60))
-        with self.opener.open(req, timeout=timeout) as response:
+        if path == "/v1/chat/completions" and payload is not None:
+            upstream = self.open_chat_completion(payload)
+        else:
+            body = None if payload is None else json.dumps(payload, allow_nan=False, ensure_ascii=False).encode()
+            req = Request(self.base_url + path, body, {"Content-Type": "application/json"})
+            upstream = self.opener.open(req, timeout=self.timeout)
+        with upstream as response:
             size_cap = 16_000_000 if path in {"/apply-template", "/tokenize"} else 4_000_000
             raw = response.read(size_cap + 1)
         if len(raw) > size_cap:
@@ -98,8 +109,8 @@ class LocalClient:
         return {"mode": "measured", "slot_tokens": limit, "prompt_tokens": len(tokens),
                 "max_output_tokens": min(room, MAX_OUTPUT_TOKENS), "headroom_tokens": CONTEXT_HEADROOM}
 
-    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False, extra=None):
-        payload = {"model": self.model, "messages": messages, "temperature": 0,
+    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False, extra=None, temperature=0):
+        payload = {"model": self.model, "messages": messages, "temperature": temperature,
                    "max_tokens": max_tokens, "stream": False, "cache_prompt": cache_prompt is True}
         if isinstance(extra, dict):
             payload.update(extra)
@@ -119,7 +130,7 @@ class LocalClient:
         return response
 
     def chat_stream(self, messages, *, tools=None, tool_choice=None, max_tokens=512,
-                    adapter=None, cache_prompt=False):
+                    adapter=None, cache_prompt=False, temperature=0):
         """Stream a chat completion from the upstream OpenAI-compatible
         server and yield one dict per content delta:
         {"delta": str, "finish_reason": str|None, "usage": dict|None}.
@@ -129,8 +140,8 @@ class LocalClient:
         whole reply is yielded as a single delta and the generator flags
         {"stream_used": False} on the final event so callers stay honest.
         """
-        payload = {"model": self.model, "messages": messages, "temperature": 0,
-                   "max_tokens": max_tokens, "stream": True,
+        payload = {"model": self.model, "messages": messages, "temperature": temperature,
+                   "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
                    "cache_prompt": cache_prompt is True}
         if tools is not None:
             payload["tools"] = tools
@@ -142,21 +153,18 @@ class LocalClient:
         if max_tokens is None:
             budget = self.context_budget(payload)
             payload["max_tokens"] = budget["max_output_tokens"]
-        req = Request(self.base_url + "/v1/chat/completions",
-                      json.dumps(payload, allow_nan=False, ensure_ascii=False).encode(),
-                      {"Content-Type": "application/json"})
-        timeout = self.timeout
-        if type(payload["max_tokens"]) is int:
-            timeout = max(timeout, min(900, 45 + payload["max_tokens"] / 60))
         usage = None
-        with self.opener.open(req, timeout=timeout) as response:
+        with self.open_chat_completion(payload) as response:
             first = response.readline(16_000_000 + 1)
             if len(first) > 16_000_000:
                 raise ValueError("Model stream line exceeded size limit")
-            if not first.startswith(b"data:"):
+            if not first.startswith(b"data:") and response.headers.get_content_type() != "text/event-stream":
                 # The upstream ignored stream mode: one plain JSON body.
                 try:
-                    whole = json.loads(first + response.read(16_000_000))
+                    raw = first + response.read(16_000_001 - len(first))
+                    if len(raw) > 16_000_000:
+                        raise ValueError("Oversized model response")
+                    whole = json.loads(raw)
                 except (ValueError, UnicodeDecodeError):
                     raise ValueError("Model stream returned an unparseable response")
                 if not isinstance(whole, dict):
@@ -169,7 +177,7 @@ class LocalClient:
                            "stream_used": False, "context_budget": budget}
                 return
             for line in _iter_sse_lines(response, first):
-                data = line[6:].strip()
+                data = line[5:].strip()
                 if data == b"[DONE]":
                     break
                 try:
@@ -188,7 +196,7 @@ class LocalClient:
                     finish = choices[0].get("finish_reason")
                 if isinstance(chunk.get("usage"), dict):
                     usage = chunk["usage"]
-                if delta or finish:
+                if delta or finish or isinstance(chunk.get("usage"), dict):
                     yield {"delta": delta, "finish_reason": finish,
                            "usage": usage, "stream_used": True}
         if budget is not None:
@@ -220,7 +228,8 @@ def _iter_sse_lines(response, first_line):
     """Yield SSE payload lines from an open upstream response; the caller
     passed the first line already read. Non-data lines (heartbeats) are
     skipped, oversized lines raise."""
-    yield first_line
+    if first_line.startswith(b"data:"):
+        yield first_line
     while True:
         line = response.readline(16_000_000 + 1)
         if not line:

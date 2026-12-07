@@ -17,8 +17,8 @@ host venv or the llama server. HELIX stays the harness; the container is its GPU
 ## Image optimization (lean lab image)
 
 The image is deliberately not a second copy of the full HELIX runtime. It adds only
-four modules (`qwen_learning/__init__.py`, `gpu_cli.py`, `gpu_tuner.py`,
-`gpu_autotune.py`) on top of the validated NGC base:
+the package initializer, `gpu_cli.py`, `gpu_tuner.py`, `gpu_autotune.py` and
+`torch_int2.py` on top of the validated NGC base:
 
 - **no pip install**, no package metadata, no build toolchain, no extra layers;
 - **build is seconds after the base is present** (base layer pull is the only slow step);
@@ -80,7 +80,10 @@ bounded pass:
 - waits for an idle GPU (up to `--wait-idle`, default 300 s) and abstains if still busy;
 - measures the fp32 baseline, then samples up to four configs with a simple explore/exploit
   bandit: TF32, bf16 autocast, and `torch.compile` (default / reduce-overhead / max-autotune);
-- checks relative error against an fp64 reference (bf16 tolerance 0.1, fp32 1e-4);
+- checks relative error against a double-precision product (bf16 tolerance 0.1,
+  TF32 0.001, fp32 0.0001) and restores the caller's precision setting;
+- measures the packed learner-weight operation below with the same promotion gate.
+  Missing utilization telemetry and contended runs contribute no qualifying samples;
 - persists `gpu-tuning/autotune-state.json`, `autotune-history.jsonl` and an advisory
   `gpu-tuning/plan.json` (config only after >=2 correct uncontended wins >= 1.05x);
 - never changes torch globals for the harness, never upgrades packages, never applies the plan.
@@ -88,6 +91,22 @@ bounded pass:
 Sandbox: the systemd service runs the container with `--network none`, `--read-only`,
 `--tmpfs /tmp`, `--cap-drop=ALL`, `no-new-privileges`, 12 GB memory, 8 CPUs, 256 PIDs.
 Only `/state` is writable; the plan is a measured recommendation, not a silent change.
+
+## Packed learner weights
+
+`dequantize_int2(payload, device="cuda")` restores a HELIX int2 learner artifact
+directly to a float64 tensor. For a batch of rows already on the device, use
+`qwen_learning.torch_int2.decode_int2(packed, levels, count)`. Each byte selects
+four values from a 256-row table. This applies the byte lookup technique from
+the Homonculus Rust GF(2) kernel to the learner's existing four-centroid layout.
+CPU callers can use `device="cpu"`.
+
+Run `python -m qwen_learning.gpu_cli int2-bench --device cpu --repeats 9` for
+a CPU measurement or `int2-bench --device cuda --repeats 9` through the GPU
+container's entrypoint. The operation compares 64 rows of 4,095 values against
+shift-and-mask expansion, checks exact parity and reports median elapsed time
+for both on resident inputs, including codebook lookup table construction.
+Transfer and model generation time are outside this measurement.
 
 ## Continuous schedule (systemd)
 

@@ -58,7 +58,7 @@ class ServiceTests(unittest.TestCase):
         messages = [{"role": "user", "content": "hello"}]
         code, _ = self.call("/api/chat", {"messages": messages})
         self.assertEqual(code, 200)
-        self.workflow.client.chat.assert_called_once_with(messages, max_tokens=None)
+        self.workflow.client.chat.assert_called_once_with(messages, max_tokens=None, cache_prompt=True)
         self.workflow.run_job.assert_not_called()
         self.workflow.run_prompt.assert_not_called()
         self.workflow.learner.assert_not_called()
@@ -250,7 +250,6 @@ class ServiceTests(unittest.TestCase):
         for route, value in (("/api/job", {"job": {}, "learn": "false"}),
                              ("/api/job", {"job": {}, "output_path": "outside"}),
                              ("/api/chat", {"messages": [{"role": "tool", "content": "code"}]}),
-                             ("/api/chat", {"messages": [{"role": "user", "content": "x" * 600001}]}),
                              ("/api/rollback", {"version": "untrusted"})):
             with self.subTest(route=route, value=str(value)[:80]):
                 self.assertEqual(self.call(route, value)[0], 400)
@@ -309,10 +308,11 @@ class ServiceTests(unittest.TestCase):
         # The minimalist dashboard keeps the token ephemeral per page and
         # renders all dynamic results through textContent (no innerHTML).
         self.assertIn(b"textContent", page)
-        self.assertIn(b"organism harness", page)
-        self.assertIn(b'id="panel-organism"', page)
-        self.assertIn(b'id="panel-memory"', page)
         self.assertIn(b'id="panel-chat"', page)
+        self.assertIn(b'<dialog id="modal"', page)
+        self.assertIn(b'<iframe id="frame"', page)
+        self.assertIn(b'<template id="settingsView">', page)
+        self.assertIn(b'<template id="researchView">', page)
 
     def test_compact_and_policy_endpoints(self):
         with tempfile.TemporaryDirectory() as tmp:

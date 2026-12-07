@@ -59,6 +59,17 @@ Manual equivalent (still valid):
     sudo cp ~/helix/deploy/helix-autonomy.service /etc/systemd/system/helix-autonomy.service
     sudo systemctl daemon-reload && sudo systemctl restart llama.service helix.service helix-autonomy.service
 
+## HELIX inference on the Spark
+
+The deployment creates a private, persistent inference credential in `~/.config/helix/inference.env`, loads it into the HELIX service, and checks model discovery on port 8094. A fresh deployment provisions the credential once. From the Spark account, test an actual completion with the same service and key as a benchmark client.
+
+```sh
+. "$HOME/.config/helix/inference.env"
+OPENAI_API_KEY="$HELIX_INFERENCE_API_KEY" OPENAI_BASE_URL=http://127.0.0.1:8094/v1 python scripts/benchmark_smoke.py
+```
+
+A remote runner needs the same inference credential and a HELIX address reachable from its execution environment. [Benchmark runner instructions](CODING_BENCH.md)
+
 ## Model server
 
 Managed by `llama.service`, launched from the versioned

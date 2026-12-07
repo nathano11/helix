@@ -43,6 +43,27 @@ if ! sudo_run true >/dev/null 2>&1; then
   exit 1
 fi
 
+# The bearer key lives outside the checkout and survives upgrades. Publish the
+# complete file atomically, even if two installs run together.
+inference_env="$HOME/.config/helix/inference.env"
+if [ ! -f "$inference_env" ]; then
+  python3 - "$inference_env" <<'PY' || exit 1
+import os, secrets, sys, tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii") as tmp:
+    tmp.write("HELIX_INFERENCE_API_KEY=" + secrets.token_urlsafe(32) + "\n")
+    tmp.flush()
+    os.fsync(tmp.fileno())
+    try:
+        os.link(tmp.name, path)
+    except FileExistsError:
+        pass
+PY
+fi
+
 SYSTEMD=/etc/systemd/system
 changed=0
 install_unit() {
@@ -191,4 +212,12 @@ echo "helix=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0
 echo "llama=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8091/health)"
 echo "learned=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "X-Qwen-Token: $TOKEN" http://127.0.0.1:8094/api/learned)"
 curl -s --max-time 5 http://127.0.0.1:8091/props 2>/dev/null | grep -o '"n_ctx":[0-9]*' | head -1
-if [ "$hok" = 1 ]; then echo "DEPLOY_OK"; else echo "DEPLOY_FAIL"; exit 1; fi
+# Check discovery separately from upstream health, with no model generation.
+# curl reads the bearer header on stdin so it is absent from process arguments.
+inference_http=$(
+  . "$inference_env" &&
+  printf 'Authorization: Bearer %s\n' "$HELIX_INFERENCE_API_KEY" |
+    curl -s -o /dev/null -w '%{http_code}' --max-time 5 --header @- http://127.0.0.1:8094/v1/models
+)
+echo "HELIX /v1/models: HTTP $inference_http"
+if [ "$hok" = 1 ] && [ "$inference_http" = "200" ]; then echo "DEPLOY_OK"; else echo "DEPLOY_FAIL"; exit 1; fi

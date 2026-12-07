@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from importlib.util import find_spec
 
 import numpy as np
 
@@ -16,6 +17,27 @@ from qwen_learning.learner_artifacts import (
 
 
 class TestLearnerArtifacts(unittest.TestCase):
+    @unittest.skipUnless(find_spec("torch"), "optional torch")
+    def test_byte_lookup_all_byte_values_padding_and_device_parity(self) -> None:
+        import torch
+        from qwen_learning.torch_int2 import decode_int2
+
+        levels = np.array([-3.5, -0.25, 1.5, 5.0])
+        raw = np.arange(256, dtype=np.uint8).reshape(4, 64).T
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            packed = torch.tensor(raw, device=device)
+            table = torch.tensor(levels, device=device)
+            for count in (13, 14, 15, 16):
+                expected = [[levels[(int(row[i // 4]) >> ((i % 4) * 2)) & 3]
+                             for i in range(count)] for row in raw]
+                actual = decode_int2(packed, table, count)
+                np.testing.assert_array_equal(actual.cpu().numpy(), expected)
+            with self.assertRaises(ValueError):
+                decode_int2(packed, table, 17)
+            sample = quantize_int2(np.linspace(-4, 3, 13))
+            np.testing.assert_array_equal(dequantize_int2(sample, device=device).cpu().numpy(),
+                                          dequantize_int2(sample))
+
     def test_int2_quantization_is_compact_and_honest(self) -> None:
         rng = np.random.default_rng(3)
         values = rng.normal(size=1000)

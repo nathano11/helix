@@ -74,6 +74,7 @@ _BOUNDS = {
     "company_worker_sleep": (5, 3600),
     "company_worker_max_cycles": (0, 10000),
     "llama_port": (1, 65535),
+    "frontier_max_mersenne_exponent": (2, 2_000_000),
 }
 
 # Enumerated strings: anything else is refused at set() time.
@@ -284,6 +285,17 @@ REGISTRY = (
      "description": "model alias sent to the llama.cpp server by the operator shell scripts and the company worker client",
      "scope": "feature", "persistable": True},
     # -- deploy ------------------------------------------------------------
+    {"name": "frontier_root", "env": "HELIX_FRONTIER_ROOT", "kind": "str",
+     "default": "",
+     "description": "optional homonculus frontier checkout for the provider bridge",
+     "scope": "endpoint", "persistable": True},
+    {"name": "frontier_max_mersenne_exponent", "env": "HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", "kind": "int",
+     "default": 300_000,
+     "description": "Mersenne exponent safety cap for the frontier bridge (2..2,000,000)",
+     "scope": "feature", "persistable": True},
+    {"name": "inference_api_key", "env": "HELIX_INFERENCE_API_KEY", "kind": "str",
+     "default": "", "description": "bearer key for the OpenAI-compatible inference API",
+     "scope": "secret", "persistable": False},
     {"name": "sudo_pass", "env": "HELIX_SUDO_PASS", "kind": "str",
      "default": "",
      "description": "Spark sudo password for the deploy scripts; never persisted or echoed",

@@ -31,6 +31,8 @@ def image_payload(image: Union[str, Path, bytes], prompt: str) -> list[dict]:
         fmt = (opened.format or "").upper()
         if fmt not in SUPPORTED_IMAGE_FORMATS:
             raise ValueError(f"unsupported image format {fmt!r}; use png, jpg or webp")
+        if opened.width * opened.height > 16_000_000:
+            raise ValueError("images may contain at most 16 million pixels")
         opened.load()
     mime = "image/" + ("jpeg" if fmt == "JPEG" else fmt.lower())
     data_url = f"data:{mime};base64," + base64.b64encode(raw).decode()
@@ -38,6 +40,27 @@ def image_payload(image: Union[str, Path, bytes], prompt: str) -> list[dict]:
         {"type": "image_url", "image_url": {"url": data_url, "detail": "auto"}},
         {"type": "text", "text": prompt},
     ]
+
+
+def chat_image_parts(images, prompt: str) -> list[dict]:
+    """Validate a bounded set of local uploads and build one multimodal user turn."""
+    if not isinstance(images, list) or not 1 <= len(images) <= 4:
+        raise ValueError("Attach between one and four images")
+    from PIL.Image import DecompressionBombError
+    parts = [{"type": "text", "text": prompt}]
+    remaining = 4 * 1024 * 1024
+    for encoded in images:
+        if not isinstance(encoded, str) or len(encoded) > 4 * ((remaining + 2) // 3):
+            raise ValueError("Image uploads may total at most 4 MiB")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            if len(raw) > remaining:
+                raise ValueError("Image uploads may total at most 4 MiB")
+            parts.append(image_payload(raw, "")[0])
+        except (ValueError, OSError, DecompressionBombError) as exc:
+            raise ValueError("Invalid image attachment: " + str(exc)) from None
+        remaining -= len(raw)
+    return parts
 
 
 def pdf_payload(pdf: Union[str, Path], prompt: str,

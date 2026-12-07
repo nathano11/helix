@@ -15,7 +15,8 @@ COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
-        "/learn - run a bounded learning study; /policy LAYER DELTA | rollback - propose or undo a "
+        "/learn - run a numerical study. In web chat, /learn TOPIC or /explore [TOPIC] starts a public-source research cycle. "
+        "/policy LAYER DELTA | rollback - propose or undo a "
         "learned-weight change through the decision-invariant gate; /brain - show the learned policy; /status - harness "
         "status; /bench - quick self benchmark; /dataset - export the verified dataset; "
         "/goals create OBJECTIVE | list | advance ID | complete ID - long-term goals; "

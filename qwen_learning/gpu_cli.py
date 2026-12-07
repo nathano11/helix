@@ -10,7 +10,7 @@ surface matches the full CLI for the GPU commands:
   --state /state status
 
 The package init is import-safe without the full agent/learning modules, so this
-entrypoint works in the lean image that ships only four modules.
+entrypoint works in the lean tuning image.
 """
 from __future__ import annotations
 
@@ -37,6 +37,9 @@ def _parser() -> argparse.ArgumentParser:
     auto.add_argument("--wait-idle", type=float, default=300.0)
     auto.add_argument("--repeats", type=int, default=3)
 
+    packed = sub.add_parser("int2-bench", help="Measure batched learner weight decoding")
+    packed.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    packed.add_argument("--repeats", type=int, default=5)
     sub.add_parser("status")
     return parser
 
@@ -53,11 +56,14 @@ def main(argv: list[str] | None = None) -> int:
         result = run_autotune(budget_s=args.budget_s, state_dir=Path(args.state),
                               max_util=args.max_util, wait_idle_s=args.wait_idle,
                               repeats=args.repeats)
+    elif args.command == "int2-bench":
+        from .torch_int2 import benchmark_int2
+        result = benchmark_int2(args.device, args.repeats)
     else:
         from .gpu_tuner import _gpu_telemetry, torch_status
         result = {"torch": torch_status(), "gpu": _gpu_telemetry()}
     print(json.dumps(result, indent=2))
-    return 0
+    return 1 if args.command == "int2-bench" and not result["ok"] else 0
 
 
 if __name__ == "__main__":

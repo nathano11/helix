@@ -300,3 +300,32 @@ def test_dashboard_traffic_leaves_dedicated_runner_bucket_available(instance, mo
         request(app, "/v1/models")
     with raised.value as error:
         assert error.code == 429 and json.load(error)["error"]["code"] == "rate_limit_exceeded"
+
+
+def test_completions_endpoint_maps_to_chat_and_returns_text_completion(instance):
+    app, model = instance
+    payload = {"model": "helix", "prompt": "Retrieve entry zero.", "max_tokens": 8,
+               "temperature": 0}
+    with request(app, "/v1/completions", payload) as response:
+        data = json.load(response)
+    assert data["object"] == "text_completion"
+    assert data["model"] == "helix"
+    assert data["choices"][0]["text"] == "Atlas"
+    path, seen = model.seen[-1]
+    assert path == "/v1/chat/completions"
+    assert seen["messages"] == [{"role": "user", "content": "Retrieve entry zero."}]
+    assert seen["max_tokens"] == 8
+
+
+@pytest.mark.parametrize("payload", [
+    {"model": "helix", "prompt": ["a", "b"]},
+    {"model": "helix", "prompt": ""},
+    {"model": "helix", "prompt": "x", "n": 2},
+    {"model": "helix", "prompt": "x", "stream": True},
+    {"model": "unknown", "prompt": "x"},
+])
+def test_completion_validation_rejects_unsupported_shapes(instance, payload):
+    app, _ = instance
+    with pytest.raises(HTTPError) as caught:
+        request(app, "/v1/completions", payload)
+    assert caught.value.code in (400, 404)

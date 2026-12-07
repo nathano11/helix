@@ -95,6 +95,70 @@ def validate(payload):
     return cleaned
 
 
+COMPLETION_FIELDS = {
+    "model", "prompt", "max_tokens", "temperature", "top_p", "top_k",
+    "min_p", "stop", "seed", "frequency_penalty", "presence_penalty",
+    "repetition_penalty", "n", "stream", "logprobs", "echo", "user",
+    "cache_prompt", "suffix", "best_of", "logit_bias",
+}
+
+
+def validate_completion(payload):
+    """Validate the small, honest subset of OpenAI /v1/completions we support."""
+    if not isinstance(payload, dict):
+        raise InferenceError(400, "Request must be a JSON object.")
+    unknown = payload.keys() - COMPLETION_FIELDS
+    if unknown:
+        raise InferenceError(400, "Unsupported completion parameter: " + min(unknown)[:100])
+    model = payload.get("model")
+    if not isinstance(model, str) or not model:
+        raise InferenceError(400, "A model is required.")
+    if model not in MODEL_IDS:
+        raise InferenceError(404, "Unknown model. Use GET /v1/models.", "model_not_found")
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt:
+        raise InferenceError(400, "prompt must be a non-empty string")
+    if len(prompt) > 1_000_000:
+        raise InferenceError(400, "prompt is too large")
+    if payload.get("stream"):
+        raise InferenceError(400, "streaming is not supported on /v1/completions; use /v1/chat/completions",
+                             "stream_unsupported")
+    if payload.get("n") not in (None, 1):
+        raise InferenceError(400, "n must be 1")
+    if payload.get("suffix") or payload.get("best_of") not in (None, 1):
+        raise InferenceError(400, "suffix/best_of are not supported")
+    return payload
+
+
+def completion_payload(payload):
+    """Translate a validated completion into the chat payload HELIX forwards."""
+    chat = {"model": payload["model"],
+            "messages": [{"role": "user", "content": payload["prompt"]}]}
+    for key in ("max_tokens", "temperature", "top_p", "top_k", "min_p", "stop",
+                "seed", "frequency_penalty", "presence_penalty",
+                "repetition_penalty", "cache_prompt", "logit_bias"):
+        if key in payload:
+            chat[key] = payload[key]
+    return chat
+
+
+def completion_response(result, model):
+    """Convert one upstream chat result into an OpenAI text_completion result."""
+    choices = result.get("choices") if isinstance(result, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    message = choice.get("message") if isinstance(choice, dict) else {}
+    content = message.get("content") if isinstance(message, dict) else ""
+    if not isinstance(content, str):
+        content = ""
+    return {"id": str(result.get("id", "cmpl-helix")),
+            "object": "text_completion",
+            "created": int(result.get("created", 0) or 0),
+            "model": model,
+            "choices": [{"text": content, "index": 0, "logprobs": None,
+                          "finish_reason": choice.get("finish_reason") if isinstance(choice, dict) else None}],
+            "usage": result.get("usage") if isinstance(result, dict) else None}
+
+
 def with_research_context(messages, state_dir):
     """Add matched public source quotes to a request-local copy of the last user turn."""
     if state_dir is None:

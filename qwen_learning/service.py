@@ -1012,7 +1012,9 @@ class ServiceApp:
                 pass
 
     def _inference(self, method, path, headers, body):
-        from .inference import MODELS, RESEARCH_MODEL, InferenceError, complete, validate, with_research_context
+        from .inference import (MODELS, RESEARCH_MODEL, InferenceError, complete,
+                               completion_payload, completion_response, validate,
+                               validate_completion, with_research_context)
 
         try:
             key = os.environ.get("HELIX_INFERENCE_API_KEY")
@@ -1032,7 +1034,7 @@ class ServiceApp:
             self._metric("requests_total")
             if method == "GET" and path == "/v1/models":
                 return self._json(200, {"object": "list", "data": MODELS})
-            if method != "POST" or path != "/v1/chat/completions":
+            if method != "POST" or path not in ("/v1/chat/completions", "/v1/completions"):
                 raise InferenceError(404, "Unknown endpoint.", "not_found")
             if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
                 raise InferenceError(415, "Use application/json.")
@@ -1042,10 +1044,15 @@ class ServiceApp:
                 request = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
             except (ValueError, RecursionError):
                 raise InferenceError(400, "Invalid JSON request.") from None
-            payload = validate(request)
+            is_completion = path == "/v1/completions"
+            if is_completion:
+                completion = validate_completion(request)
+                payload = completion_payload(completion)
+            else:
+                payload = validate(request)
             if payload["model"] == RESEARCH_MODEL:
                 payload["messages"] = with_research_context(payload["messages"], self._state_path())
-            self._metric("requests_v1_chat_completions")
+            self._metric("requests_v1_completions" if is_completion else "requests_v1_chat_completions")
             try:
                 client = self._client_for(path, payload)
                 if urlsplit(client.base_url).port == self.port:
@@ -1056,6 +1063,8 @@ class ServiceApp:
             stream_owns_activity = False
             try:
                 result = complete(client, payload, lambda: self._inference_activity(-1))
+                if is_completion:
+                    return self._json(200, completion_response(result, payload["model"]))
                 if payload.get("stream"):
                     self._metric("streams_total")
                     stream_owns_activity = True
@@ -1071,7 +1080,7 @@ class ServiceApp:
     def _client_for(self, path, payload):
         """A routed client for model-calling endpoints when
         HELIX_MODEL_ROUTES is armed; otherwise the workflow's client."""
-        current = self._inference_client if path == "/v1/chat/completions" else self.workflow.client
+        current = self._inference_client if path in ("/v1/chat/completions", "/v1/completions") else self.workflow.client
         router = getattr(self, "_router", None)
         if router is None:
             return current

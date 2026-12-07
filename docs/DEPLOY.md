@@ -229,4 +229,4 @@ The organism can see. n_ctx stays 1048576.
   2.83 GB wheel verified available); HF weights downloading via
   hf-mirror.com (the HF LFS CDN is unresolvable from both networks -
   the mirror path is resumable and running in the background).
-- Nothing is trained until the weights land; no fabricated claims.
+- Nothing is trained until the weights land; no fabricated claims/v1/completions (text completion compatibility), .

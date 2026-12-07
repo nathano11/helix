@@ -133,6 +133,7 @@ class ServiceApp:
         self._research_lock = threading.Lock()
         self._login_failures = {}
         self._login_lock = threading.Lock()
+        self._foreground_token = None
         self._active_instance = "helix"
         self._rate_limiter = None
         self._service_metrics = None
@@ -1014,13 +1015,14 @@ class ServiceApp:
         if usable_state and before == 0 and after > 0:
             try:
                 from . import foreground
-                foreground.activate(state, "inference")
+                self._foreground_token = foreground.activate(state, "inference").get("token")
             except (OSError, ValueError):
                 pass
         elif usable_state and before > 0 and after == 0:
             try:
                 from . import foreground
-                foreground.release(state)
+                foreground.release(state, token=self._foreground_token)
+                self._foreground_token = None
             except (OSError, ValueError):
                 pass
 

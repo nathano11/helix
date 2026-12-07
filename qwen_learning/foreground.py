@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import time
 
 DEFAULT_TTL = 900.0
@@ -23,11 +24,11 @@ def _path(state_dir) -> Path:
 
 
 def activate(state_dir, source: str = "foreground", *, ttl: float = DEFAULT_TTL,
-             now: float | None = None) -> dict:
+             now: float | None = None, token: str | None = None) -> dict:
     """Mark a foreground inference request as active."""
     current = time.time() if now is None else float(now)
     payload = {"source": str(source)[:80], "expires": round(current + float(ttl), 3),
-               "pid": os.getpid()}
+               "pid": os.getpid(), "token": str(token or secrets.token_hex(8))}
     path = _path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -36,12 +37,26 @@ def activate(state_dir, source: str = "foreground", *, ttl: float = DEFAULT_TTL,
     return payload
 
 
-def release(state_dir) -> None:
-    """Remove the lease; safe when it does not exist."""
+def release(state_dir, *, token: str | None = None,
+            source: str | None = None) -> bool:
+    """Remove the lease only if it still belongs to the caller.
+
+    `token` matches the token returned by activate(); `source` matches the
+    owning producer. Without either this is the old unconditional removal.
+    Returns True when a lease was removed.
+    """
+    payload = active(state_dir)
+    if payload is None:
+        return False
+    if token is not None and payload.get("token") != token:
+        return False
+    if source is not None and payload.get("source") != source:
+        return False
     try:
         _path(state_dir).unlink()
     except FileNotFoundError:
-        pass
+        return False
+    return True
 
 
 def active(state_dir, *, now: float | None = None) -> dict | None:

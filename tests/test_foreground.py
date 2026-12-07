@@ -39,5 +39,17 @@ class ForegroundTests(unittest.TestCase):
             self.assertTrue(foreground.wait(state, poll=0.1))
 
 
+    def test_release_is_owner_aware(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            payload = foreground.activate(state, "inference", ttl=60, token="mine")
+            self.assertFalse(foreground.release(state, token="other"))
+            self.assertFalse(foreground.release(state, source="gpu-tune"))
+            self.assertIsNotNone(foreground.active(state))
+            self.assertTrue(foreground.release(state, token="mine"))
+            self.assertIsNone(foreground.active(state))
+            self.assertFalse(foreground.release(state, source="gpu-tune"))
+
+
 if __name__ == "__main__":
     unittest.main()

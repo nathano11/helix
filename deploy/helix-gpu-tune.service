@@ -10,7 +10,7 @@ WorkingDirectory=/home/nollspark/helix
 # starting new model turns before/during the measured GPU pass.
 ExecStartPre=/home/nollspark/helix/.venv/bin/python -c "from qwen_learning import foreground; foreground.activate('/home/nollspark/helix-state', 'gpu-tune', ttl=1800)"
 ExecStart=/usr/bin/docker run --rm --runtime nvidia --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=2g --cap-drop=ALL --security-opt=no-new-privileges --memory=12g --cpus=8 --pids-limit=256 -v /home/nollspark/helix-state:/state -e TRITON_CACHE_DIR=/state/triton-cache -e TORCHINDUCTOR_CACHE_DIR=/state/inductor-cache helix-gpu:local --state /state gpu-autotune --budget-s 240 --max-util 25 --wait-idle 300 --shapes 1024 2048
-ExecStopPost=/bin/rm -f /home/nollspark/helix-state/inference/foreground.json
+ExecStopPost=/home/nollspark/helix/.venv/bin/python -c "from qwen_learning import foreground; foreground.release('/home/nollspark/helix-state', source='gpu-tune')"
 TimeoutStartSec=1800
 Nice=10
 IOSchedulingClass=idle

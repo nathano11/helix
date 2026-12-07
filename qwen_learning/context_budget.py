@@ -63,8 +63,17 @@ class ContextBudget:
                                          if limit is None else limit)
 
     def trim(self, texts, limit: int | None = None) -> list:
-        """Drop the oldest items until the rest fits at the fill limit."""
-        kept = list(texts)
-        while kept and not self.fits(kept, limit):
-            kept.pop(0)
-        return kept
+        """Drop the oldest items until the rest fits at the fill limit (O(N))."""
+        items = list(texts)
+        budget = self.fill_limit() if limit is None else limit
+        if not items or budget <= 0:
+            return []
+        total = 0
+        keep_from = len(items)
+        for index in range(len(items) - 1, -1, -1):
+            cost = estimate_tokens(items[index])
+            if total + cost > budget:
+                break
+            total += cost
+            keep_from = index
+        return items[keep_from:]

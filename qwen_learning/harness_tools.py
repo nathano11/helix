@@ -99,12 +99,14 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {}, []),
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
-        tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS). Reports honest unavailability when the research checkout is absent.",
+        tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2/RTX GPU SIQS, GNFS, Sparse Block Lanczos, batch GCD). Reports honest unavailability when the research checkout is absent.",
              {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800},
               "use_gpu": {"type": "boolean"},
+              "use_cpu_cosieve": {"type": "boolean"},
+              "max_polys": {"type": "integer", "minimum": 1, "maximum": 32000000},
               "sieve_mode": {"type": "string", "enum": ["hybrid", "line", "special_q"]},
               "moduli": {"type": "array", "items": {"type": "integer", "minimum": 4}},
               "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer", "minimum": 0}}},
@@ -123,7 +125,7 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_self_improve", "Run/read the recursive self-improvement controller: per-domain exploit/explore/hold modes, preserved branches, bounded meta-policy adaptation (advisory only).",
              {"sub": {"type": "string", "enum": ["status", "cycle"]}}, ["sub"]),
         tool("harness_mersenne", "Prove/independently verify a Mersenne number M_p = 2^p - 1 with HELIX's native exact IBDWT Lucas-Lehmer engine (dual-radix verification).",
-             {"exponent": {"type": "integer", "minimum": 2, "maximum": 2000000}},
+             {"exponent": {"type": "integer", "minimum": 2, "maximum": 4000000}},
              ["exponent"]),
         tool("harness_learner_artifacts", "Pack learned scalar artifacts to 2 bits with measured NMSE/R^2 (lossy, not decision-invariant) or report the artifact format status.",
              {"sub": {"type": "string", "enum": ["status", "quantize"]},
@@ -480,9 +482,14 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return frontier_factor(int(arguments.get("n", 0)),
                                        float(arguments.get("budget_s", 60.0)))
             if sub == "spsc_factor":
-                return frontier_factor_spsc(int(arguments.get("n", 0)),
-                                            float(arguments.get("budget_s", 600.0)),
-                                            use_gpu=bool(arguments.get("use_gpu", True)))
+                raw_polys = arguments.get("max_polys")
+                return frontier_factor_spsc(
+                    int(arguments.get("n", 0)),
+                    float(arguments.get("budget_s", 600.0)),
+                    use_gpu=bool(arguments.get("use_gpu", True)),
+                    use_cpu_cosieve=bool(arguments.get("use_cpu_cosieve", True)),
+                    max_polys=(int(raw_polys) if raw_polys is not None else None),
+                )
             if sub == "gnfs_factor":
                 return frontier_factor_gnfs(int(arguments.get("n", 0)),
                                             float(arguments.get("budget_s", 300.0)),

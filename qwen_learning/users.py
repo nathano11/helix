@@ -69,6 +69,10 @@ __all__ = [
     "get_user",
     "get_user_by_session",
     "login",
+    "normalize_email",
+    "email_account",
+    "account_email",
+    "sign_in_with_email",
     "verify_session",
     "revoke_session",
     "revoke_user",
@@ -705,6 +709,117 @@ def _clamp_ttl(ttl):
     except (TypeError, ValueError):
         return SESSION_TTL_SECONDS
     return value if 60 <= value <= 2_592_000 else SESSION_TTL_SECONDS
+
+
+# ---------------------------------------------------------------------------
+# email sign-in: the account side (magic_link.py proves the address)
+# ---------------------------------------------------------------------------
+
+EMAIL_MAX_CHARS = 254
+EMAIL_RE = re.compile(
+    r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}"
+    r"@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def normalize_email(email):
+    """A lower-cased, plausible email address, or ValueError."""
+    if not isinstance(email, str):
+        raise ValueError("enter an email address")
+    text = email.strip().lower()
+    if not text or len(text) > EMAIL_MAX_CHARS or EMAIL_RE.fullmatch(text) is None:
+        raise ValueError("that does not look like an email address")
+    return text
+
+
+def email_account(email, *, state_dir=None):
+    """The name of the account that signs in with this address, or None."""
+    try:
+        wanted = normalize_email(email)
+    except ValueError:
+        return None
+    for row in _tolerant_accounts(state_dir):
+        if row.get("email") == wanted:
+            return row["name"]
+    return None
+
+
+def account_email(name, *, state_dir=None):
+    """The address one account signs in with, or None."""
+    wanted = _valid_name(name)
+    for row in _tolerant_accounts(state_dir) if wanted else ():
+        if row["name"] == wanted:
+            return row["email"] if isinstance(row.get("email"), str) else None
+    return None
+
+
+def _name_for_email(email, taken):
+    """An unused account name made from the address's local part."""
+    base = re.sub(r"[^a-z0-9_-]+", "-", email.split("@", 1)[0]).strip("-_")
+    if not base or not base[0].isalpha():
+        base = "u" + base
+    if len(base) < 2:
+        base += "ser"
+    base = base[:28]
+    name, suffix = base, 1
+    while name in taken:
+        suffix += 1
+        name = base + str(suffix)
+    return name
+
+
+def sign_in_with_email(email, *, state_dir=None, allow_new=False, attach_to=None,
+                       ttl=None, remote=None):
+    """Issue a session for the account that owns a proven email address.
+
+    The caller has already proven that the person controls the address
+    (magic_link.redeem does, with a one-time link). Three cases:
+    attach_to names an account: that account takes the address and signs in;
+    an account already uses the address: it signs in; otherwise a new account
+    is created when allow_new is true or no account exists at all. A new
+    account gets a name made from the address, a random password nobody knows
+    (it signs in by email) and the operator role only when it is the very
+    first account. Returns login()'s shape plus "created"; raises ValueError
+    with a safe message when none of the cases applies."""
+    state = _state(state_dir)
+    ttl = SESSION_TTL_SECONDS if ttl is None else _clamp_ttl(ttl)
+    wanted = normalize_email(email)
+    now = _now()
+    with _LOCK:
+        users = _strict_accounts(state)
+        owner = next((row for row in users if row.get("email") == wanted), None)
+        created = False
+        if attach_to is not None:
+            target = next((row for row in users if row["name"] == _valid_name(attach_to)), None)
+            if target is None:
+                raise ValueError("that account no longer exists")
+            if owner is not None and owner is not target:
+                raise ValueError("that address already belongs to another account")
+            target["email"] = wanted
+        elif owner is not None:
+            target = owner
+        else:
+            if users and not allow_new:
+                raise ValueError("no account uses that email address")
+            if len(users) >= MAX_USERS:
+                raise ValueError("the account store is full (" + str(MAX_USERS) + " accounts)")
+            target = {"name": _name_for_email(wanted, {row["name"] for row in users}),
+                      "role": "operator" if not users else "member",
+                      "password": _hash_password(secrets.token_urlsafe(32)),
+                      "created_at": round(now), "last_login": None, "email": wanted}
+            users.append(target)
+            created = True
+        target["last_login"] = round(now)
+        _save_accounts(state, users)
+        token, expires_at = _issue_session_locked(state, target["name"], now, ttl)
+        _record_login_event(state, "login_ok", target["name"], remote=remote,
+                            role=target["role"], now=now)
+        if created:
+            _audit(state, "user_created", {"name": target["name"], "role": target["role"],
+                                           "actor": "email-link"})
+        _audit(state, "user_login", {"name": target["name"], "role": target["role"],
+                                     "method": "email-link"})
+        return {"ok": True, "user": target["name"], "role": target["role"],
+                "token": token, "expires_at": expires_at, "created": created}
 
 
 def verify_session(token, *, state_dir=None):

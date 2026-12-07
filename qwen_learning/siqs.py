@@ -174,91 +174,89 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
     idx = np.arange(-M, M + 1, dtype=np.int64)
     target = max(isqrt(2 * n) // M, 7)
     half = max(isqrt(target), 5)
+    # Precompute factor-base Tonelli-Shanks roots and quantized log weights
+    # once per n instead of 4 * max_a times inside the polynomial loop.
+    fb_roots = [tonelli(n % p, p) for p in fb]
+    fb_quants = [int(round(log2(p) * LOG_SCALE)) for p in fb]
+    fb_entries = list(zip(range(len(fb)), fb, fb_roots, fb_quants))
+    # Incremental prime cursor reproducing the exact (q1, q2) sequence of
+    # _ith_odd_prime_like(n, half, a_no) / _ith_odd_prime_like(n, half+2, a_no, skip=q1)
+    # in O(max_a) instead of O(max_a^2) primality tests.
+    good_primes: list[int] = []
+    next_cand = half | 1
+    if next_cand % 4 == 1:
+        next_cand += 2
+    start2 = (half + 2) | 1
+
+    def _ensure_good_primes(count: int) -> None:
+        nonlocal next_cand
+        while len(good_primes) < count:
+            if is_prime(next_cand) and jacobi(n, next_cand) == 1:
+                good_primes.append(next_cand)
+            next_cand += 4
+
     rels = []
     partials = {}
+    distinct: set[int] = set()
     for a_no in range(max_a):
         if tick is not None:
             tick()
-        q1 = _ith_odd_prime_like(n, half, a_no)
-        q2 = _ith_odd_prime_like(n, half + 2, a_no, skip=q1)
+        _ensure_good_primes(a_no + 3)
+        offset2 = 1 if good_primes[0] < start2 else 0
+        q1 = good_primes[a_no]
+        q2_index = offset2 + a_no + (1 if a_no >= offset2 else 0)
+        q2 = good_primes[q2_index]
         a = q1 * q2
-        active = [(i, p) for i, p in enumerate(fb) if a % p]
-        # Large-prime a-inverses: one inversion modulo the product of the
-        # lp primes, then per-prime reductions (the CRT batch trick).
-        lp_ainv: dict[int, int] = {}
+        # Hoist per-a modular inverses out of the four-polynomial b loop.
+        active = [(i, p, rp, quant, pow(a % p, -1, p))
+                  for i, p, rp, quant in fb_entries if a % p]
+        active_ip = [(i, p) for i, p, _rp, _q, _ainv in active]
+        lp_active: list[tuple[int, int, int]] = []
         if double_lp and lp_primes:
-            lp_coprime = [p for p in lp_primes if a % p]
-            if lp_coprime:
-                big_modulus = 1
-                for p in lp_coprime:
-                    big_modulus *= p
-                big_inverse = pow(a % big_modulus, -1, big_modulus)
-                for p in lp_coprime:
-                    lp_ainv[p] = big_inverse % p
-        c0s = {}
+            lp_active = [(p, lp_roots[p], pow(a % p, -1, p))
+                         for p in lp_primes if a % p]
         for b in _b_roots(n, q1, q2):
             if tick is not None:
                 tick()
             c0 = (b * b - n) // a
-            c0s[b] = c0
-            # Quantized integer logs: sums are order-independent, so the
-            # slice loop, the bincount scatter, and the GPU scatter_add
-            # produce bit-identical sieves. LOG_SCALE = 2**16 puts the
-            # per-term rounding error at 2**-17 log2 units, and the
-            # admission threshold widens by the provable catch-all band
-            # (term count * 0.5 units): every candidate whose true
-            # log-sum exceeds the threshold passes the quantized filter,
-            # so no smooth relation can ever be lost to quantization,
-            # while the integer scatter costs the same as a coarse one.
+            # Exact quantized int64 slice-add sieve: bit-identical sums to
+            # bincount without giant temporary index/weight allocations or
+            # float64 weight coercion.
             logs = np.zeros(size, dtype=np.int64)
-            seeds = []
-            for _i, p in active:
-                rp = tonelli(n % p, p)
-                ainv = pow(a, -1, p)
-                quant = int(round(log2(p) * LOG_SCALE))
+            seed_count = 0
+            for _i, p, rp, quant, ainv in active:
                 for sgn in (1, -1):
                     x0 = ((-b + sgn * rp) * ainv) % p
                     if x0 > M:
                         x0 -= p
                     start = x0 + M
                     if 0 <= start < size:
-                        seeds.append((start, p, quant))
-            indices = np.concatenate([np.arange(start, size, p, dtype=np.int64)
-                                      for start, p, _quant in seeds])
-            weights = np.concatenate([np.full((size - start + _p - 1) // _p, quant, dtype=np.int64)
-                                      for start, _p, quant in seeds])
-            logs = np.bincount(indices, weights=weights, minlength=size)
+                        logs[start::p] += quant
+                        seed_count += 1
             lp_hits = None
-            if double_lp and lp_ainv:
-                lp_seeds = []
-                for p in lp_ainv:
-                    rp = lp_roots[p]
-                    ainv = lp_ainv[p]
+            if double_lp and lp_active:
+                lp_hits = np.zeros(size, dtype=bool)
+                for p, rp, ainv in lp_active:
                     for sgn in (1, -1):
                         x0 = ((-b + sgn * rp) * ainv) % p
                         if x0 > M:
                             x0 -= p
                         start = x0 + M
                         if 0 <= start < size:
-                            lp_seeds.append((start, p))
-                if lp_seeds:
-                    lp_indices = np.concatenate([np.arange(s, size, p, dtype=np.int64)
-                                                 for s, p in lp_seeds])
-                    lp_hits = np.zeros(size, dtype=bool)
-                    lp_hits[lp_indices] = True
+                            lp_hits[start::p] = True
             value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * LOG_SCALE))
             # Provable catch-all: every term rounds within half a unit,
-            # so a candidate's quantized sum is within len(seeds)/2 units
+            # so a candidate's quantized sum is within seed_count/2 units
             # of its true sum; widening by that bound admits everything
             # the real-valued sieve would admit.
-            band = len(seeds) // 2 + 1
+            band = seed_count // 2 + 1
             for xi in np.where(logs > value_log - band)[0]:
                 x = int(idx[xi])
                 v = a * x * x + 2 * b * x + c0
                 sign = 1 if v > 0 else -1
                 v = abs(v)
                 e = [0] * len(fb)
-                for i, p in active:
+                for i, p in active_ip:
                     while v % p == 0:
                         e[i] += 1
                         v //= p
@@ -283,15 +281,17 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
                             break
                 if v == 1 or v < large_bound:
                     e.append(int(sign < 0))
+                    prev_len = len(rels)
                     _collect_relation(rels, partials, partial_cap, n, a * x + b,
                                       factors, e, v, tick)
-        distinct = {factor for rel in rels for factor in rel.factors}
+                    if len(rels) > prev_len:
+                        distinct.update(rels[-1].factors)
         if len(rels) >= len(fb) + 1 + len(distinct) + 16:
             break
-    distinct = sorted({factor for rel in rels for factor in rel.factors})
-    if len(rels) < len(fb) + 1 + len(distinct) + 4:
+    distinct_sorted = sorted(distinct)
+    if len(rels) < len(fb) + 1 + len(distinct_sorted) + 4:
         return None
-    columns = {factor: index for index, factor in enumerate(distinct)}
+    columns = {factor: index for index, factor in enumerate(distinct_sorted)}
     rows = _relation_rows(rels, columns)
     # fast_kernel is retained for callers. Both settings use one ordered
     # basis, so a trivial gcd continues the existing reduction.

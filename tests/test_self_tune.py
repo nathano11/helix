@@ -150,6 +150,34 @@ class SelfTuneTests(unittest.TestCase):
                 self.assertFalse(expert_gate("expert.harness_tools", env_var="HELIX_HARNESS_TOOLS",
                                              state_dir=tmp))
 
+    def test_learn_grades_uses_real_receipt_features_not_dummy_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tune = SelfTune(tmp)
+            # Featureless feedback must not drift weights toward zero.
+            for i in range(6):
+                tune.record_feedback(f"missing-{i}", 1)
+            no_feat = tune.learn_grades()
+            self.assertFalse(no_feat["updated"])
+            self.assertEqual(tune.grade_weights, DEFAULT_GRADE_WEIGHTS)
+            # Real receipt-backed feedback where slow/expensive verified jobs
+            # are labeled bad (0) and fast/cheap verified jobs are labeled good (1)
+            # should strictly increase cost/latency penalty magnitude.
+            tune2 = SelfTune(tmp)
+            tune2.feedback = []
+            for i in range(4):
+                tune2.record_feedback(
+                    f"fast-{i}", 1,
+                    receipt={"status": "verified", "cost": {"verified_evaluations": 10}, "elapsed_ms": 5},
+                )
+                tune2.record_feedback(
+                    f"slow-{i}", 0,
+                    receipt={"status": "verified", "cost": {"verified_evaluations": 9_000_000}, "elapsed_ms": 3_000_000},
+                )
+            report = tune2.learn_grades()
+            self.assertTrue(report["updated"])
+            self.assertLess(report["mismatch_after"], report["mismatch_before"])
+            self.assertLess(tune2.grade_weights["cost"], DEFAULT_GRADE_WEIGHTS["cost"])
+
 
 if __name__ == "__main__":
     unittest.main()

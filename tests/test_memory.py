@@ -215,6 +215,22 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(entry["source_lineage"][0]["category"], "user_note_source")
         self.assertFalse(entry["verified_at_ingest"])
 
+    def test_compact_archives_oldest_notes_atomically_and_preserves_verified_skills(self):
+        skill = self.store.add_verified_receipt(receipt())
+        self.assertTrue(skill["stored"])
+        for i in range(10):
+            self.store.remember(f"unique chronological memory note number {i} topic alpha")
+        comp = self.store.compact(keep=4)
+        self.assertEqual(comp["archived"], 6)
+        self.assertEqual(comp["kept"], 4)
+        stats = self.store.stats()
+        self.assertEqual(stats["verified_skills"], 1)
+        self.assertEqual(stats["notes"], 5)  # 4 kept + 1 checksummed summary
+        # Integrity check on every surviving row succeeds via search.
+        hits = self.store.search("archived older notes topic alpha", k=10)
+        self.assertGreater(len(hits), 0)
+        self.assertTrue(any("Archived 6 older notes" in h["text"] for h in hits))
+
 
 if __name__ == "__main__":
     unittest.main()

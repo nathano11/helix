@@ -141,6 +141,65 @@ class TestFrontierEngines(unittest.TestCase):
         independent = frontier_engines.gf2_sparse_nullspace([[0], [1]], max_deps=4)
         self.assertEqual(independent["dependencies"], 0)
 
+    def test_round27_frontier_caps_and_spsc_cosieve(self) -> None:
+        from unittest import mock
+        import types
+
+        # 1. Mersenne hard cap raised to 4,000,000 + O(1) digit count for M3,021,377
+        old = os.environ.get("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT")
+        try:
+            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "4000000"
+            limits = frontier_engines.frontier_limits()
+            self.assertEqual(limits["mersenne_exponent_cap"], 4_000_000)
+            self.assertEqual(limits["mersenne_exponent_hard_cap"], 4_000_000)
+            self.assertEqual(limits["spsc_max_polys_350b"], 32_000_000)
+            self.assertEqual(limits["batch_gcd_max_keys"], 8_192)
+            self.assertEqual(frontier_engines._mersenne_digits(3_021_377), 909_526)
+            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "4000001"
+            with self.assertRaises(ValueError):
+                frontier_engines.frontier_limits()
+        finally:
+            if old is None:
+                os.environ.pop("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", None)
+            else:
+                os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = old
+
+        # 2. factor_spsc passes use_cpu_cosieve=True alongside use_gpu=True and
+        # allows max_polys up to 32,000,000 for >=350b targets.
+        captured: list[dict] = []
+
+        def fake_spsc(n, *, threads=None, use_u8=True, use_gpu=True,
+                      use_cpu_cosieve=False, max_polys=6_000_000, time_budget_s=600.0):
+            captured.append({"bits": n.bit_length(), "use_gpu": use_gpu,
+                             "use_cpu_cosieve": use_cpu_cosieve, "max_polys": max_polys})
+            return (None, {"backend": "rtx_gpu", "gpu_device": "RTX 5090"})
+
+        fake_mod = types.SimpleNamespace(siqs_factor_spsc=fake_spsc)
+        with mock.patch.object(frontier_engines, "_provider_module", return_value=fake_mod):
+            frontier_engines.factor_spsc((1 << 329) + 15, use_gpu=True)
+            frontier_engines.factor_spsc((1 << 379) + 15, use_gpu=True)
+            frontier_engines.factor_spsc((1 << 379) + 15, use_gpu=False)
+        self.assertEqual(captured[0]["max_polys"], 20_000_000)
+        self.assertTrue(captured[0]["use_gpu"])
+        self.assertTrue(captured[0]["use_cpu_cosieve"])
+        self.assertEqual(captured[1]["max_polys"], 32_000_000)
+        self.assertTrue(captured[1]["use_gpu"])
+        self.assertTrue(captured[1]["use_cpu_cosieve"])
+        self.assertFalse(captured[2]["use_gpu"])
+        self.assertFalse(captured[2]["use_cpu_cosieve"])
+
+        # 3. batch_gcd cap raised to 8,192 + live shared-factor check
+        with self.assertRaises(ValueError):
+            frontier_engines.batch_gcd([15] * 8_193)
+        status = frontier_engines.frontier_status()
+        if status.get("engines", {}).get("batch_gcd"):
+            shared = 1000003
+            out = frontier_engines.batch_gcd([shared * 1000033, shared * 1000037, 1000039 * 1000081])
+            self.assertEqual(out["engine"], "homonculus:batch_gcd")
+            self.assertEqual(out["keys"], 3)
+            self.assertEqual(out["factors"].get("0"), str(shared))
+            self.assertEqual(out["factors"].get("1"), str(shared))
+
 
 if __name__ == "__main__":
     unittest.main()

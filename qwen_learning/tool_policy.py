@@ -70,7 +70,7 @@ OUTCOME_WEIGHTS = {"useful": 1.0, "verified": 2.0, "error": -0.5,
 OUTCOMES = tuple(OUTCOME_WEIGHTS)
 
 # ---- hard bounds: this is a preference store, not a database --------------
-MAX_BUCKETS = 16
+MAX_BUCKETS = 24
 MAX_TOOLS_PER_BUCKET = 64
 MAX_EVIDENCE = 250.0
 MAX_SCORE = 500.0
@@ -89,7 +89,8 @@ TOOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 # explicit and deterministic. "none" means no bucket matched.
 BUCKET_ORDER = ("quantum", "math_factor", "search_web", "memory", "tuning",
                 "grading", "http_browse", "exec_terminal", "docs", "learned",
-                "extensions", "goals", "vision")
+                "extensions", "goals", "vision", "coding", "media", "frontier",
+                "company")
 BUCKETS = BUCKET_ORDER + ("none",)
 
 # Each keyword is a tuple of lowercase tokens: a one-token keyword matches a
@@ -149,6 +150,18 @@ BUCKET_KEYWORDS = {
                ("webcam",), ("frame",), ("image",), ("picture",),
                ("observe",), ("attention", "server"), ("look", "at"),
                ("what", "do", "you", "see")),
+    "coding": (("coding",), ("code", "bench"), ("coding", "bench"),
+               ("coding_bench",), ("selftest",), ("benchmark",),
+               ("benchmarks",), ("sandbox",), ("unit", "test"), ("pytest",)),
+    "media": (("comfyui",), ("comfy",), ("workflow", "json"), ("txt2img",),
+              ("img2img",), ("upscale",), ("musicgen",), ("render",),
+              ("video",), ("audio",), ("diffusion",), ("sd15",), ("sdxl",)),
+    "frontier": (("mersenne",), ("lucas", "lehmer"), ("ibdwt",), ("ecpp",),
+                 ("gnfs",), ("spsc",), ("lanczos",), ("frontier",),
+                 ("certificate",)),
+    "company": (("company",), ("worker",), ("workers",), ("roster",),
+                ("delegate",), ("delegation",), ("mailbox",), ("assign",),
+                ("hierarchy",), ("boss",)),
 }
 
 QUESTION_STARTS = frozenset((
@@ -479,7 +492,7 @@ def choose(state_dir, prompt, available):
     score, observations, tool = ranked[0]
     runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
     if not (score > runner_up and
-            (score >= MIN_MARGIN_SCORE or score > MARGIN_RATIO * runner_up)):
+            ((score - runner_up) >= MIN_MARGIN_SCORE or score > MARGIN_RATIO * runner_up)):
         return empty
     confidence = round(max(0.0, min(1.0, (score - max(runner_up, 0.0)) / score)), 3)
     return {"tool": tool, "bucket": bucket, "confidence": confidence,

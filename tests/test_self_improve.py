@@ -39,6 +39,28 @@ class TestSelfImprove(unittest.TestCase):
             st = status(Path(td))
             self.assertEqual(st["engine"], "helix-self-improve-v1")
 
+    def test_meta_before_after_and_branch_cap(self) -> None:
+        from qwen_learning.self_improve import MAX_BRANCHES_PER_DOMAIN
+        with tempfile.TemporaryDirectory() as td:
+            first = run_cycle(Path(td))
+            (Path(td) / "receipts").mkdir(parents=True, exist_ok=True)
+            (Path(td) / "receipts" / "r1.json").write_text("{}", encoding="utf-8")
+            second = run_cycle(Path(td))
+            self.assertGreater(second["cycle"]["delta"], 0)
+            self.assertNotEqual(
+                second["cycle"]["meta_before"]["exploration"],
+                second["cycle"]["meta_after"]["exploration"],
+            )
+            self.assertIn("exploration", second["cycle"]["meta_changed"])
+            self.assertEqual(
+                second["cycle"]["meta_before"]["exploration"],
+                first["cycle"]["meta_after"]["exploration"],
+            )
+            for _ in range(MAX_BRANCHES_PER_DOMAIN + 6):
+                run_cycle(Path(td))
+            voice_branches = list((Path(td) / "self-improve" / "branches" / "voice").glob("*.json"))
+            self.assertLessEqual(len(voice_branches), MAX_BRANCHES_PER_DOMAIN)
+
 
 if __name__ == "__main__":
     unittest.main()

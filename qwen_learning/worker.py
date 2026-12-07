@@ -420,14 +420,25 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
     one bounded request and every tool result is bounded."""
     rounds = []
     tools_used = []
-    base_messages = [{"role": "system", "content": str(system_prompt)[:MAX_PROMPT_CHARS]},
-                     {"role": "user", "content": str(prompt)[:MAX_PROMPT_CHARS]}]
-    messages = list(base_messages)
     try:
         from .harness_tools import harness_tools_schema
         schemas = harness_tools_schema(state_dir=str(state_dir))
     except Exception:  # noqa: BLE001 - tools are optional; plain chat still works
         schemas = None
+    system_text = str(system_prompt)[:MAX_PROMPT_CHARS]
+    if schemas:
+        try:
+            from .tool_policy import hint as tool_policy_hint
+            available = [entry["function"]["name"] for entry in schemas
+                         if isinstance(entry, dict) and isinstance(entry.get("function"), dict)]
+            preference = tool_policy_hint(state_dir, str(prompt), available)
+            if preference:
+                system_text = (system_text + "\n\n" + preference)[:MAX_PROMPT_CHARS]
+        except Exception:  # noqa: BLE001 - tool preference is advisory only
+            pass
+    base_messages = [{"role": "system", "content": system_text},
+                     {"role": "user", "content": str(prompt)[:MAX_PROMPT_CHARS]}]
+    messages = list(base_messages)
     rounds_allowed = _as_int(max_rounds, DEFAULT_ROUNDS, MIN_ROUNDS, MAX_ROUNDS)
     answer = ""
     try:
@@ -440,6 +451,7 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                 response = client.chat(messages, tools=schemas,
                                        tool_choice=("auto" if schemas else None),
                                        max_tokens=TOOL_MAX_TOKENS,
+                                       cache_prompt=True,
                                        extra={"id_slot": 0})
             except Exception as exc:  # noqa: BLE001 - unavailable model is honest
                 return {"status": "unavailable", "answer": "",
@@ -478,6 +490,12 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                 if executed is None:
                     continue
                 name, _arguments, result = executed
+                try:
+                    from .tool_policy import observe as observe_tool_policy
+                    outcome = "error" if isinstance(result, dict) and "error" in result else "useful"
+                    observe_tool_policy(state_dir, str(prompt), name, outcome)
+                except Exception:  # noqa: BLE001 - tool-policy observation is best-effort
+                    pass
                 if len(tools_used) < MAX_TOOL_ROUNDS_LOGGED:
                     tools_used.append(name[:MAX_TOOL_NAME_CHARS])
                 if len(rounds) < MAX_TOOL_ROUNDS_LOGGED:
@@ -497,7 +515,8 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                     messages + [{"role": "user",
                                  "content": "Reply with the concise completion "
                                             "summary now. Do not call tools."}],
-                    max_tokens=ANSWER_MAX_TOKENS, extra={"id_slot": 0})
+                    max_tokens=ANSWER_MAX_TOKENS, cache_prompt=True,
+                    extra={"id_slot": 0})
             except Exception as exc:  # noqa: BLE001
                 return {"status": "unavailable", "answer": "",
                         "rounds": len(rounds), "tools": tools_used,

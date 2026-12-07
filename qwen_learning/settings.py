@@ -68,6 +68,9 @@ _BOUNDS = {
     "rate_limit_per_min": (0, 10 ** 6),
     "rate_limit_burst": (1, 10 ** 6),
     "chat_rate_limit_per_min": (1, 600),
+    "chat_tool_rounds": (1, 12),
+    "chat_max_tokens": (0, 32768),
+    "chat_temperature": (0, 2),
     "memory_embeddings_dimensions": (1, 1 << 16),
     "model_max_context_tokens": (0, 10 ** 9),
     "wallet_max_satoshis": (1, 21_000_000 * 100_000_000),
@@ -75,7 +78,8 @@ _BOUNDS = {
     "company_worker_sleep": (5, 3600),
     "company_worker_max_cycles": (0, 10000),
     "llama_port": (1, 65535),
-    "frontier_max_mersenne_exponent": (2, 2_000_000),
+    "smtp_port": (1, 65535),
+    "frontier_max_mersenne_exponent": (2, 4_000_000),
     "comfy_port": (1, 65535),
     "music_port": (1, 65535),
     "tts_rate": (50, 300),
@@ -85,6 +89,7 @@ _BOUNDS = {
 _CHOICES = {
     "autonomy_mode": ("full", "menu"),
     "wallet_network": ("mainnet", "testnet"),
+    "smtp_security": ("starttls", "ssl", "none"),
 }
 
 # ---- the registry ---------------------------------------------------------
@@ -138,6 +143,60 @@ REGISTRY = (
      "kind": "int", "default": 30,
      "description": "per-user (per-IP for the legacy token) chat requests per minute (1-600)",
      "scope": "feature", "persistable": True},
+    # -- interactive chat ---------------------------------------------------
+    {"name": "chat_tools", "env": "HELIX_CHAT_TOOLS", "kind": "bool",
+     "default": True,
+     "description": "let the chat model use tools (search, files, memory, math) while it answers",
+     "scope": "feature", "persistable": True},
+    {"name": "chat_tool_rounds", "env": "HELIX_CHAT_TOOL_ROUNDS", "kind": "int",
+     "default": 6,
+     "description": "tool steps the chat model may take before it must answer (1-12)",
+     "scope": "feature", "persistable": True},
+    {"name": "chat_max_tokens", "env": "HELIX_CHAT_MAX_TOKENS", "kind": "int",
+     "default": 0,
+     "description": "longest chat reply in tokens, thinking included; 0 = all remaining context (0-32768)",
+     "scope": "feature", "persistable": True},
+    {"name": "chat_temperature", "env": "HELIX_CHAT_TEMPERATURE", "kind": "float",
+     "default": 0.6,
+     "description": "chat sampling temperature when the page sends none; 0 = always the likeliest word (0-2)",
+     "scope": "feature", "persistable": True},
+    {"name": "chat_priority", "env": "HELIX_CHAT_PRIORITY", "kind": "bool",
+     "default": True,
+     "description": "background model work waits while someone is chatting, and for two minutes after",
+     "scope": "feature", "persistable": True},
+    # -- sign-in by email (magic_link.py) -----------------------------------
+    {"name": "magic_link", "env": "HELIX_MAGIC_LINK", "kind": "bool",
+     "default": True,
+     "description": "people may sign in, and sign up, with a one-time link sent to their email (needs smtp_host)",
+     "scope": "feature", "persistable": True},
+    {"name": "public_url", "env": "HELIX_PUBLIC_URL", "kind": "str",
+     "default": "",
+     "description": "address people use to reach this page, used in emailed links (unset = the address the request arrived on)",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_host", "env": "HELIX_SMTP_HOST", "kind": "str",
+     "default": "",
+     "description": "outgoing mail server for sign-in links (unset = email sign-in is off)",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_port", "env": "HELIX_SMTP_PORT", "kind": "int",
+     "default": 587,
+     "description": "outgoing mail server port (587 for STARTTLS, 465 for SSL)",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_security", "env": "HELIX_SMTP_SECURITY", "kind": "str",
+     "default": "starttls",
+     "description": "how the mail connection is secured: starttls, ssl or none",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_user", "env": "HELIX_SMTP_USER", "kind": "str",
+     "default": "",
+     "description": "mailbox username for the outgoing mail server (unset = no sign-in to the mail server)",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_from", "env": "HELIX_SMTP_FROM", "kind": "str",
+     "default": "",
+     "description": "address sign-in emails come from (unset = the mailbox username)",
+     "scope": "endpoint", "persistable": True},
+    {"name": "smtp_password", "env": "HELIX_SMTP_PASSWORD", "kind": "str",
+     "default": "",
+     "description": "mailbox password for the outgoing mail server (environment, or saved from the Settings page)",
+     "scope": "secret", "persistable": False},
     # -- autonomous company workers ----------------------------------------
     {"name": "company_workers", "env": "HELIX_COMPANY_WORKERS", "kind": "bool",
      "default": True,
@@ -363,7 +422,7 @@ REGISTRY = (
      "scope": "endpoint", "persistable": True},
     {"name": "frontier_max_mersenne_exponent", "env": "HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", "kind": "int",
      "default": 300_000,
-     "description": "Mersenne exponent safety cap for the frontier bridge (2..2,000,000)",
+     "description": "Mersenne exponent safety cap for the frontier bridge (2..4,000,000)",
      "scope": "feature", "persistable": True},
     {"name": "ui_token", "env": "HELIX_UI_TOKEN", "kind": "str",
      "default": "",
@@ -487,6 +546,9 @@ def _coerce_value(entry, value):
             raise ValueError(f"{name} must be a number")
         if not math.isfinite(number):
             raise ValueError(f"{name} must be finite")
+        bounds = _BOUNDS.get(name) if type(name) is str else None
+        if bounds is not None and not bounds[0] <= number <= bounds[1]:
+            raise ValueError(f"{name} must be from {bounds[0]} through {bounds[1]}")
         return number
     if kind == "str":
         if type(value) is not str:
@@ -696,6 +758,14 @@ def summary(state_dir=None):
                 "counts": {"total": len(REGISTRY), "override": 0, "env": 0,
                            "default": 0, "secrets": 0, "persistable": 0},
                 "settings": []}
+
+
+def constraints():
+    """What set() accepts beyond the kind: {"bounds": {name: [low, high]},
+    "choices": {name: [text, ...]}}. Sent beside summary() so a settings page
+    can offer a bounded number field or a pick-list instead of free text."""
+    return {"bounds": {name: [low, high] for name, (low, high) in _BOUNDS.items() if name in _BY_NAME},
+            "choices": {name: list(options) for name, options in _CHOICES.items() if name in _BY_NAME}}
 
 
 # ---- writes --------------------------------------------------------------

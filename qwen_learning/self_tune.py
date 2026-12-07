@@ -302,46 +302,123 @@ class SelfTune:
         return {"applied": True, "name": name, "kind": kind, "band": band,
                 "value": value, "grade_before": before, "grade_after": after}
 
-    def record_feedback(self, record_id, label):
+    @staticmethod
+    def _extract_receipt_features(receipt):
+        if not isinstance(receipt, dict):
+            return None
+        inner = receipt.get("receipt") if isinstance(receipt.get("receipt"), dict) else receipt
+        if not isinstance(inner, dict):
+            return None
+        status = inner.get("status")
+        cost = inner.get("cost") if isinstance(inner.get("cost"), dict) else {}
+        evaluations = None
+        for key in ("verified_evaluations", "evaluations"):
+            val = cost.get(key)
+            if type(val) in (int, float) and math.isfinite(val) and val > 0:
+                evaluations = float(val)
+                break
+        elapsed = inner.get("elapsed_ms")
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+            elapsed = cost.get("verified_elapsed_ms")
+            if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
+                elapsed = None
+        else:
+            elapsed = float(elapsed)
+        if status is None and evaluations is None and elapsed is None:
+            return None
+        return {"verified": status == "verified",
+                "evaluations": evaluations,
+                "elapsed_ms": elapsed}
+
+    def _lookup_receipt_features(self, record_id):
+        name = str(record_id).strip()
+        if not name or len(name) > 128 or any(ch in name for ch in ("/", "\\", "\x00")) or name in (".", ".."):
+            return None
+        stem = name[:-5] if name.endswith(".json") else name
+        path = self.path.parent / "receipts" / (stem + ".json")
+        try:
+            if not path.is_file() or path.stat().st_size > 262_144:
+                return None
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return self._extract_receipt_features(payload)
+
+    def record_feedback(self, record_id, label, receipt=None):
         """Explicit grading feedback: label a stored outcome good (1) or
-        bad (0). This is the signal the grading learner uses."""
+        bad (0). Captures real receipt features when supplied or found in
+        <state>/receipts so learn_grades optimizes over real evidence."""
         if label not in (0, 1):
             raise ValueError("feedback labels are 0 or 1")
-        self.feedback.append({"record_id": str(record_id), "label": label, "at": round(time.time())})
+        features = (self._extract_receipt_features(receipt) if receipt is not None
+                    else self._lookup_receipt_features(record_id))
+        entry = {"record_id": str(record_id), "label": label, "at": round(time.time())}
+        if features is not None:
+            entry["features"] = features
+        self.feedback.append(entry)
         self.feedback = self.feedback[-MAX_FEEDBACK:]
         self._save()
-        return {"recorded": True, "feedback": len(self.feedback)}
+        return {"recorded": True, "feedback": len(self.feedback),
+                "has_features": features is not None}
 
     def learn_grades(self):
         """Coordinate-ascent over the grading weights using explicit
-        feedback only; strict improvement over the labeled set, ties
-        never move. Returns the report; writes on improvement."""
+        receipt-backed feedback only; strict improvement over the labeled
+        set, ties never move. Returns the report; writes on improvement."""
         if len(self.feedback) < 4:
             return {"updated": False, "reason": "insufficient feedback (need >= 4)"}
+        featured = [item for item in self.feedback if isinstance(item.get("features"), dict)]
+        if len(featured) < 4:
+            return {"updated": False,
+                    "reason": "insufficient receipt-backed feedback (need >= 4 with features)",
+                    "feedback": len(self.feedback),
+                    "featured_feedback": len(featured)}
+
+        def _receipt_for(item):
+            feat = item["features"]
+            rec = {"status": "verified" if feat.get("verified") else "budget_exhausted"}
+            if feat.get("evaluations") is not None:
+                rec["cost"] = {"verified_evaluations": feat["evaluations"]}
+            if feat.get("elapsed_ms") is not None:
+                rec["elapsed_ms"] = feat["elapsed_ms"]
+            return rec
+
+        pairs = [(item["label"], _receipt_for(item)) for item in featured]
+
         def mismatch(weights):
             total = 0.0
-            for item in self.feedback:
-                total += abs(item["label"] - max(0.0, min(1.0, self.grade(
-                    {"status": "verified" if item["label"] else "budget_exhausted",
-                     "cost": {"verified_evaluations": 1}, "elapsed_ms": 1}, weights))))
+            for label, receipt in pairs:
+                predicted = max(0.0, min(1.0, self.grade(receipt, weights)))
+                total += abs(label - predicted)
             return total
+
         current = dict(self.grade_weights)
-        best, best_score = current, mismatch(current)
-        improved = False
-        for axis in ("cost", "latency"):
-            for delta in (0.05, -0.05):
-                candidate = dict(best)
-                candidate[axis] = max(-1.0, min(0.0, candidate[axis] + delta))
-                score = mismatch(candidate)
-                if score < best_score:
-                    best, best_score = candidate, score
-                    improved = True
-        if not improved:
-            return {"updated": False, "reason": "no strict improvement over feedback"}
+        initial_score = mismatch(current)
+        best, best_score = dict(current), initial_score
+        for _ in range(8):
+            step_improved = False
+            for axis in ("cost", "latency"):
+                for delta in (0.05, -0.05):
+                    candidate = dict(best)
+                    candidate[axis] = round(max(-1.0, min(0.0, candidate[axis] + delta)), 4)
+                    if candidate[axis] == best[axis]:
+                        continue
+                    score = mismatch(candidate)
+                    if score < best_score - 1e-9:
+                        best, best_score = candidate, score
+                        step_improved = True
+            if not step_improved:
+                break
+        if best_score >= initial_score - 1e-9:
+            return {"updated": False, "reason": "no strict improvement over feedback",
+                    "featured_feedback": len(featured),
+                    "mismatch_before": round(initial_score, 6)}
         self.grade_weights = best
         self._save()
         return {"updated": True, "grade_weights": self.grade_weights,
-                "mismatch_before": mismatch(current), "mismatch_after": best_score}
+                "featured_feedback": len(featured),
+                "mismatch_before": round(initial_score, 6),
+                "mismatch_after": round(best_score, 6)}
 
 
 def armed():

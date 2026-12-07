@@ -46,8 +46,8 @@ through the optional bridge when the provider checkout is installed.
   homonculus/). If unset, a sibling checkout named Reimann next to the HELIX repo is
   tried. |
 | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | Optional explicit override of the Mersenne
-  exponent cap (default 300,000; hard maximum 2,000,000). Set this deliberately for
-  a marathon such as M1,257,787. |
+  exponent cap (default 300,000; hard maximum 4,000,000). Set this deliberately for
+  a marathon such as M1,257,787 or M3,021,377. |
 
 When the checkout or its optional dependencies (numpy, mpmath, gmpy2, torch) are
 missing, frontier_status() returns available: false with a reason and every call
@@ -132,7 +132,10 @@ max_round_err and M216091 watched prove (-1.06% overhead) both verified.
 
 - prove budget is clamped to 1..300 s; factor budget to 1..1800 s.
 - Mersenne exponent cap defaults to 300,000; a deliberate marathon needs
-  HELIX_FRONTIER_MAX_MERSENNE_EXPONENT set (hard maximum 2,000,000).
+  HELIX_FRONTIER_MAX_MERSENNE_EXPONENT set (hard maximum 4,000,000).
+- `batch_gcd` accepts 2..8,192 moduli per call; `factor_spsc` passes `use_cpu_cosieve=True`
+  alongside `use_gpu=True` and allows up to 32,000,000 polynomials for >=350-bit targets
+  (20,000,000 below 350 bits).
 - The factor frontier in the organism is banded and caller-capped; a budget that
   expires returns residuals, never a fabricated factor.
 
@@ -192,10 +195,11 @@ fixed size. This is entirely provider-internal; HELIX calls the same
 `mersenne_ll_ibdwt_gpu(exponent)` bridge function and inherits the speedup without
 changing its API or copying kernels.
 
-### Round 27 GNFS / sparse GF(2) / batch GCD (provider)
+### Round 27 GNFS / sparse GF(2) / batch GCD / heterogeneous GPU+CPU SIQS (provider)
 
-- frontier_status reports gnfs (homonculus.gnfs_engine.gnfs_factor), gpu_block_lanczos (gf2_nullspace_gpu_block_lanczos), and batch_gcd capability.
-- factor_gnfs(n, budget_s, use_gpu, sieve_mode) calls the provider Special-q Lattice-Sieving GNFS with Couveignes Explicit-CRT sqrt; HELIX rechecks the returned factor by exact division and reports method/elapsed/sqrt/deps/relations.
-- Live bridge smoke: 40-bit semiprime factored in 1.66s (sqrt 0.266s, 128 deps, 27851 relations, degree 3), exact factors.
-- batch_gcd currently reports unavailable because the provider complexity_lab module fails to import lll_reduce from homonculus.helix_math_bridge; this is a provider-side fix, not a HELIX fallback. Capability honestly false until fixed.
+- `frontier_status` reports `gnfs` (`homonculus.gnfs_engine.gnfs_factor`), `gpu_block_lanczos` (`gf2_nullspace_gpu_block_lanczos`), `batch_gcd` (`batch_gcd_product_remainder_tree`), and `gpu_ibdwt_ll` (`mersenne_ll_ibdwt_gpu`) live and available.
+- `HELIX_FRONTIER_MAX_MERSENNE_EXPONENT` hard clamp raised to `4,000,000` (unlocking RTX 5090 fp64 IBDWT proofs such as M3,021,377 / 909,526 digits: 266.7 s prove / 660.4 s dual-verified).
+- `factor_spsc(...)` passes `use_cpu_cosieve=True` alongside `use_gpu=True` and allows `max_polys` up to `32,000,000` for `>=350b` targets (unlocking heterogeneous RTX 5090 v2b + CPU co-sieving + Sparse Montgomery Block Lanczos: 330b/100d in 95.15 s with 4.52 s GF(2), and 380b/115d RSA-115 in 943.8 s using 63.2 MB VRAM for 150k GF(2)).
+- `batch_gcd(...)` corpus cap raised from 2,000 to 8,192 moduli (`batch_gcd_product_remainder_tree` + Newton fast-mod: 4,096 x 512b keys in 4.185 s = 1.02 ms/key).
+- `factor_gnfs(n, budget_s, use_gpu, sieve_mode)` calls the provider Special-q Lattice-Sieving GNFS with Couveignes Explicit-CRT sqrt; HELIX rechecks the returned factor by exact division and reports method/elapsed/sqrt/deps/relations.
 - The GPU Block Lanczos solver is capability-detected; HELIX does not vendor its kernels.

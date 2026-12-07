@@ -3,6 +3,7 @@
 import hmac
 import json
 import os
+import queue
 import secrets
 import socket
 import sqlite3
@@ -42,6 +43,10 @@ def _script_json(value):
     return json.dumps(value).replace("<", "\\u003c")
 
 
+LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
+                             "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
+                             "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail"})
+
 POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/vision", "/api/mcp",
               "/api/voice/transcribe", "/api/voice/speak",
@@ -52,7 +57,8 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/neverending", "/api/autopilot", "/api/converse",
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
-              "/api/user/login", "/api/user/register", "/api/user/logout", "/api/comfyui", "/api/chats",
+              "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
+              "/api/comfyui", "/api/chats",
               "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -133,6 +139,7 @@ class ServiceApp:
         self._research_lock = threading.Lock()
         self._login_failures = {}
         self._login_lock = threading.Lock()
+        self._magic_requests = {}
         self._foreground_token = None
         self._active_instance = "helix"
         self._rate_limiter = None
@@ -145,8 +152,13 @@ class ServiceApp:
             self._router = None  # routing is an armed-only feature
         self._routed_clients = {}
 
-    def handle(self, method, path, headers, body=b"", remote=None):
+    def handle(self, method, path, headers, body=b"", remote=None, local=None):
         headers = {key.lower(): value for key, value in headers.items()}
+        # The address this request arrived on, from the socket and never
+        # from the client: emailed sign-in links are built from it.
+        headers.pop("x-helix-local", None)
+        if isinstance(local, str) and local:
+            headers["x-helix-local"] = local
         host = headers.get("host", "")
         if not self.remote_ok and host not in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}:
             return self._json(403, {"error": "Invalid local Host"})
@@ -156,12 +168,16 @@ class ServiceApp:
             return self._json(403, {"error": "Cross-site requests are disabled"})
         if path.startswith("/v1/"):
             return self._inference(method, urlsplit(path).path, headers, body)
-        if method == "GET" and path == "/":
+        if method == "GET" and path.partition("?")[0] == "/":
+            # (a query is allowed: an emailed sign-in link is /?magic=..., and
+            # the page itself, not this handler, trades that token in)
             count, chars = _chat_limits()
             model = getattr(self._inference_client, "model", "")
             limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_BODY_BYTES,
                       "default_model": model if isinstance(model, str) else "",
-                      "model_routing": self._router is not None}
+                      "model_routing": self._router is not None,
+                      "context_tokens": _env_context_tokens(),
+                      "features": self._chat_features()}
             page = UI_PATH.read_text(encoding="utf-8").replace("__CHAT_LIMITS__", _script_json(limits))
             return 200, "text/html; charset=utf-8", page.replace("__TOKEN__", _script_json(self.token)).encode()
         if method == "GET" and path == "/geometry":
@@ -207,7 +223,7 @@ class ServiceApp:
             return self._json(200, {"tail": tail, "events": events})
         if method == "GET" and path == "/api/tools":
             from .tool_docs import tool_index
-            return self._json(200, {"tools": tool_index()})
+            return self._json(200, {"tools": tool_index(), **self._chat_tool_catalog(headers)})
         if method == "GET" and path == "/api/projects":
             try:
                 from .instances import list_instances, get_instance
@@ -314,8 +330,8 @@ class ServiceApp:
             return self._json(200, payload)
         if method == "GET" and path == "/api/settings":
             try:
-                from .settings import summary as settings_summary
-                return self._json(200, settings_summary(Path(self.workflow.state_dir)))
+                from .settings import constraints, summary as settings_summary
+                return self._json(200, {**settings_summary(Path(self.workflow.state_dir)), **constraints()})
             except (ImportError, OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Settings registry unavailable."})
         if method == "GET" and path == "/api/company":
@@ -380,9 +396,12 @@ class ServiceApp:
             return self._json(413, {"error": "Request body too large"})
         # Research controls have their own lock and must work while a chat
         # stream or solve job is in progress, including an immediate stop.
-        use_chat_lock = path != "/api/research"
+        # Sign-in, saved chats, voice, media status, settings and tool docs
+        # keep their own state under their own locks, so they answer while a
+        # reply is streaming instead of failing with "already running".
+        use_chat_lock = path not in LOCK_FREE_POSTS
         if use_chat_lock and not self.lock.acquire(blocking=False):
-            return self._json(409, {"error": "A request is already running"})
+            return self._json(409, {"error": "HELIX is busy with another request. Try again in a moment."})
         streamed = False
         try:
             payload = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
@@ -434,9 +453,12 @@ class ServiceApp:
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
                    "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
-                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
+                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
+                                        "thinking", "tools"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
+                   "/api/user/magic": {"email", "token"},
+                   "/api/mail": {"op", "value", "to"},
                    "/api/comfyui": {"op", "name", "workflow"},
                    "/api/user/logout": set(),
                    "/api/chats": {"op", "chat_id", "limit"},
@@ -648,6 +670,10 @@ class ServiceApp:
             return self._user_register(headers, payload)
         if path == "/api/user/logout":
             return self._user_logout(headers)
+        if path == "/api/user/magic":
+            return self._user_magic(headers, payload, remote)
+        if path == "/api/mail":
+            return self._mail_action(headers, payload)
         if path == "/api/comfyui":
             return self._comfyui_action(headers, payload)
         if path == "/api/chats":
@@ -674,6 +700,9 @@ class ServiceApp:
             if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
                 raise ValueError("temperature must be a number between 0 and 2")
             options["temperature"] = temperature
+        for flag in ("thinking", "tools"):
+            if payload.get(flag) is not None and type(payload[flag]) is not bool:
+                raise ValueError(flag + " must be true or false")
         latest = messages[-1]
         submitted = latest["content"] if latest["role"] == "user" else ""
         self._enforce_chat_rate(identity, remote)
@@ -699,9 +728,10 @@ class ServiceApp:
             messages = with_research_context(messages, self._state_path())
         client = self._client_for(path, payload)
         if path == "/api/chat-stream":
-            chat_id = self._persist_chat(identity, chat_id, "user", submitted)
-            return self._chat_stream(messages, client, identity=identity, chat_id=chat_id,
-                                     options=options, submitted=submitted)
+            plan = self._chat_plan(identity, messages, payload.get("thinking"), payload.get("tools"))
+            chat_id = self._persist_chat(identity, chat_id, "user", submitted, once=True)
+            return self._chat_stream(plan["messages"], client, identity=identity, chat_id=chat_id,
+                                     options=options, submitted=submitted, plan=plan)
         started = time.perf_counter()
         response = client.chat(messages, max_tokens=None, **options)
         elapsed = max(time.perf_counter() - started, 1e-9)
@@ -739,6 +769,13 @@ class ServiceApp:
             self._require_operator(headers)
             topic = words[1] if len(words) == 2 else ""
             return {"command": name, **self._research_action({"op": "once", "topic": topic})}
+        if name == "/bench":
+            # Time this server, on the port and with the token it really has
+            # (the command module alone can only guess the default port).
+            from .bench import bench
+            report = bench(f"http://127.0.0.1:{self.port}", self.token, requests=5, concurrency=1,
+                           jobs="health,status")
+            return {"command": name, "endpoints": report["endpoints"]}
         state_dir = self._chat_state_dir(identity)
         if state_dir is None:
             return None
@@ -828,61 +865,435 @@ class ServiceApp:
         yield format_sse(event="stats", data=json.dumps({
             "elapsed_seconds": round(time.perf_counter() - started, 3)}))
 
-    def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted):
-        """Server-Sent Events over the real upstream token stream: one
-        delta event per content delta, heartbeats, and a final stats
-        event with the true wall time and tokens per second. When the
-        upstream reports usage tokens they win over the chars/4 estimate.
-        messages are validated eagerly at dispatch so 400s stay HTTP 400s.
-        With a local user identity the turn is also saved to that user's
-        chat history (command results included)."""
+    def _chat_features(self):
+        """What the page may offer for this installation's chat."""
+        try:
+            state_dir = self._state_path()
+            tools = bool(state_dir is not None and state_dir.is_dir()
+                         and self._setting_on("chat_tools", state_dir))
+        except Exception:  # noqa: BLE001 - the page must render whatever the state looks like
+            tools = False
+        return {"thinking": True, "stop": True, "tools": tools}
+
+    def _chat_tool_catalog(self, headers):
+        """Harness and extension tools for the Tools panel, with what this
+        caller's chat may use. Empty when there is no usable state."""
+        state_dir = self._state_path()
+        if state_dir is None or not state_dir.is_dir():
+            return {}
+        try:
+            from . import chat_tools
+            identity = self._identity(headers)
+            role = "operator" if (identity or {}).get("role") == "operator" else "member"
+            harness, extensions = chat_tools.catalog(role, state_dir)
+            enabled = self._setting_on("chat_tools", state_dir)
+            return {"chat": {"tools_in_chat": enabled, "your_role": role,
+                             "tools_you_can_use": len(chat_tools.tool_schemas(role, state_dir)) if enabled else 0,
+                             "tool_steps_per_reply": self._chat_setting("chat_tool_rounds", state_dir,
+                                                                        chat_tools.MAX_ROUNDS, 1, 12)},
+                    "harness": harness, "extensions": extensions}
+        except Exception:  # noqa: BLE001 - the catalog is informational
+            return {}
+
+    def _chat_setting(self, name, state_dir, default, low, high, kinds=(int,)):
+        try:
+            from .settings import get as setting
+            value = setting(name, state_dir)
+            if type(value) in kinds and low <= value <= high:
+                return value
+        except Exception:  # noqa: BLE001 - a broken settings file never breaks chat
+            pass
+        return default
+
+    def _chat_plan(self, identity, messages, thinking, wants_tools):
+        """What one chat turn may do beyond a plain completion: the system
+        prompt, the tools this account is offered and the loop limits.
+        Without a real state directory (test doubles, a bare client) chat
+        stays a plain completion over exactly the caller's messages."""
+        plan = {"messages": messages, "tools": None, "role": None, "extra": None, "rounds": 1,
+                "max_output": None, "priority": False, "state_dir": None, "temperature": None}
+        if thinking is not None:
+            plan["extra"] = {"chat_template_kwargs": {"enable_thinking": thinking}}
+        state_dir = self._state_path()
+        if state_dir is None or not state_dir.is_dir():
+            return plan
+        try:
+            from . import chat_tools
+            role = "operator" if (identity or {}).get("role") == "operator" else "member"
+            tools = None
+            if wants_tools is not False and self._setting_on("chat_tools", state_dir):
+                tools = chat_tools.tool_schemas(role, state_dir) or None
+            prompt = chat_tools.system_prompt(role, bool(tools))
+            plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
+                        state_dir=state_dir,
+                        rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 12),
+                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 32768) or None,
+                        priority=self._setting_on("chat_priority", state_dir),
+                        temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
+                                                       kinds=(int, float)))
+        except Exception:  # noqa: BLE001 - tools are an extra; chat itself must keep working
+            pass
+        return plan
+
+    def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted, plan=None):
+        """Server-Sent Events over the real upstream token stream.
+
+        Frames: start; budget (prompt size, before generation); reasoning
+        (thinking text, JSON); delta (answer text, raw); tool_call and
+        tool_result when the model uses a tool; status about once a second
+        whenever nothing else is flowing (queued, reading the prompt, a tool
+        still running), so the page always knows the turn is alive; then
+        stats with the true wall time and tokens per second, or error.
+        When the upstream reports usage tokens they win over the chars/4
+        estimate. messages are validated eagerly at dispatch so 400s stay
+        HTTP 400s. With a local user identity the turn is also saved to that
+        user's chat history (command results included).
+
+        The model and any tools run on a worker thread; this generator only
+        relays. Closing it (the browser pressed Stop or went away) cancels
+        the upstream request at once, so the model slot and the busy lock
+        are freed even while the model is still thinking, and whatever text
+        had arrived is saved."""
+        from . import chat_tools
+        from .client import StreamCancel
         from .sse import format_sse
+        from urllib.error import HTTPError
+        plan = plan or {}
+        tools = plan.get("tools") or None
+        role = plan.get("role")
+        state_dir = plan.get("state_dir")
+        user = identity["name"] if identity else None
         started = time.perf_counter()
-        total_chars = 0
+        cancel = StreamCancel()
+        events = queue.Queue()
+        finished = object()
+
+        def sampling():
+            """The caller's temperature, else the installation's chat default
+            (a reasoning model loops and over-thinks when decoded greedily)."""
+            if "temperature" in options or plan.get("temperature") is None:
+                return dict(options)
+            return dict(options, temperature=plan["temperature"])
+
+        def completion(transcript, max_tokens, tool_choice):
+            kwargs = sampling()
+            if plan.get("extra"):
+                kwargs["extra"] = plan["extra"]
+            if max_tokens is None and plan.get("max_output"):
+                kwargs["max_output"] = plan["max_output"]
+            if tool_choice is not None:
+                kwargs.update(tools=tools, tool_choice=tool_choice)
+            return client.chat_stream(transcript, max_tokens=max_tokens, cancel=cancel, **kwargs)
+
+        def blocking(transcript, max_tokens, tool_choice):
+            """One round without streaming, for a model server that will not
+            stream a request that carries tools."""
+            chosen = sampling()
+            response = client.chat(transcript, tools=tools, tool_choice=tool_choice,
+                                   max_tokens=max_tokens, cache_prompt=True, extra=dict(plan.get("extra") or {}),
+                                   **({"temperature": chosen["temperature"]} if "temperature" in chosen else {}))
+            response = response if isinstance(response, dict) else {}
+            choices = response.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            if isinstance(response.get("context_budget"), dict):
+                yield {"delta": "", "finish_reason": None, "usage": None, "stream_used": None,
+                       "context_budget": response["context_budget"]}
+            event = {"delta": message.get("content") if isinstance(message.get("content"), str) else "",
+                     "finish_reason": choice.get("finish_reason"),
+                     "usage": response.get("usage") if isinstance(response.get("usage"), dict) else None,
+                     "stream_used": False}
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                event["reasoning"] = reasoning
+            if isinstance(message.get("tool_calls"), list):
+                calls = [call for call in message["tool_calls"] if isinstance(call, dict)]
+                if calls:
+                    event["tool_calls"] = calls
+            yield event
+
+        def model_round(transcript, max_tokens, final):
+            """One model call. Yields the client's events; degrades instead of
+            failing when the model server rejects part of the request."""
+            if not tools:
+                yield from completion(transcript, max_tokens, None)
+                return
+            produced = False
+            try:
+                for event in completion(transcript, max_tokens, "none" if final else "auto"):
+                    # The measured budget arrives before the completion opens;
+                    # only model output rules the fallback out.
+                    produced = produced or (isinstance(event, dict) and event.get("stream_used") is not None)
+                    yield event
+                return
+            except HTTPError as exc:
+                if produced or cancel.cancelled or exc.code not in (400, 404, 422, 500, 501):
+                    raise
+                exc.close()
+            if final:
+                # tool_choice "none" was refused: ask in words instead.
+                yield from completion([*transcript, {"role": "user", "content":
+                                                     "Answer now from what you have. Do not call tools."}],
+                                      max_tokens, None)
+            else:
+                yield from blocking(transcript, max_tokens, "auto")
+
+        def work():
+            try:
+                transcript = list(messages)
+                max_tokens = None
+                room = None
+                rounds = calls = 0
+                probe = getattr(client, "slots_busy", None)
+                events.put(("phase", "queued" if callable(probe) and probe() is True else "prompt"))
+                while True:
+                    rounds += 1
+                    final = (rounds > plan.get("rounds", 1) or calls >= chat_tools.MAX_CALLS_PER_TURN
+                             or time.perf_counter() - started > chat_tools.LOOP_SECONDS)
+                    events.put(("round", rounds))
+                    text, pending, finish = [], None, None
+                    for event in model_round(transcript, max_tokens, final):
+                        if not isinstance(event, dict):
+                            continue
+                        events.put(("model", event))
+                        if isinstance(event.get("delta"), str):
+                            text.append(event["delta"])
+                        if isinstance(event.get("tool_calls"), list) and event["tool_calls"]:
+                            pending = event["tool_calls"]
+                        finish = event.get("finish_reason") or finish
+                        budget = event.get("context_budget")
+                        if isinstance(budget, dict) and type(budget.get("max_output_tokens")) is int:
+                            room = budget.get("max_tokens") or budget["max_output_tokens"]
+                    if cancel.cancelled or not tools or not pending:
+                        return
+                    if final or finish == "length":
+                        # A cut-off call is never run, and the step limit ends the turn.
+                        events.put(("limit", "length" if finish == "length" else "tool_limit"))
+                        return
+                    accepted = [call for call in pending if isinstance(call, dict)][:chat_tools.MAX_CALLS_PER_ROUND]
+                    transcript.append({"role": "assistant", "content": "".join(text), "tool_calls": accepted})
+                    grew = 0
+                    for call in accepted:
+                        function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                        events.put(("tool_call", {"id": call.get("id"), "name": function.get("name"),
+                                                  "arguments": function.get("arguments"), "round": rounds}))
+                        outcome = chat_tools.run_tool_call(
+                            call, role=role, state_dir=state_dir, memory_factory=self._get_memory,
+                            workflow=self.workflow, prompt=submitted, user=user, chat_id=chat_id)
+                        events.put(("tool_result", outcome))
+                        transcript.append({"role": "tool", "tool_call_id": str(call.get("id") or ""),
+                                           "content": outcome["content"]})
+                        grew += len(outcome["content"]) + len(str(function.get("arguments") or ""))
+                        calls += 1
+                        if cancel.cancelled:
+                            return
+                    if room is not None:
+                        # Later rounds reuse the first measurement, less what the tools added.
+                        room = max(256, room - grew // 3 - 64)
+                        max_tokens = room
+            except BaseException as exc:  # noqa: BLE001 - reported to the page as an error frame
+                # The model server's own reason is read here, while its
+                # connection is still open (cancel closes it afterwards).
+                events.put(("failure", (exc, self._upstream_message(exc) if isinstance(exc, HTTPError) else None)))
+            finally:
+                events.put((finished, None))
+
+        yield format_sse(event="start", data=json.dumps({
+            "status": "streaming", "chat_id": chat_id, "user": user,
+            "tools": len(tools) if tools else 0, "role": role}))
         reply_parts = []
+        steps = []
         usage = None
         finish = None
         streamed = False
-        heartbeat = 0
-        yield format_sse(event="start", data=json.dumps({"status": "streaming",
-                                                         "chat_id": chat_id,
-                                                         "user": identity["name"] if identity else None}))
+        failure = failure_detail = None
+        phase = "prompt"
+        total_chars = reasoning_chars = chunks = completion_tokens = round_tokens = prompt_tokens = 0
+        first_token = last_token = thinking_since = round_first = None
+        thinking_seconds = generation_seconds = 0.0
+        timings = None
+        slot_tokens = None
+        budget_sent = False
+        complete = False
+        leased = False
+        worker = None
+        lease_at = time.monotonic()
         try:
-            for event in client.chat_stream(messages, max_tokens=None, **options):
-                if not isinstance(event, dict):
+            if plan.get("priority"):
+                self._inference_activity(1)
+                leased = True
+            worker = threading.Thread(target=work, daemon=True, name="helix-chat")
+            worker.start()
+            while True:
+                try:
+                    kind, value = events.get(timeout=1.0)
+                except queue.Empty:
+                    if leased and time.monotonic() - lease_at > 300:
+                        self._renew_foreground()
+                        lease_at = time.monotonic()
+                    yield format_sse(event="status", data=json.dumps({
+                        "phase": phase, "elapsed": round(time.perf_counter() - started, 1), "tokens": chunks}))
                     continue
-                delta = event.get("delta") or ""
-                if event.get("stream_used") is True:
-                    streamed = True
-                usage = event.get("usage") or usage
-                finish = event.get("finish_reason") or finish
-                if event.get("context_budget"):
-                    yield format_sse(event="budget", data=json.dumps(event["context_budget"]))
-                if delta:
-                    total_chars += len(delta)
-                    reply_parts.append(delta)
-                    heartbeat += 1
-                    yield format_sse(event="delta", data=delta)
-                    if heartbeat % 8 == 0:
-                        yield ": heartbeat\n\n"
-        except (OSError, TimeoutError, ValueError) as exc:
-            yield format_sse(event="error", data=json.dumps({"error": str(exc)[:300]}))
+                if kind is finished:
+                    break
+                now = time.perf_counter()
+                if kind == "failure":
+                    failure, failure_detail = value
+                elif kind == "phase":
+                    phase = value
+                elif kind == "round":
+                    if round_first is not None and last_token is not None:
+                        generation_seconds += last_token - round_first
+                    round_first = None
+                    completion_tokens += round_tokens
+                    round_tokens = 0
+                    if value > 1:
+                        phase = "prompt"
+                elif kind == "limit":
+                    finish = value
+                elif kind == "tool_call":
+                    phase = "tool"
+                    arguments = value.get("arguments")
+                    if isinstance(arguments, str) and len(arguments) > 4000:
+                        value = dict(value, arguments=arguments[:4000] + "…")
+                    yield format_sse(event="tool_call", data=json.dumps(value))
+                elif kind == "tool_result":
+                    phase = "prompt"
+                    steps.append({"name": value["name"], "ok": value["ok"], "ms": value["elapsed_ms"]})
+                    yield format_sse(event="tool_result", data=json.dumps({
+                        "id": value["id"], "name": value["name"], "ok": value["ok"],
+                        "elapsed_ms": value["elapsed_ms"], "text": value["preview"]}))
+                elif kind == "model":
+                    event = value
+                    if event.get("stream_used") is True:
+                        streamed = True
+                    if isinstance(event.get("usage"), dict):
+                        # One usage report per model round: the reply's size is
+                        # their sum, the context in use is the last one.
+                        usage = event["usage"]
+                        if type(usage.get("completion_tokens")) is int and usage["completion_tokens"] > 0:
+                            round_tokens = usage["completion_tokens"]
+                        if type(usage.get("prompt_tokens")) is int and usage["prompt_tokens"] > 0:
+                            prompt_tokens = usage["prompt_tokens"]
+                    finish = event.get("finish_reason") or finish
+                    if isinstance(event.get("timings"), dict):
+                        timings = event["timings"]
+                    budget = event.get("context_budget")
+                    if isinstance(budget, dict):
+                        if type(budget.get("slot_tokens")) is int:
+                            slot_tokens = budget["slot_tokens"]
+                        if not budget_sent:
+                            budget_sent = True
+                            yield format_sse(event="budget", data=json.dumps(
+                                dict(budget, context_tokens=slot_tokens)))
+                    reasoning = event.get("reasoning")
+                    delta = event.get("delta") or ""
+                    if reasoning or delta:
+                        chunks += 1
+                        last_token = now
+                        if first_token is None:
+                            first_token = now
+                        if round_first is None:
+                            round_first = now
+                    if isinstance(reasoning, str) and reasoning:
+                        if thinking_since is None:
+                            thinking_since = now
+                        phase = "thinking"
+                        reasoning_chars += len(reasoning)
+                        yield format_sse(event="reasoning", data=json.dumps({"text": reasoning}))
+                    if delta:
+                        if thinking_since is not None:
+                            thinking_seconds += now - thinking_since
+                            thinking_since = None
+                        phase = "writing"
+                        total_chars += len(delta)
+                        reply_parts.append(delta)
+                        yield format_sse(event="delta", data=delta)
+            complete = failure is None
+        finally:
+            cancel.cancel()
+            if worker is not None:
+                # A tool that is still running finishes (they are all bounded)
+                # before the busy lock opens for the next request.
+                worker.join(timeout=self.CHAT_TOOL_DRAIN_SECONDS)
+            if leased:
+                self._inference_activity(-1, grace=True)
+            if not complete:
+                # Stopped or failed part-way: keep what the person already read.
+                partial = "".join(reply_parts)
+                self._record_chat_context(identity, submitted, partial)
+                if identity is not None and partial.strip():
+                    self._persist_chat(identity, chat_id, "assistant", partial,
+                                       meta={("stopped" if failure is None else "failed"): True,
+                                             "tools": steps[:24]})
+        if failure is not None:
+            message = str(failure)[:300] or type(failure).__name__
+            if failure_detail:
+                message = failure_detail
+            elif isinstance(failure, TimeoutError) or "timed out" in message:
+                message = ("The model did not answer in time. It may be busy with background work; "
+                           "pausing autonomy in Settings frees it for chat.")
+            elif not isinstance(failure, (OSError, ValueError)):
+                message = "The reply stopped unexpectedly: " + message
+            yield format_sse(event="error", data=json.dumps({"error": message, "chat_id": chat_id}))
             return
+        if round_first is not None and last_token is not None:
+            generation_seconds += last_token - round_first
+        if thinking_since is not None and last_token is not None:
+            thinking_seconds += last_token - thinking_since
         elapsed = max(time.perf_counter() - started, 1e-9)
-        tokens = (int(usage["completion_tokens"])
-                  if isinstance(usage, dict) and usage.get("completion_tokens")
-                  else max(1, total_chars // 4))
+        completion_tokens += round_tokens
+        tokens = completion_tokens if completion_tokens > 0 else max(1, (total_chars + reasoning_chars) // 4)
         reply_text = "".join(reply_parts)
         self._record_chat_context(identity, submitted, reply_text)
         if identity is not None and reply_text:
-            chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text)
-        yield format_sse(event="stats", data=json.dumps({
+            meta = {}
+            if steps:
+                meta["tools"] = steps[:24]
+            if thinking_seconds >= 0.05:
+                meta["thought_seconds"] = round(thinking_seconds, 1)
+            chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text, meta=meta or None)
+        rate = None
+        if not steps and isinstance(timings, dict) and type(timings.get("predicted_per_second")) in (int, float):
+            rate = float(timings["predicted_per_second"])
+        elif generation_seconds > 0.05 and tokens > 1:
+            rate = tokens / generation_seconds
+        stats = {
             "tokens": tokens, "chars": total_chars,
             "elapsed_seconds": round(elapsed, 3),
-            "tokens_per_second": round(tokens / elapsed, 2),
+            "tokens_per_second": round(rate if rate else tokens / elapsed, 2),
             "stream_used": streamed, "finish_reason": finish,
-            "chat_id": chat_id,
-            "user": identity["name"] if identity else None}))
+            "chat_id": chat_id, "user": user,
+            "reasoning_chars": reasoning_chars,
+            "thinking_seconds": round(thinking_seconds, 2),
+            "generation_seconds": round(generation_seconds, 3),
+            "first_token_seconds": round(first_token - started, 3) if first_token is not None else None,
+            "prompt_tokens": prompt_tokens or None, "context_tokens": slot_tokens,
+            "tool_calls": len(steps), "tool_errors": sum(1 for step in steps if not step["ok"])}
+        if isinstance(usage, dict):
+            stats["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                              if type(usage.get(key)) is int}
+        if isinstance(timings, dict):
+            stats["timings"] = {key: timings[key] for key in
+                                ("prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms",
+                                 "prompt_per_second", "predicted_per_second")
+                                if type(timings.get(key)) in (int, float)}
+        yield format_sse(event="stats", data=json.dumps(stats))
+
+    @staticmethod
+    def _upstream_message(exc):
+        """A model-server HTTP error in words, with the server's own reason when it gave one."""
+        message = f"The model server answered HTTP {exc.code}."
+        try:
+            with exc:
+                error = json.loads(exc.read(8192)).get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                message += " " + error["message"][:400]
+            elif isinstance(error, str):
+                message += " " + error[:400]
+        except Exception:  # noqa: BLE001 - the status alone is still useful
+            pass
+        return message
 
     def _vision(self, payload):
         """Vision chat: base64 images plus a prompt, sent as OpenAI-style
@@ -999,7 +1410,27 @@ class ServiceApp:
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
 
-    def _inference_activity(self, delta):
+    CHAT_GRACE_SECONDS = 120.0
+    CHAT_TOOL_DRAIN_SECONDS = 20.0
+    # Lease sources this service writes. A live lease from anyone else (GPU
+    # tuning, a benchmark run) is theirs: never replaced, never removed.
+    OWN_LEASES = ("inference", "chat-recent")
+
+    def _renew_foreground(self):
+        """Extend our live lease during a long turn (it expires by itself)."""
+        state = self._state_path()
+        token = self._foreground_token
+        if state is None or token is None:
+            return
+        try:
+            from . import foreground
+            live = foreground.active(state)
+            if live is None or live.get("token") == token:
+                foreground.activate(state, "inference", token=token)
+        except (OSError, ValueError):
+            pass
+
+    def _inference_activity(self, delta, grace=False):
         with self._inference_lock:
             before = self._inference_count
             self._inference_count += delta
@@ -1015,14 +1446,23 @@ class ServiceApp:
         if usable_state and before == 0 and after > 0:
             try:
                 from . import foreground
-                self._foreground_token = foreground.activate(state, "inference").get("token")
+                live = foreground.active(state)
+                if live is None or live.get("source") in self.OWN_LEASES:
+                    self._foreground_token = foreground.activate(state, "inference").get("token")
+                # Otherwise another owner already holds background work off.
             except (OSError, ValueError):
                 pass
         elif usable_state and before > 0 and after == 0:
             try:
                 from . import foreground
-                foreground.release(state, token=self._foreground_token)
-                self._foreground_token = None
+                token, self._foreground_token = self._foreground_token, None
+                if token is not None:
+                    foreground.release(state, token=token)
+                if grace and foreground.active(state) is None:
+                    # A person is chatting: hold background work off a little
+                    # longer so their next message finds the model free and
+                    # its prompt cache intact. The lease expires by itself.
+                    foreground.activate(state, "chat-recent", ttl=self.CHAT_GRACE_SECONDS)
             except (OSError, ValueError):
                 pass
 
@@ -1416,8 +1856,10 @@ class ServiceApp:
                     return base
         return base
 
-    def _persist_chat(self, identity, chat_id, role, content):
-        """Best-effort save: a broken user store never loses a reply."""
+    def _persist_chat(self, identity, chat_id, role, content, meta=None, once=False):
+        """Best-effort save: a broken user store never loses a reply.
+        once=True skips a turn identical to the chat's last one, so retrying
+        a message whose reply failed does not save the question twice."""
         if identity is None or not isinstance(content, str) or not content:
             return chat_id
         users = self._user_module()
@@ -1425,8 +1867,14 @@ class ServiceApp:
         if users is None or state_dir is None:
             return chat_id
         try:
+            if once and chat_id is not None:
+                existing = users.get_chat(state_dir, identity["name"], chat_id)
+                turns = existing.get("turns") if isinstance(existing, dict) else None
+                if turns and turns[-1].get("role") == str(role) and turns[-1].get("content") == content:
+                    return chat_id
             saved = users.append_turn(state_dir, identity["name"],
-                                      str(role), content, chat_id=chat_id)
+                                      str(role), content, chat_id=chat_id,
+                                      **({"meta": meta} if isinstance(meta, dict) else {}))
             if isinstance(saved, dict) and isinstance(saved.get("chat_id"), str):
                 return saved["chat_id"]
         except (OSError, ValueError, TypeError):
@@ -1500,6 +1948,106 @@ class ServiceApp:
         users.create_user(name, password, role=role, state_dir=state, actor=actor)
         return {"ok": True, "user": users.get_user(name, state_dir=state)}
 
+    MAGIC_WINDOW_SECONDS = 600.0
+    MAGIC_PER_REMOTE = 6
+    MAGIC_PER_ADDRESS = 3
+
+    def _check_magic_throttle(self, email, remote):
+        """Bound how many sign-in emails one caller, and one address, can
+        cause: nobody can use this server to flood a mailbox."""
+        now = time.time()
+        keys = (("remote", str(remote or "local")[:80], self.MAGIC_PER_REMOTE),
+                ("address", email, self.MAGIC_PER_ADDRESS))
+        with self._login_lock:
+            for key in [key for key, stamps in self._magic_requests.items()
+                        if not any(now - stamp < self.MAGIC_WINDOW_SECONDS for stamp in stamps)]:
+                del self._magic_requests[key]
+            for kind, value, limit in keys:
+                stamps = [stamp for stamp in self._magic_requests.get((kind, value), [])
+                          if now - stamp < self.MAGIC_WINDOW_SECONDS]
+                if len(stamps) >= limit:
+                    raise _LoginThrottled(self.MAGIC_WINDOW_SECONDS - (now - stamps[0]))
+            if len(self._magic_requests) > 2048:
+                raise _LoginThrottled(60)
+            for kind, value, _limit in keys:
+                self._magic_requests.setdefault((kind, value), []).append(now)
+
+    def _public_base(self, headers, state_dir):
+        """Where emailed links point: the operator's configured address,
+        else the address this request arrived on (taken from the socket)."""
+        from . import magic_link
+        try:
+            from .settings import get as setting
+            configured = str(setting("public_url", state_dir) or "").strip()
+        except Exception:  # noqa: BLE001 - a broken settings file means "not configured"
+            configured = ""
+        if configured:
+            return magic_link.checked_base_url(configured)
+        local = (headers or {}).get("x-helix-local")
+        if local:
+            return "http://" + local
+        if not self.remote_ok:
+            return f"http://127.0.0.1:{self.port}"
+        raise ValueError("Set the address people use to reach HELIX (Settings, System, Sign-in and email) "
+                         "before sending sign-in links.")
+
+    def _user_magic(self, headers, payload, remote=None):
+        """Email sign-in. {"email"} mails a one-time link (signed in: a link
+        that adds the address to this account); {"token"} trades the link's
+        token for a session."""
+        users = self._user_module()
+        if users is None:
+            raise ValueError("the local user store is not available")
+        from . import magic_link
+        if ("email" in payload) == ("token" in payload):
+            raise ValueError("send an email address or a link token")
+        state = Path(self.workflow.state_dir)
+        if not magic_link.available(state):
+            raise ValueError("Email sign-in is not set up on this HELIX.")
+        allow_new = not users.list_users(state_dir=state) or bool(self._setting_on("open_registration", state))
+        if "token" in payload:
+            self._check_login_throttle("email-link", remote)
+            try:
+                result = magic_link.redeem(payload["token"], state_dir=state, allow_new=allow_new, remote=remote)
+            except ValueError as exc:
+                self._record_login_failure("email-link", remote)
+                raise _LoginFailed(str(exc)[:200]) from None
+            self._clear_login_failures("email-link", remote)
+            return result
+        email = users.normalize_email(payload["email"])
+        identity = self._identity(headers)
+        attach_to = identity["name"] if identity is not None and not identity.get("legacy") else None
+        self._check_magic_throttle(email, remote)
+        magic_link.request_link(email, state_dir=state, base_url=self._public_base(headers, state),
+                                allow_new=allow_new, attach_to=attach_to)
+        # The same answer whether or not a message went out, so the reply
+        # does not reveal which addresses have accounts.
+        return {"ok": True, "minutes": magic_link.LINK_TTL_SECONDS // 60}
+
+    def _mail_action(self, headers, payload):
+        """Operator tools for outgoing mail: see the setup, save or forget
+        the mailbox password, send a test message."""
+        identity = self._require_operator(headers)
+        from . import magic_link
+        state = Path(self.workflow.state_dir)
+        op = payload.get("op", "status")
+        if op == "status":
+            return magic_link.status(state)
+        if op == "password":
+            return magic_link.set_password(payload.get("value"), state_dir=state,
+                                           actor=identity.get("name", "operator"))
+        if op == "test":
+            users = self._user_module()
+            to = payload.get("to") or (users.account_email(identity.get("name"), state_dir=state)
+                                       if users is not None else None)
+            if not to:
+                raise ValueError("enter an address to send the test to")
+            magic_link.send(to, "HELIX test message",
+                            "This is a test from your HELIX. Outgoing mail works, "
+                            "so people can sign in with an emailed link.\n", state_dir=state)
+            return {"ok": True, "sent_to": users.normalize_email(to) if users is not None else str(to)}
+        raise ValueError("op must be status, password or test")
+
     def _user_logout(self, headers):
         users = self._user_module()
         token = _header_value(headers, "X-Qwen-Session")
@@ -1523,14 +2071,25 @@ class ServiceApp:
             open_mode = bool(self._setting_on("open_registration", state_dir))
         except (ImportError, OSError, ValueError, TypeError):
             open_mode = False
+        try:
+            from . import magic_link
+            email_links = bool(state_dir is not None and magic_link.available(state_dir))
+        except Exception:  # noqa: BLE001 - email sign-in is an extra
+            email_links = False
         if identity is None:
             return {"logged_in": False, "login_required": True,
                     "registration_open": registration_open or open_mode,
-                    "open_registration": open_mode,
+                    "open_registration": open_mode, "magic_link": email_links,
                     "can_register": registration_open or open_mode}
-        return {"logged_in": True, **identity,
+        email = None
+        if users is not None and state_dir is not None and not identity.get("legacy"):
+            try:
+                email = users.account_email(identity.get("name"), state_dir=state_dir)
+            except (OSError, ValueError, TypeError):
+                email = None
+        return {"logged_in": True, **identity, "email": email,
                 "registration_open": registration_open or open_mode,
-                "open_registration": open_mode,
+                "open_registration": open_mode, "magic_link": email_links,
                 "can_register": bool(registration_open or open_mode or identity.get("role") == "operator")}
 
     def _chats(self, headers, payload):
@@ -2080,9 +2639,17 @@ def make_handler(app):
                     pass
                 self.close_connection = True
 
+        def _local(self):
+            """The address this request arrived on, read from the socket."""
+            try:
+                host, port = self.connection.getsockname()[:2]
+                return f"{host}:{int(port)}"
+            except (AttributeError, OSError, TypeError, ValueError):
+                return None
+
         def do_GET(self):
             self._respond(*app.handle("GET", self.path, dict(self.headers),
-                                      remote=self._remote()))
+                                      remote=self._remote(), local=self._local()))
 
         def _body_error(self, status, message):
             # No keep-alive when unread body bytes may remain on the socket.
@@ -2111,7 +2678,7 @@ def make_handler(app):
                 self._body_error(400, "Invalid or incomplete request body")
                 return
             self._respond(*app.handle("POST", self.path, dict(self.headers), body,
-                                      remote=self._remote()))
+                                      remote=self._remote(), local=self._local()))
     return Handler
 
 

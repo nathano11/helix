@@ -17,9 +17,19 @@ from __future__ import annotations
 
 import math
 
-from .vendor.reimann_mpqs import tonelli
+from .vendor.reimann_mpqs import primes_upto, tonelli
 
 VERSION = "ecpp-class-one-v1"
+_ODD_PRIMES_CACHE: dict[int, tuple[int, ...]] = {}
+
+
+def _odd_primes_upto(limit: int) -> tuple[int, ...]:
+    cached = _ODD_PRIMES_CACHE.get(limit)
+    if cached is None:
+        cached = tuple(p for p in primes_upto(limit) if p > 2)
+        if len(_ODD_PRIMES_CACHE) < 8:
+            _ODD_PRIMES_CACHE[limit] = cached
+    return cached
 
 # Weber polynomials f_D(x) = x + c for the class-number-one discriminants
 # (D = -3 gives j = 0 and is excluded: the curve construction needs j != 0).
@@ -204,12 +214,22 @@ def _ec_mul(point, exponent, a_coef, n, budget) -> tuple | None:
 
 def _large_prime_factor(m: int, budget, trial_limit: int) -> int | None:
     """A prime factor q of m above trial_limit's reach, found by bounded
-    trial division plus the caller's deterministic primality test on the
-    cofactor; None when m factors too small or resists the budget."""
+    prime trial division (including factors of 2) plus the caller's
+    deterministic primality test on the cofactor."""
     from . import arms
+    if m < 2:
+        return None
     remaining = m
     small = 1
-    for divisor in range(3, trial_limit + 1, 2):
+    while remaining % 2 == 0:
+        budget.tick()
+        remaining //= 2
+        small *= 2
+    if remaining == 1:
+        return None
+    for divisor in _odd_primes_upto(trial_limit):
+        if divisor * divisor > remaining:
+            break
         budget.tick()
         if remaining % divisor == 0:
             while remaining % divisor == 0:
@@ -227,91 +247,144 @@ def _large_prime_factor(m: int, budget, trial_limit: int) -> int | None:
     return None
 
 
+def _quadratic_nonresidue(n: int, budget) -> int | None:
+    """Smallest integer g >= 2 with Jacobi symbol (g | n) == -1."""
+    for g in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73):
+        budget.tick()
+        if _jacobi_symbol(g, n) == -1:
+            return g
+    return None
+
+
 def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
-    """Goldwasser-Kilian certificate over the class-number-one curves
-    (the seven simplified-Weber discriminants plus the j = 0 family for
-    D = -3). True = proven prime, False = proven composite (a factor
-    exposed), None = this module's discriminants cannot decide n."""
+    """Goldwasser-Kilian certificate over class-number-1 and h=2 curves.
+
+    True = proven prime, False = proven composite (a factor exposed),
+    None = this module's discriminants cannot decide n.
+    """
     from . import arms
     if n < 2:
         return False
     bound = lower_q if lower_q > 1 else (math.isqrt(math.isqrt(n)) + 1) ** 2
+    nr = _quadratic_nonresidue(n, budget)
+    nr2 = (nr * nr) % n if nr is not None else 4 % n
+    nr3 = (nr2 * nr) % n if nr is not None else 8 % n
     for d in DISCRIMINANT_ORDER:
         budget.tick()
-        if _jacobi_symbol(d, n) != 1:
-            continue
-        budget.tick()
-        try:
-            r0 = tonelli((-abs(d)) % n, n)
-        except ValueError:
-            continue
-        if (r0 * r0) % n != (-abs(d)) % n:
-            continue
-        if (r0 - d) % 2:
-            r0 = n - r0
-        solution = cornacchia(4 * n, abs(d), r0)
-        if solution is None:
-            continue
-        a_value, _b_value = solution
-        # (a_coef, b_coef, expected_order) options per discriminant.
-        options = []
-        if d in CLASS_POLYS:
-            # h = 2 Hilbert polynomials: the roots mod n are the actual
-            # j-invariants, so the curve construction is direct; both
-            # order signs are searched and the point test gates the truth.
-            _lead, b_poly, c_poly = CLASS_POLYS[d]
-            disc = (b_poly * b_poly - 4 * c_poly) % n
+        if d == -4:
+            if n % 4 != 1:
+                continue
+            budget.tick()
             try:
-                root_disc = tonelli(disc, n)
+                r0_neg1 = tonelli(n - 1, n)
             except ValueError:
                 continue
-            if (root_disc * root_disc) % n != disc:
+            if (r0_neg1 * r0_neg1) % n != n - 1:
                 continue
-            half_inv = pow(2, -1, n)
-            for sgn in (1, -1):
-                j_root = ((-b_poly + sgn * root_disc) * half_inv) % n
-                params = _curve_params(j_root, n)
-                if params is None:
+            solution = cornacchia(n, 1, r0_neg1)
+            if solution is None:
+                continue
+            u_val, v_val = solution
+            a_value, b_value = 2 * u_val, v_val
+        else:
+            if _jacobi_symbol(d, n) != 1:
+                continue
+            budget.tick()
+            try:
+                r0 = tonelli((-abs(d)) % n, n)
+            except ValueError:
+                continue
+            if (r0 * r0) % n != (-abs(d)) % n:
+                continue
+            if (r0 - d) % 2:
+                r0 = n - r0
+            solution = cornacchia(4 * n, abs(d), r0)
+            if solution is None:
+                solution = cornacchia(4 * n, abs(d), 2 * n - r0)
+            if solution is None:
+                continue
+            a_value, b_value = solution
+        # Filter candidate group orders through _large_prime_factor BEFORE
+        # constructing curves or searching for points so hopeless orders cost
+        # no EC arithmetic.
+        if d == -4:
+            candidate_orders = (n + 1 - a_value, n + 1 + a_value,
+                                n + 1 - 2 * b_value, n + 1 + 2 * b_value)
+            g = nr if nr is not None else 2
+            curves = ((1, 0), (g % n, 0), (g * g % n, 0), (g * g * g % n, 0))
+            options = []
+            for m_candidate in candidate_orders:
+                q = _large_prime_factor(m_candidate, budget, 100_000)
+                if q is None or q <= bound or q == n or q >= arms._DETERMINISTIC_MR_BOUND:
                     continue
-                a_poly, b_poly_coef = params
-                options.append((a_poly, b_poly_coef, n + 1 - a_value))
-                options.append((a_poly * 4 % n, b_poly_coef * 8 % n, n + 1 + a_value))
-        elif d == -4:
-            # j = 1728: y^2 = x^3 + 1*x has order n+1-a and
-            # y^2 = x^3 + 4*x has order n+1+a (small-case verified on
-            # F_29: A=1 -> 20, A=4 -> 40 with a = 10 from 4*29 = 10^2+4*2^2).
-            options = [(1, 0, n + 1 - a_value),
-                       (4 % n, 0, n + 1 + a_value)]
+                for a_t, b_t in curves:
+                    options.append((a_t, b_t, m_candidate, q))
         elif d == -3:
-            # j = 0: y^2 = x^3 + 1 has order n+1+a (verified by small-case
-            # brute force); a cubic non-residue constant flips to n+1-a.
+            if (n - 1) % 3 != 0:
+                continue
+            candidate_orders = (
+                n + 1 + a_value, n + 1 - a_value,
+                n + 1 + (a_value + 3 * b_value) // 2, n + 1 - (a_value + 3 * b_value) // 2,
+                n + 1 + (a_value - 3 * b_value) // 2, n + 1 - (a_value - 3 * b_value) // 2,
+            )
+            valid_orders = []
+            for m_candidate in dict.fromkeys(candidate_orders):
+                q = _large_prime_factor(m_candidate, budget, 100_000)
+                if q is not None and bound < q < arms._DETERMINISTIC_MR_BOUND and q != n:
+                    valid_orders.append((m_candidate, q))
+            if not valid_orders:
+                continue
             noncube = 2
             while noncube < 64:
                 budget.tick()
                 if pow(noncube, (n - 1) // 3, n) != 1:
                     break
                 noncube += 1
-            options = [(0, 1, n + 1 + a_value),
-                       (0, noncube % n, n + 1 - a_value)]
+            nc = noncube % n
+            nc2 = (nc * nc) % n
+            curves = [(0, 1), (0, nc), (0, nc2)]
+            if nr is not None:
+                curves.extend([(0, nr3), (0, nc * nr3 % n), (0, nc2 * nr3 % n)])
+            options = [(a_t, b_t, m_c, q_c) for m_c, q_c in valid_orders for a_t, b_t in curves]
         else:
-            j = _weber_j(d, n)
-            if j is None:
+            valid_orders = []
+            for m_candidate in (n + 1 - a_value, n + 1 + a_value):
+                q = _large_prime_factor(m_candidate, budget, 100_000)
+                if q is not None and bound < q < arms._DETERMINISTIC_MR_BOUND and q != n:
+                    valid_orders.append((m_candidate, q))
+            if not valid_orders:
                 continue
-            params = _curve_params(j, n)
-            if params is None:
-                continue
-            a_coef, b_coef = params
-            # Base curve has order n+1-a (the Weber convention verified
-            # on D = -7); the quadratic twist by a non-residue flips it.
-            options = [(a_coef, b_coef, n + 1 - a_value),
-                       (a_coef * 4 % n, b_coef * 8 % n, n + 1 + a_value)]
-        for a_t, b_t, m_candidate in options:
-            budget.tick()
-            q = _large_prime_factor(m_candidate, budget, 100_000)
-            if q is None or q <= bound or q == n:
-                continue
-            if q >= arms._DETERMINISTIC_MR_BOUND:
-                continue  # needs the full recursion; beyond this module
+            curves = []
+            if d in CLASS_POLYS:
+                _lead, b_poly, c_poly = CLASS_POLYS[d]
+                disc = (b_poly * b_poly - 4 * c_poly) % n
+                try:
+                    root_disc = tonelli(disc, n)
+                except ValueError:
+                    continue
+                if (root_disc * root_disc) % n != disc:
+                    continue
+                half_inv = pow(2, -1, n)
+                for sgn in (1, -1):
+                    j_root = ((-b_poly + sgn * root_disc) * half_inv) % n
+                    params = _curve_params(j_root, n)
+                    if params is None:
+                        continue
+                    a_poly, b_poly_coef = params
+                    curves.append((a_poly, b_poly_coef))
+                    curves.append((a_poly * nr2 % n, b_poly_coef * nr3 % n))
+            else:
+                j = _weber_j(d, n)
+                if j is None:
+                    continue
+                params = _curve_params(j, n)
+                if params is None:
+                    continue
+                a_coef, b_coef = params
+                curves.append((a_coef, b_coef))
+                curves.append((a_coef * nr2 % n, b_coef * nr3 % n))
+            options = [(a_t, b_t, m_c, q_c) for m_c, q_c in valid_orders for a_t, b_t in curves]
+        for a_t, b_t, m_candidate, q in options:
             for start_x in range(1, 40):
                 point = _point(n, a_t, b_t, budget, start_x=start_x)
                 if point is None:
@@ -320,7 +393,7 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
                     budget.tick()
                     multiple = _ec_mul(point, m_candidate, a_t, n, budget)
                     if multiple is not None:
-                        # order does not divide m: wrong option
+                        # order does not divide m: wrong curve twist for this order
                         break
                     budget.tick()
                     witness = _ec_mul(point, m_candidate // q, a_t, n, budget)

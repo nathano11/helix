@@ -23,12 +23,22 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import math
 import os
 from pathlib import Path
 import sys
 from typing import Any
 
 _HUB_CACHE: dict[str, Any] = {"root": None, "hub": None, "report": None}
+MERSENNE_HARD_CAP = 4_000_000
+BATCH_GCD_MAX_KEYS = 8_192
+SPSC_MAX_POLYS = 20_000_000
+SPSC_MAX_POLYS_350B = 32_000_000
+
+
+def _mersenne_digits(exponent: int) -> int:
+    """Exact decimal digit count of 2^p - 1 in O(1) (never a power of 10)."""
+    return int(exponent * math.log10(2.0)) + 1
 
 
 class FrontierUnavailable(ValueError):
@@ -55,7 +65,7 @@ def frontier_root() -> Path | None:
 
 
 def _mersenne_safety_cap() -> int:
-    """Default 300,000 (~M216091, ~60 s); explicit override up to the hard 2,000,000 cap."""
+    """Default 300,000 (~M216091, ~60 s); explicit override up to the hard 4,000,000 cap."""
     raw = os.environ.get("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", "").strip()
     if not raw:
         return 300_000
@@ -63,8 +73,8 @@ def _mersenne_safety_cap() -> int:
         value = int(raw)
     except ValueError:
         raise ValueError("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT must be an integer") from None
-    if not 2 <= value <= 2_000_000:
-        raise ValueError("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT must be in 2..2,000,000")
+    if not 2 <= value <= MERSENNE_HARD_CAP:
+        raise ValueError(f"HELIX_FRONTIER_MAX_MERSENNE_EXPONENT must be in 2..{MERSENNE_HARD_CAP:,}")
     return value
 
 
@@ -72,9 +82,12 @@ def frontier_limits() -> dict[str, int]:
     """Bounded safety limits of the frontier adapter."""
     return {
         "mersenne_exponent_cap": _mersenne_safety_cap(),
-        "mersenne_exponent_hard_cap": 2_000_000,
+        "mersenne_exponent_hard_cap": MERSENNE_HARD_CAP,
         "prove_budget_max_s": 300,
         "factor_budget_max_s": 1800,
+        "spsc_max_polys": SPSC_MAX_POLYS,
+        "spsc_max_polys_350b": SPSC_MAX_POLYS_350B,
+        "batch_gcd_max_keys": BATCH_GCD_MAX_KEYS,
     }
 
 
@@ -227,7 +240,7 @@ def mersenne_gpu(exponent: int, *, alt: bool = False) -> dict[str, Any]:
     receipt = fn(exponent, alt=bool(alt))
     if not isinstance(receipt, dict):
         raise FrontierUnavailable("provider GPU IBDWT unavailable or its rounding guard failed")
-    n_digits = len(str((1 << exponent) - 1))
+    n_digits = _mersenne_digits(exponent)
     return {"engine": "homonculus:gpu_ibdwt_ll", "exponent": exponent,
             "bits": exponent, "digits": n_digits,
             "proven": bool(receipt.get("prime")),
@@ -326,8 +339,8 @@ def gf2_sparse_nullspace(row_sparse_cols: list[list[int]], *, max_deps: int = 64
 
 def batch_gcd(moduli: list[int]) -> dict[str, Any]:
     """Provider Bernstein product/remainder-tree batch GCD (amortized shared factors)."""
-    if not isinstance(moduli, list) or not 2 <= len(moduli) <= 2000:
-        raise ValueError("moduli must be a list of 2..2000 integers")
+    if not isinstance(moduli, list) or not 2 <= len(moduli) <= BATCH_GCD_MAX_KEYS:
+        raise ValueError(f"moduli must be a list of 2..{BATCH_GCD_MAX_KEYS} integers")
     clean: list[int] = []
     for value in moduli:
         if type(value) is not int or value < 4:
@@ -366,7 +379,7 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
 
     A default safety cap of exponent 300,000 prevents an accidental hour-long
     call from the model loop; set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (up to
-    2,000,000) explicitly for a deliberate marathon such as M1,257,787.
+    4,000,000) explicitly for a deliberate marathon such as M3,021,377.
     """
     if type(exponent) is not int or exponent < 2:
         raise ValueError("exponent must be an exact integer >= 2")
@@ -374,15 +387,14 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
     if exponent > cap:
         raise ValueError(
             f"exponent {exponent} exceeds the Mersenne safety cap {cap}; "
-            "set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (max 2,000,000) to override"
+            f"set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (max {MERSENNE_HARD_CAP:,}) to override"
         )
     cert = _load_hub().mersenne_certificate(exponent)
-    n = (1 << exponent) - 1
     out = _summary(cert)
     out.update({
         "exponent": exponent,
-        "bits": n.bit_length(),
-        "digits": len(str(n)),
+        "bits": exponent,
+        "digits": _mersenne_digits(exponent),
         "proven": bool(cert.get("proven")),
         "certificate_verified": bool(cert.get("certificate_verified")),
     })
@@ -390,11 +402,13 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
 
 
 def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
-               use_gpu: bool = True) -> dict[str, Any]:
-    """Factor via the provider SPSC SIQS engine, GPU when supported.
+                use_gpu: bool = True, use_cpu_cosieve: bool = True,
+                max_polys: int | None = None) -> dict[str, Any]:
+    """Factor via the provider SPSC SIQS engine, GPU + CPU co-sieving when supported.
 
-    On the RTX 5090 provider this uses the Round 25 double-buffered L2-pinned
-    OpenCL sieve + hybrid GPU M4RI path; elsewhere the provider falls back to
+    On the RTX 5090 provider this uses the Round 26-27 heterogeneous v2b GPU +
+    multi-thread CPU co-sieve + Sparse Montgomery Block Lanczos path (with up to
+    32M polynomials for >=350-bit targets); elsewhere the provider falls back to
     its Rust CPU engine. HELIX supplies no kernels of its own here.
     """
     if type(n) is not int or n < 2:
@@ -402,14 +416,20 @@ def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
     budget = min(1800.0, max(1.0, float(budget_s)))
     if threads is not None:
         threads = max(1, min(int(threads), 64))
+    polys_cap = SPSC_MAX_POLYS_350B if n.bit_length() >= 350 else SPSC_MAX_POLYS
+    selected_polys = (polys_cap if max_polys is None
+                      else max(1, min(int(max_polys), polys_cap)))
     module = _provider_module("homonculus.siqs_engine")
     fn = getattr(module, "siqs_factor_spsc", None)
     if fn is None:
         raise FrontierUnavailable("provider siqs_factor_spsc is unavailable")
+    params = inspect.signature(fn).parameters
     kwargs: dict[str, Any] = {"threads": threads, "use_u8": True,
-                              "max_polys": 20000000, "time_budget_s": budget}
-    if "use_gpu" in inspect.signature(fn).parameters:
+                              "max_polys": selected_polys, "time_budget_s": budget}
+    if "use_gpu" in params:
         kwargs["use_gpu"] = bool(use_gpu)
+    if "use_cpu_cosieve" in params:
+        kwargs["use_cpu_cosieve"] = bool(use_cpu_cosieve) if use_gpu else False
     factor_value, info = fn(n, **kwargs)
     ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
     factors = [str(min(factor_value, n // factor_value)), str(max(factor_value, n // factor_value))] if ok else []
@@ -423,14 +443,17 @@ def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
         "factors": factors,
         "residuals": [] if ok else [str(n)],
         "gpu_requested": bool(use_gpu),
+        "cpu_cosieve_requested": bool(kwargs.get("use_cpu_cosieve", False)),
+        "max_polys": selected_polys,
         "hardware": info.get("gpu_device") if isinstance(info, dict) else None,
         "siqs_info": {k: info.get(k) for k in
                       ("method", "backend", "gpu_device", "threads", "sieve_dtype",
                        "fb_size", "a_count", "polys", "relations", "sieve_hits",
                        "merges_1lp", "merges_2lp", "deps_checked", "rust_init_s",
-                       "rust_sieve_s", "py_div_s", "gf2_sge_s", "elapsed_s")
-                      if k in info},
-        "provenance": "external:homonculus; SPSC/Round25 GPU engine factor re-checked by exact division",
+                       "rust_sieve_s", "py_div_s", "gf2_sge_s", "gf2_method",
+                       "gf2_bl_s", "elapsed_s")
+                      if isinstance(info, dict) and k in info},
+        "provenance": "external:homonculus; SPSC/Round26-27 GPU+cosieve engine factor re-checked by exact division",
     }
 
 
@@ -452,12 +475,11 @@ def mersenne_watched(exponent: int, *, enable_watchdog: bool = True) -> dict[str
         return {"engine": "homonculus:ibdwt_watched", "exponent": exponent,
                 "proven": False, "reason": "rounding guard demanded exact fallback"}
     prime, max_err, info = result
-    n = (1 << exponent) - 1
     return {
         "engine": "homonculus:ibdwt_watched",
         "exponent": exponent,
-        "bits": n.bit_length(),
-        "digits": len(str(n)),
+        "bits": exponent,
+        "digits": _mersenne_digits(exponent),
         "proven": bool(prime),
         "max_round_err": max_err,
         "watchdog": info,

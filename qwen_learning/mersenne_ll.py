@@ -16,6 +16,7 @@ always recomputes the sequence rather than trusting a prover.
 """
 from __future__ import annotations
 
+import math
 import sys
 from time import perf_counter
 from typing import Any
@@ -179,11 +180,12 @@ def lucas_lehmer(exponent: int, *, alt_fft: bool = False) -> dict[str, Any]:
         }
     started = perf_counter()
     prime, method, extra = _ll_exact(exponent, alt_fft=alt_fft)
-    n = (1 << exponent) - 1
+    # 2^p - 1 is never a power of 10, so floor(p * log10(2)) + 1 is exact in O(1).
+    digits = int(exponent * math.log10(2.0)) + 1
     out = {
         "exponent": exponent,
-        "bits": n.bit_length(),
-        "digits": len(str(n)),
+        "bits": exponent,
+        "digits": digits,
         "mersenne_prime": bool(prime),
         "method": method,
         "elapsed_ms": round((perf_counter() - started) * 1000.0, 3),

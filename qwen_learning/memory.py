@@ -33,6 +33,12 @@ MAX_LINEAGE = 32
 HALF_LIFE_EPOCHS = 4
 DEFAULT_DIMENSIONS = 512
 EMBEDDING_ID = "featurehash-word-bigram-char3-4-v1-d512"
+_WORD_RE = re.compile(r"[^\W_]+")
+_ID_RE = re.compile(r"[0-9a-f]{32}")
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - pure-Python fallback
+    _np = None
 
 
 class MemoryCapacityError(ValueError):
@@ -84,7 +90,7 @@ class FeatureHashEmbedding:
 
     def embed(self, text):
         normal = _normalize(text)
-        tokens = [token[:96] for token in re.findall(r"[^\W_]+", normal)[:512]]
+        tokens = [token[:96] for token in _WORD_RE.findall(normal)[:512]]
         features = Counter()
         for token in tokens:
             features["w:" + token] += 1
@@ -166,6 +172,7 @@ class MemoryStore:
         self._local = threading.local()
         if type(self.dimensions) is not int or not 8 <= self.dimensions <= 4096 or not callable(self.provider.embed):
             raise ValueError("Unsupported local embedding provider")
+        self._vec_struct = struct.Struct("<" + "f" * self.dimensions)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize(max_rows)
 
@@ -267,7 +274,12 @@ class MemoryStore:
     def _check_entry(self, row):
         if row["checksum"] != _entry_checksum(row) or len(row["vector"]) != 4 * self.dimensions:
             raise ValueError("Memory entry integrity check failed")
-        values = struct.unpack("<" + "f" * self.dimensions, row["vector"])
+        if _np is not None:
+            values = _np.frombuffer(row["vector"], dtype="<f4")
+            if not bool(_np.all(_np.isfinite(values))):
+                raise ValueError("Memory vector is not finite")
+            return values
+        values = self._vec_struct.unpack(row["vector"])
         if any(not math.isfinite(value) for value in values):
             raise ValueError("Memory vector is not finite")
         return values
@@ -281,11 +293,39 @@ class MemoryStore:
                 raise ValueError("Memory evidence integrity check failed")
         return rows
 
-    def _evidence_age(self, conn, evidence, epoch):
+    def _batch_lineage(self, conn, memory_ids):
+        grouped = {mid: [] for mid in memory_ids}
+        if not memory_ids:
+            return grouped
+        for offset in range(0, len(memory_ids), 500):
+            chunk = memory_ids[offset:offset + 500]
+            marks = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT l.memory_id, e.* FROM memory_evidence e "
+                f"JOIN memory_lineage l ON l.evidence_id=e.id "
+                f"WHERE l.memory_id IN ({marks}) ORDER BY e.epoch,e.id",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                if row["checksum"] != _evidence_checksum(row):
+                    raise ValueError("Memory evidence integrity check failed")
+                bucket = grouped[row["memory_id"]]
+                bucket.append(row)
+                if len(bucket) > MAX_LINEAGE:
+                    raise ValueError("Memory lineage exceeds its bound")
+        return grouped
+
+    def _evidence_age(self, conn, evidence, epoch, *, clocks=None):
         detail = json.loads(evidence["metadata_json"])
         origin = detail.get("origin_scope", {})
-        clock = conn.execute("SELECT epoch FROM memory_clocks WHERE namespace=? AND model_id=?", (origin.get("namespace", self.namespace), origin.get("model_id", self.model_id))).fetchone()
-        return max(0, epoch - evidence["epoch"], (clock[0] if clock else 0) - evidence["epoch"])
+        ns = origin.get("namespace", self.namespace)
+        mid = origin.get("model_id", self.model_id)
+        if clocks is not None:
+            origin_epoch = clocks.get((ns, mid), 0)
+        else:
+            clock = conn.execute("SELECT epoch FROM memory_clocks WHERE namespace=? AND model_id=?", (ns, mid)).fetchone()
+            origin_epoch = clock[0] if clock else 0
+        return max(0, epoch - evidence["epoch"], origin_epoch - evidence["epoch"])
 
     def _retain_fresh_lineage(self, conn, memory_id, epoch):
         """Detach stale links, preserving immutable anti-replay evidence rows."""
@@ -298,9 +338,11 @@ class MemoryStore:
         conn.executemany("DELETE FROM memory_lineage WHERE memory_id=? AND evidence_id=?", ((memory_id, row["id"]) for row in removed))
         return len(removed)
 
-    def _record(self, conn, row, epoch):
-        self._check_entry(row)
-        lineage = self._lineage(conn, row["id"])
+    def _record(self, conn, row, epoch, *, _verified=False, clocks=None, lineage=None):
+        if not _verified:
+            self._check_entry(row)
+        if lineage is None:
+            lineage = self._lineage(conn, row["id"])
         epochs, ages, sources = [], [], []
         for evidence in lineage:
             detail = json.loads(evidence["metadata_json"])
@@ -311,7 +353,7 @@ class MemoryStore:
                 epochs.append(evidence["epoch"])
                 # Copies in a younger scope cannot make old source evidence
                 # fresh. Reads do not advance either logical clock.
-                age = self._evidence_age(conn, evidence, epoch)
+                age = self._evidence_age(conn, evidence, epoch, clocks=clocks)
                 ages.append(age)
                 source.update(job_id=detail.get("job_id"), evidence_age_epochs=age)
             sources.append(source)
@@ -442,17 +484,31 @@ class MemoryStore:
             rows = conn.execute(sql + " LIMIT ?", params + [self.max_rows + 1]).fetchall()
             if len(rows) > self.max_rows:
                 raise ValueError("Memory row cap invariant failed")
-            matches = []
+            q_vec = _np.asarray(vector, dtype=_np.float64) if _np is not None else None
+            candidates = []
             for row in rows:
                 stored = self._check_entry(row)
-                norm = math.sqrt(sum(value * value for value in stored))
-                similarity = max(-1.0, min(1.0, sum(a * b for a, b in zip(vector, stored)) / norm)) if norm else 0.0
+                if q_vec is not None:
+                    s64 = stored.astype(_np.float64, copy=False)
+                    norm = float(_np.linalg.norm(s64))
+                    similarity = max(-1.0, min(1.0, float(_np.dot(q_vec, s64)) / norm)) if norm else 0.0
+                else:
+                    norm = math.sqrt(sum(value * value for value in stored))
+                    similarity = max(-1.0, min(1.0, sum(a * b for a, b in zip(vector, stored)) / norm)) if norm else 0.0
                 if similarity <= 0:
                     continue
-                record = self._record(conn, row, epoch)
-                record.update(similarity=similarity, score=similarity * record["decay"])
-                matches.append(record)
-        query_tokens = set(re.findall(r"[^\W_]+", _normalize(query)))
+                candidates.append((row, similarity))
+            matches = []
+            if candidates:
+                clocks = {(r[0], r[1]): r[2]
+                          for r in conn.execute("SELECT namespace,model_id,epoch FROM memory_clocks")}
+                lineage_map = self._batch_lineage(conn, [row["id"] for row, _ in candidates])
+                for row, similarity in candidates:
+                    record = self._record(conn, row, epoch, _verified=True,
+                                          clocks=clocks, lineage=lineage_map[row["id"]])
+                    record.update(similarity=similarity, score=similarity * record["decay"])
+                    matches.append(record)
+        query_tokens = set(_WORD_RE.findall(_normalize(query)))
         policy = self.search_policy()
         if policy["overlap"] == 0.0 and policy["recency"] == 0.0:
             # Default policy: overlap cannot change the ranking, so rank
@@ -462,7 +518,7 @@ class MemoryStore:
             for record in ranked:
                 overlap = 0.0
                 if query_tokens:
-                    tokens = set(re.findall(r"[^\W_]+", _normalize(str(record.get("text", "")))))
+                    tokens = set(_WORD_RE.findall(_normalize(str(record.get("text", "")))))
                     union = query_tokens | tokens
                     if union:
                         overlap = len(query_tokens & tokens) / len(union)
@@ -474,7 +530,7 @@ class MemoryStore:
             for record in matches:
                 overlap = 0.0
                 if query_tokens:
-                    tokens = set(re.findall(r"[^\W_]+", _normalize(str(record.get("text", "")))))
+                    tokens = set(_WORD_RE.findall(_normalize(str(record.get("text", "")))))
                     union = query_tokens | tokens
                     if union:
                         overlap = len(query_tokens & tokens) / len(union)
@@ -492,7 +548,7 @@ class MemoryStore:
         return ranked
 
     def forget(self, identifier):
-        if type(identifier) is not str or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        if type(identifier) is not str or not _ID_RE.fullmatch(identifier):
             raise ValueError("Memory ID must be the returned 32-character identifier")
         with self._connection() as conn:
             # Evidence epochs survive as compact tombstones, so forgetting and
@@ -528,23 +584,53 @@ class MemoryStore:
 
     def compact(self, keep=128):
         """Archive the oldest notes beyond the keep count into one
-        summary note; verified receipts and skills are never touched."""
+        checksummed summary note; verified receipts and skills are never touched."""
+        if type(keep) is not int or keep < 0:
+            raise ValueError("keep must be a non-negative integer")
         with self._connection() as conn:
-            rows = list(conn.execute(
-                "SELECT id, text FROM memories WHERE namespace=? AND model_id=? "
-                "AND kind='note' ORDER BY id", (self.namespace, self.model_id)))
-            archived = rows[:-keep] if len(rows) > keep else []
-            if not archived:
-                return {"archived": 0, "kept": len(rows), "note": "nothing to compact"}
-            summary = ("Archived " + str(len(archived)) + " older notes; "
-                       "their receipt-verified records remain in the state files.")
-            for identifier, _text in archived:
-                conn.execute("DELETE FROM memories WHERE id=?", (identifier,))
-            conn.execute("INSERT INTO memories (namespace, model_id, kind, text) "
-                         "VALUES (?, ?, 'note', ?)",
-                         (self.namespace, self.model_id, summary))
-            conn.commit()
-        return {"archived": len(archived), "kept": keep,
+            savepoint = _begin_write(conn)
+            try:
+                rows = list(conn.execute(
+                    "SELECT id, text FROM memories WHERE namespace=? AND model_id=? "
+                    "AND kind='note' ORDER BY created_at ASC, created_epoch ASC, id ASC",
+                    (self.namespace, self.model_id)))
+                archived = rows if keep == 0 else (rows[:-keep] if len(rows) > keep else [])
+                if not archived:
+                    _finish_write(conn, savepoint)
+                    return {"archived": 0, "kept": len(rows), "note": "nothing to compact"}
+                clock = conn.execute(
+                    "SELECT epoch FROM memory_clocks WHERE namespace=? AND model_id=?",
+                    (self.namespace, self.model_id)).fetchone()
+                epoch = _epoch(clock[0] if clock else 0)
+                summary = (f"Archived {len(archived)} older notes; "
+                           "their receipt-verified records remain in the state files.")
+                summary = _text(summary, MAX_TEXT, "memory text")
+                normalized_hash = _sha(_normalize(summary).encode("utf-8"))
+                encoded = _metadata({"compacted_notes": len(archived), "keep": keep})
+                vector = self._vec_struct.pack(*_vector(self.provider, summary))
+                conn.executemany("DELETE FROM memories WHERE id=?",
+                                 ((identifier,) for identifier, _text_val in archived))
+                existing = conn.execute(
+                    "SELECT id FROM memories WHERE namespace=? AND model_id=? "
+                    "AND context='default' AND kind='note' AND normalized_hash=?",
+                    (self.namespace, self.model_id, normalized_hash)).fetchone()
+                if existing is None:
+                    data = dict(
+                        id=uuid.uuid4().hex, namespace=self.namespace, model_id=self.model_id,
+                        context="default", kind="note", text=summary,
+                        normalized_hash=normalized_hash, metadata_json=encoded,
+                        vector=vector, created_epoch=epoch, created_at=time.time(),
+                    )
+                    data["checksum"] = _entry_checksum(data)
+                    conn.execute(
+                        "INSERT INTO memories VALUES (:id,:namespace,:model_id,:context,:kind,"
+                        ":text,:normalized_hash,:metadata_json,:vector,:created_epoch,:created_at,:checksum)",
+                        data)
+                _finish_write(conn, savepoint)
+            except Exception:
+                _finish_write(conn, savepoint, rollback=True)
+                raise
+        return {"archived": len(archived), "kept": min(keep, len(rows)),
                 "note": "older notes collapsed into one summary; verified records untouched"}
 
 

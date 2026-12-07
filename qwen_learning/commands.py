@@ -11,7 +11,8 @@ from pathlib import Path
 
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
             "/bench", "/dataset", "/goals", "/act", "/search",
-            "/tools", "/tool", "/memory", "/quantum", "/prompt", "/tune", "/grade", "/help")
+            "/tools", "/tool", "/memory", "/quantum", "/prompt", "/tune", "/grade",
+            "/mail", "/note", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "

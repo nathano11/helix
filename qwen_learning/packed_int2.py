@@ -214,60 +214,113 @@ def quantize_mlp_2bit_calibrated(
 
     best_mse, w_head, c_head, cb_head, c_off, s_off, w_off = _fit_head(w_enc, w_bias)
     scale_mults = (0.65, 0.80, 0.90, 0.95, 1.05, 1.12, 1.25, 1.50)
+    inv_numel = 1.0 / (x.shape[0] * d_out)
     for _ in range(polish_passes):
         improved = False
+        z = x @ w_enc + w_bias
+        h = np.tanh(z)
+        err = h @ w_head + w_off - y
+        best_mse = float(np.vdot(err, err) * inv_numel)
         for j in range(h_dim):
+            z_j = z[:, j]
+            h_j = h[:, j]
+            w_hj = w_head[j, :][None, :]
             for i in range(d_in):
                 cur_c = int(c_enc[i, j])
+                cur_w = float(w_enc[i, j])
                 best_c = cur_c
+                best_z_j = None
+                best_h_j = None
+                best_err = None
+                x_i = x[:, i]
                 for cand in range(4):
                     if cand == cur_c:
                         continue
-                    w_enc[i, j] = levels[cand] * s_enc[j]
-                    h_try = np.tanh(x @ w_enc + w_bias)
-                    mse_try = float(np.mean((h_try @ w_head + w_off - y) ** 2))
+                    cand_w = float(levels[cand] * s_enc[j])
+                    z_try = z_j + (cand_w - cur_w) * x_i
+                    h_try = np.tanh(z_try)
+                    err_try = err + (h_try - h_j)[:, None] * w_hj
+                    mse_try = float(np.vdot(err_try, err_try) * inv_numel)
                     if mse_try < best_mse - 1e-14:
                         best_mse = mse_try
                         best_c = cand
+                        best_z_j = z_try
+                        best_h_j = h_try
+                        best_err = err_try
                         improved = True
-                c_enc[i, j] = best_c
-                w_enc[i, j] = levels[best_c] * s_enc[j]
+                if best_c != cur_c:
+                    c_enc[i, j] = best_c
+                    w_enc[i, j] = levels[best_c] * s_enc[j]
+                    z[:, j] = best_z_j
+                    h[:, j] = best_h_j
+                    z_j = z[:, j]
+                    h_j = h[:, j]
+                    err = best_err
             base_sj = float(s_enc[j])
             best_sj = base_sj
             lv_col = levels[c_enc[:, j]]
+            x_lv_col = x @ lv_col
+            best_z_j = None
+            best_h_j = None
+            best_err = None
             for mult in scale_mults:
                 cand_sj = base_sj * mult
-                w_enc[:, j] = lv_col * cand_sj
-                h_try = np.tanh(x @ w_enc + w_bias)
-                mse_try = float(np.mean((h_try @ w_head + w_off - y) ** 2))
+                z_try = z_j + (cand_sj - base_sj) * x_lv_col
+                h_try = np.tanh(z_try)
+                err_try = err + (h_try - h_j)[:, None] * w_hj
+                mse_try = float(np.vdot(err_try, err_try) * inv_numel)
                 if mse_try < best_mse - 1e-14:
                     best_mse = mse_try
                     best_sj = cand_sj
+                    best_z_j = z_try
+                    best_h_j = h_try
+                    best_err = err_try
                     improved = True
-            s_enc[j] = best_sj
-            w_enc[:, j] = lv_col * best_sj
+            if best_sj != base_sj:
+                s_enc[j] = best_sj
+                w_enc[:, j] = lv_col * best_sj
+                z[:, j] = best_z_j
+                h[:, j] = best_h_j
+                z_j = z[:, j]
+                h_j = h[:, j]
+                err = best_err
             cur_b = int(c_bias[j])
+            cur_bw = float(w_bias[j])
             best_b = cur_b
+            best_z_j = None
+            best_h_j = None
+            best_err = None
             for cand in range(4):
                 if cand == cur_b:
                     continue
-                w_bias[j] = levels[cand] * s_bias
-                h_try = np.tanh(x @ w_enc + w_bias)
-                mse_try = float(np.mean((h_try @ w_head + w_off - y) ** 2))
+                cand_bw = float(levels[cand] * s_bias)
+                z_try = z_j + (cand_bw - cur_bw)
+                h_try = np.tanh(z_try)
+                err_try = err + (h_try - h_j)[:, None] * w_hj
+                mse_try = float(np.vdot(err_try, err_try) * inv_numel)
                 if mse_try < best_mse - 1e-14:
                     best_mse = mse_try
                     best_b = cand
+                    best_z_j = z_try
+                    best_h_j = h_try
+                    best_err = err_try
                     improved = True
-            c_bias[j] = best_b
-            w_bias[j] = levels[best_b] * s_bias
+            if best_b != cur_b:
+                c_bias[j] = best_b
+                w_bias[j] = levels[best_b] * s_bias
+                z[:, j] = best_z_j
+                h[:, j] = best_h_j
+                err = best_err
         base_sb = float(s_bias)
         best_sb = base_sb
         lv_b = levels[c_bias]
+        xw = z - w_bias
         for mult in scale_mults:
             cand_sb = base_sb * mult
-            w_bias = lv_b * cand_sb
-            h_try = np.tanh(x @ w_enc + w_bias)
-            mse_try = float(np.mean((h_try @ w_head + w_off - y) ** 2))
+            w_bias_try = lv_b * cand_sb
+            h_try = np.tanh(xw + w_bias_try)
+            err_try = h_try @ w_head + w_off - y
+            mse_try = float(np.vdot(err_try, err_try) * inv_numel)
             if mse_try < best_mse - 1e-14:
                 best_mse = mse_try
                 best_sb = cand_sb

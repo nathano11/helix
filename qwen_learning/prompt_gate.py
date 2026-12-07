@@ -144,14 +144,21 @@ def promote_after_replay(state_dir, candidate_id, jobs=None) -> dict:
         return {"promoted": False,
                 "reason": f"insufficient measured jobs (need >= {MIN_JOBS} each side)",
                 "candidate_wins": candidate_wins, "baseline_wins": baseline_wins}
-    if candidate_wins > baseline_wins:
+    candidate_rate = round(candidate_wins / candidate_jobs, 6)
+    baseline_rate = round(baseline_wins / baseline_jobs, 6)
+    if (candidate_wins > baseline_wins
+            and candidate_wins * baseline_jobs > baseline_wins * candidate_jobs):
         candidate["status"] = "promoted"
         candidate["promoted_at"] = round(time.time())
         _persist(state_dir, entries)
         return {"promoted": True, "candidate_wins": candidate_wins,
-                "baseline_wins": baseline_wins, "candidate_id": candidate_id}
+                "baseline_wins": baseline_wins, "candidate_jobs": candidate_jobs,
+                "baseline_jobs": baseline_jobs, "candidate_rate": candidate_rate,
+                "baseline_rate": baseline_rate, "candidate_id": candidate_id}
     return {"promoted": False, "reason": "no strict measured improvement",
-            "candidate_wins": candidate_wins, "baseline_wins": baseline_wins}
+            "candidate_wins": candidate_wins, "baseline_wins": baseline_wins,
+            "candidate_jobs": candidate_jobs, "baseline_jobs": baseline_jobs,
+            "candidate_rate": candidate_rate, "baseline_rate": baseline_rate}
 
 
 def list_candidates(state_dir) -> list[dict]:

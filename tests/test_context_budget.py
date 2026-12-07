@@ -33,3 +33,9 @@ class ContextBudgetTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "garbage"}):
             budget = ContextBudget()
         self.assertEqual(budget.max_context_tokens, 131072)
+
+    def test_trim_handles_empty_and_oversized_newest_item(self):
+        budget = ContextBudget(max_context_tokens=1000)  # fill_limit = 810
+        self.assertEqual(budget.trim([]), [])
+        self.assertEqual(budget.trim(["a" * 5000]), [])
+        self.assertEqual(budget.trim(["a" * 100, "b" * 5000]), [])

@@ -299,6 +299,16 @@ class EvidenceTests(PolicyTestCase):
             "harness_search": {"observations": 5.0, "score": 2.5, "last_at": 1},
             "harness_http": {"observations": 2.0, "score": 9.0, "last_at": 1}}})
         self.assertEqual(tool_policy.choose(self.root, prompt, available)["tool"], "harness_search")
+        # High scores separated by a tiny margin must NOT pass the margin gate.
+        seed_store(self.root, {"search_web": {
+            "harness_search": {"observations": 20.0, "score": 10.01, "last_at": 1},
+            "harness_http": {"observations": 20.0, "score": 10.00, "last_at": 1}}})
+        self.assertIsNone(tool_policy.choose(self.root, prompt, available)["tool"])
+        # New domain buckets classify accurately instead of collapsing into "none".
+        self.assertEqual(tool_policy.bucket_for("Run the coding_bench selftest in the sandbox"), "coding")
+        self.assertEqual(tool_policy.bucket_for("Submit the ComfyUI sd15 txt2img workflow"), "media")
+        self.assertEqual(tool_policy.bucket_for("Verify a Mersenne Lucas-Lehmer IBDWT proof"), "frontier")
+        self.assertEqual(tool_policy.bucket_for("Delegate a task to a company worker on the roster"), "company")
 
     def test_choose_only_returns_available_tools(self):
         seed_store(self.root, {"search_web": {

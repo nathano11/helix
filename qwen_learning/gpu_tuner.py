@@ -401,65 +401,83 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
 
     import torch
 
-    torch.backends.cuda.matmul.allow_tf32 = True
+    prev_precision = torch.get_float32_matmul_precision()
+    prev_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
     shapes = [(512, 512, 512), (1024, 1024, 1024)] if suite == "small" else [
         (1024, 1024, 1024), (2048, 2048, 2048), (4096, 2048, 2048)
     ]
     dtype = torch.float32
     results: list[dict[str, Any]] = []
-    for m, k, n in shapes:
-        a = torch.randn(m, k, device="cuda", dtype=dtype)
-        b = torch.randn(k, n, device="cuda", dtype=dtype)
-        baseline = (a @ b).detach().to(torch.float64)
+    try:
+        for m, k, n in shapes:
+            a = torch.randn(m, k, device="cuda", dtype=dtype)
+            b = torch.randn(k, n, device="cuda", dtype=dtype)
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cuda.matmul.allow_tf32 = False
+            baseline = (a.double() @ b.double()).detach()
 
-        def eager() -> Any:
-            return a @ b
-
-        base_times = _bench(eager, repeats=repeats)
-        base_ms = _stats(base_times)["mean_ms"]
-        configs: list[tuple[str, Callable[[], Any]]] = []
-        try:
-            compiled = torch.compile(lambda x, y: x @ y, dynamic=False)
-            configs.append(("torch.compile", lambda: compiled(a, b)))
-        except Exception:
-            pass
-        bf16 = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-
-        def autocast_matmul() -> Any:
-            with torch.autocast("cuda", dtype=bf16):
+            def eager() -> Any:
                 return a @ b
 
-        configs.append(("autocast_" + str(bf16).split(".")[-1], autocast_matmul))
-        for name, fn in configs:
+            base_times = _bench(eager, repeats=repeats)
+            base_ms = _stats(base_times)["mean_ms"]
+            configs: list[tuple[str, Callable[[], Any], bool]] = [
+                ("tf32", eager, True),
+            ]
             try:
-                out = fn()
-                err = float((out.detach().to(torch.float64) - baseline).abs().max().item())
-                scale = max(1.0, float(baseline.abs().max().item()))
-                rel_err = err / scale
-                tol = {"bf16": 1e-1, "tf32": 1e-3}.get(name, 1e-4)
-                times = _bench(fn, repeats=repeats, warmup=2)
-                mean_ms = _stats(times)["mean_ms"]
-                speedup = base_ms / mean_ms if mean_ms > 0 else 0.0
-                correct = bool(rel_err <= tol)
-                small_shape = (m * k * n) < (1024 ** 3)
-                results.append({
-                    "shape": [m, k, n],
-                    "config": name,
-                    "baseline_ms": base_ms,
-                    "mean_ms": mean_ms,
-                    "speedup": round(speedup, 4),
-                    "max_abs_err": err,
-                    "rel_err": rel_err,
-                    "tolerance": tol,
-                    "correct": correct,
-                    "small_shape": small_shape,
-                    "adoptable": bool(correct and speedup >= speedup_threshold
-                                      and not small_shape
-                                      and not receipt.get("contended", False)),
-                })
-            except Exception as exc:  # noqa: BLE001
-                results.append({"shape": [m, k, n], "config": name,
-                                "error": type(exc).__name__ + ": " + str(exc)[:160]})
+                compiled = torch.compile(lambda x, y: x @ y, dynamic=False)
+                configs.append(("torch.compile", lambda c=compiled, a_=a, b_=b: c(a_, b_), False))
+            except Exception:
+                pass
+            bf16 = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+            def autocast_matmul(a_=a, b_=b, dt_=bf16) -> Any:
+                with torch.autocast("cuda", dtype=dt_):
+                    return a_ @ b_
+
+            configs.append(("autocast_" + str(bf16).split(".")[-1], autocast_matmul, False))
+            for name, fn, use_tf32 in configs:
+                try:
+                    torch.set_float32_matmul_precision("high" if use_tf32 else "highest")
+                    torch.backends.cuda.matmul.allow_tf32 = use_tf32
+                    out = fn()
+                    err = float((out.detach().to(torch.float64) - baseline).abs().max().item())
+                    scale = max(1.0, float(baseline.abs().max().item()))
+                    rel_err = err / scale
+                    if name == "bf16" or "bfloat16" in name:
+                        tol = 1e-1
+                    elif "float16" in name:
+                        tol = 5e-3
+                    elif "tf32" in name:
+                        tol = 1e-3
+                    else:
+                        tol = 1e-4
+                    times = _bench(fn, repeats=repeats, warmup=2)
+                    mean_ms = _stats(times)["mean_ms"]
+                    speedup = base_ms / mean_ms if mean_ms > 0 else 0.0
+                    correct = bool(rel_err <= tol)
+                    small_shape = (m * k * n) < (1024 ** 3)
+                    results.append({
+                        "shape": [m, k, n],
+                        "config": name,
+                        "baseline_ms": base_ms,
+                        "mean_ms": mean_ms,
+                        "speedup": round(speedup, 4),
+                        "max_abs_err": err,
+                        "rel_err": rel_err,
+                        "tolerance": tol,
+                        "correct": correct,
+                        "small_shape": small_shape,
+                        "adoptable": bool(correct and speedup >= speedup_threshold
+                                          and not small_shape
+                                          and not receipt.get("contended", False)),
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    results.append({"shape": [m, k, n], "config": name,
+                                    "error": type(exc).__name__ + ": " + str(exc)[:160]})
+    finally:
+        torch.set_float32_matmul_precision(prev_precision)
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     receipt["results"] = results
     receipt["gpu_after"] = _gpu_telemetry()
     best = [r for r in results if r.get("adoptable")]

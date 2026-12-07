@@ -25,6 +25,7 @@ import time
 from typing import Any
 
 ENGINE_VERSION = "helix-self-improve-v1"
+MAX_BRANCHES_PER_DOMAIN = 24
 HARD_BOUNDS = {
     "exploration": (0.05, 0.80),
     "threshold": (1.00, 2.00),
@@ -47,6 +48,8 @@ FINGERPRINT_FILES = (
     "qwen_learning/gpu_autotune.py",
     "qwen_learning/gpu_tuner.py",
     "qwen_learning/learned.py",
+    "qwen_learning/research_policy.py",
+    "qwen_learning/prompt_gate.py",
 )
 
 
@@ -131,7 +134,15 @@ def collect_signals(state_dir: str | Path) -> dict[str, float]:
 
     signals["autonomy_log_bytes"] = _size("night-autonomy.jsonl")
     signals["memory_db_bytes"] = _size("memory.sqlite3")
+    signals["memory_picks_bytes"] = _size("memory-picks.jsonl")
+    signals["memory_policy_bytes"] = _size("memory-policy.json")
     signals["tool_policy_bytes"] = _size("tool-policy.json")
+    signals["self_tune_bytes"] = _size("self-tune.json")
+    signals["research_db_bytes"] = _size("research.sqlite3")
+    signals["coding_bench_bytes"] = _size("coding-bench/history.jsonl")
+    signals["adapter_registry_bytes"] = _size("adapters/registry.json")
+    signals["prompt_gate_bytes"] = _size("prompt-gate.jsonl")
+    signals["comfyui_workflows"] = _count("comfyui/workflows", "*.json")
     signals["receipts"] = _count("receipts")
     signals["learned_json"] = _count(".", "learned*.json")
     signals["gpu_plan_bytes"] = _size("gpu-tuning/plan.json")
@@ -145,6 +156,13 @@ def _score(signals: dict[str, float]) -> float:
         + 20.0 * bool(signals.get("tool_policy_bytes", 0.0))
         + signals.get("receipts", 0.0)
         + 2.0 * bool(signals.get("gpu_plan_bytes", 0.0))
+        + 2.0 * bool(signals.get("self_tune_bytes", 0.0))
+        + 2.0 * bool(signals.get("memory_policy_bytes", 0.0))
+        + 1.0 * bool(signals.get("memory_picks_bytes", 0.0))
+        + 2.0 * bool(signals.get("coding_bench_bytes", 0.0))
+        + 2.0 * bool(signals.get("adapter_registry_bytes", 0.0))
+        + (signals.get("research_db_bytes", 0.0) / 65536.0)
+        + 0.25 * signals.get("comfyui_workflows", 0.0)
         + 0.5 * signals.get("learned_json", 0.0),
         3,
     )
@@ -214,15 +232,22 @@ def _domain_evidence(state_dir: str | Path) -> dict[str, dict[str, Any]]:
         voice_receipts = 0
     return {
         "voice": {"stt_configured": bool(os.environ.get("HELIX_VOICE_STT_URL")),
+                  "tts_configured": bool(os.environ.get("HELIX_VOICE_TTS_CMD")),
                   "voice_receipts": voice_receipts},
         "tool_policy": {"policy_bytes": signals.get("tool_policy_bytes", 0.0)},
-        "memory": {"db_bytes": signals.get("memory_db_bytes", 0.0)},
-        "math": {"learned_artifacts": signals.get("learned_json", 0.0)},
+        "memory": {"db_bytes": signals.get("memory_db_bytes", 0.0),
+                   "picks_bytes": signals.get("memory_picks_bytes", 0.0),
+                   "policy_bytes": signals.get("memory_policy_bytes", 0.0)},
+        "math": {"learned_artifacts": signals.get("learned_json", 0.0),
+                 "receipts": signals.get("receipts", 0.0),
+                 "self_tune_bytes": signals.get("self_tune_bytes", 0.0)},
         "gpu": {"plan_bytes": signals.get("gpu_plan_bytes", 0.0)},
         "coding": _coding_evidence(base),
-        "media": {"workflows": float(sum(1 for _ in (base / 'comfyui' / 'workflows').glob('*.json'))) if (base / 'comfyui' / 'workflows').is_dir() else 0.0},
-        "prompts": {"receipt_count": signals.get("receipts", 0.0)},
-        "routing": {"tool_policy_bytes": signals.get("tool_policy_bytes", 0.0)},
+        "media": {"workflows": signals.get("comfyui_workflows", 0.0)},
+        "prompts": {"receipt_count": signals.get("receipts", 0.0),
+                    "prompt_gate_bytes": signals.get("prompt_gate_bytes", 0.0)},
+        "routing": {"tool_policy_bytes": signals.get("tool_policy_bytes", 0.0),
+                    "research_db_bytes": signals.get("research_db_bytes", 0.0)},
         "autonomy": {"log_bytes": signals.get("autonomy_log_bytes", 0.0)},
         "ui": {"receipt_count": signals.get("receipts", 0.0)},
         "security": {"hold_by_default": True},
@@ -252,17 +277,20 @@ def _choose_mode(domain: str, evidence: dict[str, Any], cycle_no: int) -> str:
 
 def _make_branch(state_dir: str | Path, domain: str, cycle_no: int,
                  evidence: dict[str, Any]) -> dict[str, Any]:
-    """Write a persistent, open learning branch (never auto-promoted)."""
+    """Write a persistent, open learning branch (never auto-promoted), rotating
+    hypotheses and keeping per-domain branch history bounded."""
     branch_dir = _base_dir(state_dir) / 'branches' / domain
     branch_dir.mkdir(parents=True, exist_ok=True)
+    hypotheses = DOMAIN_HYPOTHESES.get(domain) or ["explore a measured variant"]
+    hypothesis = hypotheses[(max(1, cycle_no) - 1) % len(hypotheses)]
     branch_id = domain + '-' + str(cycle_no) + '-' + str(int(time.time()))
     payload = {
         "branch_id": branch_id,
         "domain": domain,
         "status": "open",
         "mode": "explore",
-        "hypothesis": (DOMAIN_HYPOTHESES.get(domain) or ["explore a measured variant"])[0],
-        "candidate_changes": DOMAIN_HYPOTHESES.get(domain, []),
+        "hypothesis": hypothesis,
+        "candidate_changes": hypotheses,
         "evidence": evidence,
         "lineage": "cycle-" + str(cycle_no),
         "created_at": int(time.time()),
@@ -271,6 +299,15 @@ def _make_branch(state_dir: str | Path, domain: str, cycle_no: int,
     tmp = branch_dir / (branch_id + '.json.tmp')
     tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     os.replace(tmp, branch_dir / (branch_id + '.json'))
+    try:
+        existing = sorted(
+            (p for p in branch_dir.glob('*.json') if p.is_file()),
+            key=lambda p: (p.stat().st_mtime, p.name),
+        )
+        for stale in existing[:-MAX_BRANCHES_PER_DOMAIN]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
     return payload
 
 
@@ -285,26 +322,27 @@ def run_cycle(state_dir: str | Path = "state") -> dict[str, Any]:
     prior_score = float(previous.get("score", 0.0))
     delta = round(score - prior_score, 3)
     meta_before = dict(spec["meta"])
+    meta_next = dict(meta_before)
     reasons: list[str] = []
     if previous.get("fingerprint") and previous.get("fingerprint") != fingerprint:
         reasons.append("engine fingerprint changed; reset exploration for the new engine version")
-        meta_before["exploration"] = min(HARD_BOUNDS["exploration"][1],
-                                         meta_before["exploration"] + 0.10)
+        meta_next["exploration"] = min(HARD_BOUNDS["exploration"][1],
+                                       meta_next["exploration"] + 0.10)
         if fingerprint not in spec["engine_versions"]:
             spec["engine_versions"].append(fingerprint)
     if delta > 0:
         reasons.append("artifact evidence grew; exploit more")
-        meta_before["exploration"] = max(HARD_BOUNDS["exploration"][0],
-                                         meta_before["exploration"] - 0.02)
-        meta_before["threshold"] = min(HARD_BOUNDS["threshold"][1],
-                                       meta_before["threshold"] + 0.005)
+        meta_next["exploration"] = max(HARD_BOUNDS["exploration"][0],
+                                       meta_next["exploration"] - 0.02)
+        meta_next["threshold"] = min(HARD_BOUNDS["threshold"][1],
+                                     meta_next["threshold"] + 0.005)
     elif delta < 0:
         reasons.append("artifact evidence shrank; explore more")
-        meta_before["exploration"] = min(HARD_BOUNDS["exploration"][1],
-                                         meta_before["exploration"] + 0.03)
+        meta_next["exploration"] = min(HARD_BOUNDS["exploration"][1],
+                                       meta_next["exploration"] + 0.03)
     else:
         reasons.append("no evidence delta; hold policy")
-    meta_after = _clamp_meta(meta_before)
+    meta_after = _clamp_meta(meta_next)
     spec["meta"] = meta_after
     cycle_number = int(spec.get("cycles", 0)) + 1
     evidence_by_domain = _domain_evidence(state_dir)

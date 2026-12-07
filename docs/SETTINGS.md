@@ -58,11 +58,54 @@ The serve reads it through qwen_learning.users on every chat request
 token bucket with it; see docs/USERS.md for the 429/retry-after and the
 separate service-wide rate_limit_per_min limiter.
 
+### Interactive chat
+
+| name | default | kind | meaning |
+|---|---|---|---|
+| chat_tools | on | bool | let the chat model use tools (search, files, memory, math) while it answers |
+| chat_tool_rounds | 6 | int | tool steps the chat model may take before it must answer (1-12) |
+| chat_max_tokens | 0 | int | longest chat reply in tokens, thinking included; 0 = all remaining context (0-32768) |
+| chat_temperature | 0.6 | float | chat sampling temperature when the page sends none; 0 = always the likeliest word (0-2) |
+| chat_priority | on | bool | background model work waits while someone is chatting, and for two minutes after |
+
+The serve reads these on every /api/chat-stream turn, so a change applies to
+the next message without a restart. chat_tools offers the model the harness
+tool suite filtered by the caller's role (qwen_learning/chat_tools.py: an
+operator gets every tool, a member the read-only and sandboxed ones) and adds
+the chat system prompt; with it off, chat is a plain completion.
+chat_priority takes the foreground lease (qwen_learning/foreground.py) for the
+length of the turn plus a two-minute grace, which the autonomy driver, company
+workers and the research scheduler already honour. chat_temperature only
+supplies a default: a temperature sent with the request always wins, and
+/api/chat and /v1 are unaffected.
+
+### Sign-in by email
+
+| name | default | kind | meaning |
+|---|---|---|---|
+| magic_link | on | bool | people may sign in, and sign up, with a one-time link sent to their email (needs smtp_host) |
+| public_url | (empty) | str | address people use to reach this page, used in emailed links (unset = the address the request arrived on) |
+| smtp_host | (empty) | str | outgoing mail server for sign-in links (unset = email sign-in is off) |
+| smtp_port | 587 | int | outgoing mail server port (587 for STARTTLS, 465 for SSL) |
+| smtp_security | starttls | str | how the mail connection is secured: starttls, ssl or none |
+| smtp_user | (empty) | str | mailbox username for the outgoing mail server (unset = no sign-in to the mail server) |
+| smtp_from | (empty) | str | address sign-in emails come from (unset = the mailbox username) |
+| smtp_password | (unset) | secret | mailbox password: HELIX_SMTP_PASSWORD in the environment, or saved by an operator from the Settings page |
+
+Email sign-in is off until smtp_host names a mail server. qwen_learning/
+magic_link.py owns the links (one use, fifteen minutes, only a sha256 kept in
+<state_dir>/users-magic.json) and the sending. The mailbox password follows
+the secrets rule for this registry - it is never stored in settings.json and
+never shown - with one addition: an operator may type it on the Settings page
+(POST /api/mail), which keeps it in <state_dir>/mail-secret.json, mode 0600,
+outside the registry. The environment variable wins when both exist. See
+docs/USERS.md for the sign-in flow.
+
 ---
 
 ## 2. The complete registry
 
-Generated from qwen_learning/settings.py at doc time (48 entries) and
+Generated from qwen_learning/settings.py at doc time (82 entries) and
 hand-checked. "persistable" is whether an operator override may be stored in
 <state_dir>/settings.json; secrets are deliberately not persistable.
 
@@ -79,6 +122,19 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | multiuser | HELIX_MULTIUSER | bool | on | feature | yes | local multi-user accounts and per-user saved chats |
 | extensions | HELIX_EXTENSIONS | bool | on | feature | yes | agent self-extension registry (declarative tools, skills, UI panels) |
 | chat_rate_limit_per_min | HELIX_CHAT_RATE_LIMIT_PER_MIN | int | 30 | feature | yes | per-user (per-IP for the legacy token) chat requests per minute (1-600) |
+| chat_tools | HELIX_CHAT_TOOLS | bool | on | feature | yes | let the chat model use tools (search, files, memory, math) while it answers |
+| chat_tool_rounds | HELIX_CHAT_TOOL_ROUNDS | int | 6 | feature | yes | tool steps the chat model may take before it must answer (1-12) |
+| chat_max_tokens | HELIX_CHAT_MAX_TOKENS | int | 0 | feature | yes | longest chat reply in tokens, thinking included; 0 = all remaining context (0-32768) |
+| chat_temperature | HELIX_CHAT_TEMPERATURE | float | 0.6 | feature | yes | chat sampling temperature when the page sends none; 0 = always the likeliest word (0-2) |
+| chat_priority | HELIX_CHAT_PRIORITY | bool | on | feature | yes | background model work waits while someone is chatting, and for two minutes after |
+| magic_link | HELIX_MAGIC_LINK | bool | on | feature | yes | people may sign in, and sign up, with a one-time link sent to their email (needs smtp_host) |
+| public_url | HELIX_PUBLIC_URL | str | (empty) | endpoint | yes | address people use to reach this page, used in emailed links (unset = the address the request arrived on) |
+| smtp_host | HELIX_SMTP_HOST | str | (empty) | endpoint | yes | outgoing mail server for sign-in links (unset = email sign-in is off) |
+| smtp_port | HELIX_SMTP_PORT | int | 587 | endpoint | yes | outgoing mail server port (587 for STARTTLS, 465 for SSL) |
+| smtp_security | HELIX_SMTP_SECURITY | str | starttls | endpoint | yes | how the mail connection is secured: starttls, ssl or none |
+| smtp_user | HELIX_SMTP_USER | str | (empty) | endpoint | yes | mailbox username for the outgoing mail server (unset = no sign-in to the mail server) |
+| smtp_from | HELIX_SMTP_FROM | str | (empty) | endpoint | yes | address sign-in emails come from (unset = the mailbox username) |
+| smtp_password | HELIX_SMTP_PASSWORD | str | (unset) | secret | no | mailbox password for the outgoing mail server (environment, or saved from the Settings page) |
 | company_workers | HELIX_COMPANY_WORKERS | bool | on | feature | yes | autonomous worker processes claim company assignments (off = no worker driver) |
 | company_worker_rounds | HELIX_COMPANY_WORKER_ROUNDS | int | 4 | feature | yes | bounded model+harness-tool rounds per worker assignment (1-12) |
 | company_worker_sleep | HELIX_COMPANY_WORKER_SLEEP | int | 30 | feature | yes | seconds a company worker sleeps between mailbox checks (5-3600) |
@@ -129,7 +185,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | music_url | HELIX_MUSIC_URL | str | http://127.0.0.1:8189 | endpoint | yes | Music service URL. |
 | comfyui_url | HELIX_COMFYUI_URL | str | http://127.0.0.1:8188 | endpoint | yes | ComfyUI HTTP base URL for image/video workflows. |
 | frontier_root | HELIX_FRONTIER_ROOT | str | (empty) | endpoint | no | Optional homonculus frontier checkout for the provider bridge. |
-| frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..2,000,000). |
+| frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..4,000,000). |
 | inference_api_key | HELIX_INFERENCE_API_KEY | str | (empty) | secret | no | Bearer key for HELIX inference clients. |
 | wallet_wif | HELIX_WALLET_WIF | str | (empty) | secret | no | wallet private key, read from the env only; never persisted or echoed |
 | state | HELIX_STATE | str | (empty) | feature | yes | state directory override for the operator shell scripts (unset = ~/helix-state) |
@@ -157,8 +213,8 @@ table; values are coerced by the declared kind:
 * bool: on/off, true/false, 1/0 (case-insensitive; real booleans and 0/1 ints
   are also accepted by the Python API).
 * int: an integer string or int (no floats, no booleans).
-* float: a finite number (the registry has no float switches today, but the
-  kind is supported and tested).
+* float: a finite number (chat_temperature), bounded like an int when the
+  switch has bounds.
 * str: text, stripped, at most 2000 characters, no NUL.
 
 Out-of-bound numbers and unknown enumerated values are refused:
@@ -170,6 +226,9 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | rate_limit_per_min | 0 .. 10^6 |
 | rate_limit_burst | 1 .. 10^6 |
 | chat_rate_limit_per_min | 1 .. 600 |
+| chat_tool_rounds | 1 .. 12 |
+| chat_max_tokens | 0 .. 32768 |
+| chat_temperature | 0 .. 2 |
 | memory_embeddings_dimensions | 1 .. 65536 |
 | model_max_context_tokens | 0 .. 10^9 |
 | wallet_max_satoshis | 1 .. 2.1 * 10^15 |
@@ -177,8 +236,10 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | company_worker_sleep | 5 .. 3600 |
 | company_worker_max_cycles | 0 .. 10000 |
 | llama_port | 1 .. 65535 |
+| smtp_port | 1 .. 65535 |
 | autonomy_mode | full, menu |
 | wallet_network | mainnet, testnet |
+| smtp_security | starttls, ssl, none |
 
 Python API in qwen_learning/settings.py:
 
@@ -199,6 +260,8 @@ Python API in qwen_learning/settings.py:
   raw_overrides, invalid_overrides}, counts: {total, override, env, default,
   secrets, persistable}, settings: [rows]}. JSON-safe and never raises.
 * health(state_dir=None) -> the same file diagnostics plus invalid_names.
+* constraints() -> {bounds: {name: [low, high]}, choices: {name: [text]}}:
+  the limits in the table above as data, for a settings page.
 * apply_to_environ(state_dir=None) -> the names applied (see section 6).
 
 When the state directory is omitted, the conventional ./state is used.
@@ -299,7 +362,9 @@ toggle reaches in-process env-reading gates immediately.
 
 The dashboard Settings card consumes the same payloads:
 
-* GET /api/settings -> summary(state_dir).
+* GET /api/settings -> summary(state_dir) plus the two constraints() keys
+  (bounds, choices), so the page can render a bounded number field or a
+  pick-list instead of free text.
 * POST /api/settings {"op": "set", "name": ..., "value": ...} -> set(...)
 * POST /api/settings {"op": "toggle", "name": ...} -> toggle(...)
 * POST /api/settings {"op": "reset", "name": ...} -> reset(...)

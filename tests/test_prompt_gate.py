@@ -77,6 +77,17 @@ class PromptGateTests(unittest.TestCase):
             self.assertEqual(entry["jobs_run"], 3)
             self.assertEqual(entry["verified"], 2)
 
+    def test_volume_gaming_lower_win_rate_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = propose_prompt(tmp, "verbose variant")["candidate_id"]
+            record_baseline(tmp, verified=8, jobs=8)  # 100% win rate
+            # Candidate has 9 wins (> 8) but out of 20 jobs (45% win rate) -> must reject.
+            report = promote_after_replay(tmp, candidate, [True] * 9 + [False] * 11)
+            self.assertFalse(report["promoted"])
+            self.assertEqual(report["candidate_wins"], 9)
+            self.assertEqual(report["baseline_wins"], 8)
+            self.assertLess(report["candidate_rate"], report["baseline_rate"])
+
 
 if __name__ == "__main__":
     unittest.main()

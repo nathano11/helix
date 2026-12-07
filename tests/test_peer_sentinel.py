@@ -201,5 +201,30 @@ class NotePolicyTests(unittest.TestCase):
             payload = json.loads((Path(tmp) / "note-policy.json").read_text())
             self.assertEqual(payload["active"], ["goal", "learned"])
 
+    def test_empty_trim_and_tracked_window_note_policy_denominator(self):
+        from qwen_learning.sentinel import save_conversation
+        with tempfile.TemporaryDirectory() as tmp:
+            # Oversized turn exceeding budget must trim to [] (never keep all via -0 slice).
+            with mock.patch.dict("os.environ", {"HELIX_MODEL_MAX_CONTEXT_TOKENS": "1024"}):
+                save_conversation(tmp, [{"role": "assistant", "content": "a" * 10000}])
+                self.assertEqual(load_conversation(tmp), [])
+            # A healthy marker with 1000 lifetime notes and 100% pick rate on its
+            # tracked 64-ID window must NOT be falsely pruned.
+            ids = [f"n{i}" for i in range(64)]
+            (Path(tmp) / "note-policy.json").write_text(json.dumps({
+                "markers": {"verified": {"noted": 1000}},
+                "note_ids": {"verified": ids},
+                "active": ["verified", "goal"],
+            }))
+            (Path(tmp) / "memory-picks.jsonl").write_text(
+                "\n".join(json.dumps({"winner": nid}) for nid in ids[:20]) + "\n"
+            )
+            sentinel = Sentinel(tmp, lambda m: {"choices": []}, None)
+            sentinel.cycles = 7
+            with mock.patch.dict("os.environ", {"HELIX_NOTE_POLICY": "on"}):
+                sentinel._note_policy_cycle()
+            payload = json.loads((Path(tmp) / "note-policy.json").read_text())
+            self.assertIn("verified", payload["active"])
+
 if __name__ == "__main__":
     unittest.main()

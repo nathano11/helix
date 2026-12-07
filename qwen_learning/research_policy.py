@@ -89,6 +89,34 @@ def _paired_hits(predictions, labels, groups):
     return int(labels[picks].sum())
 
 
+RIDGE_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)
+
+
+def _select_ridge(train_notes, lenses):
+    """Select ridge strength strictly inside the training split (never touching holdout)."""
+    inner_val = max(4, min(8, len(train_notes) // 4))
+    if len(train_notes) - inner_val < 16:
+        return 0.01
+    ix, iarms, iy, _ = _rows(train_notes[:-inner_val], lenses)
+    vx, varms, vy, _ = _rows(train_notes[-inner_val:], lenses)
+    if len(set(iarms)) != len(lenses) or len(set(iy)) < 2 or len(set(vy)) < 2:
+        return 0.01
+    center = ix.mean(axis=0)
+    scale = ix.std(axis=0)
+    scale[scale < 1e-10] = 1.0
+    i_struct, i_hidden = _basis(ix, iarms, len(lenses), center, scale)
+    v_struct, v_hidden = _basis(vx, varms, len(lenses), center, scale)
+    best_ridge, best_brier = 0.01, math.inf
+    for ridge in RIDGE_GRID:
+        base, residual = residual_tsqr(i_struct, i_hidden, iy[:, None], ridge=ridge)
+        pred = np.clip((v_struct @ base + v_hidden @ residual).ravel(), 0, 1)
+        brier = float(np.mean((pred - vy) ** 2))
+        if brier < best_brier - 1e-12:
+            best_brier = brier
+            best_ridge = ridge
+    return best_ridge
+
+
 def fit(notes, lenses):
     """Fit past questions, then compare predictions on eight newer, disjoint questions."""
     notes = [n for n in notes if n.get("routing_context") and len(n["arms"]) == 2]
@@ -96,7 +124,9 @@ def fit(notes, lenses):
               "train_cycles": max(0, len(notes) - 8), "holdout_cycles": min(8, len(notes))}
     if len(notes) < 32:
         return {"report": report}
-    x, arms, y, _ = _rows(notes[:-8], lenses)
+    train_notes = notes[:-8]
+    ridge = _select_ridge(train_notes, lenses)
+    x, arms, y, _ = _rows(train_notes, lenses)
     val, val_arms, truth, groups = _rows(notes[-8:], lenses)
     if len(set(arms)) != len(lenses) or len(set(y)) < 2 or len(set(truth)) < 2:
         return {"report": report}
@@ -104,7 +134,7 @@ def fit(notes, lenses):
     scale = x.std(axis=0)
     scale[scale < 1e-10] = 1.0
     structured, hidden = _basis(x, arms, len(lenses), center, scale)
-    base, residual = residual_tsqr(structured, hidden, y[:, None])
+    base, residual = residual_tsqr(structured, hidden, y[:, None], ridge=ridge)
     va_structured, va_hidden = _basis(val, val_arms, len(lenses), center, scale)
     baseline = np.clip((va_structured @ base).ravel(), 0, 1)
     predicted = np.clip((va_structured @ base + va_hidden @ residual).ravel(), 0, 1)
@@ -112,7 +142,7 @@ def fit(notes, lenses):
     brier = float(np.mean((predicted - truth) ** 2))
     base_hits = _paired_hits(baseline, truth, groups)
     hits = _paired_hits(predicted, truth, groups)
-    report.update(baseline_brier=base_brier, candidate_brier=brier,
+    report.update(selected_ridge=ridge, baseline_brier=base_brier, candidate_brier=brier,
                   baseline_cited_picks=base_hits, candidate_cited_picks=hits,
                   adopted=brier + 1e-6 < base_brier and hits >= base_hits)
     result = {"report": report}

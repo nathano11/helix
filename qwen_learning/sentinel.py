@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -41,13 +42,22 @@ def load_conversation(state_dir) -> list:
 
 
 def save_conversation(state_dir, turns) -> None:
-    """Persist the budget-trimmed window (oldest turns drop first)."""
+    """Persist the budget-trimmed window atomically (oldest turns drop first)."""
     contents = [turn.get("content", "") if isinstance(turn, dict) else str(turn)
                 for turn in turns]
     trimmed = ContextBudget().trim(contents)
-    kept = turns[-len(trimmed):]
-    _conversation_path(state_dir).write_text(json.dumps(kept, separators=(",", ":")),
-                                             encoding="utf-8")
+    kept = turns[-len(trimmed):] if trimmed else []
+    target = _conversation_path(state_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(kept, stream, separators=(",", ":"))
+        os.replace(tmp, target)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 
@@ -89,12 +99,11 @@ class Sentinel:
         # actually full (fill limit with the output margin), never a fixed
         # turn count - the Spark's 1M window stays usable end to end.
         budget = ContextBudget()
-        window = budget.trim([turn.get("content", "") if isinstance(turn, dict)
-                              else str(turn) for turn in turns])
         system_text = system + " " + goal_hint
-        while window and not budget.fits([system_text] + window):
-            window.pop(0)
-        recent = [turn for turn in turns][-len(window):]
+        remaining_limit = budget.fill_limit() - estimate_tokens(system_text)
+        window = budget.trim([turn.get("content", "") if isinstance(turn, dict)
+                              else str(turn) for turn in turns], limit=remaining_limit)
+        recent = turns[-len(window):] if window else []
         messages = ([{"role": "system", "content": system_text}]
                     + [dict(turn) if isinstance(turn, dict) else {"role": "assistant", "content": str(turn)}
                        for turn in recent])
@@ -141,6 +150,7 @@ class Sentinel:
         if note_policy_on:
             self._note_policy_cycle()
         save_conversation(self.state_dir, turns)
+        self.last_notes = list(notes)
         self.cycles += 1
         return {"cycle": self.cycles, "reply_chars": len(content),
                 "notes": notes, "context_turns": len(turns)}
@@ -227,10 +237,14 @@ class Sentinel:
             noted = int(cell.get("noted", 0)) if isinstance(cell, dict) else 0
             if noted < 8:
                 continue
-            useful = sum(1 for nid in note_ids.get(marker, []) if nid in winners)
-            if useful / noted < 0.1:
+            tracked = note_ids.get(marker, [])
+            tracked_ids = tracked if isinstance(tracked, list) else []
+            denom = len(tracked_ids) if tracked_ids else noted
+            useful = sum(1 for nid in tracked_ids if nid in winners)
+            if useful / max(1, denom) < 0.1:
                 active.remove(marker)
-                pruned.append({"marker": marker, "noted": noted, "useful": useful})
+                pruned.append({"marker": marker, "noted": noted,
+                               "tracked": len(tracked_ids), "useful": useful})
         if not pruned:
             return
         data["active"] = active

@@ -154,6 +154,20 @@ class EcppTests(unittest.TestCase):
         self.assertNotEqual((4 * a_coef ** 3 + 27 * b_coef ** 2) % modulus, 0)
         self.assertIsNone(_curve_params(1728 % modulus, modulus))
 
+    def test_d_minus_4_quartic_twists_certify_65_bit_prime(self):
+        import qwen_learning.ecpp as ecpp_mod
+        from qwen_learning.arms import _Budget
+        from qwen_learning.ecpp import ecpp_certify
+        p = (1 << 64) + 13  # 65-bit prime == 1 (mod 4)
+        self.assertEqual(p % 4, 1)
+        original = ecpp_mod.DISCRIMINANT_ORDER
+        ecpp_mod.DISCRIMINANT_ORDER = (-4,)
+        try:
+            budget = _Budget(16_000_000, time.perf_counter() + 60)
+            self.assertTrue(ecpp_certify(p, budget))
+        finally:
+            ecpp_mod.DISCRIMINANT_ORDER = original
+
 
 if __name__ == "__main__":
     unittest.main()

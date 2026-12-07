@@ -36,6 +36,8 @@ def _parser() -> argparse.ArgumentParser:
     auto.add_argument("--max-util", type=float, default=25.0)
     auto.add_argument("--wait-idle", type=float, default=300.0)
     auto.add_argument("--repeats", type=int, default=3)
+    auto.add_argument("--shapes", nargs="+", choices=("1024", "2048"),
+                      default=["1024"], help="matmul shapes to sample")
 
     packed = sub.add_parser("int2-bench", help="Measure batched learner weight decoding")
     packed.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -55,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         from .gpu_autotune import run_autotune
         result = run_autotune(budget_s=args.budget_s, state_dir=Path(args.state),
                               max_util=args.max_util, wait_idle_s=args.wait_idle,
-                              repeats=args.repeats)
+                              repeats=args.repeats, shapes=tuple(args.shapes))
     elif args.command == "int2-bench":
         from .torch_int2 import benchmark_int2
         result = benchmark_int2(args.device, args.repeats)

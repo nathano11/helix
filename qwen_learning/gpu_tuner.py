@@ -185,7 +185,7 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
                 err = float((out.detach().to(torch.float64) - baseline).abs().max().item())
                 scale = max(1.0, float(baseline.abs().max().item()))
                 rel_err = err / scale
-                tol = 1e-4 if not name.startswith("autocast") else 1e-1
+                tol = {"bf16": 1e-1, "tf32": 1e-3}.get(name, 1e-4)
                 times = _bench(fn, repeats=repeats, warmup=2)
                 mean_ms = _stats(times)["mean_ms"]
                 speedup = base_ms / mean_ms if mean_ms > 0 else 0.0

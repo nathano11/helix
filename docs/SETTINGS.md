@@ -113,6 +113,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tts_voice | HELIX_TTS_VOICE | str | amy | feature | yes | TTS voice name passed to the configured voice model. |
 | tts_rate | HELIX_TTS_RATE | int | 170 | feature | yes | TTS speaking rate 50..300. |
 | voice_dir | HELIX_VOICE_DIR | str | /home/nollspark/voices | endpoint | yes | Directory containing local TTS voice models. |
+| ui_token | HELIX_UI_TOKEN | str | (empty) | secret | no | Pre-shared UI/API session token; also accepted via --token. |
 | comfyui_url | HELIX_COMFYUI_URL | str | http://127.0.0.1:8188 | endpoint | yes | ComfyUI HTTP base URL for image/video workflows. |
 | frontier_root | HELIX_FRONTIER_ROOT | str | (empty) | endpoint | no | Optional homonculus frontier checkout for the provider bridge. |
 | frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..2,000,000). |

@@ -11,7 +11,7 @@ Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
 Environment=HELIX_SEARXNG_URL=http://127.0.0.1:8888
 EnvironmentFile=-/home/nollspark/.config/helix/inference.env
 Environment=HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
-ExecStart=/home/nollspark/helix/.venv/bin/python -m qwen_learning --state /home/nollspark/helix-state --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b serve --host 0.0.0.0 --port 8094 --token spark-helix-token
+ExecStart=/home/nollspark/helix/.venv/bin/python -m qwen_learning --state /home/nollspark/helix-state --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b serve --host 0.0.0.0 --port 8094
 # Restart=always also covers a plain "kill" of the process: the reload path
 # must not require a sudo password. systemctl stop still stops it.
 Restart=always

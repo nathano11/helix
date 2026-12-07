@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 
@@ -200,7 +201,7 @@ def build_parser():
     server.add_argument("--host", default="127.0.0.1",
                         help="bind address: 127.0.0.1 (default) or 0.0.0.0 for remote access")
     server.add_argument("--token", default=None,
-                        help="pre-shared session token for remote use (required in practice on 0.0.0.0)")
+                        help="pre-shared session token for remote use; also read from HELIX_UI_TOKEN")
     server.add_argument("--allow-model-weight-writes", action="store_true",
                         help="let model-proposed learned-weight changes through the "
                              "decision-invariant verified gate (off by default)")
@@ -1147,7 +1148,7 @@ def main():
     if args.command == "serve":
         from .service import serve
         serve(args.state, port=args.port, base_url=args.base_url, model=args.model,
-              host=args.host, token=args.token,
+              host=args.host, token=args.token or os.environ.get("HELIX_UI_TOKEN") or None,
               allow_model_weight_writes=getattr(args, "allow_model_weight_writes", False))
         return
     if args.command == "demo":

@@ -6,8 +6,10 @@
 #
 # Measured tuning (2026-12-06, 3 fresh 7000-token prompts per config,
 # medians, same box): -b 4096 -ub 1024 processes prompt tokens at
-# 2638 t/s vs 2501 t/s at the stock -b 2048 -ub 512 (~+5.5%); text
-# generation is unchanged (~39 t/s, bandwidth-bound by the Q8 weights) and
+# 2638 t/s vs 2501 t/s at the stock -b 2048 -ub 512 (~+5.5%).
+# MTP built-in speculative decoding (2026-12-07 measured, quality byte-identical):
+# short decode 38.7 -> 48.1 t/s (1.24x), 2k-prompt decode 38.4 -> 65.7 t/s (1.71x);
+# draft acceptance 0.50-0.91, mean accepted length 2.0-2.82 at --spec-draft-n-max 2.
 # a repeated prompt is served from the KV cache in ~0.25 s both ways.
 set -euo pipefail
 cd "$HOME/qwen4-spark"
@@ -41,4 +43,6 @@ exec "$HOME/qwen4-spark/build/bin/llama-server" \
   -m models/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
   -c 1048576 -np 1 -ngl 99 -fa on -b 4096 -ub 1024 \
   --mmproj models/vision/mmproj-BF16.gguf \
-  -ctk q8_0 -ctv q8_0 "${lora[@]}"
+  -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 2 \
+  "${lora[@]}"

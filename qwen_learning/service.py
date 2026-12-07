@@ -997,13 +997,14 @@ class ServiceApp:
         # Tell background learning (autonomy/company workers) to yield while a
         # foreground benchmark/chat request holds the single model slot.
         state = self._state_path()
-        if state is not None and before == 0 and after > 0:
+        usable_state = state is not None and Path(state).is_dir()
+        if usable_state and before == 0 and after > 0:
             try:
                 from . import foreground
                 foreground.activate(state, "inference")
             except (OSError, ValueError):
                 pass
-        elif state is not None and before > 0 and after == 0:
+        elif usable_state and before > 0 and after == 0:
             try:
                 from . import foreground
                 foreground.release(state)

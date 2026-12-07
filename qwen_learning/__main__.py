@@ -63,6 +63,11 @@ def build_parser():
     gpu_tune.add_argument("--repeats", type=int, default=3)
     gpu_tune.add_argument("--max-util", type=float, default=25.0, help="abort when GPU utilization exceeds this (percent); use 100 for a contended diagnostic")
     gpu_tune.add_argument("--wait-idle", type=float, default=120.0, help="wait up to this many seconds for an idle GPU before abstaining")
+    gpu_auto = sub.add_parser("gpu-autotune", help="Autonomous sandboxed GPU/torch config search (bandit, correctness-gated, advisory plan only)")
+    gpu_auto.add_argument("--budget-s", type=float, default=120.0)
+    gpu_auto.add_argument("--max-util", type=float, default=25.0)
+    gpu_auto.add_argument("--wait-idle", type=float, default=300.0)
+    gpu_auto.add_argument("--repeats", type=int, default=3)
     mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
     mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
@@ -702,6 +707,13 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "gpu-autotune":
+        from .gpu_autotune import run_autotune
+        output(run_autotune(budget_s=args.budget_s, state_dir=Path(args.state),
+                            max_util=args.max_util, wait_idle_s=args.wait_idle,
+                            repeats=args.repeats))
+        return
+
     if args.command == "gpu-tune":
         from .gpu_tuner import run_suite
         output(run_suite(suite=args.suite, repeats=args.repeats, state_dir=Path(args.state),

@@ -51,6 +51,23 @@ Receipts go to `<state>/gpu-tuning/receipt-*.json`; an append-only `history.json
 one summary line per run so speedups can be tracked over time. Nothing is auto-applied:
 promotion is advisory and requires a measured win under correctness.
 
+## Autonomous search (sandboxed)
+
+`qwen_learning/gpu_autotune.py` (+ CLI `gpu-autotune`) is the autonomous layer. Each
+bounded pass:
+
+- waits for an idle GPU (up to `--wait-idle`, default 300 s) and abstains if still busy;
+- measures the fp32 baseline, then samples up to four configs with a simple explore/exploit
+  bandit: TF32, bf16 autocast, and `torch.compile` (default / reduce-overhead / max-autotune);
+- checks relative error against an fp64 reference (bf16 tolerance 0.1, fp32 1e-4);
+- persists `gpu-tuning/autotune-state.json`, `autotune-history.jsonl` and an advisory
+  `gpu-tuning/plan.json` (config only after >=2 correct uncontended wins >= 1.05x);
+- never changes torch globals for the harness, never upgrades packages, never applies the plan.
+
+Sandbox: the systemd service runs the container with `--network none`, `--read-only`,
+`--tmpfs /tmp`, `--cap-drop=ALL`, `no-new-privileges`, 12 GB memory, 8 CPUs, 256 PIDs.
+Only `/state` is writable; the plan is a measured recommendation, not a silent change.
+
 ## Continuous schedule (systemd)
 
 After the image exists, `scripts/spark_deploy.sh` installs and enables:

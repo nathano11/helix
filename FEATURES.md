@@ -17,6 +17,7 @@ Every feature a serious harness needs, with its status.
 - [x] NATIVE exact Mersenne IBDWT Lucas-Lehmer engine with dual-radix verification (mersenne_ll, CLI mersenne, harness_mersenne)
 - [x] NATIVE 4-centroid packed int2 MLP export (61 B for 6-24-3, explicitly lossy) + RollingWeightGuard weight checkpoints
 - [x] GPU/torch tuning lab: version-pinned NGC CUDA container (deploy/gpu), fixed matmul/compile/bf16/TF32 suite with correctness + speedup receipts, GPU telemetry and append-only history
+- [x] Autonomous sandboxed GPU autotune: explore/exploit config search, correctness-gated, advisory plan only; systemd 2h timer with idle gate and container isolation (no network, read-only, cap-drop, memory/CPU/PID caps)
 
 ## Observation & operations
 - [x] Receipts with independent verification, HMAC-sealed

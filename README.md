@@ -47,6 +47,7 @@ python -B -m qwen_learning frontier status
 python -B -m qwen_learning frontier mersenne --exponent 2281
 python -B -m qwen_learning mersenne --exponent 2281
 python -B -m qwen_learning gpu-tune --suite small --repeats 3
+python -B -m qwen_learning gpu-autotune --budget-s 120
 python -B -m qwen_learning organism examples/factor.json --generations 3 --workers 8
 python -B -m qwen_learning factor 10403 --all --workers 8 --no-baseline
 python -B -m qwen_learning contribution --output state-live/contribution.json --workers 8

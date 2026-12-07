@@ -19,4 +19,4 @@ RUN python -m pip install --no-cache-dir --no-build-isolation -e . \
 # Unit tests are optional at image build time; run them from the mounted repo if wanted.
 ENV HELIX_IN_CONTAINER=1
 ENTRYPOINT ["python", "-B", "-m", "qwen_learning"]
-CMD ["--state", "/state", "gpu-tune", "--suite", "small", "--repeats", "3", "--max-util", "25"]
+CMD ["--state", "/state", "gpu-autotune", "--budget-s", "120", "--max-util", "25", "--wait-idle", "300"]

@@ -1,22 +1,39 @@
-# HELIX GPU tuning image (aarch64 / NVIDIA GB10 Spark)
+# HELIX GPU tuning image (aarch64 / NVIDIA GB10 Spark) - lean variant
 #
-# The host venv deliberately has no torch; this image supplies a custom,
-# version-pinned CUDA/torch stack from NVIDIA NGC so tuning results are
-# attributable to a known environment. Build on the Spark itself:
+# Base dominates size (~18 GB): it is the validated NGC CUDA 13 / torch 2.9
+# arm64 stack. This image adds only four HELIX modules (no pip install, no
+# package metadata, no build tools), runs unprivileged, and keeps every cache
+# in /tmp so the root filesystem can be mounted read-only.
+#
 #   docker build -f deploy/gpu/Dockerfile -t helix-gpu:local .
+#   docker run --rm --runtime nvidia --network none --read-only \
+#     --tmpfs /tmp:rw,noexec,nosuid,size=2g --cap-drop=ALL \
+#     --security-opt=no-new-privileges --memory=12g --cpus=8 --pids-limit=256 \
+#     -v $HOME/helix-state:/state helix-gpu:local \
+#     --state /state gpu-autotune --budget-s 120
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.09-py3
 FROM ${BASE_IMAGE}
 
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PYTHONUNBUFFERED=1
+LABEL org.opencontainers.image.title="HELIX GPU tuning lab" \
+      org.opencontainers.image.description="Sandboxed torch/CUDA tuning for the HELIX harness" \
+      org.opencontainers.image.source="https://github.com/nathano11/helix"
+
+ARG UID=1000
+ARG GID=1000
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor \
+    TRITON_CACHE_DIR=/tmp/triton \
+    CUDA_CACHE_PATH=/tmp/cuda-cache
+
 WORKDIR /opt/helix
+COPY --chown=${UID}:${GID} qwen_learning/__init__.py \
+     qwen_learning/gpu_cli.py \
+     qwen_learning/gpu_tuner.py \
+     qwen_learning/gpu_autotune.py \
+     ./qwen_learning/
 
-COPY pyproject.toml README.md ./
-COPY qwen_learning ./qwen_learning
-RUN python -m pip install --no-cache-dir --no-build-isolation -e . \
-    && (python -m pip install --no-cache-dir gmpy2 pycosat || true)
-
-# Unit tests are optional at image build time; run them from the mounted repo if wanted.
-ENV HELIX_IN_CONTAINER=1
-ENTRYPOINT ["python", "-B", "-m", "qwen_learning"]
+USER ${UID}:${GID}
+ENTRYPOINT ["python", "-B", "-m", "qwen_learning.gpu_cli"]
 CMD ["--state", "/state", "gpu-autotune", "--budget-s", "120", "--max-util", "25", "--wait-idle", "300"]

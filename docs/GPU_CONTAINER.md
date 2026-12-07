@@ -14,6 +14,27 @@ Measured on 2026-12-07:
 A container gives a reproducible, version-pinned torch/CUDA stack without touching the
 host venv or the llama server. HELIX stays the harness; the container is its GPU lab.
 
+## Image optimization (lean lab image)
+
+The image is deliberately not a second copy of the full HELIX runtime. It adds only
+four modules (`qwen_learning/__init__.py`, `gpu_cli.py`, `gpu_tuner.py`,
+`gpu_autotune.py`) on top of the validated NGC base:
+
+- **no pip install**, no package metadata, no build toolchain, no extra layers;
+- **build is seconds after the base is present** (base layer pull is the only slow step);
+- **unprivileged** numeric user `1000:1000`;
+- all writable state goes to `/state` or `/tmp` (`HOME`, inductor/triton/CUDA caches are
+  redirected to `/tmp`), so the container root can be `--read-only`;
+- standard `--network none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+  memory/CPU/PID caps;
+- OCI labels and an overridable `BASE_IMAGE` ARG (pin by digest for byte-identical rebuilds).
+
+Measured: the previous image was **18.1 GB**; the base is the 18 GB floor for this
+validated arm64 CUDA 13 / torch 2.9 stack. The HELIX layer is now a few hundred
+kilobytes instead of a pip-installed full dependency set. A smaller-than-base image
+would require validating a different CUDA runtime + torch wheel combination; not done
+because the current base is the verified GB10 stack.
+
 ## Build and run (on the Spark)
 
     cd ~/helix

@@ -715,9 +715,9 @@ def main():
             raise SystemExit(code)
         return
     if args.command == "coding-bench":
-        from .coding_bench import REFERENCE, TASKS, check_solution, selftest as coding_selftest
+        from .coding_bench import REFERENCE, RULES, TASKS, check_solution, selftest as coding_selftest
         if args.cb_op == "status":
-            output({"tasks": [{"id": tid, "prompt": TASKS[tid]["prompt"]} for tid in TASKS]})
+            output({"rules": RULES, "tasks": [{"id": tid, "prompt": TASKS[tid]["prompt"]} for tid in TASKS]})
         elif args.cb_op == "selftest":
             output(coding_selftest(state_dir=Path(args.state)))
         else:

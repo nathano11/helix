@@ -16,6 +16,9 @@ import sys
 import time
 from typing import Any
 
+RULES = ("Open book: reads are allowed anywhere. Writes are confined to the task sandbox; "
+         "network, subprocess and ctypes are denied. Tasks are self-contained and testable.")
+
 TASKS: dict[str, dict[str, Any]] = {
     "fib": {
         "prompt": "Return the nth Fibonacci number (fib(0)=0, fib(1)=1), iterative for n up to 90.",
@@ -74,9 +77,35 @@ REFERENCE: dict[str, str] = {
 def _runner_source(task: dict[str, Any]) -> str:
     tests = task["tests"]
     entry = repr(task["entry"])
+    guard = (
+        "SANDBOX = os.path.realpath(os.getcwd())\n"
+        "def _inside(path):\n"
+        "    try:\n"
+        "        text = os.fsdecode(os.fspath(path))\n"
+        "    except (TypeError, ValueError):\n"
+        "        return False\n"
+        "    real = os.path.realpath(text)\n"
+        "    return real == SANDBOX or real.startswith(SANDBOX + os.sep)\n"
+        "def _audit(event, args):\n"
+        "    if event == 'open':\n"
+        "        mode = args[1] if len(args) > 1 else None\n"
+        "        if isinstance(mode, str) and any(ch in mode for ch in 'wax+'):\n"
+        "            if not _inside(args[0]):\n"
+        "                raise PermissionError('write outside the coding sandbox denied')\n"
+        "    elif event in ('os.remove','os.rename','os.replace','os.rmdir','os.mkdir',"
+        "                  'os.chmod','os.chown','os.symlink','os.link','os.truncate'):\n"
+        "        for arg in args:\n"
+        "            if isinstance(arg, (str, bytes, os.PathLike)) and not _inside(arg):\n"
+        "                raise PermissionError('filesystem write outside the coding sandbox denied')\n"
+        "    elif event in ('socket.__new__','socket.connect','socket.bind','subprocess.Popen',"
+        "                  'os.system','os.exec','os.spawn','ctypes.dlopen'):\n"
+        "        raise PermissionError('network/subprocess/ctypes denied in the coding sandbox')\n"
+        "sys.addaudithook(_audit)\n"
+    )
     return (
         "import json, os, sys\n"
         "sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+        + guard +
         "import solution\n"
         "result = {'ok': True, 'asserts': 0, 'error': None}\n"
         "try:\n"

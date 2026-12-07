@@ -77,7 +77,7 @@ def build_parser():
     mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
     mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
-    frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"))
+    frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "mersenne_watched"))
     frontier.add_argument("--n", default=None, help="integer for prove/factor")
     frontier.add_argument("--exponent", type=int, default=None, help="Mersenne exponent for mersenne")
     frontier.add_argument("--budget-s", type=float, default=30.0, help="bounded time budget (1..1800 s)")
@@ -772,6 +772,7 @@ def main():
             mersenne_watched as frontier_mersenne_watched,
             frontier_status,
             mersenne_certificate as frontier_mersenne,
+            mersenne_gpu as frontier_mersenne_gpu,
             prove_prime as frontier_prove,
         )
         try:
@@ -786,6 +787,10 @@ def main():
                 if args.exponent is None:
                     raise ValueError("frontier mersenne requires --exponent")
                 result = frontier_mersenne(args.exponent)
+            elif op == "mersenne_gpu":
+                if args.exponent is None:
+                    raise ValueError("frontier mersenne_gpu requires --exponent")
+                result = frontier_mersenne_gpu(args.exponent)
             elif op == "spsc_factor":
                 if args.n is None:
                     raise ValueError("frontier spsc_factor requires --n")

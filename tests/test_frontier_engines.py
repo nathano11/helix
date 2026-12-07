@@ -26,6 +26,7 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertIsInstance(engines["gpu_siqs"], bool)
         self.assertIsInstance(engines["spsc_siqs"], bool)
         self.assertIsInstance(engines["ecpp_verifier"], bool)
+        self.assertIsInstance(engines["gpu_ibdwt_ll"], bool)
 
     def test_mersenne_certificate_is_verified(self) -> None:
         out = frontier_engines.mersenne_certificate(2281)
@@ -97,6 +98,20 @@ class TestFrontierEngines(unittest.TestCase):
         forged = dict(certificate)
         forged["proven"] = False
         self.assertFalse(frontier_engines.verify_ecpp(101, forged)["verified"])
+
+
+    def test_gpu_ibdwt_lucas_lehmer_small_exponent(self) -> None:
+        status = frontier_engines.frontier_status()
+        if not status.get("engines", {}).get("gpu_ibdwt_ll"):
+            self.skipTest("provider GPU IBDWT is not available")
+        try:
+            out = frontier_engines.mersenne_gpu(1279)
+        except frontier_engines.FrontierUnavailable:
+            self.skipTest("no OpenCL GPU available for the provider GPU IBDWT")
+        self.assertTrue(out["proven"])
+        self.assertEqual(out["exponent"], 1279)
+        self.assertIn("RTX", str(out.get("device") or ""))
+        self.assertEqual(out["max_round_err"], 0.0)
 
 
 if __name__ == "__main__":

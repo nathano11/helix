@@ -146,7 +146,8 @@ def frontier_status() -> dict[str, Any]:
     except FrontierUnavailable as exc:
         return {"available": False, "root": str(root), "reason": str(exc), "engines": {}}
     extra: dict[str, Any] = {"spsc_siqs": False, "gpu_siqs": False,
-                             "ecpp_verifier": False, "ibdwt_watchdog": False}
+                             "ecpp_verifier": False, "ibdwt_watchdog": False,
+                             "gpu_ibdwt_ll": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
         fn = getattr(siqs_mod, "siqs_factor_spsc", None)
@@ -158,6 +159,11 @@ def frontier_status() -> dict[str, Any]:
         bridge_mod = _provider_module("homonculus.helix_math_bridge")
         extra["ibdwt_watchdog"] = hasattr(bridge_mod, "_mersenne_ll_ibdwt_watched")
         extra["ecpp_verifier"] = hasattr(bridge_mod, "verify_ecpp_certificate")
+    except FrontierUnavailable:
+        pass
+    try:
+        gpu_ll = _provider_module("homonculus.gpu_ibdwt_ll")
+        extra["gpu_ibdwt_ll"] = callable(getattr(gpu_ll, "mersenne_ll_ibdwt_gpu", None))
     except FrontierUnavailable:
         pass
     report.update(extra)
@@ -194,6 +200,35 @@ def prove_prime(n: int, budget_s: float = 30.0) -> dict[str, Any]:
     out = _summary(cert)
     out.update({"n": str(n), "bits": n.bit_length()})
     return out
+
+
+def mersenne_gpu(exponent: int, *, alt: bool = False) -> dict[str, Any]:
+    """Exact RTX 5090 fp64 Bailey 4-step IBDWT Lucas-Lehmer proof, when available."""
+    if type(exponent) is not int or exponent < 2:
+        raise ValueError("exponent must be an exact integer >= 2")
+    cap = _mersenne_safety_cap()
+    if exponent > cap:
+        raise ValueError(f"exponent {exponent} exceeds the Mersenne safety cap {cap}")
+    module = _provider_module("homonculus.gpu_ibdwt_ll")
+    fn = getattr(module, "mersenne_ll_ibdwt_gpu", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider GPU IBDWT Lucas-Lehmer is unavailable")
+    receipt = fn(exponent, alt=bool(alt))
+    if not isinstance(receipt, dict):
+        raise FrontierUnavailable("provider GPU IBDWT unavailable or its rounding guard failed")
+    n_digits = len(str((1 << exponent) - 1))
+    return {"engine": "homonculus:gpu_ibdwt_ll", "exponent": exponent,
+            "bits": exponent, "digits": n_digits,
+            "proven": bool(receipt.get("prime")),
+            "device": receipt.get("device"),
+            "fft_len": receipt.get("fft_len"),
+            "max_round_err": receipt.get("max_round_err"),
+            "elapsed_s": receipt.get("elapsed_s"),
+            "us_per_iter": receipt.get("us_per_iter"),
+            "watchdog_enabled": receipt.get("watchdog_enabled"),
+            "watchdog_sweeps": receipt.get("watchdog_sweeps"),
+            "watchdog_rollbacks": receipt.get("watchdog_rollbacks"),
+            "provenance": "external:homonculus; RTX GPU IBDWT proof, not adopted into HELIX learned artifacts"}
 
 
 def verify_ecpp(n: int, certificate: dict[str, Any]) -> dict[str, Any]:

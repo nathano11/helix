@@ -173,3 +173,13 @@ learned artifact.
 recomputes a provider ECPP certificate with the provider's independent verifier and
 returns only a boolean/provenance result. HELIX does not adopt the certificate or
 the proof into its learned artifacts; it is external evidence.
+
+### GPU IBDWT Lucas-Lehmer (Round 26 provider)
+
+`frontier mersenne_gpu --exponent N` / `harness_frontier {sub: "mersenne_gpu", exponent}` uses
+the provider's zero-dependency RTX 5090 fp64 Bailey 4-step IBDWT engine with its
+rolling VRAM watchdog. HELIX does not implement or vendor the kernels; it returns
+only the provider receipt fields (proven, device, FFT length, max round error,
+elapsed, watchdog sweeps/rollbacks) with external provenance. Live bridge check:
+M1279 proven on an RTX 5090, max_round_err 0.0, 0.0982 s, watchdog enabled.
+The existing Mersenne safety cap (300k default, 2M hard) still applies.

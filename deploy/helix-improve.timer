@@ -1,0 +1,12 @@
+[Unit]
+Description=HELIX self-improvement timer: recursive learning/exploration cycles hourly
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+Unit=helix-improve.service
+
+[Install]
+WantedBy=timers.target

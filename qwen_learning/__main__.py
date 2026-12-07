@@ -63,6 +63,8 @@ def build_parser():
     gpu_tune.add_argument("--repeats", type=int, default=3)
     gpu_tune.add_argument("--max-util", type=float, default=25.0, help="abort when GPU utilization exceeds this (percent); use 100 for a contended diagnostic")
     gpu_tune.add_argument("--wait-idle", type=float, default=120.0, help="wait up to this many seconds for an idle GPU before abstaining")
+    self_imp = sub.add_parser("self-improve", help="Recursive self-improvement cycle: meta-policy adaptation + preserved explore/branch modes per domain")
+    self_imp.add_argument("self_op", choices=("status", "cycle"))
     gpu_auto = sub.add_parser("gpu-autotune", help="Autonomous sandboxed GPU/torch config search (bandit, correctness-gated, advisory plan only)")
     gpu_auto.add_argument("--budget-s", type=float, default=120.0)
     gpu_auto.add_argument("--max-util", type=float, default=25.0)
@@ -707,6 +709,12 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "self-improve":
+        from .self_improve import run_cycle, status as improve_status
+        output(improve_status(Path(args.state)) if args.self_op == "status"
+               else run_cycle(Path(args.state)))
+        return
+
     if args.command == "gpu-autotune":
         from .gpu_autotune import run_autotune
         output(run_autotune(budget_s=args.budget_s, state_dir=Path(args.state),

@@ -18,6 +18,7 @@ Every feature a serious harness needs, with its status.
 - [x] NATIVE 4-centroid packed int2 MLP export (61 B for 6-24-3, explicitly lossy) + RollingWeightGuard weight checkpoints
 - [x] GPU/torch tuning lab: version-pinned NGC CUDA container (deploy/gpu), fixed matmul/compile/bf16/TF32 suite with correctness + speedup receipts, GPU telemetry and append-only history
 - [x] Autonomous sandboxed GPU autotune: explore/exploit config search, correctness-gated, advisory plan only; systemd 2h timer with idle gate and container isolation (no network, read-only, cap-drop, memory/CPU/PID caps)
+- [x] Recursive self-improvement: meta-policy adaptation within hard bounds, per-domain exploit/explore/hold modes (voice, tool_policy, memory, math, gpu, prompts, routing, autonomy, ui, security), preserved learning branches, hourly timer; engine fingerprint tracks improvements to the improvement code itself
 
 ## Observation & operations
 - [x] Receipts with independent verification, HMAC-sealed

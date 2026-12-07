@@ -73,6 +73,10 @@ install_unit "$ROOT/deploy/helix-company-tick.timer" helix-company-tick.timer
 # only when the helix-gpu:local image has been built on this host.
 install_unit "$ROOT/deploy/helix-gpu-tune.service" helix-gpu-tune.service
 install_unit "$ROOT/deploy/helix-gpu-tune.timer" helix-gpu-tune.timer
+# Recursive self-improvement cycle: bounded meta-policy adaptation + preserved
+# explore/branch records for every learning domain (no source or setting writes).
+install_unit "$ROOT/deploy/helix-improve.service" helix-improve.service
+install_unit "$ROOT/deploy/helix-improve.timer" helix-improve.timer
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
 for unit in helix.service llama.service helix-autonomy.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
@@ -92,6 +96,10 @@ if docker image inspect helix-gpu:local >/dev/null 2>&1; then
 else
   echo "helix-gpu-tune.timer NOT enabled (build helix-gpu:local first)"
 fi
+# Self-improvement cycle: always safe (no external dependency, bounded writes).
+sudo_run systemctl enable helix-improve.timer >/dev/null 2>&1
+sudo_run systemctl restart helix-improve.timer 2>/dev/null \
+  || sudo_run systemctl start helix-improve.timer 2>/dev/null || true
 
 # --- passwordless pause/resume for the model + service units ------------
 # The fine-tune runner pauses llama.service for memory and resumes it on any

@@ -1,0 +1,12 @@
+[Unit]
+Description=HELIX recursive self-improvement cycle (meta-policy + domain branches)
+Documentation=file:///home/nollspark/helix/docs/SELF_IMPROVEMENT.md
+
+[Service]
+Type=oneshot
+User=nollspark
+WorkingDirectory=/home/nollspark/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/nollspark/helix/.venv/bin/python -B -m qwen_learning --state /home/nollspark/helix-state self-improve cycle
+TimeoutStartSec=120

@@ -20,7 +20,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
               "company_tick", "tool_policy_summary", "frontier", "learner_artifacts",
-              "mersenne")
+              "mersenne", "self_improve")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -105,6 +105,8 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
              ["sub"]),
+        tool("harness_self_improve", "Run/read the recursive self-improvement controller: per-domain exploit/explore/hold modes, preserved branches, bounded meta-policy adaptation (advisory only).",
+             {"sub": {"type": "string", "enum": ["status", "cycle"]}}, ["sub"]),
         tool("harness_mersenne", "Prove/independently verify a Mersenne number M_p = 2^p - 1 with HELIX's native exact IBDWT Lucas-Lehmer engine (dual-radix verification).",
              {"exponent": {"type": "integer", "minimum": 2, "maximum": 2000000}},
              ["exponent"]),
@@ -456,6 +458,15 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return frontier_factor(int(arguments.get("n", 0)),
                                        float(arguments.get("budget_s", 60.0)))
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor"]}
+
+        if short == "self_improve":
+            from .self_improve import run_cycle, status as improve_status
+            sub = str(arguments.get("sub", "status"))
+            if sub == "status":
+                return improve_status(state_dir)
+            if sub == "cycle":
+                return run_cycle(state_dir)
+            return {"error": "unknown self_improve subcommand", "allowed": ["status", "cycle"]}
 
         if short == "mersenne":
             from .frontier_engines import _mersenne_safety_cap

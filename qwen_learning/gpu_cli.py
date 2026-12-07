@@ -8,6 +8,9 @@ surface matches the full CLI for the GPU commands:
   --state /state gpu-tune --suite small --repeats 3
   --state /state gpu-autotune --budget-s 120 --max-util 25 --wait-idle 300
   --state /state status
+
+The package init is import-safe without the full agent/learning modules, so this
+entrypoint works in the lean image that ships only four modules.
 """
 from __future__ import annotations
 

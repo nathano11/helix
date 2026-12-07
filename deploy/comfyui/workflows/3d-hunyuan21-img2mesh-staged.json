@@ -1,0 +1,153 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "helix-base.png"
+    }
+  },
+  "2": {
+    "class_type": "ImageOnlyCheckpointLoader",
+    "inputs": {
+      "ckpt_name": "hunyuan_3d_v2.1.safetensors"
+    }
+  },
+  "3": {
+    "class_type": "ModelSamplingAuraFlow",
+    "inputs": {
+      "model": [
+        "2",
+        0
+      ],
+      "shift": 1
+    }
+  },
+  "4": {
+    "class_type": "CLIPVisionEncode",
+    "inputs": {
+      "clip_vision": [
+        "2",
+        1
+      ],
+      "image": [
+        "1",
+        0
+      ],
+      "crop": "center"
+    }
+  },
+  "5": {
+    "class_type": "Hunyuan3Dv2Conditioning",
+    "inputs": {
+      "clip_vision_output": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "EmptyLatentHunyuan3Dv2",
+    "inputs": {
+      "resolution": 4096,
+      "batch_size": 1
+    }
+  },
+  "7": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 424242,
+      "steps": 30,
+      "cfg": 5,
+      "sampler_name": "euler",
+      "scheduler": "normal",
+      "denoise": 1,
+      "model": [
+        "3",
+        0
+      ],
+      "positive": [
+        "5",
+        0
+      ],
+      "negative": [
+        "5",
+        1
+      ],
+      "latent_image": [
+        "6",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecodeHunyuan3D",
+    "inputs": {
+      "samples": [
+        "7",
+        0
+      ],
+      "vae": [
+        "2",
+        2
+      ],
+      "num_chunks": 8000,
+      "octree_resolution": 256
+    }
+  },
+  "9": {
+    "class_type": "VoxelToMesh",
+    "inputs": {
+      "voxel": [
+        "8",
+        0
+      ],
+      "algorithm": "surface net",
+      "threshold": 0.6
+    }
+  },
+  "10": {
+    "class_type": "DecimateMesh",
+    "inputs": {
+      "mesh": [
+        "9",
+        0
+      ],
+      "target_face_count": 120000,
+      "placement_mode": "midpoint"
+    }
+  },
+  "11": {
+    "class_type": "MeshSmoothNormals",
+    "inputs": {
+      "mesh": [
+        "10",
+        0
+      ],
+      "crease_angle": 60
+    }
+  },
+  "12": {
+    "class_type": "SaveGLB",
+    "inputs": {
+      "mesh": [
+        "11",
+        0
+      ],
+      "filename_prefix": "helix/3d-hunyuan21-img2mesh"
+    },
+    "_meta": {
+      "helix_staged": {
+        "target": "3d",
+        "status": "staged-not-run",
+        "required_models": [
+          {
+            "checkpoints/hunyuan_3d_v2.1.safetensors": "7.37 GB (ImageOnlyCheckpoint: DINOv2 CLIP-V, Hunyuan3D 2.1 DiT + VAE)"
+          }
+        ],
+        "estimated_vram": "~7.4 GB weights + 4096-token latent/VAE decode; ~9-11 GB peak",
+        "blocker": "GPU free memory ~5.7 GiB while llama-server is resident; needs a paused-llama window. The graph itself also carries the mesh-refinement stage (DecimateMesh -> MeshSmoothNormals) so one run produces a refined GLB.",
+        "created": "2026-12-07",
+        "note": "Structurally valid ComfyUI API graph. It cannot run on the Spark while llama-server holds ~57.5 GiB of the 121.7 GiB unified memory (only ~5.7 GiB free); it needs an operator-approved paused-llama window. See docs/COMFYUI.md."
+      }
+    }
+  }
+}

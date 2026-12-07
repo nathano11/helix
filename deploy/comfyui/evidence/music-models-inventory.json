@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-07T21:33:57.132366+00:00",
+  "model": "facebook/musicgen-small",
+  "license": "CC-BY-NC-4.0",
+  "files": [
+    {
+      "path": "config.json",
+      "bytes": 7866
+    },
+    {
+      "path": "generation_config.json",
+      "bytes": 224
+    },
+    {
+      "path": "model.safetensors",
+      "bytes": 2364427288
+    },
+    {
+      "path": "preprocessor_config.json",
+      "bytes": 275
+    },
+    {
+      "path": "special_tokens_map.json",
+      "bytes": 2201
+    },
+    {
+      "path": "spiece.model",
+      "bytes": 791656
+    },
+    {
+      "path": "tokenizer.json",
+      "bytes": 2422095
+    },
+    {
+      "path": "tokenizer_config.json",
+      "bytes": 2366
+    }
+  ]
+}

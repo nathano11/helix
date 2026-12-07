@@ -1,0 +1,44 @@
+{
+  "domain": "video-refine",
+  "reps": 2,
+  "state": "/home/nollspark/helix-state/comfyui/tuning/tune-state.json",
+  "history": "/home/nollspark/helix-state/comfyui/tuning/tune-history.jsonl",
+  "plan": "/home/nollspark/helix-state/comfyui/tuning/tune-plan.json",
+  "baseline_mean_s": 23.798,
+  "decisions": [
+    {
+      "candidate": "video-frame-refine-fast-s10",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 16.692,
+      "speedup": 1.426,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "15->10 steps frame refine, same 512 geometry"
+    },
+    {
+      "candidate": "video-frame-refine-fast-s8",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 12.924,
+      "speedup": 1.841,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "15->8 steps frame refine; more temporal flicker/softness expected"
+    },
+    {
+      "candidate": "video-frame-refine-fast-res384-s8",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 8.03,
+      "speedup": 2.964,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "8 steps + 384x384 frames; ~44% fewer pixels, lower output resolution"
+    }
+  ],
+  "runs": 9
+}

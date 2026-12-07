@@ -1,0 +1,28 @@
+[
+  {
+    "name": "video-frame-refine-fast-s10",
+    "patch": {
+      "steps": 10,
+      "filename_prefix": "helix/tune-video-s10"
+    },
+    "note": "15->10 steps frame refine, same 512 geometry"
+  },
+  {
+    "name": "video-frame-refine-fast-s8",
+    "patch": {
+      "steps": 8,
+      "filename_prefix": "helix/tune-video-s8"
+    },
+    "note": "15->8 steps frame refine; more temporal flicker/softness expected"
+  },
+  {
+    "name": "video-frame-refine-fast-res384-s8",
+    "patch": {
+      "steps": 8,
+      "width": 384,
+      "height": 384,
+      "filename_prefix": "helix/tune-video-res384-s8"
+    },
+    "note": "8 steps + 384x384 frames; ~44% fewer pixels, lower output resolution"
+  }
+]

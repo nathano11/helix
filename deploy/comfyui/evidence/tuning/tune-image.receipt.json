@@ -1,0 +1,66 @@
+{
+  "domain": "image",
+  "reps": 3,
+  "state": "/home/nollspark/helix-state/comfyui/tuning/tune-state.json",
+  "history": "/home/nollspark/helix-state/comfyui/tuning/tune-history.jsonl",
+  "plan": "/home/nollspark/helix-state/comfyui/tuning/tune-plan.json",
+  "baseline_mean_s": 2.616,
+  "decisions": [
+    {
+      "candidate": "image-sd15-fast-steps12",
+      "n": 6,
+      "wins": 6,
+      "mean_s": 1.083,
+      "speedup": 2.415,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "same sampler/resolution, 20->12 steps; quality tradeoff should be small at 512 with dpmpp_2m/karras"
+    },
+    {
+      "candidate": "image-sd15-fast-steps8",
+      "n": 6,
+      "wins": 6,
+      "mean_s": 0.83,
+      "speedup": 3.15,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "20->8 steps; visible quality loss expected, measured for the curve"
+    },
+    {
+      "candidate": "image-sd15-fast-res448",
+      "n": 6,
+      "wins": 6,
+      "mean_s": 1.05,
+      "speedup": 2.492,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "448x448 + 12 steps; ~24% fewer pixels, composition/quality differs; gate only checks degeneracy"
+    },
+    {
+      "candidate": "image-sd15-fast-lcm6",
+      "n": 6,
+      "wins": 4,
+      "mean_s": 1.907,
+      "speedup": 1.372,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "LCM-LoRA 4-8 step regime (sampler lcm, cfg 1.5); fastest candidate, stylistically different output (LoRA shift), needs visual review before use"
+    },
+    {
+      "candidate": "image-sd15-fast-lcm8",
+      "n": 6,
+      "wins": 5,
+      "mean_s": 1.056,
+      "speedup": 2.477,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": true,
+      "note": "LCM-LoRA with 8 steps for a little more detail at slightly higher cost"
+    }
+  ],
+  "runs": 19
+}

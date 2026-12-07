@@ -1,0 +1,60 @@
+[
+  {
+    "name": "image-sd15-fast-steps12",
+    "patch": {
+      "steps": 12,
+      "filename_prefix": "helix/tune-image-steps12"
+    },
+    "note": "same sampler/resolution, 20->12 steps; quality tradeoff should be small at 512 with dpmpp_2m/karras"
+  },
+  {
+    "name": "image-sd15-fast-steps8",
+    "patch": {
+      "steps": 8,
+      "filename_prefix": "helix/tune-image-steps8"
+    },
+    "note": "20->8 steps; visible quality loss expected, measured for the curve"
+  },
+  {
+    "name": "image-sd15-fast-res448",
+    "patch": {
+      "steps": 12,
+      "width": 448,
+      "height": 448,
+      "filename_prefix": "helix/tune-image-res448"
+    },
+    "note": "448x448 + 12 steps; ~24% fewer pixels, composition/quality differs; gate only checks degeneracy"
+  },
+  {
+    "name": "image-sd15-fast-lcm6",
+    "patch": {
+      "steps": 6,
+      "cfg": 1.5,
+      "sampler_name": "lcm",
+      "scheduler": "sgm_uniform",
+      "lora": {
+        "name": "lcm-lora-sdv1-5.safetensors",
+        "strength_model": 1,
+        "strength_clip": 1
+      },
+      "filename_prefix": "helix/tune-image-lcm6"
+    },
+    "note": "LCM-LoRA 4-8 step regime (sampler lcm, cfg 1.5); fastest candidate, stylistically different output (LoRA shift), needs visual review before use"
+  },
+  {
+    "name": "image-sd15-fast-lcm8",
+    "patch": {
+      "steps": 8,
+      "cfg": 1.5,
+      "sampler_name": "lcm",
+      "scheduler": "sgm_uniform",
+      "lora": {
+        "name": "lcm-lora-sdv1-5.safetensors",
+        "strength_model": 1,
+        "strength_clip": 1
+      },
+      "filename_prefix": "helix/tune-image-lcm8"
+    },
+    "note": "LCM-LoRA with 8 steps for a little more detail at slightly higher cost"
+  }
+]

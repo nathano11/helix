@@ -1,0 +1,117 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "a lighthouse on a stormy cliff at dusk, dramatic clouds, wide shot, detailed",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, deformed",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 512,
+      "height": 512,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 812045847300606,
+      "steps": 12,
+      "cfg": 7,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "denoise": 1,
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "helix/tune-image-steps12",
+      "images": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "helix_tuning": {
+        "ledger": "/home/nollspark/helix-state/comfyui/tuning/tune-state.json",
+        "domain": "image",
+        "base_workflow": "image-sd15-txt2img",
+        "baseline_mean_s": 2.616,
+        "candidate_mean_s": 1.083,
+        "speedup": 2.415,
+        "reps": 6,
+        "wins": 6,
+        "quality": {
+          "outputs": [
+            {
+              "filename": "tune-image-steps12_00009_.png",
+              "kind": "png",
+              "exists": true,
+              "bytes": 353768,
+              "width": 512,
+              "height": 512,
+              "mean": 126.11,
+              "std": 85.69,
+              "black_ratio": 0.0489,
+              "white_ratio": 0.0001,
+              "sha256": "d0ae068b40e42c82b23f86bcbe58be1d05669bf3a63892c22ff3269369616172"
+            }
+          ]
+        },
+        "quality_caveat": "degeneracy gate only; aesthetic review required",
+        "decided_at": "2026-12-07T15:49:29-0600"
+      }
+    }
+  }
+}

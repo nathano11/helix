@@ -1,0 +1,26 @@
+{
+  "helix_music": {
+    "model": "facebook/musicgen-small",
+    "mode": "continue",
+    "prompt": "calm ambient pads, warm analog synth, slow arpeggio, 72 bpm, instrumental, continuing seamlessly",
+    "duration_s": 8,
+    "input_audio": {
+      "filename": "ambient-pad.wav",
+      "subfolder": "",
+      "type": "output"
+    },
+    "seed": 11,
+    "guidance_scale": 3,
+    "temperature": 1,
+    "top_k": 250,
+    "tags": [
+      "ambient",
+      "continuation",
+      "template"
+    ],
+    "notes": "Set input_audio.filename to an existing WAV under the music output directory. Consumes no ComfyUI memory."
+  },
+  "output": {
+    "filename_prefix": "helix-music/ambient-pad"
+  }
+}

@@ -1,0 +1,113 @@
+{
+  "url": "http://127.0.0.1:8189",
+  "stages": [
+    {
+      "stage": "text2music",
+      "prompt_id": "2a3ac6977c314b2c8a80f25e294bb1b7",
+      "status": "success",
+      "elapsed_s": 12.11,
+      "outputs": [
+        {
+          "filename": "20261207-213552_2a3ac697_text2music.wav",
+          "subfolder": "helix-music/smoke",
+          "kind": "audio",
+          "params": {},
+          "path": "/home/nollspark/comfyui-data/output/helix-music/smoke/20261207-213552_2a3ac697_text2music.wav",
+          "bytes": 508204,
+          "sha256": "e9f17f927fb544378d31ed6c473545322e3d67e67110f731aeca63a2c2b180bb",
+          "wav": {
+            "duration_s": 7.94,
+            "sample_rate": 32000,
+            "channels": 1
+          }
+        }
+      ],
+      "error": null,
+      "receipt": {
+        "model": "facebook/musicgen-small",
+        "license": "CC-BY-NC-4.0 (Meta MusicGen small; non-commercial use only)",
+        "mode": "text2music",
+        "prompt": "calm ambient pads, warm analog synth, soft arpeggio, 72 bpm, instrumental",
+        "duration_s": 8.0,
+        "prompt_audio_s": 0.0,
+        "generated_audio_s": 7.94,
+        "sample_rate": 32000,
+        "seed": 7,
+        "guidance_scale": 3.0,
+        "temperature": 1.0,
+        "top_k": 250,
+        "device": "cuda",
+        "elapsed_s": 12.11,
+        "sha256": "e9f17f927fb544378d31ed6c473545322e3d67e67110f731aeca63a2c2b180bb"
+      }
+    },
+    {
+      "stage": "continue",
+      "prompt_id": "aca22af8bdb64cb58b8e1f86ada3c055",
+      "status": "success",
+      "elapsed_s": 9.74,
+      "outputs": [
+        {
+          "filename": "20261207-213602_aca22af8_continue.wav",
+          "subfolder": "helix-music/smoke",
+          "kind": "audio",
+          "params": {},
+          "path": "/home/nollspark/comfyui-data/output/helix-music/smoke/20261207-213602_aca22af8_continue.wav",
+          "bytes": 888364,
+          "sha256": "81d3b5586cc7818f4764bf8c07537c3833f19b33a47c254c894b5da58505a732",
+          "wav": {
+            "duration_s": 13.88,
+            "sample_rate": 32000,
+            "channels": 1
+          }
+        }
+      ],
+      "error": null,
+      "receipt": {
+        "model": "facebook/musicgen-small",
+        "license": "CC-BY-NC-4.0 (Meta MusicGen small; non-commercial use only)",
+        "mode": "continue",
+        "prompt": "calm ambient pads, warm analog synth, soft arpeggio, 72 bpm, instrumental, continuing seamlessly in the same key and tempo",
+        "duration_s": 6.0,
+        "prompt_audio_s": 7.94,
+        "generated_audio_s": 13.88,
+        "sample_rate": 32000,
+        "seed": 11,
+        "guidance_scale": 3.0,
+        "temperature": 1.0,
+        "top_k": 250,
+        "device": "cuda",
+        "elapsed_s": 9.74,
+        "sha256": "81d3b5586cc7818f4764bf8c07537c3833f19b33a47c254c894b5da58505a732"
+      }
+    }
+  ],
+  "system": {
+    "system": {
+      "os": "posix",
+      "python_version": "3.12.3",
+      "helix_music": true
+    },
+    "devices": [
+      {
+        "name": "NVIDIA GB10",
+        "type": "cuda",
+        "vram_free": 7435743232,
+        "vram_total": 130661003264
+      }
+    ],
+    "helix_music": {
+      "available": true,
+      "model": "facebook/musicgen-small",
+      "model_license": "CC-BY-NC-4.0 (Meta MusicGen small; non-commercial use only)",
+      "weights_dir": "/data/music/models/musicgen-small",
+      "loaded": false,
+      "device": null,
+      "requested_device": "auto",
+      "idle_unload_s": 600.0,
+      "max_seconds": 60.0,
+      "output_root": "/data/output"
+    }
+  },
+  "ok": true
+}

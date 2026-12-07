@@ -1,0 +1,14 @@
+{
+  "generated_at": "2026-12-07T21:28:09.150444+00:00",
+  "stage": "image",
+  "files": [
+    {
+      "path": "upscale_models/RealESRGAN_x4plus.safetensors",
+      "bytes": 66857836
+    },
+    {
+      "path": "checkpoints/v1-5-pruned-emaonly-fp16.safetensors",
+      "bytes": 2132696762
+    }
+  ]
+}\n

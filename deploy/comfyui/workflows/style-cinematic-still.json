@@ -1,0 +1,114 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "cinematic still, 35mm film, shallow depth of field, volumetric light, golden hour, a lone lighthouse on a stormy cliff, dramatic clouds, wide shot",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, deformed, oversaturated",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 512,
+      "height": 512,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 812045847300606,
+      "steps": 20,
+      "cfg": 7,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "denoise": 1,
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "helix/style-cinematic-still",
+      "images": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Image",
+      "helix_style": {
+        "name": "cinematic-still",
+        "description": "35mm cinematic still: golden-hour volumetric light, shallow depth of field, film grain.",
+        "target": "image",
+        "base_model": "sd15",
+        "tags": [
+          "cinematic",
+          "film",
+          "dramatic",
+          "golden-hour"
+        ],
+        "prompt_prefix": "cinematic still, 35mm film, shallow depth of field, volumetric light, golden hour, ",
+        "negative_prompt": "lowres, blurry, jpeg artifacts, watermark, text, deformed, oversaturated",
+        "params": {
+          "steps": 20,
+          "cfg": 7,
+          "sampler_name": "dpmpp_2m",
+          "scheduler": "karras",
+          "width": 512,
+          "height": 512,
+          "denoise": 1
+        },
+        "created": "2026-12-07",
+        "notes": "Runnable as-is. To iterate the style, edit nodes 2/3 and the helix_style block together, then save a new workflow."
+      }
+    }
+  }
+}

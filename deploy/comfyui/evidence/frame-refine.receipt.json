@@ -1,0 +1,110 @@
+{
+  "url": "http://127.0.0.1:8188",
+  "prompt_id": "61a9f233-ff5f-4196-aeaa-a89adb2c2013",
+  "status": "success",
+  "elapsed_s": 30.08,
+  "submitted": true,
+  "queue_response": {
+    "prompt_id": "61a9f233-ff5f-4196-aeaa-a89adb2c2013",
+    "number": 5,
+    "node_errors": {}
+  },
+  "outputs": [
+    {
+      "node": "1",
+      "kind": "images",
+      "filename": "helix-test.mp4",
+      "subfolder": "",
+      "type": "input"
+    },
+    {
+      "node": "11",
+      "kind": "images",
+      "filename": "video-frame-refine-sd15_00001_.mp4",
+      "subfolder": "helix",
+      "type": "output",
+      "path": "/home/nollspark/comfyui-data/output/helix/video-frame-refine-sd15_00001_.mp4",
+      "bytes": 440458,
+      "sha256": "0063980262541bf3ee8580a8a694a02aeeae619bcbc3d6ee250404987d16ee45"
+    }
+  ],
+  "output_count": 2,
+  "system_before": {
+    "devices": [
+      {
+        "name": "cuda:0 NVIDIA GB10 : native",
+        "type": "cuda",
+        "index": 0,
+        "vram_total": 130661003264,
+        "vram_free": 7520094208,
+        "torch_vram_total": 92274688,
+        "torch_vram_free": 15161344
+      }
+    ],
+    "system": {
+      "os": "linux",
+      "ram_total": 25769803776,
+      "ram_free": 22769909760,
+      "comfyui_version": "0.47.0",
+      "required_frontend_version": "1.59.15",
+      "installed_templates_version": "0.11.123",
+      "required_templates_version": "0.11.123",
+      "comfy_package_versions": [
+        {
+          "name": "comfyui-frontend-package",
+          "installed": "1.59.15",
+          "required": "1.59.15"
+        },
+        {
+          "name": "comfyui-workflow-templates",
+          "installed": "0.11.123",
+          "required": "0.11.123"
+        },
+        {
+          "name": "comfyui-embedded-docs",
+          "installed": "0.5.18",
+          "required": "0.5.18"
+        },
+        {
+          "name": "comfy-aimdo",
+          "installed": "0.6.0",
+          "required": "0.6.0"
+        },
+        {
+          "name": "comfy-kitchen",
+          "installed": "0.2.42",
+          "required": "0.2.42"
+        }
+      ],
+      "python_version": "3.12.3 (main, Aug 14 2025, 17:47:21) [GCC 13.3.0]",
+      "pytorch_version": "2.9.0a0+50eac811a6.nv25.09",
+      "embedded_python": false,
+      "deploy_environment": "local-git",
+      "argv": [
+        "main.py",
+        "--listen",
+        "0.0.0.0",
+        "--port",
+        "8188",
+        "--disable-auto-launch",
+        "--base-directory",
+        "/data",
+        "--reserve-vram",
+        "1",
+        "--disable-pinned-memory"
+      ]
+    }
+  },
+  "system_after": [
+    {
+      "name": "cuda:0 NVIDIA GB10 : native",
+      "type": "cuda",
+      "index": 0,
+      "vram_total": 130661003264,
+      "vram_free": 8382758400,
+      "torch_vram_total": 23068672,
+      "torch_vram_free": 12873216
+    }
+  ],
+  "finished_at": "2026-12-07T15:32:02-0600"
+}

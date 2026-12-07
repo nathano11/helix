@@ -1,0 +1,27 @@
+{
+  "model": "facebook/musicgen-small",
+  "license": "CC-BY-NC-4.0 (Meta MusicGen small; non-commercial use only)",
+  "prompt_id": "aca22af8bdb64cb58b8e1f86ada3c055",
+  "mode": "continue",
+  "prompt": "calm ambient pads, warm analog synth, soft arpeggio, 72 bpm, instrumental, continuing seamlessly in the same key and tempo",
+  "duration_s": 6.0,
+  "prompt_audio_s": 7.94,
+  "generated_audio_s": 13.88,
+  "sample_rate": 32000,
+  "seed": 11,
+  "guidance_scale": 3.0,
+  "temperature": 1.0,
+  "top_k": 250,
+  "device": "cuda",
+  "elapsed_s": 9.74,
+  "filename": "20261207-213602_aca22af8_continue.wav",
+  "subfolder": "helix-music/smoke",
+  "sha256": "81d3b5586cc7818f4764bf8c07537c3833f19b33a47c254c894b5da58505a732",
+  "bytes": 888364,
+  "created_at": "2026-12-07T21:36:02+0000",
+  "tags": [
+    "smoke-test",
+    "continuation"
+  ],
+  "notes": ""
+}

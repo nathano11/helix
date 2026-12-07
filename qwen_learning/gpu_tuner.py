@@ -3,9 +3,11 @@
 The Spark has a GB10 GPU whose host Python venv does not include torch; the
 supported way to tune is a custom CUDA/torch container (deploy/gpu/). This
 module is the measurement layer: it benchmarks a small, fixed matrix of
-matmul strategies (eager baseline, TF32, bf16 autocast, torch.compile),
-checks numerical correctness against the fp32 baseline, records GPU telemetry,
-and writes an honest JSON receipt plus an append-only history file.
+matmul strategies (eager baseline, TF32, bf16 autocast, torch.compile)
+plus an SD1.5-shaped diffusion/attention task registry (fp16 SDPA backends,
+channels_last/bf16 convs; 512/768/1024 px UNet shapes, no model weights),
+checks numerical correctness against an fp32/fp64 reference, records GPU
+telemetry, and writes an honest JSON receipt plus an append-only history file.
 
 It never edits torch/CUDA or system packages and never claims a speedup without
 a measured baseline. Promotion is advisory: a config is only "adoptable" when
@@ -106,6 +108,255 @@ def _utilization(gpu: dict[str, Any]) -> int:
         return int(float(raw))
     except ValueError:
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Diffusion / attention task registry (measured, task-level, no model needed)
+#
+# SD1.5 UNet shapes for a 512/768/1024 px latent (heads=8, head_dim=40):
+#   self-attention q=kv=4096/9216/16384; cross-attention q=4096, kv=77;
+#   batched attention (batch 8, seq 1024); 3x3 conv 320->320 at 64/96/128.
+# The same builders feed:
+#   - run_suite(suite="diffusion") -> a human-readable receipt matrix,
+#   - gpu_autotune's repeated-sample UCB gate -> a per-shape advisory plan.
+# Nothing here adopts a setting; a config only becomes "adoptable" after
+# repeated correct, uncontended wins in the autotune gate.
+# ---------------------------------------------------------------------------
+ATTENTION_TASKS: dict[str, dict[str, int]] = {
+    "attn512": {"heads": 8, "dim": 40, "batch": 2, "q": 4096, "kv": 4096},
+    "attn768": {"heads": 8, "dim": 40, "batch": 2, "q": 9216, "kv": 9216},
+    "attn1024": {"heads": 8, "dim": 40, "batch": 1, "q": 16384, "kv": 16384},
+    "attn_xattn512": {"heads": 8, "dim": 40, "batch": 2, "q": 4096, "kv": 77},
+    "attn_batch8": {"heads": 8, "dim": 40, "batch": 8, "q": 1024, "kv": 1024},
+}
+# The math SDPA backend materialises the full score matrix; skip it where
+# seq^2 * heads * batch would be gigabytes (memory safety on the unified box).
+MATH_SDPA_SAFE = ("attn512", "attn768", "attn_xattn512", "attn_batch8")
+CONV_TASKS: dict[str, dict[str, int]] = {
+    "conv512": {"cin": 320, "cout": 320, "hw": 64, "batch": 2, "k": 3},
+    "conv768": {"cin": 320, "cout": 320, "hw": 96, "batch": 2, "k": 3},
+    "conv1024": {"cin": 320, "cout": 320, "hw": 128, "batch": 2, "k": 3},
+    "conv_in512": {"cin": 4, "cout": 320, "hw": 64, "batch": 2, "k": 3},
+}
+DIFFUSION_TASKS = tuple(ATTENTION_TASKS) + tuple(CONV_TASKS)
+MATMUL_TASKS = {"mm4096": (4096, 4096, 4096)}
+
+
+def _sdpa_backend_names() -> tuple[str, ...]:
+    return ("FLASH_ATTENTION", "EFFICIENT_ATTENTION", "CUDNN_ATTENTION", "MATH")
+
+
+def _sdpa_call(torch: Any, q: Any, k: Any, v: Any, backend: str | None = None) -> Callable[[], Any]:
+    """A zero-arg SDPA callable, optionally pinned to one backend."""
+    import torch.nn.functional as F
+
+    if backend is None:
+        return lambda: F.scaled_dot_product_attention(q, k, v)
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    target = getattr(SDPBackend, backend)
+
+    def fn() -> Any:
+        with sdpa_kernel([target]):
+            return F.scaled_dot_product_attention(q, k, v)
+
+    return fn
+
+
+def _sdpa_comfy_priority_call(torch: Any, q: Any, k: Any, v: Any) -> Callable[[], Any]:
+    """Replicate ComfyUI v0.47's own SDPA dispatch (comfy/ops.py set_priority)."""
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    priority = [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION,
+                SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+    try:
+        import inspect
+
+        if "set_priority" in inspect.signature(sdpa_kernel).parameters:
+            def fn() -> Any:
+                with sdpa_kernel(priority, set_priority=True):
+                    return F.scaled_dot_product_attention(q, k, v)
+            return fn
+    except (TypeError, ValueError):
+        pass
+    return lambda: F.scaled_dot_product_attention(q, k, v)
+
+
+def _attention_task(torch: Any, key: str) -> dict[str, Any]:
+    """Build one measured attention task (fp16 default, ComfyUI's real path)."""
+    import torch.nn.functional as F
+
+    spec = ATTENTION_TASKS[key]
+    batch, heads, dim = spec["batch"], spec["heads"], spec["dim"]
+    q = torch.randn(batch, heads, spec["q"], dim, device="cuda", dtype=torch.float16) * 0.1
+    k = torch.randn(batch, heads, spec["kv"], dim, device="cuda", dtype=torch.float16) * 0.1
+    v = torch.randn(batch, heads, spec["kv"], dim, device="cuda", dtype=torch.float16)
+    rows = min(64, spec["q"])
+    # Bounded fp32 reference on the first query rows only (no O(seq^2) blowup).
+    reference = F.scaled_dot_product_attention(q[:, :, :rows].float(), k.float(), v.float())
+
+    def rel_err(out: Any) -> float:
+        diff = (out[:, :, :rows].float() - reference).abs().max()
+        return float((diff / max(1.0, float(reference.abs().max()))).item())
+
+    candidates: list[tuple[str, Callable[[], Any], float]] = [
+        # ComfyUI v0.47 forces FLASH > CUDNN > EFFICIENT > MATH for q>=128K elems;
+        # measuring that exact dispatch shows what production actually runs.
+        ("sdpa_comfy_priority_fp16", _sdpa_comfy_priority_call(torch, q, k, v), 5e-3),
+    ]
+    for backend in _sdpa_backend_names():
+        if backend == "MATH" and key not in MATH_SDPA_SAFE:
+            continue
+        candidates.append(("sdpa_" + backend.lower().replace("_attention", "") + "_fp16",
+                           _sdpa_call(torch, q, k, v, backend), 5e-3))
+    qb, kb, vb = q.bfloat16(), k.bfloat16(), v.bfloat16()
+    candidates.append(("sdpa_default_bf16", _sdpa_call(torch, qb, kb, vb), 3e-2))
+    baseline = _sdpa_call(torch, q, k, v)
+    return {"key": key, "kind": "attention", "baseline_name": "sdpa_default_fp16",
+            "baseline_fn": baseline, "candidates": candidates, "rel_err": rel_err,
+            "tensors": (q, k, v), "shape": dict(spec)}
+
+
+def _conv_task(torch: Any, key: str) -> dict[str, Any]:
+    """Build one measured conv task (fp16 cuDNN NCHW default, ComfyUI's path)."""
+    import torch.nn.functional as F
+
+    spec = CONV_TASKS[key]
+    x = torch.randn(spec["batch"], spec["cin"], spec["hw"], spec["hw"],
+                    device="cuda", dtype=torch.float16)
+    w = torch.randn(spec["cout"], spec["cin"], spec["k"], spec["k"],
+                    device="cuda", dtype=torch.float16) * 0.05
+    bias = torch.randn(spec["cout"], device="cuda", dtype=torch.float16) * 0.05
+    cudnn = torch.backends.cudnn
+    previous = getattr(cudnn.conv, "fp32_precision", None)
+    try:
+        if previous is not None:
+            cudnn.conv.fp32_precision = "ieee"
+        reference = F.conv2d(x.float(), w.float(), bias.float(), padding=1)
+    finally:
+        if previous is not None:
+            try:
+                cudnn.conv.fp32_precision = previous
+            except (TypeError, RuntimeError):
+                pass
+
+    def rel_err(out: Any) -> float:
+        diff = (out.float() - reference).abs().max()
+        return float((diff / max(1.0, float(reference.abs().max()))).item())
+
+    def conv_fn(x_in: Any, w_in: Any, b_in: Any) -> Callable[[], Any]:
+        return lambda: F.conv2d(x_in, w_in, b_in, padding=1)
+
+    xc = x.to(memory_format=torch.channels_last)
+    wc = w.to(memory_format=torch.channels_last)
+    xb, wb, bb = x.bfloat16(), w.bfloat16(), bias.bfloat16()
+    xbc = xb.to(memory_format=torch.channels_last)
+    wbc = wb.to(memory_format=torch.channels_last)
+    candidates: list[tuple[str, Callable[[], Any], float]] = [
+        ("cudnn_fp16_nhwc", conv_fn(xc, wc, bias), 5e-3),
+        ("cudnn_bf16_nchw", conv_fn(xb, wb, bb), 3e-2),
+        ("cudnn_bf16_nhwc", conv_fn(xbc, wbc, bb), 3e-2),
+        ("cudnn_fp32_tf32", lambda: F.conv2d(x.float(), w.float(), bias.float(), padding=1), 1e-3),
+    ]
+    return {"key": key, "kind": "conv", "baseline_name": "cudnn_fp16_nchw",
+            "baseline_fn": conv_fn(x, w, bias), "candidates": candidates,
+            "rel_err": rel_err, "tensors": (x, w, bias), "shape": dict(spec)}
+
+
+def build_diffusion_task(torch: Any, key: str) -> dict[str, Any]:
+    """Build a diffusion/attention task by key (raises KeyError when unknown)."""
+    if key in ATTENTION_TASKS:
+        return _attention_task(torch, key)
+    if key in CONV_TASKS:
+        return _conv_task(torch, key)
+    raise KeyError("unknown diffusion task: " + str(key))
+
+
+def run_diffusion_suite(*, repeats: int = 5, state_dir: str | Path = "state",
+                        speedup_threshold: float = 1.05, max_util: float = 25.0,
+                        wait_idle_s: float = 120.0) -> dict[str, Any]:
+    """Measure the diffusion/attention task matrix and persist an honest receipt."""
+    repeats = max(1, min(int(repeats), 25))
+    status = torch_status()
+    receipt: dict[str, Any] = {
+        "tool": "helix-gpu-tuner", "suite": "diffusion", "at": int(time.time()),
+        "repeats": repeats, "speedup_threshold": float(speedup_threshold),
+        "env": status, "gpu_before": _gpu_telemetry(),
+    }
+    if not status.get("available") or not status.get("cuda_available"):
+        receipt.update({"ok": False, "reason": "torch/CUDA unavailable"})
+        _persist(receipt, Path(state_dir))
+        return receipt
+    util = _utilization(receipt.get("gpu_before", {}))
+    receipt["max_util"] = float(max_util)
+    if util > max_util and wait_idle_s > 0:
+        deadline = time.time() + min(float(wait_idle_s), 600.0)
+        while util > max_util and time.time() < deadline:
+            time.sleep(10)
+            util = _utilization(_gpu_telemetry())
+    receipt["gpu_util_at_start"] = util
+    receipt["contended"] = bool(util > 20)
+    receipt["measurement_valid"] = not receipt["contended"]
+    if util > max_util:
+        receipt.update({"ok": False,
+                        "reason": f"gpu busy: {util}% utilization > max_util {max_util}%"})
+        _persist(receipt, Path(state_dir))
+        return receipt
+    import torch
+
+    results: list[dict[str, Any]] = []
+    for key in DIFFUSION_TASKS:
+        try:
+            task = build_diffusion_task(torch, key)
+        except Exception as exc:  # noqa: BLE001
+            results.append({"task": key, "config": "build", "correct": False,
+                            "error": type(exc).__name__ + ": " + str(exc)[:160]})
+            continue
+        try:
+            torch.cuda.reset_peak_memory_stats()
+            base_times = _bench(task["baseline_fn"], repeats=repeats, warmup=2)
+            base_ms = _stats(base_times)["p50_ms"]
+            for name, fn, tol in task["candidates"]:
+                try:
+                    torch.cuda.reset_peak_memory_stats()
+                    out = fn()
+                    rel = float(task["rel_err"](out))
+                    del out
+                    torch.cuda.synchronize()
+                    peak = int(torch.cuda.max_memory_allocated())
+                    times = _bench(fn, repeats=repeats, warmup=2)
+                    p50 = _stats(times)["p50_ms"]
+                    speedup = base_ms / p50 if p50 > 0 else 0.0
+                    correct = bool(rel <= tol)
+                    results.append({
+                        "task": key, "kind": task["kind"], "config": name,
+                        "baseline": task["baseline_name"], "baseline_ms": base_ms,
+                        "p50_ms": p50, "speedup": round(speedup, 4),
+                        "rel_err": rel, "tolerance": tol, "correct": correct,
+                        "peak_cuda_alloc_mib": round(peak / 2 ** 20, 1),
+                        "adoptable": bool(correct and speedup >= speedup_threshold
+                                          and not receipt["contended"]),
+                    })
+                except Exception as exc:  # noqa: BLE001
+                    results.append({"task": key, "kind": task["kind"], "config": name,
+                                    "correct": False,
+                                    "error": type(exc).__name__ + ": " + str(exc)[:160]})
+        finally:
+            task.clear()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+    receipt["results"] = results
+    receipt["gpu_after"] = _gpu_telemetry()
+    receipt["ok"] = True
+    receipt["adoptable_count"] = sum(1 for r in results if r.get("adoptable"))
+    receipt["best_speedup"] = max((r.get("speedup", 0.0) for r in results), default=0.0)
+    receipt["note"] = ("exploratory diffusion/attention matrix; adoption requires the repeated "
+                       "uncontended gate in gpu_autotune (see torch-tuning/plan.json)")
+    _persist(receipt, Path(state_dir))
+    return receipt
 
 
 def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path = "state",

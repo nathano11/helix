@@ -1,0 +1,49 @@
+{
+  "domain": "video-refine",
+  "base_workflow": "deploy/comfyui/workflows/video-frame-refine-sd15.json",
+  "measured_at": "2026-12-07T15:51:44-0600",
+  "baseline_mean_s": 23.798,
+  "decisions": [
+    {
+      "candidate": "video-frame-refine-fast-s10",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 16.692,
+      "speedup": 1.426,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": false,
+      "note": "15->10 steps frame refine, same 512 geometry",
+      "adoption_status": "preliminary-cache-contaminated",
+      "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting."
+    },
+    {
+      "candidate": "video-frame-refine-fast-s8",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 12.924,
+      "speedup": 1.841,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": false,
+      "note": "15->8 steps frame refine; more temporal flicker/softness expected",
+      "adoption_status": "preliminary-cache-contaminated",
+      "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting."
+    },
+    {
+      "candidate": "video-frame-refine-fast-res384-s8",
+      "n": 4,
+      "wins": 4,
+      "mean_s": 8.03,
+      "speedup": 2.964,
+      "quality_gate": true,
+      "quality_reasons": [],
+      "adopted": false,
+      "note": "8 steps + 384x384 frames; ~44% fewer pixels, lower output resolution",
+      "adoption_status": "preliminary-cache-contaminated",
+      "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting."
+    }
+  ],
+  "advisory": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting.",
+  "marked_preliminary_at": "2026-12-07T15:52:27-0600"
+}

@@ -1,0 +1,219 @@
+{
+  "version": 1,
+  "domains": {
+    "image": {
+      "stats": {
+        "baseline": {
+          "n": 8,
+          "sum": 20.93,
+          "wins": 0,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "image-sd15-txt2img_00012_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 369127,
+                "width": 512,
+                "height": 512,
+                "mean": 125.56,
+                "std": 80.71,
+                "black_ratio": 0.0316,
+                "white_ratio": 0.0,
+                "sha256": "3b80aed96afe8b3afd982af22bb0a12aa1f246e93087d19f07627dbb3cc3935e"
+              }
+            ]
+          }
+        },
+        "image-sd15-fast-steps12": {
+          "n": 6,
+          "sum": 6.499,
+          "wins": 6,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "tune-image-steps12_00009_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 353768,
+                "width": 512,
+                "height": 512,
+                "mean": 126.11,
+                "std": 85.69,
+                "black_ratio": 0.0489,
+                "white_ratio": 0.0001,
+                "sha256": "d0ae068b40e42c82b23f86bcbe58be1d05669bf3a63892c22ff3269369616172"
+              }
+            ]
+          }
+        },
+        "image-sd15-fast-steps8": {
+          "n": 6,
+          "sum": 4.983,
+          "wins": 6,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "tune-image-steps8_00008_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 335787,
+                "width": 512,
+                "height": 512,
+                "mean": 122.61,
+                "std": 90.25,
+                "black_ratio": 0.0502,
+                "white_ratio": 0.0029,
+                "sha256": "13c1cd45a68da34c71306cc66caa6e9c869be620ade750ead0747217aa0b1cc0"
+              }
+            ]
+          }
+        },
+        "image-sd15-fast-res448": {
+          "n": 6,
+          "sum": 6.3,
+          "wins": 6,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "tune-image-res448_00008_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 296488,
+                "width": 448,
+                "height": 448,
+                "mean": 93.57,
+                "std": 71.76,
+                "black_ratio": 0.0448,
+                "white_ratio": 0.0044,
+                "sha256": "09e9312415913348ad928f008f6a649d4b4be4264843dacabe5f2b149e7b42a5"
+              }
+            ]
+          }
+        },
+        "image-sd15-fast-lcm6": {
+          "n": 6,
+          "sum": 11.443999999999999,
+          "wins": 4,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "tune-image-lcm6_00006_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 358863,
+                "width": 512,
+                "height": 512,
+                "mean": 136.32,
+                "std": 85.32,
+                "black_ratio": 0.0803,
+                "white_ratio": 0.0183,
+                "sha256": "5fb173ee4ab4bfd4c5fe094e7745bf112fb5548e6e1d20d6b41d4be8c17bc81f"
+              }
+            ]
+          }
+        },
+        "image-sd15-fast-lcm8": {
+          "n": 6,
+          "sum": 6.338,
+          "wins": 5,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "tune-image-lcm8_00006_.png",
+                "kind": "png",
+                "exists": true,
+                "bytes": 365817,
+                "width": 512,
+                "height": 512,
+                "mean": 135.67,
+                "std": 81.52,
+                "black_ratio": 0.0786,
+                "white_ratio": 0.0234,
+                "sha256": "bfcdc75fdaf631c8bfa7a506057ab50956e785d1048580927bf67b143d069e8f"
+              }
+            ]
+          }
+        }
+      },
+      "adopted": [],
+      "history": [],
+      "adoption_status": "preliminary-cache-contaminated",
+      "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting."
+    },
+    "video-refine": {
+      "stats": {
+        "baseline": {
+          "n": 6,
+          "sum": 142.79,
+          "wins": 0,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "video-frame-refine-sd15_00019_.mp4",
+                "kind": "mp4",
+                "exists": true,
+                "bytes": 440624,
+                "sha256": "045a57dc4e5c298ca8a02a8079a39497e42008a63ae4bae5c3ae6dc92576ffb6"
+              }
+            ]
+          }
+        },
+        "video-frame-refine-fast-s10": {
+          "n": 4,
+          "sum": 66.766,
+          "wins": 4,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "video-frame-refine-sd15_00016_.mp4",
+                "kind": "mp4",
+                "exists": true,
+                "bytes": 439124,
+                "sha256": "668a3b8c85ed4ad20cd8c0e3ec23940935f9efda4b493466325c2c0103865f57"
+              }
+            ]
+          }
+        },
+        "video-frame-refine-fast-s8": {
+          "n": 4,
+          "sum": 51.696,
+          "wins": 4,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "video-frame-refine-sd15_00017_.mp4",
+                "kind": "mp4",
+                "exists": true,
+                "bytes": 438921,
+                "sha256": "9bdfa512bf149803e523c47215d275edf58697d0df44d4e4fb005b47780be7f0"
+              }
+            ]
+          }
+        },
+        "video-frame-refine-fast-res384-s8": {
+          "n": 4,
+          "sum": 32.12,
+          "wins": 4,
+          "quality": {
+            "outputs": [
+              {
+                "filename": "video-frame-refine-sd15_00018_.mp4",
+                "kind": "mp4",
+                "exists": true,
+                "bytes": 254706,
+                "sha256": "c8648f0674931ec572568b7f3e96572a9cba1a18eedd997d68c7a31a3dfc4a64"
+              }
+            ]
+          }
+        }
+      },
+      "adopted": [],
+      "history": [],
+      "adoption_status": "preliminary-cache-contaminated",
+      "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting."
+    }
+  },
+  "rounds": 10,
+  "marked_preliminary_at": "2026-12-07T15:52:27-0600"
+}

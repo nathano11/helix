@@ -1,0 +1,114 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "soft product photograph, seamless pastel backdrop, large softbox from the left, gentle shadow, minimal composition, a matte ceramic mug centered",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "harsh shadows, busy background, lowres, blurry, watermark, text, deformed",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 512,
+      "height": 512,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 314159265358979,
+      "steps": 18,
+      "cfg": 6.5,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "denoise": 1,
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "helix/style-soft-product-shot",
+      "images": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "Save Image",
+      "helix_style": {
+        "name": "soft-product-shot",
+        "description": "Clean e-commerce style: pastel seamless backdrop, one large softbox, gentle shadow.",
+        "target": "image",
+        "base_model": "sd15",
+        "tags": [
+          "product",
+          "studio",
+          "minimal",
+          "pastel"
+        ],
+        "prompt_prefix": "soft product photograph, seamless pastel backdrop, large softbox from the left, gentle shadow, minimal composition, ",
+        "negative_prompt": "harsh shadows, busy background, lowres, blurry, watermark, text, deformed",
+        "params": {
+          "steps": 18,
+          "cfg": 6.5,
+          "sampler_name": "dpmpp_2m",
+          "scheduler": "karras",
+          "width": 512,
+          "height": 512,
+          "denoise": 1
+        },
+        "created": "2026-12-07",
+        "notes": "Good base for img2img refinement: run image-sd15-img2img-refine on this output."
+      }
+    }
+  }
+}

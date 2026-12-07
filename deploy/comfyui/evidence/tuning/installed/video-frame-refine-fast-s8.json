@@ -1,0 +1,156 @@
+{
+  "1": {
+    "class_type": "LoadVideo",
+    "inputs": {
+      "file": "helix-test.mp4"
+    }
+  },
+  "10": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "fps": [
+        "2",
+        2
+      ],
+      "images": [
+        "9",
+        0
+      ]
+    }
+  },
+  "11": {
+    "_meta": {
+      "helix_style": {
+        "base_model": "sd15",
+        "created": "2026-12-07",
+        "description": "Frame-level video refinement: load a clip, SD1.5 img2img each frame at denoise 0.35, re-encode to mp4. No video diffusion model needed, so it runs inside the current memory budget.",
+        "name": "frame-refine-sd15",
+        "notes": "Temporal consistency is not guaranteed (frame-wise img2img); use Wan refinement when a paused-llama window is available.",
+        "params": {
+          "cfg": "6.5",
+          "denoise": "0.35",
+          "height": "512",
+          "steps": "15",
+          "width": "512"
+        },
+        "tags": [
+          "video",
+          "refine",
+          "img2img",
+          "frame-wise"
+        ],
+        "target": "video-refinement"
+      }
+    },
+    "class_type": "SaveVideo",
+    "inputs": {
+      "filename_prefix": "helix/video-frame-refine-sd15",
+      "format": "auto",
+      "video": [
+        "10",
+        0
+      ]
+    }
+  },
+  "2": {
+    "class_type": "GetVideoComponents",
+    "inputs": {
+      "video": [
+        "1",
+        0
+      ]
+    }
+  },
+  "3": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "crop": "disabled",
+      "height": 512,
+      "image": [
+        "2",
+        0
+      ],
+      "upscale_method": "lanczos",
+      "width": 512
+    }
+  },
+  "4": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "4",
+        1
+      ],
+      "text": "cinematic detail, sharper textures, consistent lighting, photograph"
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "4",
+        1
+      ],
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, deformed, flicker"
+    }
+  },
+  "7": {
+    "class_type": "VAEEncode",
+    "inputs": {
+      "pixels": [
+        "3",
+        0
+      ],
+      "vae": [
+        "4",
+        2
+      ]
+    }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "cfg": 6.5,
+      "denoise": 0.35,
+      "latent_image": [
+        "7",
+        0
+      ],
+      "model": [
+        "4",
+        0
+      ],
+      "negative": [
+        "6",
+        0
+      ],
+      "positive": [
+        "5",
+        0
+      ],
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "seed": 90210,
+      "steps": 8
+    }
+  },
+  "9": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "8",
+        0
+      ],
+      "vae": [
+        "4",
+        2
+      ]
+    }
+  }
+}

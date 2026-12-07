@@ -1,0 +1,22 @@
+{
+  "helix_music": {
+    "model": "facebook/musicgen-small",
+    "mode": "text2music",
+    "prompt": "calm ambient pads, warm analog synth, slow arpeggio, soft pulse, 72 bpm, instrumental",
+    "duration_s": 10,
+    "seed": 7,
+    "guidance_scale": 3,
+    "temperature": 1,
+    "top_k": 250,
+    "tags": [
+      "ambient",
+      "calm",
+      "instrumental",
+      "template"
+    ],
+    "notes": "Style preset template. MusicGen-small is CC-BY-NC-4.0 (non-commercial); 2.36 GiB fp32."
+  },
+  "output": {
+    "filename_prefix": "helix-music/ambient-pad"
+  }
+}

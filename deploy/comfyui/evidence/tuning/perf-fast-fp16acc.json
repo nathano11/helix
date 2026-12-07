@@ -1,0 +1,125 @@
+{
+  "label": "fast-fp16acc",
+  "generated_at": "2026-12-07T15:49:36-0600",
+  "reps": 3,
+  "comfy_url": "http://127.0.0.1:8188",
+  "music_url": "http://127.0.0.1:8189",
+  "workflows": [
+    {
+      "workflow": "image-sd15-txt2img",
+      "kind": "graph",
+      "runs": [
+        {
+          "status": "success",
+          "elapsed_s": 4.081,
+          "prompt_id": "374e09d3-2cd2-413c-9253-7748f426411a",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "image-sd15-txt2img_00013_.png",
+              "subfolder": "helix",
+              "bytes": 369127,
+              "sha256": "3b80aed96afe8b3afd982af22bb0a12aa1f246e93087d19f07627dbb3cc3935e"
+            }
+          ]
+        },
+        {
+          "status": "success",
+          "elapsed_s": 0.254,
+          "prompt_id": "5a72568b-14e3-4ba5-b093-fd0680a5a53c",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "image-sd15-txt2img_00013_.png",
+              "subfolder": "helix",
+              "bytes": 369127,
+              "sha256": "3b80aed96afe8b3afd982af22bb0a12aa1f246e93087d19f07627dbb3cc3935e"
+            }
+          ]
+        },
+        {
+          "status": "success",
+          "elapsed_s": 0.253,
+          "prompt_id": "e854025a-1fae-4181-9ac0-6a44aaa3f6cc",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "image-sd15-txt2img_00013_.png",
+              "subfolder": "helix",
+              "bytes": 369127,
+              "sha256": "3b80aed96afe8b3afd982af22bb0a12aa1f246e93087d19f07627dbb3cc3935e"
+            }
+          ]
+        }
+      ],
+      "successes": 3,
+      "mean_s": 1.529,
+      "min_s": 0.253,
+      "max_s": 4.081
+    },
+    {
+      "workflow": "image-sd15-fast-steps12",
+      "kind": "graph",
+      "runs": [
+        {
+          "status": "success",
+          "elapsed_s": 1.011,
+          "prompt_id": "a211b699-e84e-4d24-a9c3-1270e041c728",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "tune-image-steps12_00010_.png",
+              "subfolder": "helix",
+              "bytes": 354435,
+              "sha256": "61ec8fa5ecd2b2fd1ecbcb1fd83603ced70f866505664231792a1025d911e8b0"
+            }
+          ]
+        },
+        {
+          "status": "success",
+          "elapsed_s": 0.253,
+          "prompt_id": "fc6dd616-2b96-4df9-9fb7-176cb1aeb9de",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "tune-image-steps12_00010_.png",
+              "subfolder": "helix",
+              "bytes": 354435,
+              "sha256": "61ec8fa5ecd2b2fd1ecbcb1fd83603ced70f866505664231792a1025d911e8b0"
+            }
+          ]
+        },
+        {
+          "status": "success",
+          "elapsed_s": 0.253,
+          "prompt_id": "6a3402d1-2a8e-4ea3-8d1c-06107a7d095c",
+          "source": "comfyui",
+          "outputs": [
+            {
+              "node": "7",
+              "kind": "images",
+              "filename": "tune-image-steps12_00010_.png",
+              "subfolder": "helix",
+              "bytes": 354435,
+              "sha256": "61ec8fa5ecd2b2fd1ecbcb1fd83603ced70f866505664231792a1025d911e8b0"
+            }
+          ]
+        }
+      ],
+      "successes": 3,
+      "mean_s": 0.506,
+      "min_s": 0.253,
+      "max_s": 1.011
+    }
+  ]
+}

@@ -1,0 +1,167 @@
+{
+  "3": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 1729,
+      "steps": 20,
+      "cfg": 6,
+      "sampler_name": "uni_pc",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "48",
+        0
+      ],
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "latent_image": [
+        "40",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "a lighthouse on a stormy cliff at dusk, waves crashing, slow cinematic camera push-in, film grain",
+      "clip": [
+        "38",
+        0
+      ]
+    }
+  },
+  "7": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, static, oversaturated",
+      "clip": [
+        "38",
+        0
+      ]
+    }
+  },
+  "8": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "51",
+        0
+      ],
+      "vae": [
+        "39",
+        0
+      ]
+    }
+  },
+  "37": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "wan2.1_t2v_1.3B_fp16.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "38": {
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "type": "wan",
+      "device": "default"
+    }
+  },
+  "39": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "wan_2.1_vae.safetensors"
+    }
+  },
+  "40": {
+    "class_type": "EmptyHunyuanLatentVideo",
+    "inputs": {
+      "width": 480,
+      "height": 272,
+      "length": 17,
+      "batch_size": 1
+    }
+  },
+  "48": {
+    "class_type": "ModelSamplingSD3",
+    "inputs": {
+      "model": [
+        "37",
+        0
+      ],
+      "shift": 8
+    }
+  },
+  "49": {
+    "class_type": "CreateVideo",
+    "inputs": {
+      "images": [
+        "8",
+        0
+      ],
+      "fps": 16
+    }
+  },
+  "50": {
+    "class_type": "SaveVideo",
+    "inputs": {
+      "video": [
+        "49",
+        0
+      ],
+      "filename_prefix": "helix/video-wan21-refine",
+      "format": "auto"
+    },
+    "_meta": {
+      "helix_staged": {
+        "target": "video-refinement",
+        "status": "staged-not-run",
+        "required_models": [
+          {
+            "diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors": "2.84 GB",
+            "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors": "6.74 GB",
+            "vae/wan_2.1_vae.safetensors": "0.25 GB"
+          }
+        ],
+        "estimated_vram": "~9.8 GB weights; same peak as generation plus the second pass",
+        "blocker": "same blocked window as video-wan21-txt2vid-staged",
+        "created": "2026-12-07",
+        "note": "Structurally valid ComfyUI API graph. It cannot run on the Spark while llama-server holds ~57.5 GiB of the 121.7 GiB unified memory (only ~5.7 GiB free); it needs an operator-approved paused-llama window. See docs/COMFYUI.md."
+      }
+    }
+  },
+  "51": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 1730,
+      "steps": 20,
+      "cfg": 6,
+      "sampler_name": "uni_pc",
+      "scheduler": "simple",
+      "denoise": 0.35,
+      "model": [
+        "48",
+        0
+      ],
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
+        "7",
+        0
+      ],
+      "latent_image": [
+        "3",
+        0
+      ]
+    }
+  }
+}

@@ -1,0 +1,120 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "1",
+        1
+      ],
+      "text": "a lighthouse on a stormy cliff at dusk, dramatic clouds, wide shot, detailed"
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "1",
+        1
+      ],
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, deformed"
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "batch_size": 1,
+      "height": 512,
+      "width": 512
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "cfg": 7,
+      "denoise": 1,
+      "latent_image": [
+        "4",
+        0
+      ],
+      "model": [
+        "1",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "seed": 812045847300606,
+      "steps": 12
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "7": {
+    "_meta": {
+      "helix_tuning": {
+        "base_workflow": "image-sd15-txt2img",
+        "baseline_mean_s": 2.616,
+        "candidate_mean_s": 1.083,
+        "decided_at": "2026-12-07T15:49:29-0600",
+        "domain": "image",
+        "ledger": "/home/nollspark/helix-state/comfyui/tuning/tune-state.json",
+        "quality": {
+          "outputs": [
+            {
+              "black_ratio": 0.0489,
+              "bytes": 353768,
+              "exists": true,
+              "filename": "tune-image-steps12_00009_.png",
+              "height": 512,
+              "kind": "png",
+              "mean": 126.11,
+              "sha256": "d0ae068b40e42c82b23f86bcbe58be1d05669bf3a63892c22ff3269369616172",
+              "std": 85.69,
+              "white_ratio": 0.0001,
+              "width": 512
+            }
+          ]
+        },
+        "quality_caveat": "degeneracy gate only; aesthetic review required",
+        "reps": 6,
+        "speedup": 2.415,
+        "wins": 6,
+        "adoption_status": "preliminary-cache-contaminated",
+        "adoption_note": "PRELIMINARY ONLY: the container extra-flag hook was not active during this round (image ENTRYPOINT/CMD mismatch; extras never applied), and ComfyUI's result cache can serve repeated identical submissions in ~0.25 s, so the repeated-run means are cache contaminated and must not be used to claim a winner. Re-run after rebuilding the image (entrypoint hook) with --cache-none and/or varying seeds before adopting.",
+        "marked_preliminary_at": "2026-12-07T15:52:27-0600"
+      }
+    },
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "helix/tune-image-steps12",
+      "images": [
+        "6",
+        0
+      ]
+    }
+  }
+}

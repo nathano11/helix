@@ -1,0 +1,117 @@
+{
+  "1": {
+    "class_type": "CheckpointLoaderSimple",
+    "inputs": {
+      "ckpt_name": "v1-5-pruned-emaonly-fp16.safetensors"
+    }
+  },
+  "2": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "a lighthouse on a stormy cliff at dusk, dramatic clouds, wide shot, detailed",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "3": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "lowres, blurry, jpeg artifacts, watermark, text, deformed",
+      "clip": [
+        "1",
+        1
+      ]
+    }
+  },
+  "4": {
+    "class_type": "EmptyLatentImage",
+    "inputs": {
+      "width": 448,
+      "height": 448,
+      "batch_size": 1
+    }
+  },
+  "5": {
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 812045847300606,
+      "steps": 12,
+      "cfg": 7,
+      "sampler_name": "dpmpp_2m",
+      "scheduler": "karras",
+      "denoise": 1,
+      "model": [
+        "1",
+        0
+      ],
+      "positive": [
+        "2",
+        0
+      ],
+      "negative": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "4",
+        0
+      ]
+    }
+  },
+  "6": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "5",
+        0
+      ],
+      "vae": [
+        "1",
+        2
+      ]
+    }
+  },
+  "7": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "helix/tune-image-res448",
+      "images": [
+        "6",
+        0
+      ]
+    },
+    "_meta": {
+      "helix_tuning": {
+        "ledger": "/home/nollspark/helix-state/comfyui/tuning/tune-state.json",
+        "domain": "image",
+        "base_workflow": "image-sd15-txt2img",
+        "baseline_mean_s": 2.616,
+        "candidate_mean_s": 1.05,
+        "speedup": 2.492,
+        "reps": 6,
+        "wins": 6,
+        "quality": {
+          "outputs": [
+            {
+              "filename": "tune-image-res448_00008_.png",
+              "kind": "png",
+              "exists": true,
+              "bytes": 296488,
+              "width": 448,
+              "height": 448,
+              "mean": 93.57,
+              "std": 71.76,
+              "black_ratio": 0.0448,
+              "white_ratio": 0.0044,
+              "sha256": "09e9312415913348ad928f008f6a649d4b4be4264843dacabe5f2b149e7b42a5"
+            }
+          ]
+        },
+        "quality_caveat": "degeneracy gate only; aesthetic review required",
+        "decided_at": "2026-12-07T15:49:29-0600"
+      }
+    }
+  }
+}

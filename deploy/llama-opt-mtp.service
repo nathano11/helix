@@ -1,0 +1,20 @@
+[Unit]
+Description=llama.cpp Qwen4-35B-A3B model server - CANDIDATE MTP spec decoding (UNMEASURED, not enabled)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nollspark
+WorkingDirectory=/home/nollspark/qwen4-spark
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/env bash ./llama-opt-serve-mtp.sh
+ExecStartPost=-/usr/bin/env bash /home/nollspark/helix/scripts/apply_activated_lora.sh
+Restart=always
+RestartSec=5
+TimeoutStartSec=600
+TimeoutStopSec=30
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

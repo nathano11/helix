@@ -7,8 +7,8 @@ operator APIs, waits for the GPU/lease to drain, runs one command, and then
 restores the previous settings and continuous research state.
 
 Usage (credentials are read from the environment, never argv):
-  HELIX_URL=http://127.0.0.1:8094 \
-  HELIX_TOKEN=... HELIX_USER=operator HELIX_PASSWORD=... \
+  BENCH_URL=http://127.0.0.1:8094 \
+  BENCH_TOKEN=... BENCH_USER=operator BENCH_PASSWORD=... \
   python scripts/benchmark_exclusive.py -- \
       python scripts/benchmark_smoke.py
 
@@ -120,12 +120,12 @@ def main(argv=None) -> int:
     if not command:
         parser.error("provide a benchmark command after --")
 
-    base = os.environ.get("HELIX_URL", "http://127.0.0.1:8094")
-    token = os.environ.get("HELIX_TOKEN", "")
-    user = os.environ.get("HELIX_USER", "operator")
-    password = os.environ.get("HELIX_PASSWORD", "")
+    base = os.environ.get("BENCH_URL", "http://127.0.0.1:8094")
+    token = os.environ.get("BENCH_TOKEN", "")
+    user = os.environ.get("BENCH_USER", "operator")
+    password = os.environ.get("BENCH_PASSWORD", "")
     if not token or not password:
-        print("benchmark_exclusive: set HELIX_TOKEN and HELIX_PASSWORD", file=sys.stderr)
+        print("benchmark_exclusive: set BENCH_TOKEN and BENCH_PASSWORD", file=sys.stderr)
         return 2
     try:
         session = login(base, token, user, password)

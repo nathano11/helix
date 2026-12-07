@@ -94,8 +94,8 @@ Use the helper to pause new background work, wait for the GPU to drain, run a
 benchmark, and restore the previous settings/research state:
 
 ```bash
-HELIX_URL=http://127.0.0.1:8094 HELIX_TOKEN=... \
-HELIX_USER=operator HELIX_PASSWORD=... \
+BENCH_URL=http://127.0.0.1:8094 BENCH_TOKEN=... \
+BENCH_USER=operator BENCH_PASSWORD=... \
 python scripts/benchmark_exclusive.py --timeout 180 -- \
   python scripts/benchmark_smoke.py
 ```

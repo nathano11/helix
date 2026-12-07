@@ -89,7 +89,8 @@ bounded pass:
 - never changes torch globals for the harness, never upgrades packages, never applies the plan.
 
 Sandbox: the systemd service runs the container with `--network none`, `--read-only`,
-`--tmpfs /tmp` (noexec; Triton/Inductor JIT currently fails on GB10 inside the sandbox),
+`--tmpfs /tmp` (noexec; Triton/Inductor caches are redirected to `/state` so compiled
+artifacts live on an executable filesystem),
 `--cap-drop=ALL`, `no-new-privileges`, 12 GB memory, 8 CPUs, 256 PIDs.
 Only `/state` is writable; the plan is a measured recommendation, not a silent change.
 

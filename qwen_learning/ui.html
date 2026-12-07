@@ -896,10 +896,11 @@ async function speakReply(text) {
 function encodeWav(buffer) {
   const channels = buffer.numberOfChannels, length = buffer.length;
   const data = new DataView(new ArrayBuffer(44 + length * 2));
+  const rate = Math.max(8000, Math.round(buffer.sampleRate || 16000));
   const write = (offset, text) => { for (let i = 0; i < text.length; i++) data.setUint8(offset + i, text.charCodeAt(i)); };
   write(0, 'RIFF'); data.setUint32(4, 36 + length * 2, true); write(8, 'WAVEfmt ');
   data.setUint32(16, 16, true); data.setUint16(20, 1, true); data.setUint16(22, 1, true);
-  data.setUint32(24, 16000, true); data.setUint32(28, 32000, true); data.setUint16(32, 2, true); data.setUint16(34, 16, true);
+  data.setUint32(24, rate, true); data.setUint32(28, rate * 2, true); data.setUint16(32, 2, true); data.setUint16(34, 16, true);
   write(36, 'data'); data.setUint32(40, length * 2, true);
   for (let i = 0; i < length; i++) {
     let sample = 0; for (let c = 0; c < channels; c++) sample += buffer.getChannelData(c)[i];

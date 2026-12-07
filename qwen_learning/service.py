@@ -965,12 +965,18 @@ class ServiceApp:
         import base64
         from .voice import speak
         text = self._text(payload.get("text"), "text", 2000)
-        voice = self._text(payload.get("voice", ""), "voice", 64) or None
+        voice_value = payload.get("voice")
+        voice = None if voice_value in (None, "") else self._text(voice_value, "voice", 64)
         rate = payload.get("rate")
         if rate is not None and (type(rate) is not int or not 50 <= rate <= 300):
             raise ValueError("rate must be an integer from 50 through 300")
+        options = {}
+        if voice is not None:
+            options["voice"] = voice
+        if rate is not None:
+            options["rate"] = rate
         try:
-            audio = speak(text, voice=voice, rate=rate)
+            audio = speak(text, **options)
         except RuntimeError as exc:
             raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
         return {"audio_base64": base64.b64encode(audio).decode(),

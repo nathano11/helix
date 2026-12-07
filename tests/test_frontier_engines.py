@@ -53,6 +53,21 @@ class TestFrontierEngines(unittest.TestCase):
         if out["complete"]:
             self.assertEqual(__import__("math").prod(int(f) for f in out["factors"]), n)
 
+    def test_mersenne_safety_cap_prevents_accidental_marathon(self) -> None:
+        old = os.environ.pop("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", None)
+        try:
+            with self.assertRaises(ValueError):
+                frontier_engines.mersenne_certificate(300_001)
+            limits = frontier_engines.frontier_limits()
+            self.assertEqual(limits["mersenne_exponent_cap"], 300_000)
+            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "not-an-int"
+            with self.assertRaises(ValueError):
+                frontier_engines.frontier_limits()
+        finally:
+            os.environ.pop("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", None)
+            if old is not None:
+                os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = old
+
     def test_unavailable_checkout_abstains_honestly(self) -> None:
         old = os.environ.get("HELIX_FRONTIER_ROOT")
         os.environ["HELIX_FRONTIER_ROOT"] = str(Path(__file__).resolve().parent / "does-not-exist")

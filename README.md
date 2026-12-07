@@ -81,6 +81,7 @@ Every switch below is a measured experiment: unset means the classic behavior, b
 | HELIX_GPU_ECM | Fused batch-ECM GPU kernel (measured 3.4-7.9x Blackwell) |
 | HELIX_ADAPTIVE_PARAMS + HELIX_ADAPTIVE_STATE | Failure-adaptive SIQS band parameters |
 | HELIX_FRONTIER_ROOT | Optional frontier engine checkout (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS); unset = honest abstention. See docs/FRONTIER_ENGINES.md |
+| HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | Explicit override of the Mersenne safety cap (default 300,000; hard max 2,000,000) for deliberate marathon proofs |
 | HELIX_GUIDED_BUDGETS | Measured proposal-budget guidance |
 | HELIX_NOTE_POLICY | Neverending note-policy pruning |
 | HELIX_VISION_SOURCE_URL | The organism's camera source (observe action) |

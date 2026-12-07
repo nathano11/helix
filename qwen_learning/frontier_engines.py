@@ -53,6 +53,30 @@ def frontier_root() -> Path | None:
     return None
 
 
+def _mersenne_safety_cap() -> int:
+    """Default 300,000 (~M216091, ~60 s); explicit override up to the hard 2,000,000 cap."""
+    raw = os.environ.get("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", "").strip()
+    if not raw:
+        return 300_000
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT must be an integer") from None
+    if not 2 <= value <= 2_000_000:
+        raise ValueError("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT must be in 2..2,000,000")
+    return value
+
+
+def frontier_limits() -> dict[str, int]:
+    """Bounded safety limits of the frontier adapter."""
+    return {
+        "mersenne_exponent_cap": _mersenne_safety_cap(),
+        "mersenne_exponent_hard_cap": 2_000_000,
+        "prove_budget_max_s": 300,
+        "factor_budget_max_s": 1800,
+    }
+
+
 def _load_hub() -> Any:
     root = frontier_root()
     if root is None:
@@ -103,6 +127,7 @@ def frontier_status() -> dict[str, Any]:
         "root": str(root),
         "reason": None,
         "engines": report,
+        "limits": frontier_limits(),
     }
 
 
@@ -133,9 +158,20 @@ def prove_prime(n: int, budget_s: float = 30.0) -> dict[str, Any]:
 
 
 def mersenne_certificate(exponent: int) -> dict[str, Any]:
-    """Exact Lucas-Lehmer certificate summary for M_p = 2^p - 1."""
+    """Exact Lucas-Lehmer certificate summary for M_p = 2^p - 1.
+
+    A default safety cap of exponent 300,000 prevents an accidental hour-long
+    call from the model loop; set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (up to
+    2,000,000) explicitly for a deliberate marathon such as M1,257,787.
+    """
     if type(exponent) is not int or exponent < 2:
         raise ValueError("exponent must be an exact integer >= 2")
+    cap = _mersenne_safety_cap()
+    if exponent > cap:
+        raise ValueError(
+            f"exponent {exponent} exceeds the Mersenne safety cap {cap}; "
+            "set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (max 2,000,000) to override"
+        )
     cert = _load_hub().mersenne_certificate(exponent)
     n = (1 << exponent) - 1
     out = _summary(cert)

@@ -27,6 +27,9 @@ its native ECPP/SIQS arms.
 | HELIX_FRONTIER_ROOT | Path to the homonculus checkout (the directory containing
   homonculus/). If unset, a sibling checkout named Reimann next to the HELIX repo is
   tried. |
+| HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | Optional explicit override of the Mersenne
+  exponent cap (default 300,000; hard maximum 2,000,000). Set this deliberately for
+  a marathon such as M1,257,787. |
 
 When the checkout or its optional dependencies (numpy, mpmath, gmpy2, torch) are
 missing, frontier_status() returns available: false with a reason and every call
@@ -72,6 +75,27 @@ gate for combo policy weights is unchanged.
   small factor, honest abstention on a missing checkout.
 - tests/test_learner_artifacts.py - int2 quantization metrics/round-trip, empty input
   rejection, checkpoint round-trip and tamper rejection.
+
+## Current frontier (Round 19 engine receipts, externally measured)
+
+| Wall | Engine receipt |
+| --- | --- |
+| 315-bit / 95-digit balanced safe-prime SIQS | 865.76 s, Rust GF(2) 31.14 s, both 158-bit factors ECPP-proven in 489 ms |
+| Random-1280b / 386-digit unstructured Weber-242 ECPP | proven 77.01 s, independent verify 3.91 s, tamper rejected |
+| M1,257,787 = 1,257,787 bits / 378,632 digits | prove 2,572.6 s + independent verify 1,508.9 s, FFT 75,000/76,800, tamper rejected |
+| Random-1024b / 308-digit unstructured | proven 14.81 s + verify 1.58 s |
+
+The organism reaches these through the same prove/factor paths; HELIX's bridge adds
+budget caps and provenance but does not duplicate the engines. The 2,048-bit
+unstructured probe hit the honest discriminant/backtrack limit and is not claimed.
+
+## Safety limits
+
+- prove budget is clamped to 1..300 s; factor budget to 1..1800 s.
+- Mersenne exponent cap defaults to 300,000; a deliberate marathon needs
+  HELIX_FRONTIER_MAX_MERSENNE_EXPONENT set (hard maximum 2,000,000).
+- The factor frontier in the organism is banded and caller-capped; a budget that
+  expires returns residuals, never a fabricated factor.
 
 ## Limits
 

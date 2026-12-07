@@ -99,7 +99,7 @@ dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0
 <template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh">Refresh</button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
 <template id="mediaView"><h3>Image / video</h3><p id="mediaHint" class="hint">Checking ComfyUI…</p><div class="row"><button id="mediaOpen" type="button">Open ComfyUI</button><button id="mediaRefresh" type="button">Refresh</button></div><p class="hint">HELIX owns these workflow JSON files; the agent also edits and runs them with the harness_comfyui tool.</p><div id="mediaList"></div><textarea id="mediaWorkflow" rows="8" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}" style="width:100%;margin-top:8px;font-family:ui-monospace,monospace;font-size:12px"></textarea><div class="row"><input id="mediaName" placeholder="workflow-name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button">Run</button></div></template>
 <template id="benchmarksView"><h3>OpenAI-compatible harness endpoint</h3><p class="hint">Configure your runner with the harness base URL and its inference API key. The server reads HELIX_INFERENCE_API_KEY.</p><label class="field">Base URL<input id="benchBase" readonly></label><label class="field">Model<input value="helix" readonly></label><label class="field">Model with research notebook<input value="helix-research" readonly></label></template>
-<template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form><section><h3>Create account</h3><p class="hint">The first account can be created here; later accounts require an operator sign-in.</p><form id="registerForm"><label class="field">Username<input id="regName" required maxlength="32" autocomplete="username"></label><label class="field">Password (8+ characters)<input id="regPassword" required minlength="8" type="password" autocomplete="new-password"></label><button type="submit">Create account</button></form></section></template>
+<template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form><p id="accountHint" class="hint"></p><section id="accountCreate"><h3>Create account</h3><form id="registerForm"><label class="field">Username<input id="regName" required maxlength="32" autocomplete="username"></label><label class="field">Password (8+ characters)<input id="regPassword" required minlength="8" type="password" autocomplete="new-password"></label><button type="submit">Create account</button></form></section><button id="logoutBtn" type="button">Sign out</button></template>
 <script>
 const TOKEN=__TOKEN__;
 const chatConfig = __CHAT_LIMITS__;
@@ -148,7 +148,7 @@ async function request(path, body, signal) {
     const data = await res.json().catch(() => ({}));
     if (res.status === 401 && path !== '/api/user/login' && state.identity) {
       expireSession();
-      openPanel('Sign in');
+      openPanel('Account');
     }
     throw new Error(data.error || ('HTTP ' + res.status));
   }
@@ -397,7 +397,7 @@ const panels = {
   'Image/Video lab': {view:'mediaView',load:loadMedia},
   'Extensions': {view:'extensionsView',load:loadAgentExtensions},
   'Geometry lab': {url:'/geometry'},
-  'Sign in': {view:'accountView',load:loadAccount}
+  'Account': {view:'accountView',load:loadAccount}
 };
 const panelShell = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body class="panel-body"><main id="panelContent"></main><p id="panelError" role="status"></p></body></html>';
 function disposePanel() {
@@ -542,11 +542,22 @@ async function loadMedia(p) {
   };
   await refreshList();
 }
-function loadAccount(p) {
-  const form = p.get('loginForm');
-  form.onsubmit = async event => {
+async function loadAccount(p) {
+  const hint = p.get('accountHint'), create = p.get('accountCreate'), logout = p.get('logoutBtn');
+  let me = {};
+  try { me = await p.api('/api/user/me'); }
+  catch (error) { hint.textContent = error.message; }
+  const signedIn = Boolean(me.logged_in && !me.legacy);
+  const canRegister = Boolean(me.can_register);
+  p.get('loginForm').hidden = signedIn;
+  create.hidden = !canRegister;
+  logout.hidden = !signedIn;
+  hint.textContent = signedIn
+    ? 'Signed in as ' + (me.name || state.identity?.name || 'user') + (me.role ? ' (' + me.role + ')' : '')
+    : (canRegister ? 'No accounts exist yet — create the first one below.' : 'Sign in as an operator to create additional accounts.');
+  p.get('loginForm').onsubmit = async event => {
     event.preventDefault();
-    const button = form.querySelector('button');
+    const button = p.get('loginForm').querySelector('button');
     button.disabled = true;
     try {
       const result = await p.api('/api/user/login',{name:p.get('username').value.trim(),password:p.get('password').value});
@@ -559,20 +570,23 @@ function loadAccount(p) {
     } catch (error) {p.notice(error.message);}
     finally {button.disabled = false;}
   };
-  const create = p.get('registerForm');
-  if (create) {
-    create.onsubmit = async event => {
-      event.preventDefault();
-      const button = create.querySelector('button');
-      button.disabled = true;
-      try {
-        await p.api('/api/user/register',{name:p.get('regName').value.trim(),password:p.get('regPassword').value});
-        p.notice('Account created — sign in above.');
-        create.reset();
-      } catch (error) {p.notice(error.message);}
-      finally {button.disabled = false;}
-    };
-  }
+  p.get('registerForm').onsubmit = async event => {
+    event.preventDefault();
+    const button = p.get('registerForm').querySelector('button');
+    button.disabled = true;
+    try {
+      await p.api('/api/user/register',{name:p.get('regName').value.trim(),password:p.get('regPassword').value});
+      p.notice('Account created — it can sign in now.');
+      p.get('registerForm').reset();
+      await loadAccount(p);
+    } catch (error) {p.notice(error.message);}
+    finally {button.disabled = false;}
+  };
+  logout.onclick = async () => {
+    try { await p.api('/api/user/logout',{}); } catch (error) {}
+    expireSession();
+    await loadAccount(p);
+  };
 }
 async function loadChats(p) {
   p.get('newChat').disabled = state.busy;
@@ -646,7 +660,7 @@ async function loadSettings(p) {
     try {
       await p.api('/api/user/logout',{});
       expireSession();
-      openPanel('Sign in');
+      openPanel('Account');
     } catch (error) {p.notice(error.message);}
   };
   const select = p.get('settingName'), editor = p.get('settingEditor');
@@ -855,9 +869,9 @@ async function boot() {
   applyTheme();
   wirePopup('menu','menuBtn');
   wirePopup('commands','commandBtn');
-  for (const name of Object.keys(panels).filter(name => name !== 'Sign in')) {
+  for (const name of Object.keys(panels)) {
     const button = node(document,'button',name);
-    button.onclick = () => openPanel(state.identity ? name : 'Sign in');
+    button.onclick = () => openPanel(state.identity ? name : 'Account');
     $('menu').append(button);
   }
   for (const name of ['/help','/search','/explore','/learn','/status','/memory','/bench']) {
@@ -891,7 +905,7 @@ async function boot() {
       state.identity = me;
     } else {
       state.session = null; stored('helix.session',null);
-      expireSession(); openPanel('Sign in');
+      expireSession(); openPanel('Account');
     }
   } catch (err) {feedback(err.message);}
   syncComposer();

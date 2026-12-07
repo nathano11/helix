@@ -1506,9 +1506,20 @@ class ServiceApp:
 
     def _me(self, headers):
         identity = self._identity(headers)
+        users = self._user_module()
+        state_dir = self._state_path()
+        try:
+            rows = users.list_users(state_dir=state_dir) if users is not None and state_dir else []
+        except (OSError, ValueError, TypeError):
+            rows = []
+        registration_open = not rows
         if identity is None:
-            return {"logged_in": False, "login_required": True}
-        return {"logged_in": True, **identity}
+            return {"logged_in": False, "login_required": True,
+                    "registration_open": registration_open,
+                    "can_register": registration_open}
+        return {"logged_in": True, **identity,
+                "registration_open": registration_open,
+                "can_register": bool(registration_open or identity.get("role") == "operator")}
 
     def _chats(self, headers, payload):
         identity = self._require_identity(headers)

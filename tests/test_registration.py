@@ -28,6 +28,14 @@ class RegistrationTests(unittest.TestCase):
             "POST", "/api/user/register", headers, json.dumps(payload).encode())
         return code, json.loads(raw)
 
+    def me(self, session=None):
+        headers = {"Host": f"127.0.0.1:{self.app.port}", "X-Qwen-Token": "ui-token"}
+        if session:
+            headers["X-Qwen-User"] = session["user"]
+            headers["X-Qwen-Session"] = session["token"]
+        code, _, raw = self.app.handle("GET", "/api/user/me", headers)
+        return code, json.loads(raw)
+
     def login_attempt(self, name, password, remote=None):
         code, _, raw = self.app.handle(
             "POST", "/api/user/login",
@@ -72,6 +80,21 @@ class RegistrationTests(unittest.TestCase):
         self.assertGreaterEqual(data["retry_after"], 1)
         code, data = self.login_attempt("founder", "founder-pass-123", remote="10.0.0.10")
         self.assertEqual(code, 200, data)
+
+
+    def test_me_exposes_registration_capability(self):
+        code, payload = self.me()
+        self.assertEqual((code, payload["logged_in"], payload["registration_open"],
+                          payload["can_register"]), (200, True, True, True))
+        self.assertTrue(payload.get("legacy"))
+        self.assertEqual(self.call({"name": "founder", "password": "founder-pass-123"})[0], 200)
+        code, payload = self.me()
+        self.assertEqual((code, payload["registration_open"], payload["can_register"]),
+                         (200, False, False))
+        session = self.login("founder", "founder-pass-123")
+        code, payload = self.me(session=session)
+        self.assertEqual((code, payload["can_register"], payload["role"]),
+                         (200, True, "operator"))
 
 
 if __name__ == "__main__":

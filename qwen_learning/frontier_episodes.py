@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import frontier_engines
+from . import frontier_engines, sieve_features
 
 SCHEMA = "helix-frontier-episode-v1"
 SALT = "helix-frontier-split-v1"
@@ -106,6 +106,9 @@ def gnfs_episode(n: int, *, budget_s: float = 60.0, sieve_mode: str = "hybrid",
                            "degree": result.get("gnfs_info", {}).get("degree")}
     record["certificate"] = {"factors": result.get("factors") if ok else [],
                              "verified": False, "method": result.get("gnfs_info", {}).get("method")}
+    record["features"] = sieve_features.extract_features(
+        n_bits=n.bit_length(), engine=record["engine"], action=record["action"],
+        telemetry=record["telemetry"])
     verified, reason = validate_episode({**record, "certificate": {**record["certificate"], "verified": True}}) if ok else (False, "engine failed")
     record["certificate"]["verified"] = bool(ok and verified)
     record["reward"] = 1.0 if record["certificate"]["verified"] else 0.0
@@ -129,6 +132,9 @@ def spsc_episode(n: int, *, budget_s: float = 60.0, threads: int | None = None,
                            if isinstance(telemetry, dict) and k in telemetry}
     record["certificate"] = {"factors": result.get("factors") if ok else [],
                              "verified": False, "method": telemetry.get("method")}
+    record["features"] = sieve_features.extract_features(
+        n_bits=n.bit_length(), engine=record["engine"], action=record["action"],
+        telemetry=record["telemetry"])
     if ok:
         verified, reason = validate_episode({**record, "certificate": {**record["certificate"], "verified": True}})
     else:
@@ -154,6 +160,9 @@ def mersenne_episode(exponent: int, *, budget_s: float = 1800.0) -> dict[str, An
                        "error": type(exc).__name__ + ": " + str(exc)[:160]}
         record["telemetry"] = {}
     record["certificate"] = certificate
+    record["features"] = sieve_features.extract_features(
+        n_bits=max(2, int(exponent)), engine=record["engine"], action=record["action"],
+        telemetry=record["telemetry"])
     verified, reason = validate_episode(record) if certificate.get("certificate_verified") else (False, "certificate not verified")
     record["certificate"]["verified"] = bool(verified)
     record["reward"] = 1.0 if verified else 0.0
@@ -171,6 +180,9 @@ def batch_gcd_episode(moduli: list[int]) -> dict[str, Any]:
                            "tree_levels": result.get("batch_info", {}).get("tree_levels")}
     record["certificate"] = {"factors": factors, "verified": False,
                              "method": result.get("batch_info", {}).get("method")}
+    record["features"] = sieve_features.extract_features(
+        n_bits=max((value.bit_length() for value in moduli), default=2),
+        engine=record["engine"], action=record["action"], telemetry=record["telemetry"])
     verified, reason = validate_episode({**record, "certificate": {**record["certificate"], "verified": True}})
     record["certificate"]["verified"] = bool(verified)
     record["reward"] = 1.0 if verified else 0.0
@@ -272,6 +284,11 @@ def validate_jsonl(path: str | Path, *, max_invalid: int = 20) -> dict[str, Any]
         splits[split] = splits.get(split, 0) + 1
         engine = str(record.get("engine") or "unknown")
         engines[engine] = engines.get(engine, 0) + 1
+        if "features" in record:
+            features_ok, feature_reason = sieve_features.validate_features(record.get("features"))
+            if not features_ok:
+                invalid.append({"line": line_number, "reason": "features: " + feature_reason})
+                continue
         ok, reason = validate_episode(record)
         if not ok:
             invalid.append({"line": line_number, "reason": reason})

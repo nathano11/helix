@@ -116,10 +116,17 @@ Round 22 provider-only engine work (lock-free SPSC divisor kernel, cache-line
 alignment/prefetch, u8 half-footprint siever, rolling CRC32C watchdog) lives in the
 Reimann provider, not in HELIX: it is Rust SIMD/host-specific. HELIX's native
 learning path uses its own exact Mersenne LL (dual-radix, no Rust dependency). The
-provider's 323-bit run used 5,500,928 polynomials, above the provider portfolio's
-current 4,500,000 envelope, so the provider must widen that envelope before the
-organism/HELIX bridge can request the 323/330-bit rungs through `factor` (the
-bridge budget cap itself, 1800 s, is sufficient for these measured runs).
+provider's 323-bit run used 5,500,928 polynomials and the 330-bit/100-digit run
+used 10,174,464, above the provider portfolio's general 4,500,000 envelope. The
+HELIX bridge now has a direct SPSC path (`frontier spsc_factor --n ... --threads ...`,
+`harness_frontier` sub `spsc_factor`) that calls the provider `siqs_factor_spsc`
+engine with up to 20M polynomials and an 1800 s cap, so the 323/330-bit class is
+reachable without the old portfolio envelope. A CRC32C-watched IBDWT path is
+available as `frontier mersenne_watched --exponent N`; `frontier_status()` reports
+`spsc_siqs` and `ibdwt_watchdog` capability flags. Measured provider receipts:
+330-bit / 100-digit (RSA-100 scale) in 1,646.40 s, both 165-bit factors ECPP-proven,
+p-1/p+1 controls negative; watchdog M44497 2-cosmic-ray recovery with identical
+max_round_err and M216091 watched prove (-1.06% overhead) both verified.
 
 ## Safety limits
 

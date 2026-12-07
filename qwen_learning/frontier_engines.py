@@ -107,6 +107,28 @@ def _load_hub() -> Any:
     return hub
 
 
+def _provider_module(name: str) -> Any:
+    """Import a module from the optional homonculus checkout (or raise)."""
+    root = frontier_root()
+    if root is None:
+        raise FrontierUnavailable("frontier engine checkout not found")
+    inserted = False
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+        inserted = True
+    try:
+        return importlib.import_module(name)
+    except Exception as exc:  # noqa: BLE001
+        raise FrontierUnavailable("provider module unavailable: " + type(exc).__name__
+                                   + ": " + str(exc)[:160]) from exc
+    finally:
+        if inserted:
+            try:
+                sys.path.remove(str(root))
+            except ValueError:
+                pass
+
+
 def frontier_status() -> dict[str, Any]:
     """Report availability, root and the external engine capabilities."""
     root = frontier_root()
@@ -122,6 +144,18 @@ def frontier_status() -> dict[str, Any]:
         report = hub.engine_report()
     except FrontierUnavailable as exc:
         return {"available": False, "root": str(root), "reason": str(exc), "engines": {}}
+    extra: dict[str, Any] = {"spsc_siqs": False, "ibdwt_watchdog": False}
+    try:
+        siqs_mod = _provider_module("homonculus.siqs_engine")
+        extra["spsc_siqs"] = hasattr(siqs_mod, "siqs_factor_spsc")
+    except FrontierUnavailable:
+        pass
+    try:
+        bridge_mod = _provider_module("homonculus.helix_math_bridge")
+        extra["ibdwt_watchdog"] = hasattr(bridge_mod, "_mersenne_ll_ibdwt_watched")
+    except FrontierUnavailable:
+        pass
+    report.update(extra)
     return {
         "available": True,
         "root": str(root),
@@ -183,6 +217,65 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
         "certificate_verified": bool(cert.get("certificate_verified")),
     })
     return out
+
+
+def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None) -> dict[str, Any]:
+    """Factor via the provider lock-free SPSC SIQS engine (323/330-bit class), when present."""
+    if type(n) is not int or n < 2:
+        raise ValueError("n must be an exact integer >= 2")
+    budget = min(1800.0, max(1.0, float(budget_s)))
+    if threads is not None:
+        threads = max(1, min(int(threads), 64))
+    module = _provider_module("homonculus.siqs_engine")
+    fn = getattr(module, "siqs_factor_spsc", None)
+    if fn is None:
+        raise FrontierUnavailable("provider siqs_factor_spsc is unavailable")
+    factor_value, info = fn(n, threads=threads, use_u8=True,
+                            max_polys=20000000, time_budget_s=budget)
+    ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
+    factors = [str(min(factor_value, n // factor_value)), str(max(factor_value, n // factor_value))] if ok else []
+    return {
+        "engine": "homonculus:siqs_spsc",
+        "n": str(n),
+        "bits": n.bit_length(),
+        "complete": ok,
+        "factors": factors,
+        "residuals": [] if ok else [str(n)],
+        "siqs_info": {k: info.get(k) for k in
+                      ("method", "threads", "sieve_dtype", "polys", "relations", "gf2_sge_s", "elapsed_s") if k in info},
+        "provenance": "external:homonculus; SPSC engine factor re-checked by exact division",
+    }
+
+
+def mersenne_watched(exponent: int, *, enable_watchdog: bool = True) -> dict[str, Any]:
+    """Provider CRC32C-watched IBDWT prove path; native HELIX LL remains the no-provider path."""
+    if type(exponent) is not int or exponent < 2:
+        raise ValueError("exponent must be an exact integer >= 2")
+    cap = _mersenne_safety_cap()
+    if exponent > cap:
+        raise ValueError(f"exponent {exponent} exceeds the Mersenne safety cap {cap}")
+    bridge = _provider_module("homonculus.helix_math_bridge")
+    choose = getattr(bridge, "_choose_ibdwt_len", None)
+    watched = getattr(bridge, "_mersenne_ll_ibdwt_watched", None)
+    if choose is None or watched is None:
+        raise FrontierUnavailable("provider watched IBDWT is unavailable")
+    n_fft = choose(exponent, alt=False)
+    result = watched(exponent, n_fft, enable_watchdog=bool(enable_watchdog))
+    if result is None:
+        return {"engine": "homonculus:ibdwt_watched", "exponent": exponent,
+                "proven": False, "reason": "rounding guard demanded exact fallback"}
+    prime, max_err, info = result
+    n = (1 << exponent) - 1
+    return {
+        "engine": "homonculus:ibdwt_watched",
+        "exponent": exponent,
+        "bits": n.bit_length(),
+        "digits": len(str(n)),
+        "proven": bool(prime),
+        "max_round_err": max_err,
+        "watchdog": info,
+        "provenance": "external:homonculus; independent dual-radix verification is separate",
+    }
 
 
 def factor(n: int, budget_s: float = 60.0) -> dict[str, Any]:

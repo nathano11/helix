@@ -73,10 +73,11 @@ def build_parser():
     mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
     mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
-    frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "factor"))
+    frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"))
     frontier.add_argument("--n", default=None, help="integer for prove/factor")
     frontier.add_argument("--exponent", type=int, default=None, help="Mersenne exponent for mersenne")
     frontier.add_argument("--budget-s", type=float, default=30.0, help="bounded time budget (1..1800 s)")
+    frontier.add_argument("--threads", type=int, default=None, help="SPSC worker threads (1..64)")
     contribution = sub.add_parser("contribution",
                                   help="Measure when each factor strategy wins and save routing priors")
     contribution.add_argument("--output", default=None, help="write the full study report JSON here")
@@ -747,6 +748,8 @@ def main():
         from .frontier_engines import (
             FrontierUnavailable,
             factor as frontier_factor,
+            factor_spsc as frontier_factor_spsc,
+            mersenne_watched as frontier_mersenne_watched,
             frontier_status,
             mersenne_certificate as frontier_mersenne,
             prove_prime as frontier_prove,
@@ -763,6 +766,14 @@ def main():
                 if args.exponent is None:
                     raise ValueError("frontier mersenne requires --exponent")
                 result = frontier_mersenne(args.exponent)
+            elif op == "spsc_factor":
+                if args.n is None:
+                    raise ValueError("frontier spsc_factor requires --n")
+                result = frontier_factor_spsc(int(args.n), args.budget_s, args.threads)
+            elif op == "mersenne_watched":
+                if args.exponent is None:
+                    raise ValueError("frontier mersenne_watched requires --exponent")
+                result = frontier_mersenne_watched(args.exponent)
             else:
                 if args.n is None:
                     raise ValueError("frontier factor requires --n")

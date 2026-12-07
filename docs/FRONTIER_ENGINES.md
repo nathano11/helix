@@ -183,3 +183,11 @@ only the provider receipt fields (proven, device, FFT length, max round error,
 elapsed, watchdog sweeps/rollbacks) with external provenance. Live bridge check:
 M1279 proven on an RTX 5090, max_round_err 0.0, 0.0982 s, watchdog enabled.
 The existing Mersenne safety cap (300k default, 2M hard) still applies.
+
+### Provider carry parallelization (inherited)
+
+The Round 26 provider IBDWT engine now chooses `n_blks = max(256, min(32768, fft_len // 16))`
+for carry_pass1/carry_pass2, using far more of the RTX 5090 than the old 512-block
+fixed size. This is entirely provider-internal; HELIX calls the same
+`mersenne_ll_ibdwt_gpu(exponent)` bridge function and inherits the speedup without
+changing its API or copying kernels.

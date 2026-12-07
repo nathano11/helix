@@ -97,7 +97,7 @@ dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0
   <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button>Search</button></form><div id="researchFeed"></div></section>
 </template>
 <template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh">Refresh</button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
-<template id="mediaView"><h3>Image / video</h3><p id="mediaHint" class="hint">Checking ComfyUI…</p><div class="row"><button id="mediaOpen" type="button">Open ComfyUI</button><button id="mediaRefresh" type="button">Refresh</button></div><p class="hint">Workflows are HELIX-owned JSON under state/comfyui/workflows; the agent edits and runs them with the harness_comfyui tool.</p><textarea id="mediaWorkflow" rows="8" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}" style="width:100%;margin-top:8px;font-family:ui-monospace,monospace;font-size:12px"></textarea><div class="row"><input id="mediaName" placeholder="workflow-name" maxlength="64"><button id="mediaShow" type="button">Show</button></div></template>
+<template id="mediaView"><h3>Image / video</h3><p id="mediaHint" class="hint">Checking ComfyUI…</p><div class="row"><button id="mediaOpen" type="button">Open ComfyUI</button><button id="mediaRefresh" type="button">Refresh</button></div><p class="hint">HELIX owns these workflow JSON files; the agent also edits and runs them with the harness_comfyui tool.</p><div id="mediaList"></div><textarea id="mediaWorkflow" rows="8" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}" style="width:100%;margin-top:8px;font-family:ui-monospace,monospace;font-size:12px"></textarea><div class="row"><input id="mediaName" placeholder="workflow-name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button">Run</button></div></template>
 <template id="benchmarksView"><h3>OpenAI-compatible harness endpoint</h3><p class="hint">Configure your runner with the harness base URL and its inference API key. The server reads HELIX_INFERENCE_API_KEY.</p><label class="field">Base URL<input id="benchBase" readonly></label><label class="field">Model<input value="helix" readonly></label><label class="field">Model with research notebook<input value="helix-research" readonly></label></template>
 <template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form><section><h3>Create account</h3><p class="hint">The first account can be created here; later accounts require an operator sign-in.</p><form id="registerForm"><label class="field">Username<input id="regName" required maxlength="32" autocomplete="username"></label><label class="field">Password (8+ characters)<input id="regPassword" required minlength="8" type="password" autocomplete="new-password"></label><button type="submit">Create account</button></form></section></template>
 <script>
@@ -506,23 +506,41 @@ async function loadInspector(p,main,sections) {
 }
 
 async function loadMedia(p) {
-  let url = 'http://127.0.0.1:8188';
-  try {
-    const data = await p.api('/api/settings');
-    const row = (data.settings || []).find(item => item.name === 'comfyui_url');
-    if (row && row.value) url = String(row.value);
-  } catch (error) {}
-  p.get('mediaHint').textContent = 'ComfyUI endpoint: ' + url;
-  p.get('mediaOpen').onclick = () => window.open(url, '_blank', 'noopener');
-  p.get('mediaRefresh').onclick = () => loadMedia(p);
-  p.get('mediaShow').onclick = async () => {
-    const name = p.get('mediaName').value.trim();
-    if (!name) { p.notice('Enter a workflow name.'); return; }
+  let status = {available:false,url:'http://127.0.0.1:8188',error:'not checked'};
+  try { status = await p.api('/api/comfyui',{op:'status'}); } catch (error) { status.error = error.message; }
+  p.get('mediaHint').textContent = status.available ? 'ComfyUI online: ' + status.url : 'ComfyUI offline at ' + status.url + ' — workflows can still be edited and saved.';
+  p.get('mediaOpen').onclick = () => window.open(status.url,'_blank','noopener');
+  async function refreshList() {
+    const box = p.get('mediaList'); box.replaceChildren();
     try {
-      const state = await p.api('/api/settings');
-      p.notice('Workflows are stored in state/comfyui/workflows; use the agent or CLI to load ' + name + '.');
-    } catch (error) { p.notice(error.message); }
+      const data = await p.api('/api/comfyui',{op:'list'});
+      if (!(data.workflows || []).length) { box.textContent = 'No saved workflows yet.'; return; }
+      for (const row of data.workflows) {
+        const button = node(p.doc,'button',row.name);
+        button.onclick = async () => {
+          try { const loaded = await p.api('/api/comfyui',{op:'load',name:row.name}); p.get('mediaWorkflow').value = JSON.stringify(loaded.workflow,null,2); p.get('mediaName').value = row.name; }
+          catch (error) { p.notice(error.message); }
+        };
+        box.append(button);
+      }
+    } catch (error) { box.textContent = error.message; }
+  }
+  p.get('mediaRefresh').onclick = refreshList;
+  p.get('mediaSave').onclick = async () => {
+    try {
+      const workflow = JSON.parse(p.get('mediaWorkflow').value);
+      await p.api('/api/comfyui',{op:'save',name:p.get('mediaName').value.trim(),workflow});
+      p.notice('Workflow saved.'); refreshList();
+    } catch (error) { p.notice('Save failed: ' + error.message); }
   };
+  p.get('mediaRun').onclick = async () => {
+    try {
+      const workflow = JSON.parse(p.get('mediaWorkflow').value);
+      const result = await p.api('/api/comfyui',{op:'run',workflow});
+      p.notice(result.submitted ? 'Submitted: ' + (result.prompt_id || 'queued') : 'ComfyUI: ' + (result.error || 'unavailable'));
+    } catch (error) { p.notice('Run failed: ' + error.message); }
+  };
+  await refreshList();
 }
 function loadAccount(p) {
   const form = p.get('loginForm');

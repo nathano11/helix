@@ -52,7 +52,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/neverending", "/api/autopilot", "/api/converse",
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
-              "/api/user/login", "/api/user/register", "/api/user/logout", "/api/chats",
+              "/api/user/login", "/api/user/register", "/api/user/logout", "/api/comfyui", "/api/chats",
               "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -423,6 +423,7 @@ class ServiceApp:
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
+                   "/api/comfyui": {"op", "name", "workflow"},
                    "/api/user/logout": set(),
                    "/api/chats": {"op", "chat_id", "limit"},
                    "/api/settings": {"op", "name", "value"},
@@ -633,6 +634,8 @@ class ServiceApp:
             return self._user_register(headers, payload)
         if path == "/api/user/logout":
             return self._user_logout(headers)
+        if path == "/api/comfyui":
+            return self._comfyui_action(headers, payload)
         if path == "/api/chats":
             return self._chats(headers, payload)
         if path == "/api/settings":
@@ -1213,6 +1216,29 @@ class ServiceApp:
                     Path(self.workflow.state_dir), self._inference_client.chat,
                     lambda: self.lock.locked() or self.inference_busy.is_set())
             return self._research
+
+    def _comfyui_action(self, headers, payload):
+        identity = self._require_identity(headers)
+        from . import comfyui
+        state = Path(self.workflow.state_dir)
+        op = payload.get("op", "status")
+        if op == "status":
+            return comfyui.status()
+        if op == "list":
+            return comfyui.list_workflows(state)
+        if op == "load":
+            return comfyui.load_workflow(state, self._text(payload.get("name"), "name", 64))
+        if op in ("save", "run") and identity.get("role") != "operator":
+            raise _Forbidden("Only an operator may save or run workflows.")
+        if op == "save":
+            return comfyui.save_workflow(state, self._text(payload.get("name"), "name", 64),
+                                          payload.get("workflow"))
+        if op == "run":
+            workflow = payload.get("workflow")
+            if workflow is None and payload.get("name"):
+                workflow = comfyui.load_workflow(state, self._text(payload.get("name"), "name", 64))["workflow"]
+            return comfyui.submit(workflow, state_dir=state)
+        raise ValueError("op must be status, list, load, save or run")
 
     def _research_action(self, payload):
         op = payload.get("op")

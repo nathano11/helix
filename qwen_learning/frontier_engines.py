@@ -22,6 +22,7 @@ silently falling back to weaker claims.
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -144,10 +145,13 @@ def frontier_status() -> dict[str, Any]:
         report = hub.engine_report()
     except FrontierUnavailable as exc:
         return {"available": False, "root": str(root), "reason": str(exc), "engines": {}}
-    extra: dict[str, Any] = {"spsc_siqs": False, "ibdwt_watchdog": False}
+    extra: dict[str, Any] = {"spsc_siqs": False, "gpu_siqs": False,
+                             "ibdwt_watchdog": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
-        extra["spsc_siqs"] = hasattr(siqs_mod, "siqs_factor_spsc")
+        fn = getattr(siqs_mod, "siqs_factor_spsc", None)
+        extra["spsc_siqs"] = callable(fn)
+        extra["gpu_siqs"] = bool(callable(fn) and "use_gpu" in inspect.signature(fn).parameters)
     except FrontierUnavailable:
         pass
     try:
@@ -219,8 +223,14 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
     return out
 
 
-def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None) -> dict[str, Any]:
-    """Factor via the provider lock-free SPSC SIQS engine (323/330-bit class), when present."""
+def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
+               use_gpu: bool = True) -> dict[str, Any]:
+    """Factor via the provider SPSC SIQS engine, GPU when supported.
+
+    On the RTX 5090 provider this uses the Round 25 double-buffered L2-pinned
+    OpenCL sieve + hybrid GPU M4RI path; elsewhere the provider falls back to
+    its Rust CPU engine. HELIX supplies no kernels of its own here.
+    """
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
     budget = min(1800.0, max(1.0, float(budget_s)))
@@ -230,20 +240,31 @@ def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None) -> 
     fn = getattr(module, "siqs_factor_spsc", None)
     if fn is None:
         raise FrontierUnavailable("provider siqs_factor_spsc is unavailable")
-    factor_value, info = fn(n, threads=threads, use_u8=True,
-                            max_polys=20000000, time_budget_s=budget)
+    kwargs: dict[str, Any] = {"threads": threads, "use_u8": True,
+                              "max_polys": 20000000, "time_budget_s": budget}
+    if "use_gpu" in inspect.signature(fn).parameters:
+        kwargs["use_gpu"] = bool(use_gpu)
+    factor_value, info = fn(n, **kwargs)
     ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
     factors = [str(min(factor_value, n // factor_value)), str(max(factor_value, n // factor_value))] if ok else []
+    backend = info.get("backend") if isinstance(info, dict) else None
+    engine = "homonculus:siqs_rtx_gpu" if backend == "rtx_gpu" else "homonculus:siqs_spsc"
     return {
-        "engine": "homonculus:siqs_spsc",
+        "engine": engine,
         "n": str(n),
         "bits": n.bit_length(),
         "complete": ok,
         "factors": factors,
         "residuals": [] if ok else [str(n)],
+        "gpu_requested": bool(use_gpu),
+        "hardware": info.get("gpu_device") if isinstance(info, dict) else None,
         "siqs_info": {k: info.get(k) for k in
-                      ("method", "threads", "sieve_dtype", "polys", "relations", "gf2_sge_s", "elapsed_s") if k in info},
-        "provenance": "external:homonculus; SPSC engine factor re-checked by exact division",
+                      ("method", "backend", "gpu_device", "threads", "sieve_dtype",
+                       "fb_size", "a_count", "polys", "relations", "sieve_hits",
+                       "merges_1lp", "merges_2lp", "deps_checked", "rust_init_s",
+                       "rust_sieve_s", "py_div_s", "gf2_sge_s", "elapsed_s")
+                      if k in info},
+        "provenance": "external:homonculus; SPSC/Round25 GPU engine factor re-checked by exact division",
     }
 
 

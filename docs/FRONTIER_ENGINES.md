@@ -145,3 +145,24 @@ max_round_err and M216091 watched prove (-1.06% overhead) both verified.
   them as HELIX proofs.
 - The int2 artifact path is lossy; only the int8 combo-policy gate is decision-invariant.
 
+
+
+## Round 25 RTX 5090 GPU SIQS (provider)
+
+The provider's Round 25 adds a zero-dependency RTX 5090 OpenCL path inside
+`siqs_factor_spsc(..., use_gpu=True)`; HELIX does not duplicate or vendor those
+kernels. On the Spark (no provider checkout/GPU path) the bridge abstains or the
+provider falls back to Rust CPU; on the RTX 5090 host the same bridge call gets:
+
+- 279b/84d: 7.73 s (3.79x vs Round 24 CPU)
+- 303b/91d: 23.33 s (4.04x)
+- 330b/100d RSA-100: 115.07 s (4.97x)
+- 337b/102d RSA-102: 133.03 s (5.09x)
+- 347b/105d RSA-105: 245.41 s (5.74x)
+- 364b/110d RSA-110: 623.08 s, exact factors + independent Weber-242 ECPP
+
+HELIX reports `gpu_siqs` in frontier status, passes `use_gpu` through the
+bridge/CLI/tool, and reports the provider `backend`, device, and timing fields.
+The 364-bit target fits the 1,800 s bridge budget; set a larger `--budget-s`
+only deliberately. No HELIX code path claims these external receipts as its own
+learned artifact.

@@ -23,6 +23,8 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertEqual(engines["weber_total_discriminants"], 242)
         self.assertIsInstance(engines["rust_kernels_active"], bool)
         self.assertTrue(engines["ibdwt_fft"])
+        self.assertIsInstance(engines["gpu_siqs"], bool)
+        self.assertIsInstance(engines["spsc_siqs"], bool)
 
     def test_mersenne_certificate_is_verified(self) -> None:
         out = frontier_engines.mersenne_certificate(2281)

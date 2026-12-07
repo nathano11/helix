@@ -103,7 +103,8 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]},
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
-              "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
+              "budget_s": {"type": "number", "minimum": 1, "maximum": 1800},
+              "use_gpu": {"type": "boolean"}},
              ["sub"]),
         tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, submit or query a prompt. The agent can edit workflows here and run them when ComfyUI is configured.",
              {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
@@ -470,7 +471,8 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                                        float(arguments.get("budget_s", 60.0)))
             if sub == "spsc_factor":
                 return frontier_factor_spsc(int(arguments.get("n", 0)),
-                                            float(arguments.get("budget_s", 600.0)))
+                                            float(arguments.get("budget_s", 600.0)),
+                                            use_gpu=bool(arguments.get("use_gpu", True)))
             if sub == "mersenne_watched":
                 return frontier_mersenne_watched(int(arguments.get("exponent", 0)))
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]}

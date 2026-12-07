@@ -82,6 +82,8 @@ def build_parser():
     frontier.add_argument("--exponent", type=int, default=None, help="Mersenne exponent for mersenne")
     frontier.add_argument("--budget-s", type=float, default=30.0, help="bounded time budget (1..1800 s)")
     frontier.add_argument("--threads", type=int, default=None, help="SPSC worker threads (1..64)")
+    frontier.add_argument("--no-gpu", action="store_true",
+                          help="disable provider GPU acceleration for spsc_factor")
     contribution = sub.add_parser("contribution",
                                   help="Measure when each factor strategy wins and save routing priors")
     contribution.add_argument("--output", default=None, help="write the full study report JSON here")
@@ -787,7 +789,8 @@ def main():
             elif op == "spsc_factor":
                 if args.n is None:
                     raise ValueError("frontier spsc_factor requires --n")
-                result = frontier_factor_spsc(int(args.n), args.budget_s, args.threads)
+                result = frontier_factor_spsc(int(args.n), args.budget_s, args.threads,
+                                              use_gpu=not args.no_gpu)
             elif op == "mersenne_watched":
                 if args.exponent is None:
                     raise ValueError("frontier mersenne_watched requires --exponent")

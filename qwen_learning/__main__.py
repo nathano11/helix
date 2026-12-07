@@ -63,6 +63,10 @@ def build_parser():
     gpu_tune.add_argument("--repeats", type=int, default=3)
     gpu_tune.add_argument("--max-util", type=float, default=25.0, help="abort when GPU utilization exceeds this (percent); use 100 for a contended diagnostic")
     gpu_tune.add_argument("--wait-idle", type=float, default=120.0, help="wait up to this many seconds for an idle GPU before abstaining")
+    coding = sub.add_parser("coding-bench", help="Coding benchmark: fixed tasks with executable tests (selftest/check/status)")
+    coding.add_argument("cb_op", choices=("selftest", "check", "status"))
+    coding.add_argument("--task", default=None)
+    coding.add_argument("--solution", type=Path, default=None)
     self_imp = sub.add_parser("self-improve", help="Recursive self-improvement cycle: meta-policy adaptation + preserved explore/branch modes per domain")
     self_imp.add_argument("self_op", choices=("status", "cycle"))
     gpu_auto = sub.add_parser("gpu-autotune", help="Autonomous sandboxed GPU/torch config search (bandit, correctness-gated, advisory plan only)")
@@ -710,6 +714,20 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "coding-bench":
+        from .coding_bench import REFERENCE, TASKS, check_solution, selftest as coding_selftest
+        if args.cb_op == "status":
+            output({"tasks": [{"id": tid, "prompt": TASKS[tid]["prompt"]} for tid in TASKS]})
+        elif args.cb_op == "selftest":
+            output(coding_selftest(state_dir=Path(args.state)))
+        else:
+            if not args.task or args.solution is None:
+                output({"error": "coding-bench check requires --task and --solution"})
+                raise SystemExit(2)
+            code = args.solution.read_text(encoding="utf-8")
+            output(check_solution(args.task, code))
+        return
+
     if args.command == "self-improve":
         from .self_improve import run_cycle, status as improve_status
         output(improve_status(Path(args.state)) if args.self_op == "status"

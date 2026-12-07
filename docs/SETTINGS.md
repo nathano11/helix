@@ -88,6 +88,8 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | self_tune_state | HELIX_SELF_TUNE_STATE | str | (empty) | feature | yes | state directory of the self-tuning store (unset = self-tune stays inert) |
 | adaptive_params | HELIX_ADAPTIVE_PARAMS | bool | off | feature | yes | failure-adaptive SIQS band parameters |
 | adaptive_state | HELIX_ADAPTIVE_STATE | str | (empty) | feature | yes | state directory of the adaptive-parameters store |
+| gpu_tasks | HELIX_GPU_TASKS | str | (empty) | feature | yes | Optional extra GPU autotune task keys. |
+| gpu_ledger | HELIX_GPU_LEDGER | str | gpu-tuning | feature | yes | GPU autotune ledger directory name. |
 | gpu_ecm | HELIX_GPU_ECM | bool | off | feature | yes | fused batch-ECM GPU kernel for the factorization arms |
 | guided_budgets | HELIX_GUIDED_BUDGETS | bool | off | feature | yes | measured proposal-budget guidance for the router |
 | prompt_ab | HELIX_PROMPT_AB | bool | off | feature | yes | prompt variant A/B in the automatic flow |

@@ -52,7 +52,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/neverending", "/api/autopilot", "/api/converse",
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
-              "/api/user/login", "/api/user/logout", "/api/chats",
+              "/api/user/login", "/api/user/register", "/api/user/logout", "/api/chats",
               "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -422,6 +422,7 @@ class ServiceApp:
                    "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
                    "/api/user/login": {"name", "password"},
+                   "/api/user/register": {"name", "password"},
                    "/api/user/logout": set(),
                    "/api/chats": {"op", "chat_id", "limit"},
                    "/api/settings": {"op", "name", "value"},
@@ -430,7 +431,7 @@ class ServiceApp:
                    "/api/research": {"op", "interval_seconds", "topic"},
                    "/api/tool-policy": {"op"},
                    "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
-                   "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text"},
+                   "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text", "voice", "rate"},
                    "/api/exec/request": {"command", "target", "mode"}, "/api/exec/result": {"id", "result"},
                    "/api/tool-doc": {"kind"},
                    "/api/rollback": set(),
@@ -628,6 +629,8 @@ class ServiceApp:
             return self._tool_doc(payload)
         if path == "/api/user/login":
             return self._user_login(payload, remote)
+        if path == "/api/user/register":
+            return self._user_register(headers, payload)
         if path == "/api/user/logout":
             return self._user_logout(headers)
         if path == "/api/chats":
@@ -962,8 +965,12 @@ class ServiceApp:
         import base64
         from .voice import speak
         text = self._text(payload.get("text"), "text", 2000)
+        voice = self._text(payload.get("voice", ""), "voice", 64) or None
+        rate = payload.get("rate")
+        if rate is not None and (type(rate) is not int or not 50 <= rate <= 300):
+            raise ValueError("rate must be an integer from 50 through 300")
         try:
-            audio = speak(text)
+            audio = speak(text, voice=voice, rate=rate)
         except RuntimeError as exc:
             raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
         return {"audio_base64": base64.b64encode(audio).decode(),
@@ -1367,6 +1374,20 @@ class ServiceApp:
         if not result.get("ok"):
             raise _LoginFailed(str(result.get("error", "invalid name or password")))
         return result
+
+    def _user_register(self, headers, payload):
+        users = self._user_module()
+        if users is None:
+            raise ValueError("the local user store is not available")
+        identity = self._require_operator(headers)
+        name = self._text(payload.get("name"), "name", 32)
+        password = payload.get("password")
+        if not isinstance(password, str) or not 8 <= len(password) <= 200:
+            raise ValueError("password must be 8-200 characters")
+        result = users.create_user(name, password, role="member",
+                                   state_dir=Path(self.workflow.state_dir),
+                                   actor=identity.get("name", "operator"))
+        return {"ok": True, "user": users.get_user(name, state_dir=Path(self.workflow.state_dir))}
 
     def _user_logout(self, headers):
         users = self._user_module()

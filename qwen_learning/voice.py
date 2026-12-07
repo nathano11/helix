@@ -45,15 +45,26 @@ def transcribe(audio_bytes: bytes, stt_url: str | None = None,
             "elapsed_ms": payload.get("elapsed_ms")}
 
 
-def speak(text: str, tts_cmd: str | None = None) -> bytes:
-    """Text-to-speech via the configured command (stdin text, stdout wav)."""
+def speak(text: str, tts_cmd: str | None = None, *,
+          voice: str | None = None, rate: int | None = None) -> bytes:
+    """Text-to-speech via the configured command (stdin text, stdout wav).
+
+    `voice` and `rate` are passed to the command through HELIX_TTS_VOICE and
+    HELIX_TTS_RATE so a small local model (e.g. Piper) can select its voice
+    file and speaking rate without hard-coding a specific engine here.
+    """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("speak needs non-empty text")
     import shlex
     command = shlex.split(tts_cmd or os.environ.get("HELIX_VOICE_TTS_CMD")
                           or " ".join(DEFAULT_TTS_CMD))
+    env = dict(os.environ)
+    if voice:
+        env["HELIX_TTS_VOICE"] = voice[:64]
+    if rate:
+        env["HELIX_TTS_RATE"] = str(int(rate))
     try:
-        result = subprocess.run(command, input=text[:2000].encode(),
+        result = subprocess.run(command, input=text[:2000].encode(), env=env,
                                 capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError("TTS command failed: " + str(exc)[:200]) from exc

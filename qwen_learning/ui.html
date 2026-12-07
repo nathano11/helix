@@ -54,6 +54,7 @@ dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0
       <div id="attachments"></div>
       <label for="input" class="sr-only">Message</label><textarea id="input" rows="2" placeholder="Message HELIX or type a command"></textarea>
       <div class="actions"><input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
+        <button type="button" class="quiet" id="mic" title="Voice input">Mic</button>
         <button type="button" class="quiet" id="attach" title="Attach images, text, or code files">Attach</button>
         <button type="button" class="quiet" id="commandBtn" aria-expanded="false" aria-controls="commands">/ Commands</button>
         <button class="primary" id="send" type="submit" disabled>Send</button>
@@ -69,6 +70,13 @@ dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0
     <label class="field">Model route<input id="model" placeholder="Default route" maxlength="160"></label>
     <label class="field">Appearance<select id="theme"><option value="dark">Dark</option><option value="light">Light</option><option value="desert">Desert</option><option value="forest">Forest</option></select></label>
     <label class="row"><input type="checkbox" id="useResearch">Use research notebook</label>
+    <button id="savePrefs" type="button">Save chat settings</button>
+  </section>
+  <section><h3>Voice</h3>
+    <label class="field">Voice name<input id="voiceName" maxlength="64" placeholder="amy"></label>
+    <label class="field">Rate (50-300)<input id="voiceRate" type="number" min="50" max="300" step="1" placeholder="170"></label>
+    <label class="row"><input type="checkbox" id="autoSpeak"> Speak replies automatically</label>
+    <button id="voiceTest" type="button">Test voice</button>
     <button id="savePrefs" type="button">Save chat settings</button>
   </section>
   <section><h3>Harness settings</h3>
@@ -90,13 +98,13 @@ dialog h2{font-size:16px;margin:0}dialog iframe{border:0;width:100%;min-height:0
 </template>
 <template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh">Refresh</button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
 <template id="benchmarksView"><h3>OpenAI-compatible harness endpoint</h3><p class="hint">Configure your runner with the harness base URL and its inference API key. The server reads HELIX_INFERENCE_API_KEY.</p><label class="field">Base URL<input id="benchBase" readonly></label><label class="field">Model<input value="helix" readonly></label><label class="field">Model with research notebook<input value="helix-research" readonly></label></template>
-<template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form></template>
+<template id="accountView"><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><button class="primary" type="submit">Sign in</button></form><section><h3>Create account</h3><p class="hint">The first account can be created here; later accounts require an operator sign-in.</p><form id="registerForm"><label class="field">Username<input id="regName" required maxlength="32" autocomplete="username"></label><label class="field">Password (8+ characters)<input id="regPassword" required minlength="8" type="password" autocomplete="new-password"></label><button type="submit">Create account</button></form></section></template>
 <script>
 const TOKEN=__TOKEN__;
 const chatConfig = __CHAT_LIMITS__;
 const $ = id => document.getElementById(id);
 const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:false, panel:null};
-const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', research:'helix.useResearch'};
+const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', research:'helix.useResearch', voice:'helix.voice', rate:'helix.voiceRate', autoSpeak:'helix.autoSpeak'};
 function stored(key, value) {
   try {
     if (value === undefined) return sessionStorage.getItem(key);
@@ -362,6 +370,7 @@ async function send(event) {
     if (!finished) throw new Error('Connection closed before the reply finished.');
     if (cleared) state.turns = [];
     else state.turns.push({role:'user',content},{role:'assistant',content:reply});
+    if (!cleared && prefs.autoSpeak === 'true') speakReply(reply);
     $('input').value = '';
     state.files = [];
   } catch (err) {
@@ -511,6 +520,20 @@ function loadAccount(p) {
     } catch (error) {p.notice(error.message);}
     finally {button.disabled = false;}
   };
+  const create = p.get('registerForm');
+  if (create) {
+    create.onsubmit = async event => {
+      event.preventDefault();
+      const button = create.querySelector('button');
+      button.disabled = true;
+      try {
+        await p.api('/api/user/register',{name:p.get('regName').value.trim(),password:p.get('regPassword').value});
+        p.notice('Account created — sign in above.');
+        create.reset();
+      } catch (error) {p.notice(error.message);}
+      finally {button.disabled = false;}
+    };
+  }
 }
 async function loadChats(p) {
   p.get('newChat').disabled = state.busy;
@@ -558,12 +581,19 @@ async function loadSettings(p) {
   model.readOnly = !chatConfig.model_routing;
   theme.value = prefs.theme || 'dark';
   p.get('useResearch').checked = prefs.research === 'true';
+  p.get('voiceName').value = prefs.voice || '';
+  p.get('voiceRate').value = prefs.rate || '';
+  p.get('autoSpeak').checked = prefs.autoSpeak === 'true';
+  p.get('voiceTest').onclick = () => speakReply('Hello. This is the HELIX voice test.');
   p.get('savePrefs').onclick = () => {
     if (!temp.reportValidity()) return;
     prefs.temperature = temp.value;
     if (chatConfig.model_routing) prefs.model = model.value.trim();
     prefs.theme = theme.value;
     prefs.research = String(p.get('useResearch').checked);
+    prefs.voice = p.get('voiceName').value.trim();
+    prefs.rate = p.get('voiceRate').value.trim();
+    prefs.autoSpeak = String(p.get('autoSpeak').checked);
     for (const [key,id] of Object.entries(PREFERENCE_KEYS)) stored(id,prefs[key]);
     applyTheme();
     p.notice('Chat settings saved for this tab.');
@@ -827,6 +857,65 @@ async function boot() {
   } catch (err) {feedback(err.message);}
   syncComposer();
 }
+async function speakReply(text) {
+  try {
+    const voice = (prefs.voice || '').trim();
+    const rate = Number(prefs.rate || 0) || 170;
+    const payload = {text: String(text).slice(0, 1800)};
+    if (voice) payload.voice = voice;
+    payload.rate = rate;
+    const result = await api('/api/voice/speak', payload);
+    const raw = atob(result.audio_base64 || '');
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const audio = new Audio(URL.createObjectURL(new Blob([bytes], {type: 'audio/wav'})));
+    await audio.play();
+  } catch (error) { feedback('Voice output unavailable: ' + error.message); }
+}
+function encodeWav(buffer) {
+  const channels = buffer.numberOfChannels, length = buffer.length;
+  const data = new DataView(new ArrayBuffer(44 + length * 2));
+  const write = (offset, text) => { for (let i = 0; i < text.length; i++) data.setUint8(offset + i, text.charCodeAt(i)); };
+  write(0, 'RIFF'); data.setUint32(4, 36 + length * 2, true); write(8, 'WAVEfmt ');
+  data.setUint32(16, 16, true); data.setUint16(20, 1, true); data.setUint16(22, 1, true);
+  data.setUint32(24, 16000, true); data.setUint32(28, 32000, true); data.setUint16(32, 2, true); data.setUint16(34, 16, true);
+  write(36, 'data'); data.setUint32(40, length * 2, true);
+  for (let i = 0; i < length; i++) {
+    let sample = 0; for (let c = 0; c < channels; c++) sample += buffer.getChannelData(c)[i];
+    sample = Math.max(-1, Math.min(1, sample / channels));
+    data.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return data.buffer;
+}
+let recorder = null, recordChunks = [];
+async function toggleMic() {
+  if (recorder) { recorder.stop(); return; }
+  if (!state.identity) { feedback('Sign in to use voice input.'); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    recorder = new MediaRecorder(stream); recordChunks = [];
+    recorder.ondataavailable = event => { if (event.data && event.data.size) recordChunks.push(event.data); };
+    recorder.onstop = async () => {
+      const current = recorder; recorder = null; $('mic').disabled = true;
+      try {
+        const blob = new Blob(recordChunks, {type: current.mimeType || 'audio/webm'});
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+        const wav = encodeWav(decoded);
+        let binary = ''; const bytes = new Uint8Array(wav);
+        for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        const result = await api('/api/voice/transcribe', {audio_base64: btoa(binary)});
+        await ctx.close();
+        if (!result.ok || !result.text) { feedback(result.error || 'No speech detected.'); return; }
+        $('input').value = result.text; syncComposer();
+        if (prefs.autoSendVoice !== 'false') send({preventDefault(){}});
+      } catch (error) { feedback('Voice input failed: ' + error.message); }
+      finally { stream.getTracks().forEach(track => track.stop()); $('mic').disabled = false; }
+    };
+    recorder.start(); $('mic').disabled = true; feedback('Recording… click Mic again to stop.');
+  } catch (error) { feedback('Microphone unavailable: ' + error.message); }
+}
+
 boot();
 </script>
 </body>

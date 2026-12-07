@@ -272,6 +272,58 @@ def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
             "provenance": "external:homonculus; GNFS factor re-checked by exact division"}
 
 
+def gf2_sparse_nullspace(row_sparse_cols: list[list[int]], *, max_deps: int = 64) -> dict[str, Any]:
+    """Provider RTX Block Lanczos for a sparse binary matrix; dependencies are re-verified."""
+    if not isinstance(row_sparse_cols, list) or not 1 <= len(row_sparse_cols) <= 250_000:
+        raise ValueError("row_sparse_cols must contain 1..250000 rows")
+    rows: list[list[int]] = []
+    for row in row_sparse_cols:
+        if not isinstance(row, list) or len(row) > 100_000:
+            raise ValueError("each row must be a list of at most 100000 column ids")
+        clean = []
+        for col in row:
+            if type(col) is not int or col < 0:
+                raise ValueError("column ids must be non-negative integers")
+            clean.append(col)
+        rows.append(clean)
+    max_deps = max(1, min(int(max_deps), 256))
+    module = _provider_module("homonculus.gpu_block_lanczos")
+    fn = getattr(module, "gf2_nullspace_gpu_block_lanczos", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider gf2_nullspace_gpu_block_lanczos is unavailable")
+    result = fn(rows, max_deps=max_deps)
+    if result is None:
+        raise FrontierUnavailable("provider Block Lanczos reports no OpenCL GPU")
+    deps, info = result
+    deps = [int(mask) for mask in deps]
+    verified = True
+    for mask in deps:
+        parity: set[int] = set()
+        remaining = mask
+        while remaining:
+            lsb = remaining & -remaining
+            index = lsb.bit_length() - 1
+            if index >= len(rows):
+                verified = False
+                break
+            for col in rows[index]:
+                if col in parity:
+                    parity.remove(col)
+                else:
+                    parity.add(col)
+            remaining ^= lsb
+        if parity:
+            verified = False
+            break
+    return {"engine": "homonculus:gpu_block_lanczos",
+            "rows": len(rows), "cols": max((max(row) + 1 for row in rows if row), default=0),
+            "dependencies": len(deps), "max_deps": max_deps,
+            "verified": verified,
+            "deps_hex": [hex(mask) for mask in deps[:64]],
+            "ledger": {k: info.get(k) for k in ("method", "deps_found", "elapsed_s", "vram_bytes") if isinstance(info, dict) and k in info},
+            "provenance": "external:homonculus; Block Lanczos GF(2) dependencies verified by exact XOR"}
+
+
 def batch_gcd(moduli: list[int]) -> dict[str, Any]:
     """Provider Bernstein product/remainder-tree batch GCD (amortized shared factors)."""
     if not isinstance(moduli, list) or not 2 <= len(moduli) <= 2000:

@@ -127,5 +127,20 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertEqual(out["engine"], "homonculus:gnfs")
 
 
+    def test_sparse_block_lanczos_verifies_dependencies(self) -> None:
+        status = frontier_engines.frontier_status()
+        if not status.get("engines", {}).get("gpu_block_lanczos"):
+            self.skipTest("provider Block Lanczos is not available")
+        try:
+            out = frontier_engines.gf2_sparse_nullspace([[0, 1], [1, 2], [0, 2]], max_deps=4)
+        except frontier_engines.FrontierUnavailable:
+            self.skipTest("no OpenCL GPU available for Block Lanczos")
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["engine"], "homonculus:gpu_block_lanczos")
+        self.assertGreaterEqual(out["dependencies"], 1)
+        independent = frontier_engines.gf2_sparse_nullspace([[0], [1]], max_deps=4)
+        self.assertEqual(independent["dependencies"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

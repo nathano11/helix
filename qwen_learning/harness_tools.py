@@ -100,13 +100,15 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
         tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS). Reports honest unavailability when the research checkout is absent.",
-             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "batch_gcd", "mersenne_watched", "verify_ecpp"]},
+             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800},
               "use_gpu": {"type": "boolean"},
               "sieve_mode": {"type": "string", "enum": ["hybrid", "line", "special_q"]},
               "moduli": {"type": "array", "items": {"type": "integer", "minimum": 4}},
+              "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer", "minimum": 0}}},
+              "max_deps": {"type": "integer", "minimum": 1, "maximum": 256},
               "certificate": {"type": "object"}},
              ["sub"]),
         tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, submit or query a prompt. The agent can edit workflows here and run them when ComfyUI is configured.",
@@ -461,6 +463,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 mersenne_gpu as frontier_mersenne_gpu,
                 factor_gnfs as frontier_factor_gnfs,
                 batch_gcd as frontier_batch_gcd,
+                gf2_sparse_nullspace as frontier_gf2_nullspace,
                 verify_ecpp as frontier_verify_ecpp,
                 prove_prime as frontier_prove,
                 frontier_status,
@@ -487,6 +490,9 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                                             sieve_mode=str(arguments.get("sieve_mode", "hybrid")))
             if sub == "batch_gcd":
                 return frontier_batch_gcd(arguments.get("moduli") or [])
+            if sub == "gf2_nullspace":
+                return frontier_gf2_nullspace(arguments.get("rows") or [],
+                                              max_deps=int(arguments.get("max_deps", 64)))
             if sub == "mersenne_gpu":
                 return frontier_mersenne_gpu(int(arguments.get("exponent", 0)))
             if sub == "mersenne_watched":

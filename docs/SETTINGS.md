@@ -118,6 +118,15 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tts_rate | HELIX_TTS_RATE | int | 170 | feature | yes | TTS speaking rate 50..300. |
 | voice_dir | HELIX_VOICE_DIR | str | /home/nollspark/voices | endpoint | yes | Directory containing local TTS voice models. |
 | ui_token | HELIX_UI_TOKEN | str | (empty) | secret | no | Pre-shared UI/API session token; also accepted via --token. |
+| comfy_image | HELIX_COMFY_IMAGE | str | helix-comfy:local | endpoint | yes | ComfyUI container image. |
+| comfy_data_root | HELIX_COMFY_DATA_ROOT | str | /home/nollspark/comfyui-data | endpoint | yes | ComfyUI model/data root. |
+| comfy_stage | HELIX_COMFY_STAGE | str | image | feature | yes | ComfyUI model download stage. |
+| comfy_name | HELIX_COMFY_NAME | str | helix-comfy | endpoint | yes | ComfyUI container name. |
+| comfy_port | HELIX_COMFY_PORT | int | 8188 | endpoint | yes | ComfyUI loopback port. |
+| comfy_extra_args | HELIX_COMFY_EXTRA_ARGS | str | (empty) | feature | yes | Optional extra ComfyUI launch args. |
+| music_name | HELIX_MUSIC_NAME | str | helix-music | endpoint | yes | Music container name. |
+| music_port | HELIX_MUSIC_PORT | int | 8189 | endpoint | yes | Music loopback port. |
+| music_url | HELIX_MUSIC_URL | str | http://127.0.0.1:8189 | endpoint | yes | Music service URL. |
 | comfyui_url | HELIX_COMFYUI_URL | str | http://127.0.0.1:8188 | endpoint | yes | ComfyUI HTTP base URL for image/video workflows. |
 | frontier_root | HELIX_FRONTIER_ROOT | str | (empty) | endpoint | no | Optional homonculus frontier checkout for the provider bridge. |
 | frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..2,000,000). |

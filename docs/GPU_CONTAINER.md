@@ -150,4 +150,6 @@ produces wasted runs. Each pass appends a history line; promotion stays advisory
 The systemd GPU timer writes `inference/foreground.json` before the container starts so
 autonomy, company workers and research stop starting new model turns while the bounded
 GPU pass measures; `ExecStopPost` removes it. This keeps the timer from starving behind
-background inference on the single shared model slot.
+background inference on the single shared model slot. The container is named
+`helix-gpu-tune` and the unit force-removes that name before/after, so stopping a
+pass cannot leave an orphaned autotune container consuming the GPU.

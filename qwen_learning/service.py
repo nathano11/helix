@@ -1443,10 +1443,13 @@ class ServiceApp:
         password = payload.get("password")
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
-        result = users.create_user(name, password, role="member",
-                                   state_dir=Path(self.workflow.state_dir),
-                                   actor=identity.get("name", "operator"))
-        return {"ok": True, "user": users.get_user(name, state_dir=Path(self.workflow.state_dir))}
+        state = Path(self.workflow.state_dir)
+        # Bootstrap: the first account on a fresh install must be an operator,
+        # otherwise nobody can create the next account or administer settings.
+        role = "operator" if not users.list_users(state_dir=state) else "member"
+        users.create_user(name, password, role=role, state_dir=state,
+                           actor=identity.get("name", "operator"))
+        return {"ok": True, "user": users.get_user(name, state_dir=state)}
 
     def _user_logout(self, headers):
         users = self._user_module()

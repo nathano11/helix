@@ -987,11 +987,28 @@ class ServiceApp:
 
     def _inference_activity(self, delta):
         with self._inference_lock:
+            before = self._inference_count
             self._inference_count += delta
+            after = self._inference_count
             if self._inference_count:
                 self.inference_busy.set()
             else:
                 self.inference_busy.clear()
+        # Tell background learning (autonomy/company workers) to yield while a
+        # foreground benchmark/chat request holds the single model slot.
+        state = self._state_path()
+        if state is not None and before == 0 and after > 0:
+            try:
+                from . import foreground
+                foreground.activate(state, "inference")
+            except (OSError, ValueError):
+                pass
+        elif state is not None and before > 0 and after == 0:
+            try:
+                from . import foreground
+                foreground.release(state)
+            except (OSError, ValueError):
+                pass
 
     def _inference(self, method, path, headers, body):
         from .inference import MODELS, RESEARCH_MODEL, InferenceError, complete, validate, with_research_context

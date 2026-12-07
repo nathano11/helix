@@ -399,6 +399,9 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
                       else _as_int(sleep_s, DEFAULT_SLEEP, MIN_SLEEP, MAX_SLEEP))
     cycle = 0
     while True:
+        # Yield to foreground inference (benchmark/chat) before a new cycle.
+        from qwen_learning import foreground
+        foreground.wait(state_dir, max_wait=60.0)
         snapshot = settings_snapshot(state_dir)
         cycle += 1
         effective_cycles = (override_cycles if override_cycles is not None

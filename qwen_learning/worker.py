@@ -830,6 +830,11 @@ def run(state_dir, instance, *, client=None, base_url=None, model=None,
                         snapshot["max_cycles"], 0, MAX_CYCLES)
         sleep_seconds = _as_int(sleep if sleep is not None else snapshot["sleep"],
                                 snapshot["sleep"], MIN_SLEEP, MAX_SLEEP)
+        # Yield to a live foreground inference lease before claiming work.
+        from . import foreground
+        if not foreground.wait(state_dir, stop_event=stop):
+            status = "stopped"
+            break
         cycles += 1
         result = run_cycle(state_dir, instance, client=client, rounds=rounds,
                            stop_event=stop)

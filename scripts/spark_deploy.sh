@@ -69,6 +69,10 @@ install_unit "$ROOT/deploy/helix-worker@.service" "helix-worker@.service"
 # drives it.
 install_unit "$ROOT/deploy/helix-company-tick.service" helix-company-tick.service
 install_unit "$ROOT/deploy/helix-company-tick.timer" helix-company-tick.timer
+# GPU/torch tuning timer: bounded receipts, no source/system mutation. Enable it
+# only when the helix-gpu:local image has been built on this host.
+install_unit "$ROOT/deploy/helix-gpu-tune.service" helix-gpu-tune.service
+install_unit "$ROOT/deploy/helix-gpu-tune.timer" helix-gpu-tune.timer
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
 for unit in helix.service llama.service helix-autonomy.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
@@ -79,6 +83,15 @@ done
 sudo_run systemctl enable helix-company-tick.timer >/dev/null 2>&1
 sudo_run systemctl restart helix-company-tick.timer 2>/dev/null \
   || sudo_run systemctl start helix-company-tick.timer 2>/dev/null || true
+# GPU tuning timer is opt-in by image presence: no image means no wasted runs.
+if docker image inspect helix-gpu:local >/dev/null 2>&1; then
+  sudo_run systemctl enable helix-gpu-tune.timer >/dev/null 2>&1
+  sudo_run systemctl restart helix-gpu-tune.timer 2>/dev/null \
+    || sudo_run systemctl start helix-gpu-tune.timer 2>/dev/null || true
+  echo "helix-gpu-tune.timer enabled (image present)"
+else
+  echo "helix-gpu-tune.timer NOT enabled (build helix-gpu:local first)"
+fi
 
 # --- passwordless pause/resume for the model + service units ------------
 # The fine-tune runner pauses llama.service for memory and resumes it on any

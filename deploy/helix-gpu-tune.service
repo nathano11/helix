@@ -1,0 +1,12 @@
+[Unit]
+Description=HELIX GPU/torch tuning pass (bounded, measured)
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/nollspark/helix
+ExecStart=/usr/bin/docker run --rm --runtime nvidia --network host -v /home/nollspark/helix-state:/state helix-gpu:local gpu-tune --suite small --repeats 3 --state /state
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=idle

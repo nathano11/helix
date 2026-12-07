@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic HELIX GPU/torch tuning (measured receipts only)
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+Unit=helix-gpu-tune.service
+
+[Install]
+WantedBy=timers.target

@@ -45,6 +45,16 @@ Receipts go to `<state>/gpu-tuning/receipt-*.json`; an append-only `history.json
 one summary line per run so speedups can be tracked over time. Nothing is auto-applied:
 promotion is advisory and requires a measured win under correctness.
 
+## Continuous schedule (systemd)
+
+After the image exists, `scripts/spark_deploy.sh` installs and enables:
+
+- `deploy/helix-gpu-tune.service` - one bounded `gpu-tune --suite small --repeats 3` container run,
+- `deploy/helix-gpu-tune.timer` - first run 20 min after boot, then every 6 h (randomized).
+
+The timer is enabled **only if `helix-gpu:local` exists**, so a failed/missing image never
+produces wasted runs. Each pass appends a history line; promotion stays advisory.
+
 ## Monitoring
 
 - `gpu-tuning/history.jsonl` - per-run best speedup, adoptable count, failure reason.

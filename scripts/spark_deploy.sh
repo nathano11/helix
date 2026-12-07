@@ -28,6 +28,7 @@ if [ "$PULL" = 1 ]; then
   git fetch --quiet origin || { echo "FATAL: git fetch failed"; exit 1; }
   git pull --ff-only || { echo "FATAL: not a clean fast-forward"; exit 1; }
 fi
+chmod +x scripts/tts_piper.sh 2>/dev/null || true
 echo "HEAD: $(git log --oneline -1)"
 
 PW=${HELIX_SUDO_PASS:-}

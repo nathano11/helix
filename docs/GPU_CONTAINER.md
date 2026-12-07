@@ -1,0 +1,65 @@
+# GPU / torch tuning container on the Spark
+
+## Why a container
+
+The Spark is an aarch64 GB10 (NVIDIA Blackwell, driver 580.196.07, host CUDA 13.0).
+Measured on 2026-12-07:
+
+- the HELIX venv (`~/helix/.venv`) has **no torch** (`ModuleNotFoundError`), so in-place
+  torch/CUDA tuning is not possible without changing the host environment;
+- Docker 29.6.2 and the `nvidia` container runtime are installed, and `nvidia-ctk` is present;
+- the model server (`llama-server`) already holds ~57.5 GB of unified GPU memory, so GPU
+  workloads must be small and scheduled away from inference peaks.
+
+A container gives a reproducible, version-pinned torch/CUDA stack without touching the
+host venv or the llama server. HELIX stays the harness; the container is its GPU lab.
+
+## Build and run (on the Spark)
+
+    cd ~/helix
+    docker build -f deploy/gpu/Dockerfile -t helix-gpu:local .
+    docker run --rm --runtime nvidia --network host \
+      -v $HOME/helix-state:/state helix-gpu:local \
+      gpu-tune --suite small --repeats 3 --state /state
+
+or:
+
+    docker compose -f deploy/gpu/docker-compose.yml run --rm helix-gpu
+
+The NGC base tag is an ARG: override it if a newer arm64 CUDA 13 / Blackwell image is
+available (`--build-arg BASE_IMAGE=...`).
+
+## What gets measured
+
+`qwen_learning/gpu_tuner.py` runs a fixed suite of matmul shapes and configurations:
+eager fp32 baseline, TF32, bf16 autocast, and `torch.compile` when available. For every
+result it records:
+
+- baseline and candidate mean/p50/min/max latency (CUDA events),
+- speedup versus the fp32 baseline,
+- correctness: max absolute error versus the fp64 reference and an explicit `correct` flag,
+- `adoptable = correct and speedup >= threshold` (default 1.05),
+- environment fingerprint (torch/CUDA/device/container/arm64) and GPU telemetry.
+
+Receipts go to `<state>/gpu-tuning/receipt-*.json`; an append-only `history.jsonl` keeps
+one summary line per run so speedups can be tracked over time. Nothing is auto-applied:
+promotion is advisory and requires a measured win under correctness.
+
+## Monitoring
+
+- `gpu-tuning/history.jsonl` - per-run best speedup, adoptable count, failure reason.
+- Receipt `env` block - proves whether a run was inside the container and on which
+  torch/CUDA/driver; do not compare cross-environment numbers without this.
+- `gpu_before`/`gpu_after` - device, utilization, memory used, temperature.
+- Compare against the llama-server workload: run during idle windows; the tuner uses only
+  small matmuls, but unified memory is shared with inference.
+
+## Limits
+
+- The container cannot upgrade the host driver or the llama-server build.
+- `torch.compile`/CUDA-graph tuning is configuration-level, not CUDA kernel generation.
+- No automatic dependency upgrades or nightly-package churn; every image change is explicit
+  and its speedup must be measured before adoption.
+- GB10 has unified memory; `nvidia-smi` reports memory as N/A, so use process memory and
+  measured latency, not fake VRAM numbers.
+

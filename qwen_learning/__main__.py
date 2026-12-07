@@ -58,6 +58,9 @@ def build_parser():
                         help="parallel arm processes for --all (1-32)")
     factor.add_argument("--router", default=None,
                         help="contribution study report: order --all attempts by the learned router")
+    gpu_tune = sub.add_parser("gpu-tune", help="Measure GPU/torch matmul strategies (eager, TF32, bf16, torch.compile) and write an honest speedup receipt")
+    gpu_tune.add_argument("--suite", choices=("small", "medium"), default="small")
+    gpu_tune.add_argument("--repeats", type=int, default=3)
     mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
     mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
@@ -697,6 +700,11 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "gpu-tune":
+        from .gpu_tuner import run_suite
+        output(run_suite(suite=args.suite, repeats=args.repeats, state_dir=Path(args.state)))
+        return
+
     if args.command == "mersenne":
         from .frontier_engines import _mersenne_safety_cap
         from .mersenne_ll import prove_mersenne

@@ -1,0 +1,17 @@
+# docker compose -f deploy/gpu/docker-compose.yml run --rm helix-gpu
+# Requires the nvidia container runtime (installed on the Spark).
+services:
+  helix-gpu:
+    build:
+      context: ../..
+      dockerfile: deploy/gpu/Dockerfile
+    image: helix-gpu:local
+    runtime: nvidia
+    network_mode: host
+    ipc: host
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - HELIX_IN_CONTAINER=1
+    volumes:
+      - ${HOME}/helix-state:/state
+    command: ["gpu-tune", "--suite", "small", "--repeats", "3", "--state", "/state"]

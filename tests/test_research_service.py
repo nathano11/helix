@@ -87,7 +87,8 @@ class ResearchServiceTests(unittest.TestCase):
             self.client.chat.assert_not_called()
             self.app.inference_busy.clear()
             self.phase("idle")
-        self.client.chat.assert_called_once_with([{"role": "user", "content": "navigation"}])
+        self.client.chat.assert_called_once_with([{"role": "user", "content": "navigation"}],
+                                                  extra={"id_slot": 0})
         self.assertFalse(self.worker.path.exists())
 
     def test_resume_and_stop_persist_and_empty_future_seed(self):

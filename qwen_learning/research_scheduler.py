@@ -63,6 +63,9 @@ class ResearchScheduler:
             pass
         if self.cancel.is_set():
             raise InterruptedError("Research stopped")
+        extra = dict(kwargs.get("extra") or {})
+        extra.setdefault("id_slot", 0)  # background research stays on the reserved slot
+        kwargs["extra"] = extra
         return self.chat(*args, **kwargs)
 
     def resume(self):

@@ -527,7 +527,7 @@ class Workflow:
         try:
             for _ in range(4):
                 # Thinking mode off: tool rounds must be fast, not reflective.
-                extra = {"chat_template_kwargs": {"enable_thinking": False}}
+                extra = {"chat_template_kwargs": {"enable_thinking": False}, "id_slot": 0}
                 try:
                     response = self.client.chat(
                         messages, tools=schemas,
@@ -753,7 +753,8 @@ class Workflow:
         cache_enabled = cache_prompt is True and not recalled
         max_tokens = _automatic_output_cap() if automatic else None
         response = self.client.chat(messages, tools=schemas, tool_choice="auto", max_tokens=max_tokens,
-                                    **({"cache_prompt": True} if cache_enabled else {}))
+                                    **({"cache_prompt": True} if cache_enabled else {}),
+                                    **({"extra": {"id_slot": 0}} if automatic else {}))
         runtime_timing = response.get("timings", {}) if isinstance(response, dict) else {}
         cache_report = {"enabled": cache_enabled,
                         **{k: runtime_timing[k] for k in ("cache_n", "prompt_n", "prompt_ms", "predicted_n", "predicted_per_second")

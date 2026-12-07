@@ -439,7 +439,8 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
             try:
                 response = client.chat(messages, tools=schemas,
                                        tool_choice=("auto" if schemas else None),
-                                       max_tokens=TOOL_MAX_TOKENS)
+                                       max_tokens=TOOL_MAX_TOKENS,
+                                       extra={"id_slot": 0})
             except Exception as exc:  # noqa: BLE001 - unavailable model is honest
                 return {"status": "unavailable", "answer": "",
                         "rounds": len(rounds), "tools": tools_used,
@@ -496,7 +497,7 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                     messages + [{"role": "user",
                                  "content": "Reply with the concise completion "
                                             "summary now. Do not call tools."}],
-                    max_tokens=ANSWER_MAX_TOKENS)
+                    max_tokens=ANSWER_MAX_TOKENS, extra={"id_slot": 0})
             except Exception as exc:  # noqa: BLE001
                 return {"status": "unavailable", "answer": "",
                         "rounds": len(rounds), "tools": tools_used,

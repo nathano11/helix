@@ -19,12 +19,13 @@ from qwen_learning import frontier_episodes as episodes
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("gnfs", "batch_gcd"), default="gnfs")
+    parser.add_argument("--engine", choices=("gnfs", "batch_gcd", "spsc", "mersenne"), default="gnfs")
     parser.add_argument("--count", type=int, default=2)
     parser.add_argument("--bits", type=int, default=60, help="semiprime size for GNFS episodes")
     parser.add_argument("--seed", type=int, default=20261207)
     parser.add_argument("--budget", type=float, default=60.0)
     parser.add_argument("--out", default="state/frontier-episodes.jsonl")
+    parser.add_argument("--exponent", type=int, default=2281, help="starting Mersenne exponent")
     args = parser.parse_args()
     if not 1 <= args.count <= 500:
         parser.error("--count must be 1..500")
@@ -33,6 +34,14 @@ def main() -> int:
         for index in range(args.count):
             n = episodes.generate_semiprime(args.bits, seed=args.seed + index)
             records.append(episodes.gnfs_episode(n, budget_s=args.budget))
+    elif args.engine == "spsc":
+        for index in range(args.count):
+            n = episodes.generate_semiprime(args.bits, seed=args.seed + index)
+            records.append(episodes.spsc_episode(n, budget_s=args.budget))
+    elif args.engine == "mersenne":
+        known = (2281, 3217, 4253, 4423, 9689, 9941, 11213, 19937)
+        for exponent in known[:args.count]:
+            records.append(episodes.mersenne_episode(exponent))
     else:
         rng = random.Random(args.seed)
         base = episodes._prime(20, rng)

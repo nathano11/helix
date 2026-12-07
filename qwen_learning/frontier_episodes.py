@@ -113,6 +113,54 @@ def gnfs_episode(n: int, *, budget_s: float = 60.0, sieve_mode: str = "hybrid",
     return record
 
 
+def spsc_episode(n: int, *, budget_s: float = 60.0, threads: int | None = None,
+                 use_gpu: bool = True, max_polys: int | None = None) -> dict[str, Any]:
+    problem = {"kind": "semiprime", "n": str(n), "bits": n.bit_length()}
+    result = frontier_engines.factor_spsc(n, budget_s=budget_s, threads=threads,
+                                          use_gpu=use_gpu, use_cpu_cosieve=True,
+                                          max_polys=max_polys)
+    ok = bool(result.get("complete"))
+    record = _base(problem, "homonculus:spsc_siqs",
+                   {"budget_s": budget_s, "use_gpu": bool(use_gpu), "use_cpu_cosieve": True})
+    telemetry = result.get("siqs_info") or {}
+    record["telemetry"] = {k: telemetry.get(k) for k in
+                           ("method", "backend", "gpu_device", "threads", "sieve_dtype",
+                            "elapsed_s", "relations", "polys", "max_polys")
+                           if isinstance(telemetry, dict) and k in telemetry}
+    record["certificate"] = {"factors": result.get("factors") if ok else [],
+                             "verified": False, "method": telemetry.get("method")}
+    if ok:
+        verified, reason = validate_episode({**record, "certificate": {**record["certificate"], "verified": True}})
+    else:
+        verified, reason = False, "engine failed"
+    record["certificate"]["verified"] = bool(verified)
+    record["reward"] = 1.0 if verified else 0.0
+    record["verification_reason"] = reason
+    return record
+
+
+def mersenne_episode(exponent: int, *, budget_s: float = 1800.0) -> dict[str, Any]:
+    problem = {"kind": "mersenne_prime", "exponent": int(exponent),
+               "digits": frontier_engines._mersenne_digits(int(exponent))}
+    record = _base(problem, "homonculus:mersenne_ibdwt", {"budget_s": budget_s})
+    try:
+        out = frontier_engines.mersenne_certificate(int(exponent))
+        certificate = {"proven": bool(out.get("proven")),
+                       "certificate_verified": bool(out.get("certificate_verified")),
+                       "engine": out.get("engine")}
+        record["telemetry"] = {k: out.get(k) for k in ("elapsed_s", "digits", "engine") if k in out}
+    except Exception as exc:  # noqa: BLE001 - honest unavailable/failure
+        certificate = {"proven": False, "certificate_verified": False,
+                       "error": type(exc).__name__ + ": " + str(exc)[:160]}
+        record["telemetry"] = {}
+    record["certificate"] = certificate
+    verified, reason = validate_episode(record) if certificate.get("certificate_verified") else (False, "certificate not verified")
+    record["certificate"]["verified"] = bool(verified)
+    record["reward"] = 1.0 if verified else 0.0
+    record["verification_reason"] = reason
+    return record
+
+
 def batch_gcd_episode(moduli: list[int]) -> dict[str, Any]:
     problem = {"kind": "batch_gcd", "moduli": [str(value) for value in moduli]}
     result = frontier_engines.batch_gcd(moduli)

@@ -37,7 +37,7 @@ DEFAULT_META = {
     "cycle_hours": 1.0,
     "min_success_rate": 0.50,
 }
-DOMAINS = ("voice", "tool_policy", "memory", "math", "gpu", "prompts", "routing",
+DOMAINS = ("voice", "tool_policy", "memory", "math", "gpu", "coding", "prompts", "routing",
           "autonomy", "ui", "security")
 
 FINGERPRINT_FILES = (
@@ -174,12 +174,32 @@ DOMAIN_HYPOTHESES = {
     "memory": ["branch a retrieval-scoring variant; keep the current index until measured better"],
     "math": ["branch a new verified arm; promote only through measured gates"],
     "gpu": ["keep bf16/compile branches; exploit only after repeated idle-window wins"],
+    "coding": ["branch harder/holdout coding tasks before optimizing the score"],
     "prompts": ["branch prompt variants; do not collapse to one style"],
     "routing": ["branch router priors; retain diverse specialists"],
     "autonomy": ["explore cadence variants; avoid greedy single schedule"],
     "ui": ["branch layout/telemetry variants for human review"],
     "security": ["hold unless evidence demands a change; never explore unsafe relaxations"],
 }
+
+
+def _coding_evidence(base: Path) -> dict[str, float]:
+    path = base / 'coding-bench' / 'history.jsonl'
+    runs = 0.0
+    last_score = 0.0
+    try:
+        for line in path.read_text(encoding='utf-8').splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            runs += 1.0
+            last_score = float(row.get('score', 0.0))
+    except OSError:
+        pass
+    return {'runs': runs, 'last_score': last_score}
 
 
 def _domain_evidence(state_dir: str | Path) -> dict[str, dict[str, Any]]:
@@ -198,6 +218,7 @@ def _domain_evidence(state_dir: str | Path) -> dict[str, dict[str, Any]]:
         "memory": {"db_bytes": signals.get("memory_db_bytes", 0.0)},
         "math": {"learned_artifacts": signals.get("learned_json", 0.0)},
         "gpu": {"plan_bytes": signals.get("gpu_plan_bytes", 0.0)},
+        "coding": _coding_evidence(base),
         "prompts": {"receipt_count": signals.get("receipts", 0.0)},
         "routing": {"tool_policy_bytes": signals.get("tool_policy_bytes", 0.0)},
         "autonomy": {"log_bytes": signals.get("autonomy_log_bytes", 0.0)},
@@ -214,6 +235,9 @@ def _choose_mode(domain: str, evidence: dict[str, Any], cycle_no: int) -> str:
     """Exploit only mature domains; keep branching where evidence is thin."""
     if domain == "security":
         return "hold"
+    if domain == "coding":
+        return ("exploit" if int(evidence.get("runs", 0)) > 0
+                and float(evidence.get("last_score", 0.0)) >= 0.99 else "explore")
     score = _evidence_score(evidence)
     if score <= 0:
         return "explore"

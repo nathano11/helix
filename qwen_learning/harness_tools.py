@@ -20,7 +20,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
               "company_tick", "tool_policy_summary", "frontier", "learner_artifacts",
-              "mersenne", "self_improve")
+              "mersenne", "self_improve", "coding_bench")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -104,6 +104,11 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
+             ["sub"]),
+        tool("harness_coding_bench", "Open-book coding benchmark: status/selftest or check one solution against a task. Writes confined to sandbox; network/subprocess denied.",
+             {"sub": {"type": "string", "enum": ["status", "selftest", "check"]},
+              "task": {"type": "string"},
+              "solution": {"type": "string", "description": "Python solution source (<= 20k chars)"}},
              ["sub"]),
         tool("harness_self_improve", "Run/read the recursive self-improvement controller: per-domain exploit/explore/hold modes, preserved branches, bounded meta-policy adaptation (advisory only).",
              {"sub": {"type": "string", "enum": ["status", "cycle"]}}, ["sub"]),
@@ -465,6 +470,21 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if sub == "mersenne_watched":
                 return frontier_mersenne_watched(int(arguments.get("exponent", 0)))
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]}
+
+        if short == "coding_bench":
+            from .coding_bench import RULES, TASKS, check_solution, selftest as coding_selftest
+            sub = str(arguments.get("sub", "status"))
+            if sub == "status":
+                return {"rules": RULES, "tasks": [{"id": tid, "prompt": TASKS[tid]["prompt"]} for tid in TASKS]}
+            if sub == "selftest":
+                return coding_selftest(state_dir=state_dir)
+            if sub == "check":
+                task = str(arguments.get("task", ""))
+                solution = arguments.get("solution")
+                if not task or not isinstance(solution, str):
+                    return {"error": "check requires task and solution source"}
+                return check_solution(task, solution)
+            return {"error": "unknown coding_bench subcommand", "allowed": ["status", "selftest", "check"]}
 
         if short == "self_improve":
             from .self_improve import run_cycle, status as improve_status

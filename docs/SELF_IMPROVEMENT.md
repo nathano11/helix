@@ -11,8 +11,9 @@ HELIX runs two nested loops:
 
 ## Everything self-improves, but not everything optimizes
 
-Every learning domain is tracked: voice, tool_policy, memory, math, gpu, prompts, routing,
-autonomy, ui, security. Each cycle chooses a mode:
+Every learning domain is tracked: voice, tool_policy, memory, math, gpu, coding, prompts,
+routing, autonomy, ui, security. Coding uses the benchmark's recorded score: a perfect
+score exploits the benchmark, anything less branches harder tasks/holdout work. Each cycle chooses a mode:
 
 - **exploit**: mature evidence -> optimize through that domain's own measured gate;
 - **explore**: thin/uncertain evidence -> create and retain a *branch* with candidate changes,

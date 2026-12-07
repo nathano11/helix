@@ -110,6 +110,10 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | wallet_network | HELIX_WALLET_NETWORK | str | testnet | feature | yes | wallet network: testnet (default) or mainnet (must be explicit) |
 | wallet_max_satoshis | HELIX_WALLET_MAX_SATOSHIS | int | 10000 | feature | yes | hard per-spend cap in satoshis |
 | wallet_auto_spend | HELIX_WALLET_AUTO_SPEND | bool | off | feature | yes | wallet may broadcast signed transactions itself (off = ask mode) |
+| tts_voice | HELIX_TTS_VOICE | str | amy | feature | yes | TTS voice name passed to the configured voice model. |
+| tts_rate | HELIX_TTS_RATE | int | 170 | feature | yes | TTS speaking rate 50..300. |
+| voice_dir | HELIX_VOICE_DIR | str | /home/nollspark/voices | endpoint | yes | Directory containing local TTS voice models. |
+| comfyui_url | HELIX_COMFYUI_URL | str | http://127.0.0.1:8188 | endpoint | yes | ComfyUI HTTP base URL for image/video workflows. |
 | frontier_root | HELIX_FRONTIER_ROOT | str | (empty) | endpoint | no | Optional homonculus frontier checkout for the provider bridge. |
 | frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..2,000,000). |
 | inference_api_key | HELIX_INFERENCE_API_KEY | str | (empty) | secret | no | Bearer key for HELIX inference clients. |

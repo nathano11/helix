@@ -20,7 +20,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
               "company_tick", "tool_policy_summary", "frontier", "learner_artifacts",
-              "mersenne", "self_improve", "coding_bench")
+              "mersenne", "self_improve", "coding_bench", "comfyui")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -104,6 +104,10 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
+             ["sub"]),
+        tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, submit or query a prompt. The agent can edit workflows here and run them when ComfyUI is configured.",
+             {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
+              "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"}},
              ["sub"]),
         tool("harness_coding_bench", "Open-book coding benchmark: status/selftest or check one solution against a task. Writes confined to sandbox; network/subprocess denied.",
              {"sub": {"type": "string", "enum": ["status", "selftest", "check"]},
@@ -470,6 +474,24 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if sub == "mersenne_watched":
                 return frontier_mersenne_watched(int(arguments.get("exponent", 0)))
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]}
+
+        if short == "comfyui":
+            from . import comfyui
+            sub = str(arguments.get("sub", "status"))
+            if sub == "status":
+                return comfyui.status()
+            if sub == "list":
+                return comfyui.list_workflows(state_dir)
+            if sub == "load":
+                return comfyui.load_workflow(state_dir, str(arguments.get("name", "")))
+            if sub == "save":
+                return comfyui.save_workflow(state_dir, str(arguments.get("name", "")),
+                                              arguments.get("workflow"))
+            if sub == "run":
+                return comfyui.submit(arguments.get("workflow"), state_dir=state_dir)
+            if sub == "query":
+                return comfyui.history(str(arguments.get("prompt_id", "")))
+            return {"error": "unknown comfyui subcommand"}
 
         if short == "coding_bench":
             from .coding_bench import RULES, TASKS, check_solution, selftest as coding_selftest

@@ -75,6 +75,7 @@ _BOUNDS = {
     "company_worker_max_cycles": (0, 10000),
     "llama_port": (1, 65535),
     "frontier_max_mersenne_exponent": (2, 2_000_000),
+    "tts_rate": (50, 300),
 }
 
 # Enumerated strings: anything else is refused at set() time.
@@ -237,6 +238,18 @@ REGISTRY = (
      "default": "http://192.168.68.68:18030/transcribe",
      "description": "speech-to-text endpoint: raw audio in, JSON text out",
      "scope": "endpoint", "persistable": True},
+    {"name": "tts_voice", "env": "HELIX_TTS_VOICE", "kind": "str",
+     "default": "amy",
+     "description": "TTS voice name passed to the configured voice model",
+     "scope": "feature", "persistable": True},
+    {"name": "tts_rate", "env": "HELIX_TTS_RATE", "kind": "int",
+     "default": 170,
+     "description": "TTS speaking rate 50..300",
+     "scope": "feature", "persistable": True},
+    {"name": "voice_dir", "env": "HELIX_VOICE_DIR", "kind": "str",
+     "default": "/home/nollspark/voices",
+     "description": "directory containing local TTS voice models",
+     "scope": "endpoint", "persistable": True},
     {"name": "voice_tts_cmd", "env": "HELIX_VOICE_TTS_CMD", "kind": "str",
      "default": "espeak-ng --stdin --stdout -w -",
      "description": "text-to-speech command: text on stdin, wav bytes on stdout",
@@ -285,6 +298,10 @@ REGISTRY = (
      "description": "model alias sent to the llama.cpp server by the operator shell scripts and the company worker client",
      "scope": "feature", "persistable": True},
     # -- deploy ------------------------------------------------------------
+    {"name": "comfyui_url", "env": "HELIX_COMFYUI_URL", "kind": "str",
+     "default": "http://127.0.0.1:8188",
+     "description": "ComfyUI HTTP base URL for image/video workflows",
+     "scope": "endpoint", "persistable": True},
     {"name": "frontier_root", "env": "HELIX_FRONTIER_ROOT", "kind": "str",
      "default": "",
      "description": "optional homonculus frontier checkout for the provider bridge",

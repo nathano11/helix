@@ -37,8 +37,8 @@ DEFAULT_META = {
     "cycle_hours": 1.0,
     "min_success_rate": 0.50,
 }
-DOMAINS = ("voice", "tool_policy", "memory", "math", "gpu", "coding", "prompts", "routing",
-          "autonomy", "ui", "security")
+DOMAINS = ("voice", "tool_policy", "memory", "math", "gpu", "coding", "media", "prompts",
+          "routing", "autonomy", "ui", "security")
 
 FINGERPRINT_FILES = (
     "qwen_learning/self_improve.py",
@@ -175,6 +175,7 @@ DOMAIN_HYPOTHESES = {
     "math": ["branch a new verified arm; promote only through measured gates"],
     "gpu": ["keep bf16/compile branches; exploit only after repeated idle-window wins"],
     "coding": ["branch harder/holdout coding tasks before optimizing the score"],
+    "media": ["branch image/video workflow variants; keep the current ComfyUI graph until measured better"],
     "prompts": ["branch prompt variants; do not collapse to one style"],
     "routing": ["branch router priors; retain diverse specialists"],
     "autonomy": ["explore cadence variants; avoid greedy single schedule"],
@@ -219,6 +220,7 @@ def _domain_evidence(state_dir: str | Path) -> dict[str, dict[str, Any]]:
         "math": {"learned_artifacts": signals.get("learned_json", 0.0)},
         "gpu": {"plan_bytes": signals.get("gpu_plan_bytes", 0.0)},
         "coding": _coding_evidence(base),
+        "media": {"workflows": float(sum(1 for _ in (base / 'comfyui' / 'workflows').glob('*.json'))) if (base / 'comfyui' / 'workflows').is_dir() else 0.0},
         "prompts": {"receipt_count": signals.get("receipts", 0.0)},
         "routing": {"tool_policy_bytes": signals.get("tool_policy_bytes", 0.0)},
         "autonomy": {"log_bytes": signals.get("autonomy_log_bytes", 0.0)},

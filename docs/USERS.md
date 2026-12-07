@@ -364,3 +364,11 @@ and account name: five failed sign-ins within five minutes return HTTP 429
 with a retry_after value. A successful login clears that key; another remote is
 unaffected. The counter resets on service restart and is not a persistent
 lockout store (the CLI is not affected).
+
+
+## Open registration
+
+Set `open_registration` (HELIX_OPEN_REGISTRATION) to on to allow signed-out local
+users to create member accounts from the Account panel. Off keeps registration
+operator-only. The first account on a fresh store is always an operator. This is
+a local trust-boundary feature; the shared UI transport token still gates access.

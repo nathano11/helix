@@ -1481,17 +1481,23 @@ class ServiceApp:
         users = self._user_module()
         if users is None:
             raise ValueError("the local user store is not available")
-        identity = self._require_operator(headers)
         name = self._text(payload.get("name"), "name", 32)
         password = payload.get("password")
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
         state = Path(self.workflow.state_dir)
+        existing = users.list_users(state_dir=state)
+        open_mode = self._setting_on("open_registration", state)
+        if existing and not open_mode:
+            identity = self._require_operator(headers)
+            actor = identity.get("name", "operator")
+        else:
+            identity = self._identity(headers)
+            actor = (identity or {}).get("name", "self-registration")
         # Bootstrap: the first account on a fresh install must be an operator,
         # otherwise nobody can create the next account or administer settings.
-        role = "operator" if not users.list_users(state_dir=state) else "member"
-        users.create_user(name, password, role=role, state_dir=state,
-                           actor=identity.get("name", "operator"))
+        role = "operator" if not existing else "member"
+        users.create_user(name, password, role=role, state_dir=state, actor=actor)
         return {"ok": True, "user": users.get_user(name, state_dir=state)}
 
     def _user_logout(self, headers):
@@ -1513,13 +1519,19 @@ class ServiceApp:
         except (OSError, ValueError, TypeError):
             rows = []
         registration_open = not rows
+        try:
+            open_mode = bool(self._setting_on("open_registration", state_dir))
+        except (ImportError, OSError, ValueError, TypeError):
+            open_mode = False
         if identity is None:
             return {"logged_in": False, "login_required": True,
-                    "registration_open": registration_open,
-                    "can_register": registration_open}
+                    "registration_open": registration_open or open_mode,
+                    "open_registration": open_mode,
+                    "can_register": registration_open or open_mode}
         return {"logged_in": True, **identity,
-                "registration_open": registration_open,
-                "can_register": bool(registration_open or identity.get("role") == "operator")}
+                "registration_open": registration_open or open_mode,
+                "open_registration": open_mode,
+                "can_register": bool(registration_open or open_mode or identity.get("role") == "operator")}
 
     def _chats(self, headers, payload):
         identity = self._require_identity(headers)

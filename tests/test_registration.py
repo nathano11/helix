@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest import mock
 
 from qwen_learning.service import ServiceApp
 
@@ -95,6 +97,15 @@ class RegistrationTests(unittest.TestCase):
         code, payload = self.me(session=session)
         self.assertEqual((code, payload["can_register"], payload["role"]),
                          (200, True, "operator"))
+
+
+    def test_open_registration_allows_signed_out_member_creation(self):
+        self.assertEqual(self.call({"name": "founder", "password": "founder-pass-123"})[0], 200)
+        with mock.patch.dict(os.environ, {"HELIX_OPEN_REGISTRATION": "on"}):
+            self.assertTrue(self.me()[1]["can_register"])
+            code, data = self.call({"name": "walkin", "password": "walkin-pass-123"})
+            self.assertEqual(code, 200, data)
+            self.assertEqual(data["user"]["role"], "member")
 
 
 if __name__ == "__main__":

@@ -74,6 +74,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | autonomy_cycles | HELIX_AUTONOMY_CYCLES | int | 0 | feature | yes | autonomy cycles per run; 0 = run until stopped |
 | autonomy_sleep | HELIX_AUTONOMY_SLEEP | int | 180 | feature | yes | seconds slept between autonomy cycles (10-3600) |
 | tool_policy | HELIX_TOOL_POLICY | bool | on | feature | yes | learned tool-selection policy, armed only by measured outcomes |
+| open_registration | HELIX_OPEN_REGISTRATION | bool | off | feature | yes | Allow signed-out local users to self-register member accounts (off = operator-only). |
 | multiuser | HELIX_MULTIUSER | bool | on | feature | yes | local multi-user accounts and per-user saved chats |
 | extensions | HELIX_EXTENSIONS | bool | on | feature | yes | agent self-extension registry (declarative tools, skills, UI panels) |
 | chat_rate_limit_per_min | HELIX_CHAT_RATE_LIMIT_PER_MIN | int | 30 | feature | yes | per-user (per-IP for the legacy token) chat requests per minute (1-600) |

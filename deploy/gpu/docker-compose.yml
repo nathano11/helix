@@ -14,4 +14,4 @@ services:
       - HELIX_IN_CONTAINER=1
     volumes:
       - ${HOME}/helix-state:/state
-    command: ["gpu-tune", "--suite", "small", "--repeats", "3", "--state", "/state"]
+    command: ["--state", "/state", "gpu-tune", "--suite", "small", "--repeats", "3", "--max-util", "25"]

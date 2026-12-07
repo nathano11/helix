@@ -100,8 +100,16 @@ def _stats(values: list[float]) -> dict[str, float]:
     }
 
 
+def _utilization(gpu: dict[str, Any]) -> int:
+    raw = str(gpu.get("utilization", "")).replace("%", "").strip()
+    try:
+        return int(float(raw))
+    except ValueError:
+        return 0
+
+
 def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path = "state",
-              speedup_threshold: float = 1.05) -> dict[str, Any]:
+              speedup_threshold: float = 1.05, max_util: float = 25.0) -> dict[str, Any]:
     """Run the fixed tuning suite and return a JSON-safe measured receipt."""
     repeats = max(1, min(int(repeats), 25))
     status = torch_status()
@@ -120,6 +128,16 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
         return receipt
     if not status.get("cuda_available"):
         receipt.update({"ok": False, "reason": "torch available but CUDA is not available"})
+        _persist(receipt, Path(state_dir))
+        return receipt
+    util = _utilization(receipt.get("gpu_before", {}))
+    receipt["max_util"] = float(max_util)
+    receipt["gpu_util_at_start"] = util
+    receipt["contended"] = bool(util > 20)
+    receipt["measurement_valid"] = not receipt["contended"]
+    if util > max_util:
+        receipt.update({"ok": False,
+                        "reason": f"gpu busy: {util}% utilization > max_util {max_util}%"})
         _persist(receipt, Path(state_dir))
         return receipt
 
@@ -158,9 +176,13 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
             try:
                 out = fn()
                 err = float((out.detach().to(torch.float64) - baseline).abs().max().item())
-                times = _bench(fn, repeats=repeats)
+                scale = max(1.0, float(baseline.abs().max().item()))
+                rel_err = err / scale
+                tol = 1e-4 if not name.startswith("autocast") else 1e-1
+                times = _bench(fn, repeats=repeats, warmup=2)
                 mean_ms = _stats(times)["mean_ms"]
                 speedup = base_ms / mean_ms if mean_ms > 0 else 0.0
+                correct = bool(rel_err <= tol)
                 results.append({
                     "shape": [m, k, n],
                     "config": name,
@@ -168,8 +190,10 @@ def run_suite(*, suite: str = "small", repeats: int = 5, state_dir: str | Path =
                     "mean_ms": mean_ms,
                     "speedup": round(speedup, 4),
                     "max_abs_err": err,
-                    "correct": bool(err < 2e-2),
-                    "adoptable": bool(err < 2e-2 and speedup >= speedup_threshold),
+                    "rel_err": rel_err,
+                    "tolerance": tol,
+                    "correct": correct,
+                    "adoptable": bool(correct and speedup >= speedup_threshold and not receipt.get("contended", False)),
                 })
             except Exception as exc:  # noqa: BLE001
                 results.append({"shape": [m, k, n], "config": name,

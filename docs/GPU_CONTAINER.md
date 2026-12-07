@@ -20,7 +20,13 @@ host venv or the llama server. HELIX stays the harness; the container is its GPU
     docker build -f deploy/gpu/Dockerfile -t helix-gpu:local .
     docker run --rm --runtime nvidia --network host \
       -v $HOME/helix-state:/state helix-gpu:local \
-      gpu-tune --suite small --repeats 3 --state /state
+      --state /state gpu-tune --suite small --repeats 3
+
+Note: `--state` is a global HELIX option and must precede the subcommand.
+A default run refuses to measure when the GPU is already busy: utilization above
+`--max-util` (default 25%) produces an honest abstention receipt. Use
+`--max-util 100` only for a diagnostic; it is flagged `contended: true` and
+`measurement_valid: false`, and nothing is adoptable.
 
 or:
 
@@ -58,6 +64,8 @@ produces wasted runs. Each pass appends a history line; promotion stays advisory
 ## Monitoring
 
 - `gpu-tuning/history.jsonl` - per-run best speedup, adoptable count, failure reason.
+- `contended` / `measurement_valid` - set from GPU utilization at start; contended
+  runs are diagnostic only and can never mark a config adoptable.
 - Receipt `env` block - proves whether a run was inside the container and on which
   torch/CUDA/driver; do not compare cross-environment numbers without this.
 - `gpu_before`/`gpu_after` - device, utilization, memory used, temperature.

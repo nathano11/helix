@@ -942,7 +942,14 @@ function encodeWav(buffer) {
   return data.buffer;
 }
 let recorder = null, recordChunks = [];
+function secureContext() {
+  return Boolean(window.isSecureContext) || ['localhost','127.0.0.1','::1'].includes(location.hostname);
+}
 async function toggleMic() {
+  if (!secureContext()) {
+    feedback('Voice input needs a secure context. Open HELIX through an SSH tunnel to localhost or over HTTPS; plain LAN HTTP blocks the microphone.');
+    return;
+  }
   if (recorder) { recorder.stop(); return; }
   if (!state.identity) { feedback('Sign in to use voice input.'); return; }
   try {

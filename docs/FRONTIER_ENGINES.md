@@ -6,6 +6,16 @@ behavior. Nothing here is required for the classic harness: when the checkout is
 absent, every frontier call reports why it is unavailable and HELIX continues with
 its native ECPP/SIQS arms.
 
+## Architecture split
+
+- Reimann/homonculus is the math research tree: the frontier ECPP/SIQS/IBDWT engines and
+their receipts live there and are treated as a provider.
+- HELIX is the harness for the Qwen model: agent features plus learning primitives. The
+learning-side pieces are NATIVE here (exact Mersenne LL engine, packed int2 MLP export,
+CRC32 artifact/weight guards, CLI/tool surfaces); the heavy math engines are reachable
+through the optional bridge when the provider checkout is installed.
+- Nothing in HELIX silently promotes a provider result into its learned ledger.
+
 ## What is integrated
 
 - qwen_learning/frontier_engines.py - optional bridge with frontier_status(),
@@ -19,6 +29,14 @@ its native ECPP/SIQS arms.
   fails closed on tamper.
 - Harness tool harness_learner_artifacts (status, quantize) for the int2 learner
   artifact path.
+- NATIVE (no external checkout): qwen_learning/mersenne_ll.py - exact Crandall-Fagin
+  IBDWT Lucas-Lehmer with a strict per-step rounding guard and independent dual-radix
+  verification (N2 > N1); CLI mersenne and harness tool harness_mersenne; default
+  exponent cap 300,000 with the same explicit env override.
+- NATIVE (no external checkout): qwen_learning/packed_int2.py - 4-centroid
+  function-space packed 2-bit MLP export (61 bytes for 6-24-3, measured loss metrics,
+  explicitly lossy) and qwen_learning/learner_artifacts.py RollingWeightGuard for
+  CRC32 + atomically saved weight checkpoints that fail closed on tamper.
 
 ## Configuration
 
@@ -75,6 +93,9 @@ gate for combo policy weights is unchanged.
   small factor, honest abstention on a missing checkout.
 - tests/test_learner_artifacts.py - int2 quantization metrics/round-trip, empty input
   rejection, checkpoint round-trip and tamper rejection.
+- tests/test_native_math.py - native Mersenne LL (M2281 shift path, M44497 IBDWT
+  dual-radix, composites rejected), 61-byte int2 MLP export/dequantization, and
+  RollingWeightGuard round-trip + tamper rejection.
 
 ## Current frontier (Round 19 engine receipts, externally measured)
 

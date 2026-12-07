@@ -58,6 +58,8 @@ def build_parser():
                         help="parallel arm processes for --all (1-32)")
     factor.add_argument("--router", default=None,
                         help="contribution study report: order --all attempts by the learned router")
+    mersenne = sub.add_parser("mersenne", help="Native exact HELIX IBDWT Lucas-Lehmer proof for M_p = 2^p - 1")
+    mersenne.add_argument("--exponent", type=int, required=True)
     frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
     frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "factor"))
     frontier.add_argument("--n", default=None, help="integer for prove/factor")
@@ -695,6 +697,21 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "mersenne":
+        from .frontier_engines import _mersenne_safety_cap
+        from .mersenne_ll import prove_mersenne
+        try:
+            cap = _mersenne_safety_cap()
+            if args.exponent < 2:
+                raise ValueError("exponent must be an exact integer >= 2")
+            if args.exponent > cap:
+                raise ValueError(f"exponent exceeds safety cap {cap}; set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT to override")
+            output(prove_mersenne(args.exponent))
+        except ValueError as exc:
+            output({"ok": False, "error": str(exc)})
+            raise SystemExit(1) from None
+        return
+
     if args.command == "frontier":
         from .frontier_engines import (
             FrontierUnavailable,

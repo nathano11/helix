@@ -19,7 +19,8 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "ui_panel_list", "setting_list", "setting_set", "setting_toggle",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
-              "company_tick", "tool_policy_summary", "frontier", "learner_artifacts")
+              "company_tick", "tool_policy_summary", "frontier", "learner_artifacts",
+              "mersenne")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -104,6 +105,9 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
              ["sub"]),
+        tool("harness_mersenne", "Prove/independently verify a Mersenne number M_p = 2^p - 1 with HELIX's native exact IBDWT Lucas-Lehmer engine (dual-radix verification).",
+             {"exponent": {"type": "integer", "minimum": 2, "maximum": 2000000}},
+             ["exponent"]),
         tool("harness_learner_artifacts", "Pack learned scalar artifacts to 2 bits with measured NMSE/R^2 (lossy, not decision-invariant) or report the artifact format status.",
              {"sub": {"type": "string", "enum": ["status", "quantize"]},
               "values": {"type": "array", "items": {"type": "number"}, "maxItems": 4096},
@@ -453,11 +457,24 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                                        float(arguments.get("budget_s", 60.0)))
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor"]}
 
+        if short == "mersenne":
+            from .frontier_engines import _mersenne_safety_cap
+            from .mersenne_ll import prove_mersenne
+            exponent = int(arguments.get("exponent", 0))
+            if exponent < 2:
+                return {"error": "exponent must be an exact integer >= 2"}
+            cap = _mersenne_safety_cap()
+            if exponent > cap:
+                return {"error": f"exponent exceeds safety cap {cap}; set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT to override"}
+            return prove_mersenne(exponent)
+
         if short == "learner_artifacts":
             from .learner_artifacts import quantize_int2
             sub = str(arguments.get("sub", "status"))
             if sub == "status":
-                return {"formats": ["helix-int2-v1"], "quantizer": "4-level Lloyd",
+                return {"formats": ["helix-int2-v1", "homonculus-int2-mlp-v1"],
+                        "quantizer": "4-level Lloyd / 4-centroid MLP",
+                        "native_math": {"mersenne_ll": True, "int2_mlp": True},
                         "decision_invariant": False, "lossy": True}
             if sub == "quantize":
                 values = arguments.get("values")

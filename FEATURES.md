@@ -14,6 +14,8 @@ Every feature a serious harness needs, with its status.
 ## Frontier engines (optional)
 - [x] HELIX_FRONTIER_ROOT bridge to the homonculus checkout: 242-discriminant Weber ECPP (Round 19: unstructured 1,280-bit / 386-digit proven), exact Mersenne Lucas-Lehmer (Round 19: M1,257,787 / 378,632 digits), Rust-AVX2 SIQS (Round 19: 315-bit / 95-digit); harness tool harness_frontier + CLI frontier; honest abstention when absent
 - [x] Portable int2 learner artifact export with measured loss metrics + rolling-CRC32 fail-closed artifact guard (learner_artifacts, harness_learner_artifacts)
+- [x] NATIVE exact Mersenne IBDWT Lucas-Lehmer engine with dual-radix verification (mersenne_ll, CLI mersenne, harness_mersenne)
+- [x] NATIVE 4-centroid packed int2 MLP export (61 B for 6-24-3, explicitly lossy) + RollingWeightGuard weight checkpoints
 
 ## Observation & operations
 - [x] Receipts with independent verification, HMAC-sealed

@@ -137,3 +137,74 @@ class RollingArtifactGuard:
             return True
         except (ValueError, FileNotFoundError, KeyError, OSError):
             return False
+
+
+class RollingWeightGuard:
+    """CRC32 + atomic checkpoint for dicts of NumPy weight arrays.
+
+    The equivalent of the homonculus learner checkpoint guard, native in HELIX:
+    save() writes an npz plus a sidecar CRC over names/shapes/dtypes/bytes;
+    load() recomputes it and fails closed on any tamper instead of partially
+    restoring learner weights.
+    """
+
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(path)
+        self.meta_path = Path(str(self.path) + '.meta.json')
+
+    @staticmethod
+    def _flatten(state: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], list[dict[str, object]]]:
+        arrays: dict[str, np.ndarray] = {}
+        meta: list[dict[str, object]] = []
+        for name in sorted(state):
+            arr = np.ascontiguousarray(np.asarray(state[name]))
+            key = 'a' + str(len(arrays))
+            arrays[key] = arr
+            meta.append({'name': name, 'key': key, 'shape': list(arr.shape), 'dtype': str(arr.dtype)})
+        return arrays, meta
+
+    @staticmethod
+    def checksum(state: dict[str, np.ndarray]) -> int:
+        crc = 0
+        for name in sorted(state):
+            arr = np.ascontiguousarray(np.asarray(state[name]))
+            crc = zlib.crc32(name.encode('utf-8'), crc)
+            crc = zlib.crc32(str(arr.shape).encode('ascii'), crc)
+            crc = zlib.crc32(str(arr.dtype).encode('ascii'), crc)
+            crc = zlib.crc32(arr.tobytes(), crc)
+        return int(crc & 0xFFFFFFFF)
+
+    def save(self, state: dict[str, np.ndarray]) -> dict[str, object]:
+        arrays, meta = self._flatten(state)
+        crc = self.checksum(state)
+        tmp = self.path.with_name(self.path.name + '.tmp')
+        with open(tmp, 'wb') as fh:
+            np.savez(fh, **arrays)
+        self.meta_path.write_text(json.dumps({'crc32': crc, 'tensors': meta}), encoding='utf-8')
+        os.replace(tmp, self.path)
+        return {'path': str(self.path), 'crc32': crc, 'tensors': len(meta)}
+
+    def load(self) -> dict[str, np.ndarray]:
+        if not self.path.exists() or not self.meta_path.exists():
+            raise FileNotFoundError(f'weight checkpoint missing: {self.path}')
+        meta = json.loads(self.meta_path.read_text(encoding='utf-8'))
+        with np.load(self.path, allow_pickle=False) as npz:
+            arrays = {key: npz[key] for key in npz.files}
+        state: dict[str, np.ndarray] = {}
+        for item in meta['tensors']:
+            arr = np.asarray(arrays[item['key']])
+            if list(arr.shape) != list(item['shape']) or str(arr.dtype) != item['dtype']:
+                raise ValueError('weight checkpoint tensor metadata mismatch')
+            state[item['name']] = arr
+        actual = self.checksum(state)
+        expected = int(meta['crc32'])
+        if actual != expected:
+            raise ValueError(f'weight checkpoint CRC mismatch ({actual:#010x} != {expected:#010x}); rollback refused')
+        return state
+
+    def verify(self) -> bool:
+        try:
+            self.load()
+            return True
+        except (ValueError, FileNotFoundError, KeyError, OSError):
+            return False

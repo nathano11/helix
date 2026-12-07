@@ -188,10 +188,13 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..4,000,000). |
 | inference_api_key | HELIX_INFERENCE_API_KEY | str | (empty) | secret | no | Bearer key for HELIX inference clients. |
 | wallet_wif | HELIX_WALLET_WIF | str | (empty) | secret | no | wallet private key, read from the env only; never persisted or echoed |
+| state_dir | HELIX_STATE_DIR | str | state | feature | yes | Python state root for shadow/learning logs. |
 | state | HELIX_STATE | str | (empty) | feature | yes | state directory override for the operator shell scripts (unset = ~/helix-state) |
 | python | HELIX_PYTHON | str | (empty) | feature | yes | python interpreter override for the operator shell scripts (unset = the repo .venv) |
 | llama_port | HELIX_LLAMA_PORT | int | 8091 | feature | yes | llama.cpp server port used by the operator shell scripts and the company worker client |
 | model_alias | HELIX_MODEL_ALIAS | str | qwen4-35b-a3b | feature | yes | model alias sent to the llama.cpp server by the operator shell scripts and the company worker client |
+| spark_learner_url | HELIX_SPARK_LEARNER_URL | str | (empty) | endpoint | yes | Node B split-brain learner base URL. |
+| spark_token | HELIX_SPARK_TOKEN | str | (empty) | secret | no | Bearer token for the Node B learner; never persisted or echoed. |
 | sudo_pass | HELIX_SUDO_PASS | str | (empty) | secret | no | Spark sudo password for the deploy scripts; never persisted or echoed |
 
 (<empty> means the empty string, which the consuming module reads as "unset".)

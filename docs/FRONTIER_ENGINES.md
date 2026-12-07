@@ -105,10 +105,21 @@ gate for combo policy weights is unchanged.
 | Random-1280b / 386-digit unstructured Weber-242 ECPP | proven 77.01 s, independent verify 3.91 s, tamper rejected |
 | M1,257,787 = 1,257,787 bits / 378,632 digits | prove 2,572.6 s + independent verify 1,508.9 s, FFT 75,000/76,800, tamper rejected |
 | Random-1024b / 308-digit unstructured | proven 14.81 s + verify 1.58 s |
+| Round 22 SPSC Rust SIQS (provider engine) | 279b 43.78 s (2.63x vs R19), 303b 178.58 s (2.55x), 315b 357.00 s (2.43x), **323b / 98-digit NEW 777.57 s**, both 162-bit factors ECPP-proven 201 ms |
+| Round 22 rolling CRC32C watchdog (provider engine) | M44497 live 2-cosmic-ray recovery (2 rollbacks, identical max_round_err); M216091 watched prove 25.72 s + dual-radix verify 28.91 s |
 
 The organism reaches these through the same prove/factor paths; HELIX's bridge adds
 budget caps and provenance but does not duplicate the engines. The 2,048-bit
 unstructured probe hit the honest discriminant/backtrack limit and is not claimed.
+
+Round 22 provider-only engine work (lock-free SPSC divisor kernel, cache-line
+alignment/prefetch, u8 half-footprint siever, rolling CRC32C watchdog) lives in the
+Reimann provider, not in HELIX: it is Rust SIMD/host-specific. HELIX's native
+learning path uses its own exact Mersenne LL (dual-radix, no Rust dependency). The
+provider's 323-bit run used 5,500,928 polynomials, above the provider portfolio's
+current 4,500,000 envelope, so the provider must widen that envelope before the
+organism/HELIX bridge can request the 323/330-bit rungs through `factor` (the
+bridge budget cap itself, 1800 s, is sufficient for these measured runs).
 
 ## Safety limits
 

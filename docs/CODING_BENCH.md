@@ -85,3 +85,22 @@ AA-Briefcase v1.1, AutomationBench-AA, HealthBench Professional, GPQA,
 ChartoGraphy and VideoIndex. Each uses its publisher's own tasks, metric and
 scoring protocol. The two recipes above cover DeepSWE and Terminal-Bench.
 [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+
+## Exclusive benchmark runs (single-GPU box)
+
+HELIX, autonomy, company workers and research share one llama-server slot.
+Use the helper to pause new background work, wait for the GPU to drain, run a
+benchmark, and restore the previous settings/research state:
+
+```bash
+HELIX_URL=http://127.0.0.1:8094 HELIX_TOKEN=... \
+HELIX_USER=operator HELIX_PASSWORD=... \
+python scripts/benchmark_exclusive.py --timeout 180 -- \
+  python scripts/benchmark_smoke.py
+```
+
+It prints a JSON receipt. Restoration happens in a finally block even when the
+benchmark fails. The drain is best-effort: an already-running model generation
+cannot be preempted; --timeout bounds the wait (default 180 s) and the script
+still restores autonomy, company workers and continuous research afterward.

@@ -43,7 +43,7 @@ fi
 exec "$HOME/qwen4-spark/build/bin/llama-server" \
   --host 127.0.0.1 --port 8091 --alias qwen4-35b-a3b \
   -m models/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
-  -c 2097152 -np 2 -ngl 99 -fa on -b 4096 -ub 1024 \
+  -c 1048576 -np 1 -ngl 99 -fa on -b 4096 -ub 1024 \
   --mmproj models/vision/mmproj-BF16.gguf \
   -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 2 \

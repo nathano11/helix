@@ -1,0 +1,73 @@
+"""Tests for the optional frontier-engine bridge (homonculus checkout)."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import unittest
+
+from qwen_learning import frontier_engines
+
+
+ROOT = frontier_engines.frontier_root()
+
+
+@unittest.skipIf(ROOT is None, "optional homonculus frontier checkout is not installed")
+class TestFrontierEngines(unittest.TestCase):
+    def test_status_reports_capabilities(self) -> None:
+        status = frontier_engines.frontier_status()
+        self.assertTrue(status["available"], status.get("reason"))
+        self.assertEqual(Path(status["root"]), ROOT)
+        engines = status["engines"]
+        self.assertEqual(engines["weber_extended_polynomials"], 126)
+        self.assertEqual(engines["weber_total_discriminants"], 242)
+        self.assertIsInstance(engines["rust_kernels_active"], bool)
+        self.assertTrue(engines["ibdwt_fft"])
+
+    def test_mersenne_certificate_is_verified(self) -> None:
+        out = frontier_engines.mersenne_certificate(2281)
+        self.assertTrue(out["proven"])
+        self.assertTrue(out["certificate_verified"])
+        self.assertEqual(out["digits"], len(str(2 ** 2281 - 1)))
+        self.assertIn("lucas_lehmer", str(out["method"]))
+
+    def test_prove_prime_small(self) -> None:
+        p = 633825300114114700748353858799
+        out = frontier_engines.prove_prime(p, budget_s=10.0)
+        self.assertTrue(out["proven"])
+        self.assertTrue(out["certificate_verified"])
+        self.assertEqual(out["bits"], p.bit_length())
+        self.assertIn("provenance", out)
+
+    def test_factor_small_semiprime(self) -> None:
+        p = 633825300114114700748353858799
+        q = 633825300114114700748353858813
+        while True:
+            n = p * q
+            if n % p == 0:
+                break
+            q += 2
+        out = frontier_engines.factor(n, budget_s=20.0)
+        self.assertEqual(out["engine"], "homonculus:siqs_portfolio")
+        self.assertEqual(out["bits"], n.bit_length())
+        if out["complete"]:
+            self.assertEqual(__import__("math").prod(int(f) for f in out["factors"]), n)
+
+    def test_unavailable_checkout_abstains_honestly(self) -> None:
+        old = os.environ.get("HELIX_FRONTIER_ROOT")
+        os.environ["HELIX_FRONTIER_ROOT"] = str(Path(__file__).resolve().parent / "does-not-exist")
+        try:
+            status = frontier_engines.frontier_status()
+            self.assertFalse(status["available"])
+            self.assertTrue(status["reason"])
+            with self.assertRaises(frontier_engines.FrontierUnavailable):
+                frontier_engines.prove_prime(101)
+        finally:
+            if old is None:
+                os.environ.pop("HELIX_FRONTIER_ROOT", None)
+            else:
+                os.environ["HELIX_FRONTIER_ROOT"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()

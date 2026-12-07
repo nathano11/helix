@@ -43,6 +43,8 @@ python -B -m qwen_learning batch examples/batch.json --batch-size 8
 python -B -m qwen_learning tune-batches examples/tuning-training.json examples/tuning-validation.json
 python -B -m qwen_learning batch examples/batch.json --batch-size auto
 python -B -m qwen_learning factor 4294967297 --strategy wheel_trial
+python -B -m qwen_learning frontier status
+python -B -m qwen_learning frontier mersenne --exponent 2281
 python -B -m qwen_learning organism examples/factor.json --generations 3 --workers 8
 python -B -m qwen_learning factor 10403 --all --workers 8 --no-baseline
 python -B -m qwen_learning contribution --output state-live/contribution.json --workers 8
@@ -78,6 +80,7 @@ Every switch below is a measured experiment: unset means the classic behavior, b
 | HELIX_PROMPT_AB | Prompt variant A/B in the auto flow |
 | HELIX_GPU_ECM | Fused batch-ECM GPU kernel (measured 3.4-7.9x Blackwell) |
 | HELIX_ADAPTIVE_PARAMS + HELIX_ADAPTIVE_STATE | Failure-adaptive SIQS band parameters |
+| HELIX_FRONTIER_ROOT | Optional frontier engine checkout (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS); unset = honest abstention. See docs/FRONTIER_ENGINES.md |
 | HELIX_GUIDED_BUDGETS | Measured proposal-budget guidance |
 | HELIX_NOTE_POLICY | Neverending note-policy pruning |
 | HELIX_VISION_SOURCE_URL | The organism's camera source (observe action) |

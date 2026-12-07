@@ -19,7 +19,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "ui_panel_list", "setting_list", "setting_set", "setting_toggle",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
-              "company_tick", "tool_policy_summary")
+              "company_tick", "tool_policy_summary", "frontier", "learner_artifacts")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -98,6 +98,17 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {}, []),
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
+        tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS). Reports honest unavailability when the research checkout is absent.",
+             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "factor"]},
+              "n": {"type": "integer", "minimum": 2},
+              "exponent": {"type": "integer", "minimum": 2},
+              "budget_s": {"type": "number", "minimum": 1, "maximum": 1800}},
+             ["sub"]),
+        tool("harness_learner_artifacts", "Pack learned scalar artifacts to 2 bits with measured NMSE/R^2 (lossy, not decision-invariant) or report the artifact format status.",
+             {"sub": {"type": "string", "enum": ["status", "quantize"]},
+              "values": {"type": "array", "items": {"type": "number"}, "maxItems": 4096},
+              "include_payload": {"type": "boolean"}},
+             ["sub"]),
         tool("harness_tool_define", "Declare a bounded extension tool composed only of existing gated harness calls and read-only commands (no code). It becomes callable as ext_<name>.",
              {"name": {"type": "string", "description": "Lowercase name matching ^[a-z][a-z0-9_]{1,31}$; exposed to you as ext_<name>."},
               "description": {"type": "string", "description": "At most 200 characters; your schema prefixes it with 'Agent-declared tool: '."},
@@ -421,6 +432,43 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                                       task=str(arguments.get("task", "")),
                                       actor="agent")
             return company.tick(state_dir)
+        if short == "frontier":
+            from .frontier_engines import (
+                FrontierUnavailable,
+                factor as frontier_factor,
+                mersenne_certificate as frontier_mersenne,
+                prove_prime as frontier_prove,
+                frontier_status,
+            )
+            sub = str(arguments.get("sub", "status"))
+            if sub == "status":
+                return frontier_status()
+            if sub == "prove":
+                return frontier_prove(int(arguments.get("n", 0)),
+                                      float(arguments.get("budget_s", 30.0)))
+            if sub == "mersenne":
+                return frontier_mersenne(int(arguments.get("exponent", 0)))
+            if sub == "factor":
+                return frontier_factor(int(arguments.get("n", 0)),
+                                       float(arguments.get("budget_s", 60.0)))
+            return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor"]}
+
+        if short == "learner_artifacts":
+            from .learner_artifacts import quantize_int2
+            sub = str(arguments.get("sub", "status"))
+            if sub == "status":
+                return {"formats": ["helix-int2-v1"], "quantizer": "4-level Lloyd",
+                        "decision_invariant": False, "lossy": True}
+            if sub == "quantize":
+                values = arguments.get("values")
+                if not isinstance(values, list) or not values or len(values) > 4096:
+                    return {"error": "values must be a non-empty list of at most 4096 numbers"}
+                payload = quantize_int2(values)
+                if not arguments.get("include_payload", False):
+                    payload.pop("q2_hex", None)
+                return payload
+            return {"error": "unknown learner_artifacts subcommand", "allowed": ["status", "quantize"]}
+
         if short == "tool_policy_summary":
             try:
                 from . import tool_policy

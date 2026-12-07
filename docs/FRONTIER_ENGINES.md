@@ -1,0 +1,84 @@
+# Frontier engines in HELIX
+
+HELIX can optionally borrow the stronger math engines from the homonculus research
+checkout (Reimann) while keeping its own gates, receipts and honest-abstention
+behavior. Nothing here is required for the classic harness: when the checkout is
+absent, every frontier call reports why it is unavailable and HELIX continues with
+its native ECPP/SIQS arms.
+
+## What is integrated
+
+- qwen_learning/frontier_engines.py - optional bridge with frontier_status(),
+  prove_prime(n, budget_s), mersenne_certificate(exponent),
+  factor(n, budget_s) and engine_report().
+- Harness tool harness_frontier (subcommands status, prove, mersenne, factor) so the
+  model loop can use the engines through the same tool path as every other gated tool.
+- CLI: python -B -m qwen_learning frontier status|prove|mersenne|factor.
+- qwen_learning/learner_artifacts.py - packed int2 quantization for learned scalar
+  artifacts (lossy, with measured NMSE/R^2) and a rolling-CRC32 artifact guard that
+  fails closed on tamper.
+- Harness tool harness_learner_artifacts (status, quantize) for the int2 learner
+  artifact path.
+
+## Configuration
+
+| Env var | Meaning |
+| --- | --- |
+| HELIX_FRONTIER_ROOT | Path to the homonculus checkout (the directory containing
+  homonculus/). If unset, a sibling checkout named Reimann next to the HELIX repo is
+  tried. |
+
+When the checkout or its optional dependencies (numpy, mpmath, gmpy2, torch) are
+missing, frontier_status() returns available: false with a reason and every call
+raises FrontierUnavailable instead of silently claiming a weaker result.
+
+## Provenance and gates
+
+- Results carry engine: homonculus:... and provenance: external:homonculus.
+- proven / certificate_verified are the external engine's booleans; HELIX does not
+  promote them into its learned-artifact ledger or strategy memory. Any HELIX gate
+  that wants to consume a frontier result must verify it under its own contract first.
+- The helper is bounded: prove/factor budgets are clamped (prove <= 300 s, factor
+  <= 1800 s), inputs must be exact integers >= 2, and no network is used.
+
+## Examples
+
+    python -B -m qwen_learning frontier status
+    python -B -m qwen_learning frontier mersenne --exponent 2281
+    python -B -m qwen_learning frontier prove --n 633825300114114700748353858799 --budget-s 10
+    python -B -m qwen_learning frontier factor --n 4294967297 --budget-s 60
+
+Harness tool call (from the model loop):
+
+    {"name": "harness_frontier", "arguments": {"sub": "mersenne", "exponent": 2281}}
+
+## Learner artifacts (portable, no external checkout needed)
+
+    from qwen_learning.learner_artifacts import quantize_int2, dequantize_int2, RollingArtifactGuard
+
+    payload = quantize_int2(weights_list)      # lossy; metrics included; decision_invariant=False
+    value = dequantize_int2(payload)
+    guard = RollingArtifactGuard("state/learned-artifact.json")
+    guard.save({"weights": payload})
+    loaded = guard.load()                       # raises on any tamper/corruption
+
+int2 is explicitly lossy (NMSE/R^2 are measured, and the payload says
+lossy: true, decision_invariant: false). The existing int8 decision-invariant
+gate for combo policy weights is unchanged.
+
+## Tests
+
+- tests/test_frontier_engines.py - status/capabilities, Mersenne LL, general proof,
+  small factor, honest abstention on a missing checkout.
+- tests/test_learner_artifacts.py - int2 quantization metrics/round-trip, empty input
+  rejection, checkpoint round-trip and tamper rejection.
+
+## Limits
+
+- The frontier checkout is optional and platform-specific (the Rust kernels are
+  host-compiled); on the Spark deployment the checkout is absent, so frontier calls
+  honestly abstain while the classic harness keeps working.
+- These engines are external evidence, not HELIX-native certificates; do not relabel
+  them as HELIX proofs.
+- The int2 artifact path is lossy; only the int8 combo-policy gate is decision-invariant.
+

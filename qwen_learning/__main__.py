@@ -58,6 +58,11 @@ def build_parser():
                         help="parallel arm processes for --all (1-32)")
     factor.add_argument("--router", default=None,
                         help="contribution study report: order --all attempts by the learned router")
+    frontier = sub.add_parser("frontier", help="Optional external frontier math engines (242-discriminant Weber ECPP, Mersenne LL, Rust SIQS)")
+    frontier.add_argument("frontier_op", choices=("status", "prove", "mersenne", "factor"))
+    frontier.add_argument("--n", default=None, help="integer for prove/factor")
+    frontier.add_argument("--exponent", type=int, default=None, help="Mersenne exponent for mersenne")
+    frontier.add_argument("--budget-s", type=float, default=30.0, help="bounded time budget (1..1800 s)")
     contribution = sub.add_parser("contribution",
                                   help="Measure when each factor strategy wins and save routing priors")
     contribution.add_argument("--output", default=None, help="write the full study report JSON here")
@@ -690,6 +695,36 @@ def main():
         if code:
             raise SystemExit(code)
         return
+    if args.command == "frontier":
+        from .frontier_engines import (
+            FrontierUnavailable,
+            factor as frontier_factor,
+            frontier_status,
+            mersenne_certificate as frontier_mersenne,
+            prove_prime as frontier_prove,
+        )
+        try:
+            op = args.frontier_op
+            if op == "status":
+                result = frontier_status()
+            elif op == "prove":
+                if args.n is None:
+                    raise ValueError("frontier prove requires --n")
+                result = frontier_prove(int(args.n), args.budget_s)
+            elif op == "mersenne":
+                if args.exponent is None:
+                    raise ValueError("frontier mersenne requires --exponent")
+                result = frontier_mersenne(args.exponent)
+            else:
+                if args.n is None:
+                    raise ValueError("frontier factor requires --n")
+                result = frontier_factor(int(args.n), args.budget_s)
+        except (ValueError, FrontierUnavailable) as exc:
+            output({"ok": False, "error": str(exc)})
+            raise SystemExit(1) from None
+        output(result)
+        return
+
     if args.command == "settings":
         try:
             output(settings_command(args.state, args.settings_op,

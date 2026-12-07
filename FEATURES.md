@@ -11,6 +11,10 @@ Every feature a serious harness needs, with its status.
 - [x] Streaming (SSE) chat with live tokens-per-second (real upstream
       token stream; /api/chat-stream; honest single-reply fallback flag)
 
+## Frontier engines (optional)
+- [x] HELIX_FRONTIER_ROOT bridge to the homonculus checkout: 242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS; harness tool harness_frontier + CLI frontier; honest abstention when absent
+- [x] Portable int2 learner artifact export with measured loss metrics + rolling-CRC32 fail-closed artifact guard (learner_artifacts, harness_learner_artifacts)
+
 ## Observation & operations
 - [x] Receipts with independent verification, HMAC-sealed
 - [x] Action log (agent-actions.jsonl - nothing silent)

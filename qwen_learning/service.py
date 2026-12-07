@@ -81,6 +81,14 @@ class _LoginFailed(Exception):
     """The supplied username/password did not match."""
 
 
+class _LoginThrottled(Exception):
+    """Too many failed sign-ins from this remote; retry later."""
+
+    def __init__(self, retry_after):
+        self.retry_after = int(max(1, retry_after))
+        super().__init__("Too many failed sign-in attempts; retry later.")
+
+
 class _Forbidden(Exception):
     """The current session role cannot perform this action."""
 
@@ -123,6 +131,8 @@ class ServiceApp:
         self._geometry_engine = None
         self._research = None
         self._research_lock = threading.Lock()
+        self._login_failures = {}
+        self._login_lock = threading.Lock()
         self._active_instance = "helix"
         self._rate_limiter = None
         self._service_metrics = None
@@ -389,6 +399,9 @@ class ServiceApp:
         except _LoginFailed as exc:
             self._metric("failures_total")
             return self._json(401, {"error": str(exc)[:200]})
+        except _LoginThrottled as exc:
+            self._metric("failures_total")
+            return self._json(429, {"error": str(exc), "retry_after": exc.retry_after})
         except _Forbidden:
             self._metric("failures_total")
             return self._json(403, {"error": "This account is not an operator."})
@@ -1418,6 +1431,31 @@ class ServiceApp:
             pass
         return chat_id
 
+    def _login_key(self, name, remote):
+        return (str(remote or "local")[:80], str(name or "")[:32].lower())
+
+    def _check_login_throttle(self, name, remote):
+        import time
+        key = self._login_key(name, remote)
+        now = time.time()
+        window = 300.0
+        limit = 5
+        with self._login_lock:
+            attempts = [stamp for stamp in self._login_failures.get(key, []) if now - stamp < window]
+            self._login_failures[key] = attempts
+            if len(attempts) >= limit:
+                raise _LoginThrottled(max(1, int(window - (now - attempts[0]))))
+
+    def _record_login_failure(self, name, remote):
+        import time
+        key = self._login_key(name, remote)
+        with self._login_lock:
+            self._login_failures.setdefault(key, []).append(time.time())
+
+    def _clear_login_failures(self, name, remote):
+        with self._login_lock:
+            self._login_failures.pop(self._login_key(name, remote), None)
+
     def _user_login(self, payload, remote=None):
         users = self._user_module()
         if users is None:
@@ -1426,12 +1464,15 @@ class ServiceApp:
         password = payload.get("password")
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
+        self._check_login_throttle(name, remote)
         result = users.login(name, password, state_dir=Path(self.workflow.state_dir),
                              remote=remote)
         if not isinstance(result, dict):
             raise ValueError("login failed")
         if not result.get("ok"):
+            self._record_login_failure(name, remote)
             raise _LoginFailed(str(result.get("error", "invalid name or password")))
+        self._clear_login_failures(name, remote)
         return result
 
     def _user_register(self, headers, payload):

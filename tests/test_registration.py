@@ -28,6 +28,14 @@ class RegistrationTests(unittest.TestCase):
             "POST", "/api/user/register", headers, json.dumps(payload).encode())
         return code, json.loads(raw)
 
+    def login_attempt(self, name, password, remote=None):
+        code, _, raw = self.app.handle(
+            "POST", "/api/user/login",
+            {"Host": f"127.0.0.1:{self.app.port}", "X-Qwen-Token": "ui-token",
+             "Content-Type": "application/json"},
+            json.dumps({"name": name, "password": password}).encode(), remote=remote)
+        return code, json.loads(raw)
+
     def login(self, name, password):
         code, _, raw = self.app.handle(
             "POST", "/api/user/login",
@@ -52,6 +60,18 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(self.call({"name": "founder", "password": "founder-pass-123"})[0], 200)
         session = self.login("founder", "founder-pass-123")
         self.assertEqual(session["role"], "operator")
+
+
+    def test_failed_logins_are_throttled_per_remote(self):
+        self.assertEqual(self.call({"name": "founder", "password": "founder-pass-123"})[0], 200)
+        for _ in range(5):
+            code, _ = self.login_attempt("founder", "wrong-password", remote="10.0.0.9")
+            self.assertEqual(code, 401)
+        code, data = self.login_attempt("founder", "founder-pass-123", remote="10.0.0.9")
+        self.assertEqual(code, 429, data)
+        self.assertGreaterEqual(data["retry_after"], 1)
+        code, data = self.login_attempt("founder", "founder-pass-123", remote="10.0.0.10")
+        self.assertEqual(code, 200, data)
 
 
 if __name__ == "__main__":

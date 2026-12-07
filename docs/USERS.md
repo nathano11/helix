@@ -355,3 +355,12 @@ service-side tests cover the 429 paths on `/api/chat` and
 `/api/chat-stream`, the operator-only `/api/user/audit` route, the
 legacy token operator path before accounts exist, and remote-address recording
 through a real login.
+
+
+## Failed-login throttle
+
+The HTTP serve keeps a bounded in-process failure counter per remote address
+and account name: five failed sign-ins within five minutes return HTTP 429
+with a retry_after value. A successful login clears that key; another remote is
+unaffected. The counter resets on service restart and is not a persistent
+lockout store (the CLI is not affected).

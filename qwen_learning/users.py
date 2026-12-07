@@ -37,7 +37,9 @@ session token or chat content. login_audit() returns the newest-first events.
 Honest limits: file mode 0600 is best effort on Windows; the last-operator
 rule protects against lockout but this is still a local trust boundary, not
 a secret store. The chat limiter and the login audit are both in-process and
-bounded, not a distributed throttle or an indefinite history. See
+bounded, not a distributed throttle or an indefinite history. The serve adds a
+per-remote+name failed-login throttle (5 failures / 5 minutes, in-process) so
+LAN brute force is slowed without persistent lockout state. See
 docs/USERS.md.
 """
 from __future__ import annotations

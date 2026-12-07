@@ -41,13 +41,21 @@ Against Node B's live `23.0 GiB` headroom (1×1M MTP Qwen-35B resident):
    - `dino_v3_fp32` (`1,215.2 MB`): `int4_group` → `161.9 MB` (`7.50×`, `cos=0.9938`); `int4_svd` → `176.2 MB` (`6.89×`, `cos=0.9948`); `svd_int2_130x` → `10.0 MB` (`121.4×`, `cos=0.4514` zero-shot).
    - `birefnet_fp16` (`444.4 MB`): `int4_group` → `121.9 MB` (`3.65× vs fp16 / 7.24× vs fp32`, `cos=0.9951`); `int4_svd` → `134.4 MB` (`cos=0.9959`); `svd_int2_130x` → `12.0 MB` (`131.0×` compressed layers).
    - `qwen25_1.5b_bf16` (`3,087.4 MB`): `int4_group` → `820.3 MB` (`7.53× vs fp32`, `cos=0.9950`); `int4_svd` → `862.2 MB` (`cos=0.9954`); `svd_int4` → `47.3 MB` (`130.67× vs fp32`); `svd_int2_130x` → `47.7 MB` (`129.57× vs fp32`).
-4. **RTX 5090 CUDA Kernel Benchmark (`4096×11008` FFN)**:
+   - `z_image_turbo_bf16` (`12,309.8 MB` 6B DiT): `int4_group` → `3,271.3 MB` (`3.76× vs bf16 / 7.53× vs fp32`, `cos=0.9946`, `46.2 dB`); `svd_int2_130x` → `191.1 MB` (`64.41× vs bf16 / 128.81× vs fp32`, `130.21×` compressed layers, `cos=0.5489`, `27.95 dB`).
+4. **Matrix-Free GPU Sparse Krylov (Conjugate Gradient, $J^T J$-Free) + Packed `int2` Nibble-LUT Continuous Learner (`qwen_learning/sparse_krylov_learner.py`)**:
+   - Closes the open item noted in `HANDOFF_2026-12-07.md` ("continuous sparse int2 meta-scorer port"): solves `(X^T X + lambda I) W = X^T Y` directly via CUDA CSR SpMV without forming $X^T X$, packs weights to 2-bit with zero-exact 4-centroid adaptive codebooks + CRC32 `RollingWeightGuard`, and scores sparse vectors in `~2.7 µs/sample` with zero full-vector unpack.
+   - Live RTX 5090 measurements (`scripts/train_sparse_krylov_262k.py`):
+     - `frontier-meta-262k` (certified Node A episodes, 262,144 × 6): `53.0 MB` VRAM vs `274.9 GB` dense $J^T J$ (**5,186× less VRAM**), `396 KB` packed `int2` (`64 KB/output`), **`train_r2_int2 = 0.9885`**, `val_mse = 0.2349`, read-only `frozen_eval_mse = 0.2286`.
+     - `scale_262k_gpu` (`P = 262,144`, `N = 8,192`, `6` outputs): **`0.039s`** (13 CG iters), `65.4 MB` vs `274.9 GB` (**4,203× less VRAM**), `2.91 µs/sample`.
+     - `scale_1m_gpu` (`P = 1,048,576`, `N = 8,192`, `6` outputs = 6.29M params): **`0.035s`** (13 CG iters), `222.7 MB` vs `4,398.0 GB` (**19,750× less VRAM**), `256 KB/output` int2, `2.66 µs/sample`.
+   - Read-only check confirmed `C:\code\Reimann\homonculus` Round 28 (`neural_sieve_surgeon.py`, `gpu_ibdwt_ll.py`, `gnfs_engine.py`, `homonculus_kernels.dll`) is live and aligned on the exact `262,144`-dim `64 KB` packed-`int2` format.
+5. **RTX 5090 CUDA Kernel Benchmark (`4096×11008` FFN)**:
    - `fp8_scaled_mm`: `0.0495 ms` (**7.85× vs fp32**, **4.17× vs bf16**).
    - `svd_bf16_cached` (`18.3×` VRAM): `0.1389 ms` (**2.80× vs fp32**, **1.49× vs bf16**).
    - `svd_int2` (`130.23×` VRAM): `1.38 MB` vs `180.36 MB` fp32 (eager unpack `0.923 ms`; async ping-pong decode into scratch recovers `svd_bf16_cached` speed).
 
 ## Tests Verified
-- `pytest -q tests/test_neural_compress.py tests/test_split_brain.py tests/test_split_brain_bundle.py tests/test_training_budget.py tests/test_training_job.py tests/test_frontier_episodes.py tests/test_frontier_engines.py`: **33 passed in 13.34s**.
+- `pytest -q tests/test_sparse_krylov_learner.py tests/test_neural_compress.py tests/test_split_brain.py tests/test_split_brain_bundle.py tests/test_training_budget.py tests/test_training_job.py tests/test_frontier_episodes.py tests/test_frontier_engines.py`: **36 passed**.
 
 ## Blockers / Next Operational Step
 - Passwordless SSH from this Windows workstation to `nollspark@192.168.68.63` returned `Permission denied` (`BatchMode=yes`), so bundles/deltas are cleanly staged in `state/split-brain/` ready for owner-authorized `scp`/`rsync` sync to Node B.

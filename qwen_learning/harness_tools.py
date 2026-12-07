@@ -100,11 +100,12 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
         tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2 SIQS). Reports honest unavailability when the research checkout is absent.",
-             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]},
+             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched", "verify_ecpp"]},
               "n": {"type": "integer", "minimum": 2},
               "exponent": {"type": "integer", "minimum": 2},
               "budget_s": {"type": "number", "minimum": 1, "maximum": 1800},
-              "use_gpu": {"type": "boolean"}},
+              "use_gpu": {"type": "boolean"},
+              "certificate": {"type": "object"}},
              ["sub"]),
         tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, submit or query a prompt. The agent can edit workflows here and run them when ComfyUI is configured.",
              {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
@@ -455,6 +456,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 factor_spsc as frontier_factor_spsc,
                 mersenne_certificate as frontier_mersenne,
                 mersenne_watched as frontier_mersenne_watched,
+                verify_ecpp as frontier_verify_ecpp,
                 prove_prime as frontier_prove,
                 frontier_status,
             )
@@ -475,6 +477,9 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                                             use_gpu=bool(arguments.get("use_gpu", True)))
             if sub == "mersenne_watched":
                 return frontier_mersenne_watched(int(arguments.get("exponent", 0)))
+            if sub == "verify_ecpp":
+                return frontier_verify_ecpp(int(arguments.get("n", 0)),
+                                            arguments.get("certificate") or {})
             return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "factor", "spsc_factor", "mersenne_watched"]}
 
         if short == "comfyui":

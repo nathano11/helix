@@ -166,3 +166,10 @@ bridge/CLI/tool, and reports the provider `backend`, device, and timing fields.
 The 364-bit target fits the 1,800 s bridge budget; set a larger `--budget-s`
 only deliberately. No HELIX code path claims these external receipts as its own
 learned artifact.
+
+### Independent ECPP certificate verification
+
+`frontier verify_ecpp` / `harness_frontier {sub: "verify_ecpp", n, certificate}`
+recomputes a provider ECPP certificate with the provider's independent verifier and
+returns only a boolean/provenance result. HELIX does not adopt the certificate or
+the proof into its learned artifacts; it is external evidence.

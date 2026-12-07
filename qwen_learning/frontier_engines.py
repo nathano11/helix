@@ -146,7 +146,7 @@ def frontier_status() -> dict[str, Any]:
     except FrontierUnavailable as exc:
         return {"available": False, "root": str(root), "reason": str(exc), "engines": {}}
     extra: dict[str, Any] = {"spsc_siqs": False, "gpu_siqs": False,
-                             "ibdwt_watchdog": False}
+                             "ecpp_verifier": False, "ibdwt_watchdog": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
         fn = getattr(siqs_mod, "siqs_factor_spsc", None)
@@ -157,6 +157,7 @@ def frontier_status() -> dict[str, Any]:
     try:
         bridge_mod = _provider_module("homonculus.helix_math_bridge")
         extra["ibdwt_watchdog"] = hasattr(bridge_mod, "_mersenne_ll_ibdwt_watched")
+        extra["ecpp_verifier"] = hasattr(bridge_mod, "verify_ecpp_certificate")
     except FrontierUnavailable:
         pass
     report.update(extra)
@@ -193,6 +194,23 @@ def prove_prime(n: int, budget_s: float = 30.0) -> dict[str, Any]:
     out = _summary(cert)
     out.update({"n": str(n), "bits": n.bit_length()})
     return out
+
+
+def verify_ecpp(n: int, certificate: dict[str, Any]) -> dict[str, Any]:
+    """Independently verify a provider ECPP certificate (no certificate adoption)."""
+    if type(n) is not int or n < 2:
+        raise ValueError("n must be an exact integer >= 2")
+    if not isinstance(certificate, dict):
+        raise ValueError("certificate must be a JSON object")
+    bridge = _provider_module("homonculus.helix_math_bridge")
+    fn = getattr(bridge, "verify_ecpp_certificate", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider verify_ecpp_certificate is unavailable")
+    verified = bool(fn(n, certificate))
+    return {"engine": "homonculus:ecpp_verifier", "n": str(n),
+            "bits": n.bit_length(), "verified": verified,
+            "certificate_verified": verified,
+            "provenance": "external:homonculus; certificate verified by the provider, not adopted into HELIX learned artifacts"}
 
 
 def mersenne_certificate(exponent: int) -> dict[str, Any]:

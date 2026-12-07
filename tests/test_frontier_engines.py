@@ -25,6 +25,7 @@ class TestFrontierEngines(unittest.TestCase):
         self.assertTrue(engines["ibdwt_fft"])
         self.assertIsInstance(engines["gpu_siqs"], bool)
         self.assertIsInstance(engines["spsc_siqs"], bool)
+        self.assertIsInstance(engines["ecpp_verifier"], bool)
 
     def test_mersenne_certificate_is_verified(self) -> None:
         out = frontier_engines.mersenne_certificate(2281)
@@ -84,6 +85,18 @@ class TestFrontierEngines(unittest.TestCase):
                 os.environ.pop("HELIX_FRONTIER_ROOT", None)
             else:
                 os.environ["HELIX_FRONTIER_ROOT"] = old
+
+
+    def test_ecpp_certificate_verifier_rejects_tampering(self) -> None:
+        hub = frontier_engines._load_hub()
+        certificate = hub.prove_prime(101, time_budget_s=5.0)
+        self.assertTrue(certificate.get("proven"))
+        out = frontier_engines.verify_ecpp(101, certificate)
+        self.assertTrue(out["verified"])
+        self.assertTrue(out["certificate_verified"])
+        forged = dict(certificate)
+        forged["proven"] = False
+        self.assertFalse(frontier_engines.verify_ecpp(101, forged)["verified"])
 
 
 if __name__ == "__main__":

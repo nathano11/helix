@@ -58,11 +58,11 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_goals_list", "List the long-term goals.",
              {}, []),
         tool("harness_doc", "Read the harness's own documentation (README, API, FEATURES, docs/*).",
-             {"name": {"type": "string", "description": "Doc name: README.md, API.md, FEATURES.md, or docs/X.md."}}, ["name"]),
+             {"name": {"type": "string", "description": "Doc name: README.md, API.md, FEATURES.md, or a guide in docs/ such as SETTINGS.md or USERS.md."}}, ["name"]),
         tool("harness_http", "Make an HTTP request and read the response (bounded; credentials are yours to pass, results are data).",
              {"url": {"type": "string"}, "method": {"type": "string", "enum": ["GET", "POST"]},
               "body": {"type": "string"}, "headers": {"type": "object"}}, ["url"]),
-        tool("harness_browse", "Fetch a page and extract its title and links.",
+        tool("harness_browse", "Open a web page and read it: its title, the text a person would see, and its links.",
              {"url": {"type": "string"}}, ["url"]),
         tool("harness_exec", "Request a terminal command on the operator's machine (the exec bridge approves ask-mode).",
              {"command": {"type": "string"},
@@ -270,16 +270,23 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
         if short == "doc":
             from pathlib import Path as _P
             name = str(arguments.get("name", ""))
+            if name.startswith("docs/"):
+                name = name[len("docs/"):]  # the guides live in docs/; either spelling works
             if "/" in name or "\\" in name or name.startswith("."):
                 return {"error": "doc names are plain file names only"}
             allowed = {"README.md", "API.md", "FEATURES.md"}
-            root = _P(state_dir).parent.parent
-            candidate = root / name
-            if name not in allowed and not str(candidate).startswith(str((root / "docs").resolve())):
-                return {"error": "unknown doc", "allowed": sorted(allowed) + ["docs/*.md"]}
-            if not candidate.is_file():
-                return {"error": "doc not found", "name": name}
-            return {"name": name, "text": candidate.read_text(encoding="utf-8", errors="replace")[:12000]}
+            # The manuals ship beside the package (the checkout root and its
+            # docs folder), wherever the state directory happens to live.
+            roots = [_P(__file__).resolve().parent.parent, _P(state_dir).parent.parent]
+            guides = sorted({path.name for root in roots for path in (root / "docs").glob("*.md")})
+            if name not in allowed and name not in guides:
+                return {"error": "unknown doc", "allowed": sorted(allowed) + guides}
+            for root in roots:
+                candidate = root / name if name in allowed else root / "docs" / name
+                if candidate.is_file():
+                    return {"name": name,
+                            "text": candidate.read_text(encoding="utf-8", errors="replace")[:12000]}
+            return {"error": "doc not found", "name": name}
         if short == "http":
             from .agent import http_request
             with __import__("qwen_learning.computer", fromlist=["activity"]).activity(

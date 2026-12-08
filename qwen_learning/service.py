@@ -21,6 +21,10 @@ from .research_scheduler import ResearchBusy, ResearchScheduler
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
 import re as _re
 _CHAT_ID_RE = _re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# A chat message is a command only when it starts (after any leading spaces)
+# with a slash and a lower-case word. A file path or a fraction also starts
+# with a slash, and those are ordinary messages for the model.
+_COMMAND_RE = _re.compile(r"\s*/[a-z]+(?:\s|$)")
 
 
 def _env_context_tokens():
@@ -45,10 +49,33 @@ def _script_json(value):
 
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
                              "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
-                             "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail"})
+                             "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
+                             "/api/chat-stop", "/api/autonomy",
+                             "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
+
+# The page token is printed into the page, so everyone who can open the page
+# holds it. Until the first account exists (or with multiuser off) that token
+# is the legacy operator and every endpoint behaves as it always has. Once
+# people sign in, OPEN_PATHS still answer without a session, a signed-in
+# member may use MEMBER_GETS and MEMBER_POSTS, and every other endpoint needs
+# an operator. Handlers that check the role themselves keep doing so.
+OPEN_PATHS = frozenset({"/api/user/me", "/api/user/login", "/api/user/register", "/api/user/logout",
+                        "/api/user/magic"})
+MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tools", "/api/learned",
+                         "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
+                         "/api/company", "/api/autonomy", "/api/tool-policy", "/api/research",
+                         "/api/memory/stats"})
+MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
+                          "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
+                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/geometry"})
+# Slash commands a member may type. They act on that person's own chat folder
+# or only read; the rest change what HELIX has learned or reach other machines.
+MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
+                             "/search", "/goals", "/note", "/mail", "/brain", "/bench"})
+FORWARDED_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host", "via")
 
 POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
-              "/api/chat-stream", "/api/vision", "/api/mcp",
+              "/api/chat-stream", "/api/chat-stop", "/api/vision", "/api/mcp",
               "/api/voice/transcribe", "/api/voice/speak",
               "/api/exec/request", "/api/exec/result", "/api/tool-doc",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
@@ -140,6 +167,13 @@ class ServiceApp:
         self._login_failures = {}
         self._login_lock = threading.Lock()
         self._magic_requests = {}
+        # Creating an account decides who the first operator is: one at a time.
+        self._account_lock = threading.Lock()
+        # Replies being streamed right now: stream id -> (cancel, owner name,
+        # legacy flag). POST /api/chat-stop looks a reply up here.
+        self._live_turns = {}
+        self._live_turns_lock = threading.Lock()
+        self._memory_lock = threading.Lock()
         self._foreground_token = None
         self._active_instance = "helix"
         self._rate_limiter = None
@@ -191,6 +225,10 @@ class ServiceApp:
             return self._json(429, {"error": "Rate limit exceeded; wait for the bucket to refill"})
         self._metric("requests_total")
         self._metric("requests_" + path.partition("?")[0].strip("/").replace("/", "_").replace(".", "_"))
+        denied = self._access_denied(method, path.partition("?")[0], headers, remote)
+        if denied is not None:
+            self._metric("failures_total")
+            return denied
         if method == "GET" and path == "/metrics":
             from .ops import Metrics
             text = Metrics(self).render()
@@ -396,9 +434,10 @@ class ServiceApp:
             return self._json(413, {"error": "Request body too large"})
         # Research controls have their own lock and must work while a chat
         # stream or solve job is in progress, including an immediate stop.
-        # Sign-in, saved chats, voice, media status, settings and tool docs
-        # keep their own state under their own locks, so they answer while a
-        # reply is streaming instead of failing with "already running".
+        # Sign-in, saved chats, voice, media status, settings, autonomy
+        # settings, notes in memory and tool docs keep their own state under
+        # their own locks, so they answer while a reply is streaming instead
+        # of failing with "already running". Stopping a reply has to.
         use_chat_lock = path not in LOCK_FREE_POSTS
         if use_chat_lock and not self.lock.acquire(blocking=False):
             return self._json(409, {"error": "HELIX is busy with another request. Try again in a moment."})
@@ -455,6 +494,7 @@ class ServiceApp:
                    "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
                                         "thinking", "tools"},
+                   "/api/chat-stop": {"stream"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -603,9 +643,11 @@ class ServiceApp:
             projection = payload.get("projection", "diagonal")
             if type(projection) is not str or projection not in {"xy", "xz", "yz", "diagonal"}:
                 raise ValueError("projection must be xy, xz, yz or diagonal")
+            viewer = self._identity(headers or {})
+            teach = viewer is None or viewer.get("role") == "operator"
             settings = {"moduli": tuple(moduli), "projection": projection,
                         "rotation": self._integer(payload.get("rotation", 0), "rotation", 0, 23),
-                        "run": payload.get("run", False), "learn": payload.get("learn", True),
+                        "run": payload.get("run", False), "learn": payload.get("learn", True) and teach,
                         "max_positions": self._integer(payload.get("max_positions", 128), "max_positions", 1, 4096),
                         "max_evaluations": self._integer(payload.get("max_evaluations", 100000), "max_evaluations", 1, 4_000_000),
                         "timeout_ms": self._integer(payload.get("timeout_ms", 1000), "timeout_ms", 1, 600_000)}
@@ -686,7 +728,41 @@ class ServiceApp:
             return self._autonomy_action(headers, payload)
         if path == "/api/tool-policy":
             return self._tool_policy_action(headers, payload)
+        if path == "/api/chat-stop":
+            return self._chat_stop(headers, payload)
         return self._chat_request(path, payload, headers, remote)
+
+    @staticmethod
+    def _local_caller(headers, remote):
+        """A request made on this machine itself, not one relayed here.
+
+        Deploy checks, the bench and cron scripts call the API from the same
+        host with only the page token. A proxy on this host would make every
+        visitor look local, so anything carrying a forwarding header is not.
+        """
+        if any(name in headers for name in FORWARDED_HEADERS):
+            return False
+        if remote is None:
+            return True  # called in-process: there is no network peer
+        address = str(remote).strip().lower()
+        if address.startswith("::ffff:"):
+            address = address[7:]
+        return address in ("::1", "localhost") or address.startswith("127.")
+
+    def _access_denied(self, method, path, headers, remote):
+        """None when this caller may use the endpoint, otherwise the refusal."""
+        if path in OPEN_PATHS:
+            return None
+        identity = self._identity(headers)
+        if identity is None:
+            if self._local_caller(headers, remote):
+                return None  # the handler still asks for a session where it always did
+            return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
+        if identity.get("role") == "operator":
+            return None
+        if path in (MEMBER_GETS if method == "GET" else MEMBER_POSTS):
+            return None
+        return self._json(403, {"error": "This account is not an operator."})
 
     def _chat_request(self, path, payload, headers, remote):
         identity = self._require_identity(headers)
@@ -712,7 +788,7 @@ class ServiceApp:
             from .vision import chat_image_parts
             parts = chat_image_parts(payload["images"], submitted)
             messages = [*messages[:-1], {"role": "user", "content": parts}]
-        elif submitted.lstrip().startswith("/"):
+        elif _COMMAND_RE.match(submitted):
             command = self._submitted_command(submitted, identity, headers)
             if command is not None:
                 chat_id = self._persist_chat(identity, chat_id, "user", submitted)
@@ -731,7 +807,8 @@ class ServiceApp:
             plan = self._chat_plan(identity, messages, payload.get("thinking"), payload.get("tools"))
             chat_id = self._persist_chat(identity, chat_id, "user", submitted, once=True)
             return self._chat_stream(plan["messages"], client, identity=identity, chat_id=chat_id,
-                                     options=options, submitted=submitted, plan=plan)
+                                     options=options, submitted=submitted, plan=plan,
+                                     chat_saved=self._chat_exists(identity, chat_id))
         started = time.perf_counter()
         response = client.chat(messages, max_tokens=None, **options)
         elapsed = max(time.perf_counter() - started, 1e-9)
@@ -761,6 +838,27 @@ class ServiceApp:
             response["chat_id"] = chat_id
         return response
 
+    def _chat_stop(self, headers, payload):
+        """Stop one reply that is being streamed. `stream` is the id from
+        that reply's start frame. Only the person the reply is for, or an
+        operator, may stop it. The answer says whether a reply was told to
+        stop; from then on its worker asks the model nothing more and starts
+        no further tool."""
+        identity = self._require_identity(headers)
+        stream = payload.get("stream")
+        if type(stream) is not str or not 1 <= len(stream) <= 64:
+            raise ValueError("stream must be the id from the reply's start frame")
+        with self._live_turns_lock:
+            turn = self._live_turns.get(stream)
+        if turn is None:
+            return {"stopped": False}
+        cancel, owner, legacy = turn
+        mine = identity.get("name") == owner and bool(identity.get("legacy")) == legacy
+        if not mine and identity.get("role") != "operator":
+            return {"stopped": False}  # the same answer as for a reply that does not exist
+        cancel.cancel()
+        return {"stopped": True}
+
     def _submitted_command(self, text, identity, headers):
         from .commands import handle_command
         words = text.strip().split(maxsplit=1)
@@ -776,12 +874,19 @@ class ServiceApp:
             report = bench(f"http://127.0.0.1:{self.port}", self.token, requests=5, concurrency=1,
                            jobs="health,status")
             return {"command": name, "endpoints": report["endpoints"]}
+        operator = identity.get("role") == "operator"
+        if not operator and name.startswith("/") and name not in MEMBER_COMMANDS:
+            from .commands import COMMANDS
+            if name in COMMANDS:
+                return {"command": name, "error": "Only an operator can use " + name + "."}
         state_dir = self._chat_state_dir(identity)
         if state_dir is None:
             return None
         state_dir.mkdir(parents=True, exist_ok=True)
-        return handle_command(text, state_dir, memory=self._get_memory(),
-                              allow_writes=self.allow_model_weight_writes)
+        # A member's commands work on their own chat folder. The memory store
+        # is shared by everyone, so /compact must not trim it for them.
+        return handle_command(text, state_dir, memory=self._get_memory() if operator else None,
+                              allow_writes=self.allow_model_weight_writes and operator)
 
     def _record_chat_context(self, identity, submitted, reply):
         from .commands import append_turn
@@ -935,25 +1040,34 @@ class ServiceApp:
             pass
         return plan
 
-    def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted, plan=None):
+    def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted, plan=None,
+                     chat_saved=False):
         """Server-Sent Events over the real upstream token stream.
 
-        Frames: start; budget (prompt size, before generation); reasoning
-        (thinking text, JSON); delta (answer text, raw); tool_call and
-        tool_result when the model uses a tool; status about once a second
-        whenever nothing else is flowing (queued, reading the prompt, a tool
-        still running), so the page always knows the turn is alive; then
-        stats with the true wall time and tokens per second, or error.
+        Frames: start (with "stream", the id POST /api/chat-stop takes);
+        budget (prompt size, before generation); reasoning (thinking text,
+        JSON); delta (answer text, raw); tool_call and tool_result when the
+        model uses a tool; status about once a second whenever nothing else
+        is flowing (queued, reading the prompt, a tool still running), so
+        the page always knows the turn is alive; then stats with the true
+        wall time and tokens per second ("stopped": true when the reply was
+        stopped), or error. When the model writes text in more than one
+        round (before and after a tool), a delta of two newlines separates
+        the rounds, so the page and the saved reply hold the same text.
         When the upstream reports usage tokens they win over the chars/4
         estimate. messages are validated eagerly at dispatch so 400s stay
         HTTP 400s. With a local user identity the turn is also saved to that
-        user's chat history (command results included).
+        user's chat history (command results included); chat_saved says the
+        chat was in the store when the turn began, and a chat deleted since
+        then is not brought back.
 
         The model and any tools run on a worker thread; this generator only
-        relays. Closing it (the browser pressed Stop or went away) cancels
-        the upstream request at once, so the model slot and the busy lock
-        are freed even while the model is still thinking, and whatever text
-        had arrived is saved."""
+        relays. A reply ends early when the person presses Stop (POST
+        /api/chat-stop) or the browser goes away (the generator is closed).
+        Either way the upstream request is cancelled at once, no further
+        model round or tool is started, and whatever text had arrived is
+        saved. A tool that was already running cannot be interrupted: the
+        busy lock is held until it has finished."""
         from . import chat_tools
         from .client import StreamCancel
         from .sse import format_sse
@@ -965,6 +1079,9 @@ class ServiceApp:
         user = identity["name"] if identity else None
         started = time.perf_counter()
         cancel = StreamCancel()
+        # A client that can be cut off from another thread (a test double
+        # answers anything, so only a real True counts).
+        can_cancel = getattr(client, "supports_cancel", False) is True
         events = queue.Queue()
         finished = object()
 
@@ -987,11 +1104,12 @@ class ServiceApp:
 
         def blocking(transcript, max_tokens, tool_choice):
             """One round without streaming, for a model server that will not
-            stream a request that carries tools."""
+            stream a request that carries tools. Stop cuts it off too."""
             chosen = sampling()
             response = client.chat(transcript, tools=tools, tool_choice=tool_choice,
                                    max_tokens=max_tokens, cache_prompt=True, extra=dict(plan.get("extra") or {}),
-                                   **({"temperature": chosen["temperature"]} if "temperature" in chosen else {}))
+                                   **({"temperature": chosen["temperature"]} if "temperature" in chosen else {}),
+                                   **({"cancel": cancel} if can_cancel else {}))
             response = response if isinstance(response, dict) else {}
             choices = response.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
@@ -1006,6 +1124,8 @@ class ServiceApp:
             reasoning = message.get("reasoning_content") or message.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
                 event["reasoning"] = reasoning
+            if isinstance(response.get("timings"), dict):
+                event["timings"] = response["timings"]
             if isinstance(message.get("tool_calls"), list):
                 calls = [call for call in message["tool_calls"] if isinstance(call, dict)]
                 if calls:
@@ -1047,6 +1167,8 @@ class ServiceApp:
                 probe = getattr(client, "slots_busy", None)
                 events.put(("phase", "queued" if callable(probe) and probe() is True else "prompt"))
                 while True:
+                    if cancel.cancelled:
+                        return  # stopped: the model is not asked again
                     rounds += 1
                     final = (rounds > plan.get("rounds", 1) or calls >= chat_tools.MAX_CALLS_PER_TURN
                              or time.perf_counter() - started > chat_tools.LOOP_SECONDS)
@@ -1074,6 +1196,8 @@ class ServiceApp:
                     transcript.append({"role": "assistant", "content": "".join(text), "tool_calls": accepted})
                     grew = 0
                     for call in accepted:
+                        if cancel.cancelled:
+                            return  # stopped: a tool is never started after that
                         function = call.get("function") if isinstance(call.get("function"), dict) else {}
                         events.put(("tool_call", {"id": call.get("id"), "name": function.get("name"),
                                                   "arguments": function.get("arguments"), "round": rounds}))
@@ -1096,11 +1220,10 @@ class ServiceApp:
                 # connection is still open (cancel closes it afterwards).
                 events.put(("failure", (exc, self._upstream_message(exc) if isinstance(exc, HTTPError) else None)))
             finally:
-                events.put((finished, None))
+                # True when the turn ended because someone asked it to stop.
+                events.put((finished, cancel.cancelled))
 
-        yield format_sse(event="start", data=json.dumps({
-            "status": "streaming", "chat_id": chat_id, "user": user,
-            "tools": len(tools) if tools else 0, "role": role}))
+        stream_id = secrets.token_hex(8)
         reply_parts = []
         steps = []
         usage = None
@@ -1109,32 +1232,76 @@ class ServiceApp:
         failure = failure_detail = None
         phase = "prompt"
         total_chars = reasoning_chars = chunks = completion_tokens = round_tokens = prompt_tokens = 0
-        first_token = last_token = thinking_since = round_first = None
+        rated_tokens = round_number = spoke_round = 0
+        first_token = thinking_since = thinking_last = None
+        round_first = round_last = round_timed = None
         thinking_seconds = generation_seconds = 0.0
         timings = None
         slot_tokens = None
         budget_sent = False
-        complete = False
+        spoke = False
+        complete = stopped = False
         leased = False
         worker = None
+        worker_started = False
         lease_at = time.monotonic()
+
+        def close_thinking(at=None):
+            """End the open thinking span: at `at`, else at its last text."""
+            nonlocal thinking_seconds, thinking_since
+            if thinking_since is not None:
+                end = at if at is not None else (thinking_last or thinking_since)
+                thinking_seconds += max(0.0, end - thinking_since)
+                thinking_since = None
+
+        def close_round():
+            """Count the model round that just ended, once: its thinking, and
+            its generation time from the first to the last thing the model
+            sent (tool-call text included). A round that arrived in one piece
+            has no such span; the model server's own figure stands in."""
+            nonlocal generation_seconds, rated_tokens, completion_tokens, round_tokens
+            nonlocal round_first, round_last, round_timed
+            close_thinking()
+            seconds = round_last - round_first if round_first is not None else 0.0
+            if seconds <= 0 and round_timed:
+                seconds = round_timed
+            if seconds > 0:
+                generation_seconds += seconds
+                rated_tokens += round_tokens
+            completion_tokens += round_tokens
+            round_tokens = 0
+            round_first = round_last = round_timed = None
+
         try:
+            with self._live_turns_lock:
+                self._live_turns[stream_id] = (cancel, user, bool(identity and identity.get("legacy")))
+            yield format_sse(event="start", data=json.dumps({
+                "status": "streaming", "chat_id": chat_id, "user": user,
+                "tools": len(tools) if tools else 0, "role": role, "stream": stream_id}))
             if plan.get("priority"):
                 self._inference_activity(1)
                 leased = True
             worker = threading.Thread(target=work, daemon=True, name="helix-chat")
-            worker.start()
-            while True:
+            try:
+                worker.start()
+                worker_started = True
+            except RuntimeError as exc:  # the system has no thread to give right now
+                failure = exc
+                failure_detail = "HELIX is too busy to start this reply. Try again in a moment."
+            while worker_started:
+                if leased and time.monotonic() - lease_at > self.CHAT_LEASE_RENEW_SECONDS:
+                    # Checked on the clock every time round, not only in a
+                    # silent second: a steady reply never has a silent second.
+                    self._renew_foreground()
+                    lease_at = time.monotonic()
                 try:
                     kind, value = events.get(timeout=1.0)
                 except queue.Empty:
-                    if leased and time.monotonic() - lease_at > 300:
-                        self._renew_foreground()
-                        lease_at = time.monotonic()
                     yield format_sse(event="status", data=json.dumps({
                         "phase": phase, "elapsed": round(time.perf_counter() - started, 1), "tokens": chunks}))
                     continue
                 if kind is finished:
+                    stopped = value is True
                     break
                 now = time.perf_counter()
                 if kind == "failure":
@@ -1142,16 +1309,14 @@ class ServiceApp:
                 elif kind == "phase":
                     phase = value
                 elif kind == "round":
-                    if round_first is not None and last_token is not None:
-                        generation_seconds += last_token - round_first
-                    round_first = None
-                    completion_tokens += round_tokens
-                    round_tokens = 0
+                    close_round()
+                    round_number = value
                     if value > 1:
                         phase = "prompt"
                 elif kind == "limit":
                     finish = value
                 elif kind == "tool_call":
+                    close_round()
                     phase = "tool"
                     arguments = value.get("arguments")
                     if isinstance(arguments, str) and len(arguments) > 4000:
@@ -1178,6 +1343,9 @@ class ServiceApp:
                     finish = event.get("finish_reason") or finish
                     if isinstance(event.get("timings"), dict):
                         timings = event["timings"]
+                        predicted = timings.get("predicted_ms")
+                        if type(predicted) in (int, float) and predicted > 0:
+                            round_timed = predicted / 1000.0
                     budget = event.get("context_budget")
                     if isinstance(budget, dict):
                         if type(budget.get("slot_tokens")) is int:
@@ -1188,44 +1356,73 @@ class ServiceApp:
                                 dict(budget, context_tokens=slot_tokens)))
                     reasoning = event.get("reasoning")
                     delta = event.get("delta") or ""
-                    if reasoning or delta:
-                        chunks += 1
-                        last_token = now
-                        if first_token is None:
-                            first_token = now
+                    if event.get("stream_used") is not None or reasoning or delta:
+                        # Anything the model sends counts as generating: text,
+                        # thinking, and the tool call it is writing.
                         if round_first is None:
                             round_first = now
+                        round_last = now
+                    if reasoning or delta:
+                        chunks += 1
+                        if first_token is None:
+                            first_token = now
                     if isinstance(reasoning, str) and reasoning:
                         if thinking_since is None:
                             thinking_since = now
+                        thinking_last = now
                         phase = "thinking"
                         reasoning_chars += len(reasoning)
                         yield format_sse(event="reasoning", data=json.dumps({"text": reasoning}))
+                    elif event.get("tool_call_delta"):
+                        close_thinking(now)  # the model has moved on to writing a tool call
                     if delta:
-                        if thinking_since is not None:
-                            thinking_seconds += now - thinking_since
-                            thinking_since = None
+                        close_thinking(now)
+                        if spoke and spoke_round != round_number:
+                            # An earlier round already wrote text: this round's
+                            # text starts a new paragraph, here and in the saved
+                            # reply alike.
+                            total_chars += 2
+                            reply_parts.append("\n\n")
+                            yield format_sse(event="delta", data="\n\n")
+                        spoke_round = round_number
+                        spoke = spoke or bool(delta.strip())
                         phase = "writing"
                         total_chars += len(delta)
                         reply_parts.append(delta)
                         yield format_sse(event="delta", data=delta)
-            complete = failure is None
+            close_round()
+            if stopped:
+                # Stopped on request: whatever broke after that broke because
+                # the model request was hung up on, and is not an error.
+                failure = failure_detail = None
+            complete = failure is None and not stopped
         finally:
             cancel.cancel()
-            if worker is not None:
-                # A tool that is still running finishes (they are all bounded)
-                # before the busy lock opens for the next request.
-                worker.join(timeout=self.CHAT_TOOL_DRAIN_SECONDS)
-            if leased:
-                self._inference_activity(-1, grace=True)
-            if not complete:
-                # Stopped or failed part-way: keep what the person already read.
-                partial = "".join(reply_parts)
-                self._record_chat_context(identity, submitted, partial)
-                if identity is not None and partial.strip():
-                    self._persist_chat(identity, chat_id, "assistant", partial,
-                                       meta={("stopped" if failure is None else "failed"): True,
-                                             "tools": steps[:24]})
+            try:
+                if worker_started:
+                    # Once cancelled the worker starts no further model round
+                    # and no further tool, but a tool that is already running
+                    # cannot be interrupted. The busy lock stays held until it
+                    # has finished, so the next request never runs beside it.
+                    # The wait is bounded by the tool loop's own limit.
+                    worker.join(timeout=chat_tools.LOOP_SECONDS + self.CHAT_DRAIN_MARGIN_SECONDS)
+            finally:
+                try:
+                    if leased:
+                        self._inference_activity(-1, grace=True)
+                finally:
+                    try:
+                        if not complete:
+                            # Stopped or failed part-way: keep what the person already read.
+                            partial = "".join(reply_parts)
+                            self._record_chat_context(identity, submitted, partial)
+                            if identity is not None and partial.strip():
+                                chat_id = self._persist_chat(
+                                    identity, chat_id, "assistant", partial, create=not chat_saved,
+                                    meta={("stopped" if failure is None else "failed"): True, "tools": steps[:24]})
+                    finally:
+                        with self._live_turns_lock:
+                            self._live_turns.pop(stream_id, None)
         if failure is not None:
             message = str(failure)[:300] or type(failure).__name__
             if failure_detail:
@@ -1237,27 +1434,27 @@ class ServiceApp:
                 message = "The reply stopped unexpectedly: " + message
             yield format_sse(event="error", data=json.dumps({"error": message, "chat_id": chat_id}))
             return
-        if round_first is not None and last_token is not None:
-            generation_seconds += last_token - round_first
-        if thinking_since is not None and last_token is not None:
-            thinking_seconds += last_token - thinking_since
         elapsed = max(time.perf_counter() - started, 1e-9)
-        completion_tokens += round_tokens
         tokens = completion_tokens if completion_tokens > 0 else max(1, (total_chars + reasoning_chars) // 4)
         reply_text = "".join(reply_parts)
-        self._record_chat_context(identity, submitted, reply_text)
-        if identity is not None and reply_text:
-            meta = {}
-            if steps:
-                meta["tools"] = steps[:24]
-            if thinking_seconds >= 0.05:
-                meta["thought_seconds"] = round(thinking_seconds, 1)
-            chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text, meta=meta or None)
+        if not stopped:  # a stopped reply was saved above, marked as stopped
+            self._record_chat_context(identity, submitted, reply_text)
+            if identity is not None and reply_text:
+                meta = {}
+                if steps:
+                    meta["tools"] = steps[:24]
+                if thinking_seconds >= 0.05:
+                    meta["thought_seconds"] = round(thinking_seconds, 1)
+                chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text, meta=meta or None,
+                                             create=not chat_saved)
         rate = None
         if not steps and isinstance(timings, dict) and type(timings.get("predicted_per_second")) in (int, float):
             rate = float(timings["predicted_per_second"])
         elif generation_seconds > 0.05 and tokens > 1:
-            rate = tokens / generation_seconds
+            # Tokens the model generated over the time it spent generating
+            # them, tool calls included; a round with no measured time is
+            # left out of both.
+            rate = (rated_tokens if rated_tokens > 1 else tokens) / generation_seconds
         stats = {
             "tokens": tokens, "chars": total_chars,
             "elapsed_seconds": round(elapsed, 3),
@@ -1270,6 +1467,8 @@ class ServiceApp:
             "first_token_seconds": round(first_token - started, 3) if first_token is not None else None,
             "prompt_tokens": prompt_tokens or None, "context_tokens": slot_tokens,
             "tool_calls": len(steps), "tool_errors": sum(1 for step in steps if not step["ok"])}
+        if stopped:
+            stats["stopped"] = True
         if isinstance(usage, dict):
             stats["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
                               if type(usage.get(key)) is int}
@@ -1411,10 +1610,28 @@ class ServiceApp:
                 "bytes": len(audio), "format": "wav"}
 
     CHAT_GRACE_SECONDS = 120.0
-    CHAT_TOOL_DRAIN_SECONDS = 20.0
+    # A long reply renews its lease this often (the lease itself lasts longer).
+    CHAT_LEASE_RENEW_SECONDS = 300.0
+    # After Stop or a dropped connection the busy lock waits for the turn's
+    # worker for as long as the tool loop may run (chat_tools.LOOP_SECONDS)
+    # plus this margin.
+    CHAT_DRAIN_MARGIN_SECONDS = 60.0
     # Lease sources this service writes. A live lease from anyone else (GPU
     # tuning, a benchmark run) is theirs: never replaced, never removed.
     OWN_LEASES = ("inference", "chat-recent")
+
+    @staticmethod
+    def _lease(change, *args, **kwargs):
+        """One change to the lease file. On Windows the file cannot be
+        replaced or removed in the instant a reader has it open, so a
+        refused attempt is tried again a few times before giving up."""
+        for attempt in range(6):
+            try:
+                return change(*args, **kwargs)
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
 
     def _renew_foreground(self):
         """Extend our live lease during a long turn (it expires by itself)."""
@@ -1426,9 +1643,26 @@ class ServiceApp:
             from . import foreground
             live = foreground.active(state)
             if live is None or live.get("token") == token:
-                foreground.activate(state, "inference", token=token)
+                self._lease(foreground.activate, state, "inference", token=token)
         except (OSError, ValueError):
             pass
+
+    def _end_chat_grace(self):
+        """Drop the quiet period kept after a chat reply, if one is running.
+        A reply that is being written right now keeps its own lease."""
+        state = self._state_path()
+        if state is None:
+            return
+        try:
+            from . import foreground
+            self._lease(foreground.release, state, source="chat-recent")
+        except (OSError, ValueError):
+            pass
+
+    def _asked_research_running(self):
+        """True while a research run the operator asked for is under way."""
+        scheduler = self._research
+        return scheduler is not None and scheduler.mode == "once" and scheduler.thread is not None
 
     def _inference_activity(self, delta, grace=False):
         with self._inference_lock:
@@ -1448,7 +1682,7 @@ class ServiceApp:
                 from . import foreground
                 live = foreground.active(state)
                 if live is None or live.get("source") in self.OWN_LEASES:
-                    self._foreground_token = foreground.activate(state, "inference").get("token")
+                    self._foreground_token = self._lease(foreground.activate, state, "inference").get("token")
                 # Otherwise another owner already holds background work off.
             except (OSError, ValueError):
                 pass
@@ -1457,12 +1691,14 @@ class ServiceApp:
                 from . import foreground
                 token, self._foreground_token = self._foreground_token, None
                 if token is not None:
-                    foreground.release(state, token=token)
-                if grace and foreground.active(state) is None:
+                    self._lease(foreground.release, state, token=token)
+                if grace and foreground.active(state) is None and not self._asked_research_running():
                     # A person is chatting: hold background work off a little
                     # longer so their next message finds the model free and
                     # its prompt cache intact. The lease expires by itself.
-                    foreground.activate(state, "chat-recent", ttl=self.CHAT_GRACE_SECONDS)
+                    # Research the operator asked for is not background work
+                    # in that sense: it goes on as soon as the reply is done.
+                    self._lease(foreground.activate, state, "chat-recent", ttl=self.CHAT_GRACE_SECONDS)
             except (OSError, ValueError):
                 pass
 
@@ -1694,8 +1930,12 @@ class ServiceApp:
     def _get_research(self):
         with self._research_lock:
             if self._research is None:
+                from . import foreground
+                state = Path(self.workflow.state_dir)
+                # A research turn that is already generating hands the model
+                # back when someone starts chatting, then picks up afterwards.
                 self._research = ResearchScheduler(
-                    Path(self.workflow.state_dir), self._inference_client.chat,
+                    state, foreground.yielding(self._inference_client, state).chat,
                     lambda: self.lock.locked() or self.inference_busy.is_set())
             return self._research
 
@@ -1742,6 +1982,10 @@ class ServiceApp:
                 interval = self._integer(payload["interval_seconds"], "interval_seconds", 10, 86400)
             scheduler = self._get_research()
             scheduler.start("once" if op == "once" else "continuous", interval=interval, topic=topic.strip())
+            # The operator asked for this run, so it does not sit out the
+            # quiet period kept after a chat reply. (A request that is
+            # refused raises before this line and changes nothing.)
+            self._end_chat_grace()
         return scheduler.status()
 
     def _setting_on(self, name, state_dir):
@@ -1856,10 +2100,23 @@ class ServiceApp:
                     return base
         return base
 
-    def _persist_chat(self, identity, chat_id, role, content, meta=None, once=False):
+    def _chat_exists(self, identity, chat_id):
+        """True when this person's saved chat is in the store right now."""
+        users = self._user_module()
+        state_dir = self._state_path()
+        if identity is None or chat_id is None or users is None or state_dir is None:
+            return False
+        try:
+            return users.get_chat(state_dir, identity["name"], chat_id) is not None
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _persist_chat(self, identity, chat_id, role, content, meta=None, once=False, create=True):
         """Best-effort save: a broken user store never loses a reply.
         once=True skips a turn identical to the chat's last one, so retrying
-        a message whose reply failed does not save the question twice."""
+        a message whose reply failed does not save the question twice.
+        create=False saves only into a chat that still exists: a chat the
+        person deleted while its reply was being written stays deleted."""
         if identity is None or not isinstance(content, str) or not content:
             return chat_id
         users = self._user_module()
@@ -1872,35 +2129,55 @@ class ServiceApp:
                 turns = existing.get("turns") if isinstance(existing, dict) else None
                 if turns and turns[-1].get("role") == str(role) and turns[-1].get("content") == content:
                     return chat_id
+            options = {"meta": meta} if isinstance(meta, dict) else {}
+            if not create:
+                options["create"] = False
             saved = users.append_turn(state_dir, identity["name"],
-                                      str(role), content, chat_id=chat_id,
-                                      **({"meta": meta} if isinstance(meta, dict) else {}))
+                                      str(role), content, chat_id=chat_id, **options)
             if isinstance(saved, dict) and isinstance(saved.get("chat_id"), str):
                 return saved["chat_id"]
         except (OSError, ValueError, TypeError):
             pass
         return chat_id
 
+    LOGIN_WINDOW_SECONDS = 300.0
+    LOGIN_FAILURE_LIMIT = 5
+
     def _login_key(self, name, remote):
         return (str(remote or "local")[:80], str(name or "")[:32].lower())
 
-    def _check_login_throttle(self, name, remote):
-        import time
+    def _reserve_login_attempt(self, name, remote):
+        """Count one sign-in attempt for this name and address before the
+        password is looked at, or refuse it when the limit is reached.
+
+        Checking the count and adding to it happen in one step, so guesses
+        sent at the same moment cannot all pass under the limit. A wrong
+        answer leaves the attempt counted; a good sign-in clears the count
+        (_clear_login_failures); an attempt that never got an answer gives
+        its place back (_release_login_attempt)."""
         key = self._login_key(name, remote)
         now = time.time()
-        window = 300.0
-        limit = 5
+        window = self.LOGIN_WINDOW_SECONDS
         with self._login_lock:
             attempts = [stamp for stamp in self._login_failures.get(key, []) if now - stamp < window]
-            self._login_failures[key] = attempts
-            if len(attempts) >= limit:
+            if len(attempts) >= self.LOGIN_FAILURE_LIMIT:
+                self._login_failures[key] = attempts
                 raise _LoginThrottled(max(1, int(window - (now - attempts[0]))))
+            attempts.append(now)
+            self._login_failures[key] = attempts
+            if len(self._login_failures) > 4096:
+                # Names that were tried long ago no longer need a counter.
+                for old in [item for item, stamps in self._login_failures.items()
+                            if not any(now - stamp < window for stamp in stamps)]:
+                    del self._login_failures[old]
+        return key, now
 
-    def _record_login_failure(self, name, remote):
-        import time
-        key = self._login_key(name, remote)
+    def _release_login_attempt(self, reservation):
+        key, stamp = reservation
         with self._login_lock:
-            self._login_failures.setdefault(key, []).append(time.time())
+            attempts = self._login_failures.get(key)
+            if attempts and stamp in attempts:
+                attempts.remove(stamp)
 
     def _clear_login_failures(self, name, remote):
         with self._login_lock:
@@ -1914,13 +2191,16 @@ class ServiceApp:
         password = payload.get("password")
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
-        self._check_login_throttle(name, remote)
-        result = users.login(name, password, state_dir=Path(self.workflow.state_dir),
-                             remote=remote)
-        if not isinstance(result, dict):
-            raise ValueError("login failed")
+        attempt = self._reserve_login_attempt(name, remote)
+        try:
+            result = users.login(name, password, state_dir=Path(self.workflow.state_dir),
+                                 remote=remote)
+            if not isinstance(result, dict):
+                raise ValueError("login failed")
+        except BaseException:
+            self._release_login_attempt(attempt)  # no answer either way: not a wrong guess
+            raise
         if not result.get("ok"):
-            self._record_login_failure(name, remote)
             raise _LoginFailed(str(result.get("error", "invalid name or password")))
         self._clear_login_failures(name, remote)
         return result
@@ -1934,18 +2214,23 @@ class ServiceApp:
         if not isinstance(password, str) or not 8 <= len(password) <= 200:
             raise ValueError("password must be 8-200 characters")
         state = Path(self.workflow.state_dir)
-        existing = users.list_users(state_dir=state)
-        open_mode = self._setting_on("open_registration", state)
-        if existing and not open_mode:
-            identity = self._require_operator(headers)
-            actor = identity.get("name", "operator")
-        else:
-            identity = self._identity(headers)
-            actor = (identity or {}).get("name", "self-registration")
-        # Bootstrap: the first account on a fresh install must be an operator,
-        # otherwise nobody can create the next account or administer settings.
-        role = "operator" if not existing else "member"
-        users.create_user(name, password, role=role, state_dir=state, actor=actor)
+        # One account at a time (email-link accounts included): looking at
+        # who exists and creating the account must not interleave, or two
+        # people registering at the same moment would both find the store
+        # empty and both become operators.
+        with self._account_lock:
+            existing = users.list_users(state_dir=state)
+            open_mode = self._setting_on("open_registration", state)
+            if existing and not open_mode:
+                identity = self._require_operator(headers)
+                actor = identity.get("name", "operator")
+            else:
+                identity = self._identity(headers)
+                actor = (identity or {}).get("name", "self-registration")
+            # Bootstrap: the first account on a fresh install must be an operator,
+            # otherwise nobody can create the next account or administer settings.
+            role = "operator" if not existing else "member"
+            users.create_user(name, password, role=role, state_dir=state, actor=actor)
         return {"ok": True, "user": users.get_user(name, state_dir=state)}
 
     MAGIC_WINDOW_SECONDS = 600.0
@@ -2004,16 +2289,24 @@ class ServiceApp:
         state = Path(self.workflow.state_dir)
         if not magic_link.available(state):
             raise ValueError("Email sign-in is not set up on this HELIX.")
-        allow_new = not users.list_users(state_dir=state) or bool(self._setting_on("open_registration", state))
         if "token" in payload:
-            self._check_login_throttle("email-link", remote)
+            attempt = self._reserve_login_attempt("email-link", remote)
             try:
-                result = magic_link.redeem(payload["token"], state_dir=state, allow_new=allow_new, remote=remote)
-            except ValueError as exc:
-                self._record_login_failure("email-link", remote)
+                # A link may create an account: whether it may, and creating
+                # it, happen under the same lock as registration.
+                with self._account_lock:
+                    allow_new = (not users.list_users(state_dir=state)
+                                 or bool(self._setting_on("open_registration", state)))
+                    result = magic_link.redeem(payload["token"], state_dir=state, allow_new=allow_new,
+                                               remote=remote)
+            except ValueError as exc:  # a bad link: the attempt stays counted
                 raise _LoginFailed(str(exc)[:200]) from None
+            except BaseException:
+                self._release_login_attempt(attempt)
+                raise
             self._clear_login_failures("email-link", remote)
             return result
+        allow_new = not users.list_users(state_dir=state) or bool(self._setting_on("open_registration", state))
         email = users.normalize_email(payload["email"])
         identity = self._identity(headers)
         attach_to = identity["name"] if identity is not None and not identity.get("legacy") else None
@@ -2510,14 +2803,19 @@ class ServiceApp:
 
 
     def _get_memory(self):
-        if isinstance(getattr(type(self.workflow), "memory", None), property):
-            return self.workflow.memory
-        memory = vars(self.workflow).get("memory")
-        if memory is None:
-            from .memory import MemoryStore
-            memory = MemoryStore(Path(self.workflow.state_dir) / "memory.sqlite3", model_id=self.workflow.client.model)
-            self.workflow.memory = memory
-        return memory
+        # The store itself is safe to share between requests (every call
+        # opens its own database connection). Opening it for the first time
+        # is not: two first uses at the same moment on a new database would
+        # make one of them fail, so that step is taken one at a time.
+        with self._memory_lock:
+            if isinstance(getattr(type(self.workflow), "memory", None), property):
+                return self.workflow.memory
+            memory = vars(self.workflow).get("memory")
+            if memory is None:
+                from .memory import MemoryStore
+                memory = MemoryStore(Path(self.workflow.state_dir) / "memory.sqlite3", model_id=self.workflow.client.model)
+                self.workflow.memory = memory
+            return memory
 
     def _get_organism(self):
         runner = vars(self.workflow).get("organism")

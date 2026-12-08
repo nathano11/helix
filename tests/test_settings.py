@@ -339,6 +339,48 @@ class ResolutionTests(SettingsCase):
 # mutations: validation, atomicity, kinds
 # ---------------------------------------------------------------------------
 class MutationTests(SettingsCase):
+    def test_concurrent_changes_to_different_switches_all_persist(self):
+        # POST /api/settings is lock-free, so two operator changes can land at
+        # once; the read-modify-write must not drop any of them.
+        import threading
+        names = ["company_mode", "autonomy_enabled", "tool_policy",
+                 "open_registration", "extensions", "multiuser"]
+        barrier = threading.Barrier(len(names))
+
+        def flip(name):
+            barrier.wait()
+            set_setting(name, False, self.root, actor="test")
+
+        threads = [threading.Thread(target=flip, args=(name,)) for name in names]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        stored = json.loads(self.state_file().read_text(encoding="utf-8"))["overrides"]
+        self.assertEqual(stored, {name: False for name in names})
+        for name in names:
+            self.assertIs(get(name, self.root), False)
+
+    def test_concurrent_toggles_of_one_switch_settle_consistently(self):
+        import threading
+        set_setting("company_mode", False, self.root, actor="test")
+        barrier = threading.Barrier(20)
+
+        def toggle_once():
+            barrier.wait()
+            toggle("company_mode", self.root, actor="test")
+
+        threads = [threading.Thread(target=toggle_once) for _ in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        # An even number of flips returns to the start; nothing is left corrupt,
+        # and the stored file still parses to a single boolean value.
+        self.assertIs(get("company_mode", self.root), False)
+        stored = json.loads(self.state_file().read_text(encoding="utf-8"))["overrides"]
+        self.assertIs(stored["company_mode"], False)
+
     def test_set_persists_atomically_and_reports_provenance(self):
         result = set_setting("autonomy_cycles", "7", self.root)
         self.assertEqual(result, {"name": "autonomy_cycles", "previous": 0,

@@ -13,10 +13,14 @@ import json
 import os
 from pathlib import Path
 import secrets
+import threading
 import time
 
 DEFAULT_TTL = 900.0
 POLL = 2.0
+YIELD_POLL = 1.0
+YIELD_MAX_WAIT = 1800.0
+YIELD_RETRIES = 2
 
 
 def _path(state_dir) -> Path:
@@ -92,3 +96,86 @@ def wait(state_dir, *, stop_event=None, poll: float = POLL,
         else:
             time.sleep(max(0.1, float(poll)))
     return True
+
+
+def _chat_priority(state_dir) -> bool:
+    """The chat_priority switch, read fresh so a change needs no restart."""
+    try:
+        from . import settings
+        return bool(settings.enabled("chat_priority", state_dir))
+    except Exception:  # noqa: BLE001 - no registry or an odd state dir: keep yielding
+        return True
+
+
+class Yielding:
+    """A model client for background work that gives the model back to people.
+
+    llama-server answers one request at a time here, so a chat that arrives
+    while a background generation is running would wait for all of it. Every
+    chat() through this wrapper first waits for the foreground lease to clear.
+    While its own request is generating, a watcher polls the lease and closes
+    the connection as soon as one appears, which makes llama-server stop and
+    free the slot; the call then starts again once the lease is gone.
+
+    After `retries` interruptions a call runs to the end, and no wait is longer
+    than `max_wait`, so background work is delayed but never starved. Anything
+    else is passed straight through to the wrapped client.
+    """
+
+    def __init__(self, client, state_dir, *, stop_event=None, poll=YIELD_POLL,
+                 max_wait=YIELD_MAX_WAIT, retries=YIELD_RETRIES, enabled=None):
+        self._client = client
+        self._state_dir = state_dir
+        self._stop_event = stop_event
+        self._poll = max(0.05, float(poll))
+        self._max_wait = max_wait
+        self._retries = max(0, int(retries))
+        self._enabled = enabled if callable(enabled) else (lambda: _chat_priority(state_dir))
+        self.interruptions = 0
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def _watch(self, cancel, done):
+        while not done.wait(self._poll):
+            if active(self._state_dir) is not None:
+                cancel.cancel()
+                return
+
+    def chat(self, messages, **options):
+        try:
+            yielding = bool(self._enabled())
+        except Exception:  # noqa: BLE001 - never let the switch break a model call
+            yielding = True
+        if not yielding:
+            return self._client.chat(messages, **options)
+        can_cancel = getattr(self._client, "supports_cancel", False) is True and "cancel" not in options
+        interrupted = 0
+        while True:
+            wait(self._state_dir, stop_event=self._stop_event, poll=self._poll, max_wait=self._max_wait)
+            if self._stop_event is not None and self._stop_event.is_set():
+                raise InterruptedError("stopped while waiting for the model")
+            if not can_cancel or interrupted >= self._retries:
+                return self._client.chat(messages, **options)
+            from .client import StreamCancel
+            cancel, done = StreamCancel(), threading.Event()
+            watcher = threading.Thread(target=self._watch, args=(cancel, done),
+                                       name="helix-yield-watch", daemon=True)
+            watcher.start()
+            try:
+                return self._client.chat(messages, cancel=cancel, **options)
+            except Exception:
+                if not cancel.cancelled:
+                    raise  # a real failure, not our own hang-up
+                interrupted += 1
+                self.interruptions += 1
+            finally:
+                done.set()
+                watcher.join(timeout=self._poll + 1.0)
+
+
+def yielding(client, state_dir, **options):
+    """Wrap `client` so its chat() calls yield to the foreground lease."""
+    if isinstance(client, Yielding):
+        return client
+    return Yielding(client, state_dir, **options)

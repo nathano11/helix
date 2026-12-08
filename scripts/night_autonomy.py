@@ -286,9 +286,12 @@ def _sleep(seconds) -> None:
 
 
 def _make_work(state_dir, base_url, model):
+    from qwen_learning import foreground
     from qwen_learning.workflow import Workflow
     from qwen_learning.client import LocalClient
-    return Workflow(str(state_dir), client=LocalClient(base_url, model))
+    # Every model call of a cycle waits for people who are chatting, and one
+    # that is already generating gives the model back when a chat starts.
+    return Workflow(str(state_dir), client=foreground.yielding(LocalClient(base_url, model), state_dir))
 
 
 # ---------------------------------------------------------------------------

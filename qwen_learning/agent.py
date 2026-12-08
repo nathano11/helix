@@ -287,16 +287,69 @@ def observe(source_url: str | None = None) -> dict:
             "use": "feed base64 into /api/vision images to let the model describe the frame"}
 
 
+MAX_PAGE_TEXT = 5000
+_HIDDEN_TAGS = frozenset({"script", "style", "noscript", "template", "svg", "head", "iframe"})
+_BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section",
+                         "article", "header", "footer", "blockquote", "pre", "table", "ul", "ol", "dd", "dt"})
+
+
+def page_text(markup: str, limit: int = MAX_PAGE_TEXT) -> str:
+    """The words a person would read on a page: scripts, styles and markup
+    removed, one line per block, at most `limit` characters."""
+    from html.parser import HTMLParser
+
+    class Reader(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts, self.hidden, self.size = [], 0, 0
+            self.pre = 0 if "<" in markup else 1  # a plain-text document keeps its own lines
+
+        def handle_starttag(self, tag, attrs):
+            if tag in _HIDDEN_TAGS:
+                self.hidden += 1
+            elif tag in _BLOCK_TAGS:
+                self.parts.append("\n")
+                self.pre += tag == "pre"
+
+        def handle_endtag(self, tag):
+            if tag in _HIDDEN_TAGS:
+                self.hidden = max(0, self.hidden - 1)
+            elif tag in _BLOCK_TAGS:
+                self.parts.append("\n")
+                if tag == "pre":
+                    self.pre = max(0, self.pre - 1)
+
+        def handle_data(self, data):
+            if not self.hidden and self.size < limit * 2:
+                # A line break in running text is only a space to a reader;
+                # inside <pre> it is a real line.
+                self.parts.append(data if self.pre else data.replace("\r", " ").replace("\n", " "))
+                self.size += len(data)
+
+    reader = Reader()
+    try:
+        reader.feed(markup[:MAX_HTTP_BYTES])
+        reader.close()
+    except Exception:  # noqa: BLE001 - broken markup still yields what was read
+        pass
+    lines = (" ".join(line.split()) for line in "".join(reader.parts).split("\n"))
+    return "\n".join(line for line in lines if line)[:limit]
+
+
 def browse(url: str) -> dict:
-    """The little browser: fetch a page and extract its links and title."""
+    """The little browser: fetch a page and return its title, the text a
+    person would read, and its links."""
     result = http_request(url)
     if result.get("status") not in (200,):
         return result
     text = result.get("body", "")
     title = ""
-    if "<title" in text:
-        start = text.index("<title") + 6
-        title = text[start:text.index("</title>", start)][:200]
+    opened = text.find("<title")
+    if opened >= 0:
+        start = text.find(">", opened) + 1
+        closed = text.find("</title>", start)
+        if start > 0 and closed >= 0:
+            title = " ".join(text[start:closed].split())[:200]
     links = []
     cursor = 0
     while True:
@@ -310,5 +363,5 @@ def browse(url: str) -> dict:
         if link.startswith(("http", "/", "./", "../")):
             links.append(link)
         cursor = end
-    return {"status": result["status"], "title": title,
+    return {"status": result["status"], "title": title, "text": page_text(text),
             "links": links[:64], "elapsed_ms": result.get("elapsed_ms")}

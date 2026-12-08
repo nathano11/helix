@@ -23,6 +23,8 @@ MIN_ADAPTER_SCALE = -1.0
 MAX_ADAPTER_SCALE = 1.0
 MAX_STREAM_TOOL_CALLS = 16
 MAX_STREAM_TOOL_ARGUMENT_CHARS = 32_000
+SLOTS_PROBE_SECONDS = 2  # the "is the model busy" question must never hold a chat turn up
+_STREAM_FIELDS = (b"data:", b"error:")
 
 
 def _checked_adapter(adapter):
@@ -40,11 +42,17 @@ def _checked_adapter(adapter):
 
 
 class StreamCancel:
-    """Lets another thread abort one in-flight streamed completion.
+    """Lets another thread abort the model requests of one turn.
 
     cancel() shuts the upstream socket down. That unblocks a reader that is
     still waiting for the first byte (the model may be queued or reading the
     prompt) and makes llama-server stop generating and free its slot.
+
+    One object serves every request of a turn in order. Each request binds
+    its socket while it is open and unbinds it before closing it, and the
+    shutdown happens under the same lock, so a late cancel() can never reach
+    a descriptor the system has already handed to someone else. A request
+    opened after cancel() is shut down as soon as it binds.
     """
 
     def __init__(self):
@@ -59,6 +67,12 @@ class StreamCancel:
         if cancelled:
             self._shutdown()
 
+    def unbind(self, sock):
+        """Forget `sock` (it is about to be closed)."""
+        with self._lock:
+            if self._socket is sock:
+                self._socket = None
+
     def cancel(self):
         with self._lock:
             self.cancelled = True
@@ -67,11 +81,50 @@ class StreamCancel:
     def _shutdown(self):
         with self._lock:
             sock = self._socket
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass  # already closed
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # already closed
+
+
+class _OwnedResponse(http.client.HTTPResponse):
+    """An upstream response that owns the connection it arrived on.
+
+    llama-server answers with keep-alive, so closing a plain response leaves
+    the socket open until the garbage collector finds it. Closing this one
+    closes the socket too.
+    """
+
+    _owned = _cancel = _bound = None
+
+    def own(self, connection, cancel, sock):
+        self._owned, self._cancel, self._bound = connection, cancel, sock
+
+    def close(self):
+        connection, cancel, sock = self._owned, self._cancel, self._bound
+        self._owned = self._cancel = self._bound = None
+        if cancel is not None:
+            cancel.unbind(sock)
+        try:
+            super().close()
+        finally:
+            if connection is not None:
+                connection.close()
+
+
+def _stream_error(line):
+    """The reason carried by an `error:` server-sent line."""
+    text = line[len(b"error:"):].strip()
+    try:
+        detail = json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        detail = text.decode("utf-8", "replace")
+    if isinstance(detail, dict) and isinstance(detail.get("error"), (dict, str)):
+        detail = detail["error"]
+    if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+        detail = detail["message"]
+    return str(detail)[:240] or "no reason was given"
 
 
 def _merge_tool_call_fragments(calls, fragments):
@@ -126,6 +179,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class LocalClient:
+    supports_cancel = True  # chat(cancel=...) can be cut off from another thread
+
     def __init__(self, base_url="http://127.0.0.1:8091", model="qwen4-35b-a3b", timeout=120):
         url = urlsplit(base_url)
         if url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1", "localhost"}:
@@ -152,34 +207,41 @@ class LocalClient:
                       {"Content-Type": "application/json"})
         return self.opener.open(req, timeout=self._completion_timeout(payload))
 
-    def _open_cancellable(self, payload, cancel):
-        """open_chat_completion over a plain connection whose socket another
-        thread can shut down while the request is still waiting for a reply."""
+    def _open_cancellable(self, payload, cancel, path="/v1/chat/completions", timeout=None):
+        """Open one request over a plain connection whose socket another
+        thread can shut down while the request is still waiting for a reply.
+        The caller owns the response; closing it closes the connection."""
         url = urlsplit(self.base_url)
-        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-        connection = http.client.HTTPConnection(url.hostname, url.port or 80,
-                                                timeout=self._completion_timeout(payload))
+        body = None if payload is None else json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+        if timeout is None:
+            timeout = self._completion_timeout(payload) if path == "/v1/chat/completions" else self.timeout
+        connection = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout)
+        connection.response_class = _OwnedResponse
+        sock = None
         try:
             connection.connect()
-            cancel.bind(connection.sock)
-            connection.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+            sock = connection.sock
+            cancel.bind(sock)
+            connection.request("GET" if body is None else "POST", path, body,
+                               {"Content-Type": "application/json"})
             response = connection.getresponse()
         except BaseException:
+            cancel.unbind(sock)
             connection.close()
             raise
+        response.own(connection, cancel, sock)
         if 300 <= response.status < 400:
             response.close()
-            connection.close()
             raise ValueError("Model endpoint redirects are disabled")
         if response.status >= 400:
-            raise HTTPError(self.base_url + "/v1/chat/completions", response.status,
+            raise HTTPError(self.base_url + path, response.status,
                             response.reason, response.headers, response)
         return response
 
     def slots_busy(self):
         """True when all advertised llama-server slots are processing; False if any is free; None when unavailable."""
         try:
-            slots = self.request("/slots")
+            slots = self.request("/slots", timeout=SLOTS_PROBE_SECONDS)
         except Exception:  # noqa: BLE001 - the endpoint is optional and may be disabled
             return None
         if not isinstance(slots, list):
@@ -189,17 +251,21 @@ class LocalClient:
             return None
         return all(slot.get("is_processing") is True for slot in valid)
 
-    def request(self, path, payload=None):
+    def request(self, path, payload=None, *, cancel=None, timeout=None):
+        """One JSON request. `cancel` (a StreamCancel) lets another thread cut
+        it off; `timeout` replaces the client's default for this call."""
         if path not in {"/health", "/v1/models", "/v1/chat/completions", "/lora-adapters", "/props", "/apply-template", "/tokenize", "/slots"}:
             raise ValueError("Unsupported model endpoint")
         if path == "/lora-adapters" and payload is not None:
             raise ValueError("Global adapter changes are disabled")
-        if path == "/v1/chat/completions" and payload is not None:
+        if cancel is not None:
+            upstream = self._open_cancellable(payload, cancel, path, timeout)
+        elif path == "/v1/chat/completions" and payload is not None:
             upstream = self.open_chat_completion(payload)
         else:
             body = None if payload is None else json.dumps(payload, allow_nan=False, ensure_ascii=False).encode()
             req = Request(self.base_url + path, body, {"Content-Type": "application/json"})
-            upstream = self.opener.open(req, timeout=self.timeout)
+            upstream = self.opener.open(req, timeout=self.timeout if timeout is None else timeout)
         with upstream as response:
             size_cap = 16_000_000 if path in {"/apply-template", "/tokenize"} else 4_000_000
             raw = response.read(size_cap + 1)
@@ -210,23 +276,31 @@ class LocalClient:
             raise ValueError("Expected object model response")
         return result
 
-    def context_budget(self, payload):
+    def context_budget(self, payload, cancel=None):
+        """Measure the prompt against the model's context. `cancel` lets
+        another thread cut the measuring requests off, like the completion."""
+        if cancel is None:
+            ask = self.request
+        else:
+            def ask(path, body=None):
+                return self.request(path, body, cancel=cancel)
         try:
-            settings = self.request("/props").get("default_generation_settings", {})
+            settings = ask("/props").get("default_generation_settings", {})
             limit = settings.get("n_ctx")
             if type(limit) is not int or not 128 <= limit <= 2**21:
                 raise ValueError("The local model did not advertise its usable context")
-            template = self.request("/apply-template", {
+            template = ask("/apply-template", {
                 key: payload[key] for key in ("messages", "tools", "tool_choice") if key in payload
             }).get("prompt")
             if not isinstance(template, str):
                 raise ValueError("The local model did not return a rendered prompt")
-            tokens = self.request("/tokenize", {"content": template, "add_special": True, "parse_special": True}).get("tokens")
+            tokens = ask("/tokenize", {"content": template, "add_special": True, "parse_special": True}).get("tokens")
             if not isinstance(tokens, list) or not all(type(t) is int for t in tokens):
                 raise ValueError("The local tokenizer did not return token IDs")
         except HTTPError as ex:
             if ex.code not in (404, 405, 501):
                 raise
+            ex.close()
             return {"mode": "fallback", "max_output_tokens": 4096}
         room = limit - len(tokens) - CONTEXT_HEADROOM
         if room < 64:
@@ -235,7 +309,20 @@ class LocalClient:
         return {"mode": "measured", "slot_tokens": limit, "prompt_tokens": len(tokens),
                 "max_output_tokens": min(room, MAX_OUTPUT_TOKENS), "headroom_tokens": CONTEXT_HEADROOM}
 
-    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False, extra=None, temperature=0):
+    def _cancellable_completion(self, payload, cancel):
+        """One completion whose connection `cancel` can close from another
+        thread. llama-server stops generating and frees its slot when the
+        caller hangs up, so this is how a background call gives way."""
+        with self._open_cancellable(payload, cancel) as upstream:
+            raw = upstream.read(4_000_000 + 1)
+        if len(raw) > 4_000_000:
+            raise ValueError("Model response exceeded size limit")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("Expected object model response")
+        return result
+
+    def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, adapter=None, cache_prompt=False, extra=None, temperature=0, cancel=None):
         payload = {"model": self.model, "messages": messages, "temperature": temperature,
                    "max_tokens": max_tokens, "stream": False, "cache_prompt": cache_prompt is True}
         if isinstance(extra, dict):
@@ -248,9 +335,12 @@ class LocalClient:
             payload["lora"] = [_checked_adapter(adapter)]
         budget = None
         if max_tokens is None:
-            budget = self.context_budget(payload)
+            budget = self.context_budget(payload) if cancel is None else self.context_budget(payload, cancel)
             payload["max_tokens"] = budget["max_output_tokens"]
-        response = self.request("/v1/chat/completions", payload)
+        if cancel is None:
+            response = self.request("/v1/chat/completions", payload)
+        else:
+            response = self._cancellable_completion(payload, cancel)
         if budget is not None:
             response["context_budget"] = budget
         return response
@@ -264,7 +354,9 @@ class LocalClient:
          "stream_used": bool}, plus "reasoning" (thinking text), "timings"
         (llama.cpp's own numbers) and "context_budget" when present.
         Tool-call fragments are assembled by index and arrive once, after the
-        stream, on a final event carrying "tool_calls".
+        stream, on a final event carrying "tool_calls"; while they are being
+        written each fragment yields an event flagged "tool_call_delta", so a
+        caller can see that the model is generating.
         This is real token-level streaming: the upstream must answer the
         request with SSE (llama.cpp and vLLM both do). If the upstream
         ignores stream mode and answers with one plain JSON object, the
@@ -275,7 +367,10 @@ class LocalClient:
         cancel (a StreamCancel) lets another thread abort the request, even
         while the model is still queued or reading the prompt.
         A stream that ends without a finish reason or [DONE] raises
-        ValueError rather than passing a cut-off reply as complete.
+        ValueError rather than passing a cut-off reply as complete, and so
+        does an error the model server reports inside the stream (a data
+        frame holding {"error": ...}, or the `error:` line older llama-server
+        builds send before [DONE]).
         """
         payload = {"model": self.model, "messages": messages, "temperature": temperature,
                    "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
@@ -291,7 +386,7 @@ class LocalClient:
         if adapter is not None:
             payload["lora"] = [_checked_adapter(adapter)]
         if max_tokens is None:
-            budget = self.context_budget(payload)
+            budget = self.context_budget(payload) if cancel is None else self.context_budget(payload, cancel)
             payload["max_tokens"] = budget["max_output_tokens"]
             if type(max_output) is int and max_output > 0:
                 payload["max_tokens"] = min(payload["max_tokens"], max_output)
@@ -306,7 +401,7 @@ class LocalClient:
             first = response.readline(16_000_000 + 1)
             if len(first) > 16_000_000:
                 raise ValueError("Model stream line exceeded size limit")
-            if not first.startswith(b"data:") and response.headers.get_content_type() != "text/event-stream":
+            if not first.startswith(_STREAM_FIELDS) and response.headers.get_content_type() != "text/event-stream":
                 # The upstream ignored stream mode: one plain JSON body.
                 try:
                     raw = first + response.read(16_000_001 - len(first))
@@ -331,6 +426,10 @@ class LocalClient:
                 yield event
                 return
             for line in _iter_sse_lines(response, first):
+                if line.startswith(b"error:"):
+                    # Older llama-server builds report a failed task this way
+                    # and then send [DONE]: the reply is not complete.
+                    raise ValueError("The model server reported an error: " + _stream_error(line))
                 data = line[5:].strip()
                 if data == b"[DONE]":
                     completed = True
@@ -348,12 +447,14 @@ class LocalClient:
                     raise ValueError("The model server reported an error: " + str(detail)[:240])
                 delta = reasoning = ""
                 finish = None
+                calling = False
                 if (isinstance(choices, list) and choices
                         and isinstance(choices[0], dict)):
                     item = choices[0].get("delta") or {}
                     if isinstance(item, dict):
                         delta = _text(item.get("content"))
                         reasoning = _text(item.get("reasoning_content")) or _text(item.get("reasoning"))
+                        calling = isinstance(item.get("tool_calls"), list) and bool(item["tool_calls"])
                         _merge_tool_call_fragments(calls, item.get("tool_calls"))
                     finish = choices[0].get("finish_reason")
                     if finish:
@@ -361,13 +462,15 @@ class LocalClient:
                 timings = chunk.get("timings") if isinstance(chunk.get("timings"), dict) else None
                 if isinstance(chunk.get("usage"), dict):
                     usage = chunk["usage"]
-                if delta or reasoning or finish or timings or isinstance(chunk.get("usage"), dict):
+                if delta or reasoning or finish or timings or calling or isinstance(chunk.get("usage"), dict):
                     event = {"delta": delta, "finish_reason": finish,
                              "usage": usage, "stream_used": True}
                     if reasoning:
                         event["reasoning"] = reasoning
                     if timings:
                         event["timings"] = timings
+                    if calling:
+                        event["tool_call_delta"] = True
                     yield event
         if cancel is not None and cancel.cancelled:
             return
@@ -408,10 +511,10 @@ class LocalClient:
 
 
 def _iter_sse_lines(response, first_line):
-    """Yield SSE payload lines from an open upstream response; the caller
-    passed the first line already read. Non-data lines (heartbeats) are
-    skipped, oversized lines raise."""
-    if first_line.startswith(b"data:"):
+    """Yield the `data:` and `error:` lines of an open upstream response; the
+    caller passed the first line already read. Other lines (heartbeats, event
+    names) are skipped, oversized lines raise."""
+    if first_line.startswith(_STREAM_FIELDS):
         yield first_line
     while True:
         line = response.readline(16_000_000 + 1)
@@ -419,5 +522,5 @@ def _iter_sse_lines(response, first_line):
             return
         if len(line) > 16_000_000:
             raise ValueError("Model stream line exceeded size limit")
-        if line.startswith(b"data:"):
+        if line.startswith(_STREAM_FIELDS):
             yield line

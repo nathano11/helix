@@ -1236,15 +1236,18 @@ def new_chat(state_dir, user):
             "updated_at": now, "turns": 0}
 
 
-def append_turn(state_dir, user, role, content, *, chat_id=None, meta=None):
+def append_turn(state_dir, user, role, content, *, chat_id=None, meta=None, create=True):
     """Append one bounded turn to a saved chat and return {"chat_id","turn","turns"}.
 
     chat_id=None starts a new chat. A chat_id whose file does not exist starts
     that chat (so a caller may allocate ids); a corrupt existing chat raises
-    ValueError rather than being overwritten. Title is the first user message
-    truncated to 60 characters. Content is capped at 32 KiB per turn,
-    MAX_TURNS_PER_CHAT keeps the newest turns and counts the dropped ones, and
-    the per-user store is pruned oldest-first past 200 chats / 16 MiB."""
+    ValueError rather than being overwritten. With create=False a chat that
+    does not exist is left that way and None is returned: a reply that
+    finishes after its chat was deleted must not bring the chat back. Title
+    is the first user message truncated to 60 characters. Content is capped
+    at 32 KiB per turn, MAX_TURNS_PER_CHAT keeps the newest turns and counts
+    the dropped ones, and the per-user store is pruned oldest-first past 200
+    chats / 16 MiB."""
     state = _state(state_dir)
     name = _require_name(user)
     if not isinstance(role, str) or CHAT_ROLE_RE.fullmatch(role) is None:
@@ -1262,6 +1265,8 @@ def append_turn(state_dir, user, role, content, *, chat_id=None, meta=None):
             chat = _read_chat(path, chat_id)
             if chat is None:
                 raise ValueError("this saved chat is corrupt; delete it or start a new one")
+        elif not create:
+            return None
         else:
             new = True
             chat = {"version": 1, "chat_id": chat_id, "title": "",

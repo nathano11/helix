@@ -825,7 +825,15 @@ def run(state_dir, instance, *, client=None, base_url=None, model=None,
         defaults = client_config(state_dir)
         client = LocalClient(str(base_url or defaults["base_url"]),
                              str(model or defaults["model"]))
+        own_client = True
+    else:
+        own_client = False
     stop = stop_event if stop_event is not None else threading.Event()
+    if own_client:
+        # Each model call waits for people who are chatting, and one that is
+        # already generating gives the model back when a chat starts.
+        from . import foreground
+        client = foreground.yielding(client, state_dir, stop_event=stop)
     sleeper = sleep_fn if callable(sleep_fn) else (
         lambda seconds: _sleep_interruptible(seconds, stop))
     cycles = 0

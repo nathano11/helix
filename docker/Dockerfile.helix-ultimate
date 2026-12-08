@@ -1,0 +1,59 @@
+# ==============================================================================
+# HELIX-Ultimate Multi-Arch Blackwell Docker Image
+# Supports BOTH:
+#   - NVIDIA DGX Spark (linux/arm64, GB10 Grace Blackwell, 128 GB unified RAM)
+#   - NVIDIA RTX 5090  (linux/amd64, sm_120, 32 GB GDDR7)
+#
+# Bundles:
+#   1. Optimized Qwen4-35B-A3B-HELIX-Ultimate serving + training runtime
+#      (CUDA Blackwell TF32/bf16/NVFP4, MoE Router Surgeon, Selective-Top-M DoRA,
+#       Joint Router+Expert Online GRPO, Sinkhorn-Dual Balancer, TIES-Merge)
+#   2. Optimized HELIX Harness
+#      (CorticalOmniBrain, 658 KB 4-modality CerebellarSurgeonBank, Hippocampal
+#       continual replay, optional LAN bridge to Node A Round 28/29 Math Oracle)
+#   3. Dual-Track Benchmark CLI:
+#      - `bench-model`   : Pure standalone zero-tool model evaluation (honest!)
+#      - `bench-harness` : Full HELIX Harness + Arms + Surgeons evaluation
+# ==============================================================================
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:25.11-py3
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.title="HELIX-Ultimate (Qwen4-35B-A3B + Optimized Harness)"
+LABEL org.opencontainers.image.description="Blackwell-optimized Qwen4-35B-A3B MoE Router Surgeon + HELIX Harness & Dual-Track Benchmark Image"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HELIX_STATE_DIR=/workspace/helix/state \
+    HELIX_MODEL_DIR=/models \
+    HELIX_PORT=8092 \
+    MODEL_PORT=8094 \
+    TORCH_CUDA_ARCH_LIST="12.0;12.1"
+
+WORKDIR /workspace/helix
+
+# Minimal system utilities for OpenCL/native libs & GGUF/llama.cpp interoperability
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git curl ca-certificates jq libopencl1 ocl-icd-libopencl1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install latest transformers (with qwen4_moe support), safetensors, huggingface_hub, scipy
+RUN pip install --no-cache-dir --upgrade \
+        "git+https://github.com/huggingface/transformers.git" \
+        safetensors huggingface_hub scipy numpy fastapi uvicorn httpx pytest
+
+# Copy HELIX codebase + trained 64KB Cerebellar Surgeons & Router artifacts
+COPY qwen_learning/ /workspace/helix/qwen_learning/
+COPY scripts/ /workspace/helix/scripts/
+COPY tests/ /workspace/helix/tests/
+COPY docker/entrypoint.sh /usr/local/bin/helix-entrypoint
+RUN chmod +x /usr/local/bin/helix-entrypoint \
+    && mkdir -p /workspace/helix/state /models
+
+EXPOSE 8092 8094
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${HELIX_PORT}/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/helix-entrypoint"]
+CMD ["serve"]

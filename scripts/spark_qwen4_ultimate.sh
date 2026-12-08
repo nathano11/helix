@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# HELIX-Ultimate: Full Qwen4-35B-A3B Training + MoE Router Surgery + Dual-Track
+# Benchmark Pipeline on NVIDIA DGX Spark (128 GB Grace Blackwell GB10, aarch64)
+# ==============================================================================
+set -euo pipefail
+
+MODEL_ID="${MODEL_ID:-unsloth/Qwen4-35B-A3B}"
+RUN_NAME="${RUN_NAME:-qwen4-35b-a3b-helix-ultimate}"
+SPARK_API_URL="${SPARK_API_URL:-http://127.0.0.1:8094/v1}"
+BENCH_LIMIT="${BENCH_LIMIT:-50}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+echo "=== [1/6] Verify Blackwell GB10 CUDA + Qwen4 transformers support ==="
+"$PYTHON_BIN" -c "
+import torch, transformers
+print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
+      torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu')
+print('transformers:', transformers.__version__)
+"
+
+echo "=== [2/6] Generate 100% Zero-Leakage 4-Domain + Round 28/29 RLVR Corpus ==="
+"$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
+  --stage corpus \
+  --train-per-domain 96 \
+  --val-per-domain 24 \
+  --grpo-per-domain 32
+
+echo "=== [3/6] Track 1 BASELINE — Pure Standalone Qwen4-35B-A3B (Zero Tools!) ==="
+if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+  "$PYTHON_BIN" scripts/qwen_benchmarks.py \
+    --action run \
+    --backend openai \
+    --base-url "$SPARK_API_URL" \
+    --model helix \
+    --suites humaneval gsm8k math500 mmlu_pro aime24 ifeval \
+    --limit "$BENCH_LIMIT" \
+    --max-tokens 1024 || echo "[warn] Baseline live endpoint skipped"
+else
+  echo "[info] Set OPENAI_API_KEY to record live baseline against $SPARK_API_URL before training."
+fi
+
+echo "=== [4/6] Train 4 Specialist Selective-Top-M DoRA Experts + Joint MoE Router GRPO ==="
+"$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
+  --stage train-all \
+  --model "$MODEL_ID" \
+  --run-name "$RUN_NAME" \
+  --rank 16 \
+  --alpha 32.0 \
+  --moe-top-k 8 \
+  --epochs 2 \
+  --grpo-steps 24 \
+  --grpo-group 4 \
+  --ties-density 0.45
+
+echo "=== [5/6] Sign-Resolved TIES-Merge -> Standalone Qwen4-35B-A3B-HELIX-Ultimate Release ==="
+"$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
+  --stage merge-release \
+  --model "$MODEL_ID" \
+  --run-name "$RUN_NAME" \
+  --ties-density 0.45 \
+  --ties-scale 1.0
+
+echo "=== [6/6] Optional GGUF + imatrix Export for llama.cpp / Docker Serving ==="
+MERGED_DIR="state/release/${RUN_NAME}-merged"
+if [[ -d "${LLAMA_CPP_DIR:-$HOME/llama.cpp}" ]]; then
+  LLAMA="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
+  "$PYTHON_BIN" "$LLAMA/convert_hf_to_gguf.py" "$MERGED_DIR" \
+    --outfile "${MERGED_DIR}/${RUN_NAME}-BF16.gguf" --outtype bf16
+  "$LLAMA/build/bin/llama-quantize" \
+    "${MERGED_DIR}/${RUN_NAME}-BF16.gguf" \
+    "${MERGED_DIR}/${RUN_NAME}-Q4_K_M.gguf" Q4_K_M
+  echo "GGUF ready: ${MERGED_DIR}/${RUN_NAME}-Q4_K_M.gguf"
+else
+  echo "Merged HF weights ready at: $MERGED_DIR (set LLAMA_CPP_DIR to auto-convert to GGUF)"
+fi

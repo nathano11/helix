@@ -1,0 +1,112 @@
+# ==============================================================================
+# HELIX-Ultimate Docker Compose (DGX Spark 128 GB Standalone OR 2-Node Split-Brain)
+#
+# Services:
+#   - qwen4-model   : Optimized Qwen4-35B-A3B-HELIX-Ultimate OpenAI-compatible server
+#                     (GGUF / llama-server with FlashAttn + MTP + KV quantization)
+#   - helix-harness : Optimized HELIX Harness (CorticalOmniBrain + 658 KB 4-Surgeon Bank
+#                     + MoERouterSurgeon + optional LAN link to Node A Round 28/29 Oracle)
+#   - trainer       : On-demand DGX Spark Qwen4-35B-A3B Ultimate Trainer (`--profile train`)
+#   - bench-model   : On-demand Track 1 Pure Zero-Tool Benchmark (`--profile bench`)
+# ==============================================================================
+services:
+  qwen4-model:
+    image: ${LLAMA_SERVER_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    container_name: helix-qwen4-35b-a3b
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - "${MODEL_PORT:-8094}:8094"
+    volumes:
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
+    command:
+      - --model
+      - /models/${QWEN4_GGUF:-Qwen4-35B-A3B-HELIX-Ultimate-Q4_K_M.gguf}
+      - --alias
+      - helix
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8094"
+      - --ctx-size
+      - "${QWEN4_CTX:-65536}"
+      - --n-gpu-layers
+      - "999"
+      - --flash-attn
+      - "on"
+      - --cache-type-k
+      - "${KV_TYPE_K:-q8_0}"
+      - --cache-type-v
+      - "${KV_TYPE_V:-q4_0}"
+      - --parallel
+      - "${QWEN4_PARALLEL:-4}"
+      - --metrics
+
+  helix-harness:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.helix-ultimate
+    image: helix-ultimate:latest
+    container_name: helix-ultimate-harness
+    restart: unless-stopped
+    depends_on:
+      - qwen4-model
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    ports:
+      - "${HELIX_PORT:-8092}:8092"
+    environment:
+      - HELIX_UPSTREAM_URL=http://qwen4-model:8094/v1
+      - OPENAI_BASE_URL=http://qwen4-model:8094/v1
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - HELIX_PEER_ORACLE_URL=${NODE_A_ORACLE_URL:-}
+      - HELIX_STATE_DIR=/workspace/helix/state
+    volumes:
+      - ../state:/workspace/helix/state
+      - ${MODELS_HOST_DIR:-./models}:/models:ro
+    command: ["serve"]
+
+  trainer:
+    image: helix-ultimate:latest
+    profiles: ["train"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - MODEL_ID=${MODEL_ID:-unsloth/Qwen4-35B-A3B}
+      - RUN_NAME=${RUN_NAME:-qwen4-35b-a3b-helix-ultimate}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - SPARK_API_URL=http://qwen4-model:8094/v1
+    volumes:
+      - ../state:/workspace/helix/state
+      - ${MODELS_HOST_DIR:-./models}:/models
+      - ${HF_CACHE_HOST_DIR:-~/.cache/huggingface}:/root/.cache/huggingface
+    command: ["train"]
+
+  bench-model:
+    image: helix-ultimate:latest
+    profiles: ["bench"]
+    environment:
+      - MODEL_BASE_URL=http://qwen4-model:8094/v1
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - BENCH_SUITES=${BENCH_SUITES:-humaneval gsm8k math500 mmlu_pro aime24 ifeval}
+      - BENCH_LIMIT=${BENCH_LIMIT:-50}
+    volumes:
+      - ../state:/workspace/helix/state
+    command: ["bench-model"]

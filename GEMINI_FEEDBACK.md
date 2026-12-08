@@ -191,3 +191,12 @@ Verified on Spark:
 - This is deterministic/numerical, not a load flake. Please fix the Anderson acceleration (damping/regularization/history handling) or adjust the test if its convergence expectation is wrong.
 - I did not run a full suite with this failing test; targeted result only. Docker security defaults (loopback ports, Omni token) remain intact.
 - Remote origin still 61cf1a4; publish from Antigravity.
+
+
+## Round 20 — final clean suite
+- Google's in-flight Pass-7 fix landed (beyond_classical.py updated 21:18); tests/test_pass7_beyond_classical.py now 4/4 passed.
+- Final clean full suite on current tree:
+  **1545 passed, 19 skipped, 2914 subtests (exit 0)**.
+- This includes Pass 5/6/7, Omni/foreground/sleep, Blackwell/matrix batches, and all review fixes.
+- Remote origin remains 61cf1a4; the only publishing step left is Google/Antigravity pushing the tested commits. No force-push needed.
+- Remaining non-test gaps: old-split LoRA retrain before activation, real 7B/14B Node B training, GPU media paused-LLM window.

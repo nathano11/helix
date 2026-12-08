@@ -444,7 +444,7 @@ def compress_tensor(
             if svd_rank is not None
             else _rank_for_target_ratio(m, n, target_ratio_fp32, group_size=group_size)
         )
-        r = max(2, min(r, m, n))
+        r = max(1, min(r, m, n))
         u, s, vt = _randomized_svd(mat, r, niter=2, device=dev)
         # Quantize unit-norm U first, then run 1-step VarPro least-squares refit for B
         # so B absorbs A's int2 quantization error before B itself is quantized!
@@ -491,7 +491,7 @@ def compress_tensor(
                 m, n, target_ratio_fp32, group_size=group_size, bits_per_weight=4
             )
         )
-        r = max(2, min(r, m, n))
+        r = max(1, min(r, m, n))
         u, s, vt = _randomized_svd(mat, r, niter=2, device=dev)
         a_gs = min(group_size, m)
         b_gs = min(group_size, n)

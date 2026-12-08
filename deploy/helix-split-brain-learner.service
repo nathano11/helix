@@ -1,0 +1,21 @@
+[Unit]
+Description=HELIX Node B split-brain learner endpoint (tiny GRPO policy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nollspark
+Group=nollspark
+WorkingDirectory=/home/nollspark/helix
+EnvironmentFile=/home/nollspark/.config/helix/learner.env
+ExecStart=/home/nollspark/helix/.venv/bin/python -B -m qwen_learning.split_brain_learner --state /home/nollspark/helix-state --host 0.0.0.0 --port 8199
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=read-only
+ReadWritePaths=/home/nollspark/helix-state /home/nollspark/.config/helix
+
+[Install]
+WantedBy=multi-user.target

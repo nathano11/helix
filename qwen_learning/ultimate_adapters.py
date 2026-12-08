@@ -445,6 +445,7 @@ def train_dora_sft(
     natural_damping: float = 1e-2,
     kl_trust_radius: float = 0.05,
     nullspace_projector: Any | None = None,
+    optimizer: str = "adamw",
     seed: int = 42,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -452,7 +453,12 @@ def train_dora_sft(
     torch.manual_seed(seed)
     device = next(model.parameters()).device
     params = [p for m in wrapped.values() for p in (m.lora_A, m.lora_B, m.magnitude) if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95))
+    opt_name = str(optimizer or "adamw").strip().lower()
+    if opt_name == "muon":
+        from .mathematical_horizons import MuonNewtonSchulzOptimizer  # noqa: PLC0415
+        opt: torch.optim.Optimizer = MuonNewtonSchulzOptimizer(params, lr=lr, weight_decay=weight_decay)
+    else:
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95))
 
     def _encode_pair(ex: dict[str, str]) -> tuple[torch.Tensor, torch.Tensor] | None:
         sys_p = ex.get("system", "You are HELIX-Ultimate, a precise mathematical, coding, and tool-orchestrating assistant.")

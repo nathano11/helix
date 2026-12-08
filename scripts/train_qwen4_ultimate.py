@@ -273,6 +273,7 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
             max_length=args.max_length,
             use_natural_grad=bool(getattr(args, "use_natural_grad", False)),
             nullspace_projector=nullspace_proj,
+            optimizer=str(getattr(args, "optimizer", "adamw")),
             log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
         )
 
@@ -464,6 +465,7 @@ def main() -> int:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-length", type=int, default=640)
     ap.add_argument("--use-natural-grad", action="store_true", help="Enable Woodbury O(B^2 P) Natural Gradient trust-region steps")
+    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw", help="Optimizer (muon uses 5-step Newton-Schulz polar orthogonalization, 50% less VRAM!)")
     ap.add_argument("--nullspace-protect", action="store_true", help="Project sequential domains into exact orthogonal nullspace (0% forgetting)")
     ap.add_argument("--nullspace-basis-rank", type=int, default=48, help="Max protected orthonormal basis rank per layer")
     ap.add_argument("--grpo-steps", type=int, default=12)

@@ -23,40 +23,50 @@ services:
               capabilities: [gpu]
     ports:
       - "${MODEL_PORT:-8094}:8094"
+      - "${HELIX_PORT:-8092}:8092"
+      - "${OMNI_PORT:-8093}:8093"
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models:ro
+      - ${KV_CACHE_HOST_DIR:-../state/kv-slots}:/cache/kv-slots
+    entrypoint: ["/bin/sh", "-c"]
     command:
-      - --model
-      - /models/${QWEN4_GGUF:-Qwen4-35B-A3B-HELIX-Ultimate-Q4_K_M.gguf}
-      - --alias
-      - helix
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8094"
-      - --ctx-size
-      - "${QWEN4_CTX:-1048576}"
-      - --n-gpu-layers
-      - "999"
-      - --flash-attn
-      - "on"
-      - --cache-type-k
-      - "${KV_TYPE_K:-q8_0}"
-      - --cache-type-v
-      - "${KV_TYPE_V:-q4_0}"
-      - --parallel
-      - "${QWEN4_PARALLEL:-1}"
-      - --cont-batching
-      - --metrics
+      - |
+        EXTRA=""
+        if [ -n "${QWEN4_MMPROJ:-}" ] && [ -f "/models/${QWEN4_MMPROJ}" ]; then
+          EXTRA="$$EXTRA --mmproj /models/${QWEN4_MMPROJ}"
+        fi
+        if [ -n "${OPENAI_API_KEY:-}" ]; then
+          EXTRA="$$EXTRA --api-key ${OPENAI_API_KEY}"
+        fi
+        exec /app/llama-server \
+          --model "/models/${QWEN4_GGUF:-Qwen4-35B-A3B-HELIX-Ultimate-Q4_K_M.gguf}" \
+          --alias "${MODEL_NAME:-helix-spark-omni}" \
+          --host 0.0.0.0 \
+          --port 8094 \
+          --ctx-size "${QWEN4_CTX:-1048576}" \
+          --n-gpu-layers 999 \
+          --flash-attn on \
+          --cache-type-k "${KV_TYPE_K:-q8_0}" \
+          --cache-type-v "${KV_TYPE_V:-q4_0}" \
+          --cache-reuse 256 \
+          --slot-save-path /cache/kv-slots \
+          --parallel "${QWEN4_PARALLEL:-1}" \
+          --cont-batching \
+          --metrics $$EXTRA
 
   helix-omni-gateway:
     image: helix-ultimate:latest
     container_name: helix-spark-omni-gateway
     restart: unless-stopped
-    ports:
-      - "${OMNI_PORT:-8093}:8093"
+    depends_on:
+      - qwen4-model
+    network_mode: "service:qwen4-model"
     environment:
       - HELIX_STATE_DIR=/workspace/helix/state
+      - HELIX_UPSTREAM_URL=http://127.0.0.1:8094
+      - OPENAI_BASE_URL=http://127.0.0.1:8094/v1
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - MODEL_NAME=${MODEL_NAME:-helix-spark-omni}
       - HELIX_COMFYUI_URL=${HELIX_COMFYUI_URL:-}
       - HELIX_PIPER_URL=${HELIX_PIPER_URL:-}
       - OMNI_PORT=8093
@@ -73,6 +83,7 @@ services:
     restart: unless-stopped
     depends_on:
       - qwen4-model
+    network_mode: "service:qwen4-model"
     deploy:
       resources:
         reservations:
@@ -80,14 +91,15 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
-    ports:
-      - "${HELIX_PORT:-8092}:8092"
     environment:
-      - HELIX_UPSTREAM_URL=http://qwen4-model:8094/v1
-      - OPENAI_BASE_URL=http://qwen4-model:8094/v1
+      - HELIX_UPSTREAM_URL=http://127.0.0.1:8094
+      - OPENAI_BASE_URL=http://127.0.0.1:8094/v1
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - MODEL_NAME=${MODEL_NAME:-helix-spark-omni}
+      - HELIX_TOKEN=${HELIX_TOKEN:-}
       - HELIX_PEER_ORACLE_URL=${NODE_A_ORACLE_URL:-}
       - HELIX_STATE_DIR=/workspace/helix/state
+      - HELIX_MODEL_MAX_CONTEXT_TOKENS=${QWEN4_CTX:-1048576}
     volumes:
       - ../state:/workspace/helix/state
       - ${MODELS_HOST_DIR:-./models}:/models:ro

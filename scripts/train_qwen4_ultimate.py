@@ -171,6 +171,43 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
     profiler = ExpertAttributionProfiler(max(1, moe["num_moe_layers"]), max(1, moe["num_experts"])) if moe["is_moe"] else None
     domain_steering: dict[str, np.ndarray] = {}
+    selected_experts_map: dict[str, dict[int, list[int]]] = {}
+
+    # Stage 0 (MoE Only): Mathematical Expert Attribution Profiling & Closed-Form Krylov Router Init!
+    if moe["is_moe"] and profiler is not None and router_surgeons:
+        print("\n=== STAGE 0: MATHEMATICAL MOE EXPERT ATTRIBUTION PROFILING (40L x 256E) ===", flush=True)
+        model.eval()
+        for rs in router_surgeons.values():
+            rs.capture_telemetry = True
+            rs.enabled = False
+        dev = next(model.parameters()).device
+        layer_hiddens: dict[str, dict[int, list[torch.Tensor]]] = {d: {l: [] for l in router_surgeons} for d in domains}
+        for dom in domains:
+            probe_rows = _load_jsonl(corpus_dir / f"{dom}_val.jsonl")[:8]
+            for r in probe_rows:
+                ids = tok(r["prompt"], return_tensors="pt", truncation=True, max_length=256)["input_ids"].to(dev)
+                with torch.no_grad():
+                    _ = model(input_ids=ids, use_cache=False)
+                l_probs = {}
+                for l_idx, rs in router_surgeons.items():
+                    if rs.last_logits is not None:
+                        p = torch.softmax(rs.last_logits.float(), dim=-1)
+                        l_probs[l_idx] = p.reshape(-1, rs.num_experts).mean(dim=0)
+                    if rs.last_hidden is not None:
+                        layer_hiddens[dom][l_idx].append(rs.last_hidden.reshape(-1, rs.hidden_size)[:16].detach().cpu())
+                profiler.record_episode(dom, 1.0, l_probs)
+        for rs in router_surgeons.values():
+            rs.capture_telemetry = False
+            rs.enabled = True
+        gate_w = {l: rs.dora.base.weight for l, rs in router_surgeons.items()}
+        for dom in domains:
+            att = profiler.compute_attribution_and_select(dom, top_m=args.moe_top_m, gate_weights_by_layer=gate_w)
+            selected_experts_map[dom] = att["selected_experts_by_layer"]
+            domain_steering[dom] = att["steering_bias"]
+        results["moe_attribution"] = {
+            dom: {"top_m": args.moe_top_m, "sample_layer0_heroes": selected_experts_map[dom].get(0, [])[:8]}
+            for dom in domains
+        }
 
     for dom in domains:
         spec = EXPERT_SPECS[dom]
@@ -187,16 +224,28 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
             alpha=args.alpha,
             dropout=spec["dropout"],
         )
-        # Re-enable router DoRAs for this specialist
-        for rs in router_surgeons.values():
+        # Re-enable router DoRAs + apply Closed-Form Ridge+SVD Router Init BEFORE step 0!
+        closed_form_layers = 0
+        for l_idx, rs in router_surgeons.items():
             rs.dora.reset_to_identity_()
             rs.enabled = True
+            if dom in domain_steering and dom in layer_hiddens and layer_hiddens[dom].get(l_idx):
+                h_cat = torch.cat(layer_hiddens[dom][l_idx], dim=0)
+                target_dz = torch.from_numpy(domain_steering[dom][l_idx]).unsqueeze(0).expand(h_cat.shape[0], -1)
+                rs.apply_closed_form_init_(h_cat, target_dz, l2_reg=10.0)
+                closed_form_layers += 1
         pstats = count_dora_params(wrapped)
-        print(f"\n=== TRAINING SPECIALIST EXPERT: {dom} ({pstats}) ===", flush=True)
+        print(
+            f"\n=== TRAINING SPECIALIST EXPERT: {dom} ({pstats}, closed_form_router_layers={closed_form_layers}) ===",
+            flush=True,
+        )
 
-        # Stage A: Assistant-masked DoRA+rsLoRA SFT warm-start
+        # Stage A: Assistant-masked DoRA+rsLoRA SFT warm-start (include router gate DoRAs in SFT!)
+        sft_targets = dict(wrapped)
+        for l_idx, rs in router_surgeons.items():
+            sft_targets[f"__router_gate__.{l_idx}"] = rs.dora
         sft_rep = train_dora_sft(
-            model, tok, wrapped, tr_rows, va_rows,
+            model, tok, sft_targets, tr_rows, va_rows,
             epochs=args.epochs, lr=args.sft_lr, grad_accum=args.grad_accum,
             max_length=args.max_length, log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
         )
@@ -214,8 +263,9 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
                     max_new_tokens=args.grpo_max_tokens,
                     log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
                 )
-                # Extract Sinkhorn-balanced domain steering bias for the 64KB PromptRouterSteeringSurgeon!
-                domain_steering[dom] = balancer.dual_bias.copy()
+                # Combine Attribution Steering + Sinkhorn-Balanced Dual Potential!
+                base_st = domain_steering.get(dom, np.zeros_like(balancer.dual_bias))
+                domain_steering[dom] = (base_st + 0.5 * balancer.dual_bias).astype(np.float32)
             else:
                 grpo_rep = train_dora_grpo(
                     model, tok, wrapped, sub_gr, verify_ultimate_task,
@@ -224,16 +274,27 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
                     log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
                 )
 
-        # Save specialist adapter (bf16 + packed int2 delta for fast LAN sync!)
+        # Save BOTH language/omni DoRAs AND MoE router gate DoRAs under their exact original module names
+        # so stage_merge_release TIES-merges router gates right alongside attention/DeltaNet/MLP!
+        all_save_wrapped = dict(wrapped)
+        for l_idx, rs in router_surgeons.items():
+            orig_gate_name = moe["gates"][l_idx][0]
+            all_save_wrapped[orig_gate_name] = rs.dora
         save_rep = save_dora_adapter(
-            wrapped,
+            all_save_wrapped,
             out_root / dom,
             expert_name=dom,
             base_model=args.model,
             preset=spec["preset"],
             rank=args.rank,
             alpha=args.alpha,
-            metadata={"sft": sft_rep, "grpo": grpo_rep, "ties_weight": spec["ties_weight"]},
+            metadata={
+                "sft": sft_rep,
+                "grpo": grpo_rep,
+                "ties_weight": spec["ties_weight"],
+                "router_gates_included": len(router_surgeons),
+                "selected_experts_top_m": selected_experts_map.get(dom, {}),
+            },
             also_export_int2=True,
         )
         results["experts"][dom] = {"params": pstats, "sft": sft_rep, "grpo": grpo_rep, "saved": save_rep}
@@ -312,6 +373,7 @@ def main() -> int:
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
     ap.add_argument("--moe-top-k", type=int, default=8)
+    ap.add_argument("--moe-top-m", type=int, default=16, help="Mathematically selected Hero experts per layer")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--sft-lr", type=float, default=1.5e-4)
     ap.add_argument("--grad-accum", type=int, default=4)

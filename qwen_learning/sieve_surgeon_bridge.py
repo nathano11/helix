@@ -80,6 +80,13 @@ def surgeon_status() -> dict[str, Any]:
             "generate_helix_rlvr_episodes": bool(available and hasattr(nss, "generate_helix_rlvr_episodes")),
             "train_default_sieve_surgeon": bool(available and hasattr(nss, "train_default_sieve_surgeon")),
             "gnfs_poly_override": bool(available and hasattr(gnfs_mod, "gnfs_factor")),
+            # Dynamic Round 29 capability probes (auto-light-up the moment Round 29 lands!)
+            "round29_non_monic_kleinjung": bool(
+                available and any("kleinjung" in n.lower() or "non_monic" in n.lower() for n in dir(gnfs_mod))
+            ),
+            "round29_fast_ecpp_bernstein": bool(
+                available and any("fast_ecpp" in n.lower() or "bernstein" in n.lower() for n in dir(nss))
+            ),
         },
         "error": err,
     }
@@ -320,6 +327,8 @@ class CerebellarSurgeonBank:
 
     def __init__(self, state_dir: str | Path):
         self.state_dir = Path(state_dir)
+        self._model_cache: dict[str, SparseKrylovInt2Model] = {}
+        self._status_cache: dict[str, Any] | None = None
 
     def train_surgeon(
         self,
@@ -338,6 +347,8 @@ class CerebellarSurgeonBank:
         tr_csr = featurize_batch_csr(train_records, dim=dim)
         va_csr = featurize_batch_csr(val_records, dim=dim) if val_records else None
         rep = model.fit_csr(tr_csr, y_train, va_csr, y_val, max_iters=60, device=device)
+        self._model_cache[name] = model
+        self._status_cache = None
         return {
             "surgeon": name,
             "domain": self.SURGEON_SPECS[name]["domain"],
@@ -354,9 +365,12 @@ class CerebellarSurgeonBank:
         if name not in self.SURGEON_SPECS:
             raise ValueError(f"Unknown surgeon {name!r}")
         dim = int(self.SURGEON_SPECS[name]["dim"])
-        model = SparseKrylovInt2Model(self.state_dir, name=f"surgeon-{name}", dim=dim, block_size=256)
-        if not model.load():
-            raise RuntimeError(f"Surgeon {name!r} is not trained yet")
+        model = self._model_cache.get(name)
+        if model is None:
+            model = SparseKrylovInt2Model(self.state_dir, name=f"surgeon-{name}", dim=dim, block_size=256)
+            if not model.load():
+                raise RuntimeError(f"Surgeon {name!r} is not trained yet")
+            self._model_cache[name] = model
         csr = featurize_batch_csr([record], dim=dim)
         t0 = time.perf_counter()
         vals = model.predict_csr(*csr)[0]
@@ -368,7 +382,9 @@ class CerebellarSurgeonBank:
             "latency_us": round(us, 2),
         }
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, refresh: bool = False) -> dict[str, Any]:
+        if self._status_cache is not None and not refresh:
+            return self._status_cache
         out = {}
         for name, spec in self.SURGEON_SPECS.items():
             if spec["backend"] == "round28_provider_bridge":
@@ -386,8 +402,10 @@ class CerebellarSurgeonBank:
                     }
                 else:
                     out[name] = {**spec, "ready": False, "size_kb": 0.0}
-        return {
+        res = {
             "surgeons": out,
             "total_ready": sum(1 for v in out.values() if v["ready"]),
             "total_bank_kb": round(sum(v["size_kb"] for v in out.values()), 2),
         }
+        self._status_cache = res
+        return res

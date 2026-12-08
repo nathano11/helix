@@ -39,11 +39,19 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.error import URLError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from .moe_router_surgeon import PromptRouterSteeringSurgeon
 from .omni_brain import HippocampalReplayBuffer
-from .sieve_surgeon_bridge import CerebellarSurgeonBank, factor_gnfs_with_surgeon, select_gnfs_poly_surgeon, surgeon_status
+from .sieve_surgeon_bridge import (
+    CerebellarSurgeonBank,
+    factor_gnfs_with_surgeon,
+    ingest_surgeon_rlvr_episodes,
+    select_gnfs_poly_surgeon,
+    surgeon_status,
+)
 from .spark_omni_brain import (
     SPARK_OMNI_PROFILES,
     compile_spark_omni_manifest,
@@ -142,10 +150,23 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
         ),
         _tool(
             "omni_math_surgeon",
-            "Run Round 28/29 64 KB int2 Neural Sieve Surgeon + verified frontier factoring/primality (exact integer strings!).",
+            "Run Round 28/29 64 KB int2 Neural Sieve Surgeon + verified frontier factoring/ECPP/Batch-GCD/RLVR (exact integer strings!).",
             {
-                "op": {"type": "string", "enum": ["status", "select_gnfs_poly", "factor_gnfs_surgeon"]},
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "select_gnfs_poly",
+                        "factor_gnfs_surgeon",
+                        "factor_spsc_gpu",
+                        "prove_ecpp",
+                        "batch_gcd",
+                        "ingest_rlvr",
+                    ],
+                },
                 "n": {"type": "string", "description": "Exact decimal integer string (never float-truncated)."},
+                "moduli": {"type": "array", "items": {"type": "string"}, "description": "Exact integer strings for batch_gcd."},
+                "count": {"type": "integer", "minimum": 1, "maximum": 32},
                 "budget_s": {"type": "number", "minimum": 1.0, "maximum": 600.0},
             },
             ["op"],
@@ -256,6 +277,13 @@ class OmniHarnessOrchestrator:
             num_experts=256,
         )
         self._router_loaded = self.prompt_router.load()
+        # Pre-warm trained 64KB/out int2 surgeons into RAM (< 600 KB total) so even Turn 1 is sub-millisecond!
+        for s_name, s_info in self.bank.status()["surgeons"].items():
+            if s_info["ready"] and s_info["backend"] == "sparse_krylov_int2":
+                try:
+                    self.bank.predict(s_name, {"features": {"warm": 1.0}})
+                except Exception:
+                    pass
 
     def status(self) -> dict[str, Any]:
         bank_st = self.bank.status()
@@ -355,9 +383,30 @@ class OmniHarnessOrchestrator:
             return {"ok": True, "tool": name, "budget": budget, "elapsed_ms": round((time.perf_counter() - t0) * 1000, 2)}
 
         if name == "omni_math_surgeon":
+            from . import frontier_engines  # noqa: PLC0415
+
             op = str(args.get("op") or "status")
             if op == "status":
-                return {"ok": True, "tool": name, "status": surgeon_status()}
+                return {
+                    "ok": True,
+                    "tool": name,
+                    "surgeon": surgeon_status(),
+                    "frontier_engines": frontier_engines.frontier_status(),
+                }
+            if op == "ingest_rlvr":
+                cnt = max(1, min(32, int(args.get("count", 3))))
+                res = ingest_surgeon_rlvr_episodes(self.state_dir, count=cnt)
+                return {"ok": bool(res.get("ok")), "tool": name, "result": res}
+            if op == "batch_gcd":
+                raw_m = args.get("moduli") or []
+                if not isinstance(raw_m, list) or not all(str(x).strip().isdigit() for x in raw_m):
+                    return {"ok": False, "tool": name, "error": "moduli must be a list of positive decimal integer strings"}
+                moduli = [int(str(x).strip()) for x in raw_m]
+                res = frontier_engines.batch_gcd(moduli)
+                facs = res.get("factors") or {}
+                ok = all(0 <= int(i) < len(moduli) and 1 < int(g) < moduli[int(i)] and moduli[int(i)] % int(g) == 0 for i, g in facs.items())
+                return {"ok": bool(ok and res.get("available")), "tool": name, "verified": bool(ok), "result": res}
+
             n_raw = args.get("n")
             if n_raw is None or not str(n_raw).strip().isdigit():
                 return {"ok": False, "tool": name, "error": "n must be an exact positive decimal integer string"}
@@ -378,10 +427,19 @@ class OmniHarnessOrchestrator:
                         "telemetry": {"total_s": res.get("total_s"), "selection_ms": res.get("selection_ms")},
                     })
                 return {"ok": bool(res.get("verified")), "tool": name, "result": res}
+            if op == "factor_spsc_gpu":
+                res = frontier_engines.factor_spsc(n_int, budget_s=float(args.get("budget_s", 30.0)), use_gpu=True)
+                facs = [int(x) for x in (res.get("factors") or [])]
+                import math as _m  # noqa: PLC0415
+                ok = len(facs) >= 2 and _m.prod(facs) == n_int and all(1 < f < n_int for f in facs)
+                return {"ok": bool(ok), "tool": name, "verified": bool(ok), "factors": [str(f) for f in facs], "result": res}
+            if op == "prove_ecpp":
+                res = frontier_engines.prove_prime(n_int, budget_s=float(args.get("budget_s", 30.0)))
+                return {"ok": bool(res.get("proven")), "tool": name, "result": res}
             return {"ok": False, "tool": name, "error": f"Unknown op {op!r}"}
 
         if name in ("omni_image_generate", "omni_image_edit", "omni_3d_reconstruct"):
-            comfy = os.environ.get("HELIX_COMFYUI_URL")
+            comfy = (os.environ.get("HELIX_COMFYUI_URL") or "").rstrip("/")
             ctrl = None
             if self.bank.status()["surgeons"]["diffusion_step_surgeon"]["ready"]:
                 ctrl = self.bank.predict(
@@ -396,14 +454,38 @@ class OmniHarnessOrchestrator:
                     "surgeon_controls": ctrl,
                     "reason": "HELIX_COMFYUI_URL not configured — abstaining honestly (surgeon controls computed).",
                 }
-            return {
-                "ok": True,
-                "available": True,
-                "tool": name,
-                "backend_url": comfy,
-                "surgeon_controls": ctrl,
-                "dispatched_args": args,
-            }
+            # Real bounded HTTP health + optional workflow submission to ComfyUI
+            try:
+                with urlopen(f"{comfy}/system_stats", timeout=4) as resp:
+                    stats = json.loads(resp.read().decode("utf-8") or "{}")
+                out_d: dict[str, Any] = {
+                    "ok": True,
+                    "available": True,
+                    "tool": name,
+                    "backend_url": comfy,
+                    "surgeon_controls": ctrl,
+                    "comfy_ready": True,
+                    "comfy_devices": len(stats.get("devices") or []),
+                }
+                if isinstance(args.get("workflow"), dict):
+                    req = Request(
+                        f"{comfy}/prompt",
+                        data=json.dumps({"prompt": args["workflow"]}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req, timeout=10) as p_resp:
+                        out_d["prompt_response"] = json.loads(p_resp.read().decode("utf-8") or "{}")
+                return out_d
+            except (URLError, OSError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "available": False,
+                    "tool": name,
+                    "backend_url": comfy,
+                    "surgeon_controls": ctrl,
+                    "reason": f"ComfyUI unreachable: {exc}",
+                }
 
         if name in ("omni_voice_speak", "omni_audio_music"):
             ctrl = None
@@ -413,7 +495,7 @@ class OmniHarnessOrchestrator:
                     "audio_prosody_surgeon",
                     {"features": {"mode": mode, "bpm": float(args.get("bpm", 100.0)), "urgency": float(args.get("urgency", 0.4))}},
                 )
-            piper_url = os.environ.get("HELIX_PIPER_URL")
+            piper_url = (os.environ.get("HELIX_PIPER_URL") or "").rstrip("/")
             if not piper_url:
                 return {
                     "ok": False,
@@ -422,16 +504,119 @@ class OmniHarnessOrchestrator:
                     "surgeon_controls": ctrl,
                     "reason": "HELIX_PIPER_URL / audio backend not configured — abstaining honestly (prosody controls computed).",
                 }
-            return {
-                "ok": True,
-                "available": True,
-                "tool": name,
-                "backend_url": piper_url,
-                "surgeon_controls": ctrl,
-                "dispatched_args": args,
-            }
+            try:
+                payload = {
+                    "text": str(args.get("text") or args.get("prompt") or ""),
+                    "length_scale": float((ctrl or {}).get("prediction", {}).get("speech_rate_scale", 1.0)),
+                }
+                req = Request(
+                    f"{piper_url}/speak",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=15) as resp:
+                    raw = resp.read()
+                return {
+                    "ok": True,
+                    "available": True,
+                    "tool": name,
+                    "backend_url": piper_url,
+                    "surgeon_controls": ctrl,
+                    "audio_bytes": len(raw),
+                    "content_type": resp.headers.get("Content-Type", "audio/wav"),
+                }
+            except (URLError, OSError, ValueError) as exc:
+                return {
+                    "ok": False,
+                    "available": False,
+                    "tool": name,
+                    "backend_url": piper_url,
+                    "surgeon_controls": ctrl,
+                    "reason": f"Audio backend unreachable: {exc}",
+                }
 
         return {"ok": False, "tool": name, "error": f"Unknown omni tool {name!r}"}
+
+    def execute_chat(
+        self,
+        turn: OmniTurnRequest,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        max_tool_rounds: int = 4,
+        timeout_s: float = 120.0,
+    ) -> dict[str, Any]:
+        """Closed-loop agentic Omni turn against upstream Qwen4-35B-A3B OpenAI endpoint + verified tools."""
+        plan = self.plan_turn(turn)
+        url = (base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("HELIX_UPSTREAM_URL") or "").rstrip("/")
+        if not url:
+            return {
+                "ok": False,
+                "available": False,
+                "reason": "OPENAI_BASE_URL / HELIX_UPSTREAM_URL not configured",
+                "plan": plan,
+            }
+        key = api_key if api_key is not None else (os.environ.get("OPENAI_API_KEY") or os.environ.get("HELIX_INFERENCE_API_KEY") or "")
+        mdl = model or os.environ.get("MODEL_NAME") or "helix"
+        messages = list(plan["openai_request"]["messages"])
+        tools = plan["openai_request"]["tools"]
+        tool_trace: list[dict[str, Any]] = []
+
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        endpoint = f"{url}/chat/completions" if url.endswith("/v1") else f"{url}/v1/chat/completions"
+
+        final_text = ""
+        for _round in range(max(1, int(max_tool_rounds))):
+            payload = {
+                "model": mdl,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "max_tokens": int(turn.max_output_tokens),
+            }
+            req = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+            try:
+                with urlopen(req, timeout=float(timeout_s)) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except (URLError, OSError, ValueError) as exc:
+                return {"ok": False, "error": f"Upstream model call failed: {exc}", "plan": plan, "tool_trace": tool_trace}
+
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                final_text = str(msg.get("content") or "")
+                break
+
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    t_args = {}
+                t_res = self.dispatch_tool(t_name, t_args)
+                tool_trace.append({"tool": t_name, "arguments": t_args, "result": t_res})
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id") or f"call_{len(tool_trace)}"),
+                    "name": t_name,
+                    "content": json.dumps(t_res, sort_keys=True),
+                })
+
+        return {
+            "ok": True,
+            "model": mdl,
+            "content": final_text,
+            "tool_trace": tool_trace,
+            "plan": {k: v for k, v in plan.items() if k != "openai_request"},
+        }
 
 
 def create_omni_http_handler(state_dir: str | Path = "state"):
@@ -488,6 +673,22 @@ def create_omni_http_handler(state_dir: str | Path = "state"):
                 name = str(body.get("tool") or "")
                 args = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
                 self._send_json(200, orch.dispatch_tool(name, args))
+            elif path == "/api/omni/chat":
+                atts = [OmniAttachment(**a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
+                turn = OmniTurnRequest(
+                    prompt=str(body.get("prompt") or ""),
+                    attachments=atts,
+                    context_tokens_used=int(body.get("context_tokens_used", 4096)),
+                    spark_profile=str(body.get("spark_profile") or "spark_balanced_1m"),
+                    free_ram_gb=float(body.get("free_ram_gb", 71.0)),
+                    max_output_tokens=int(body.get("max_output_tokens", 2048)),
+                )
+                self._send_json(200, orch.execute_chat(
+                    turn,
+                    base_url=body.get("base_url"),
+                    model=body.get("model"),
+                    max_tool_rounds=int(body.get("max_tool_rounds", 4)),
+                ))
             else:
                 self._send_json(404, {"error": f"Not found: {path}"})
 

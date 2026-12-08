@@ -415,28 +415,110 @@ def _gen_code_swe_items(rng: np.random.Generator, count: int) -> list[dict[str, 
     ]
 
     items: list[dict[str, Any]] = []
-    # Also generate parameterized exact algorithmic tasks so GRPO has unique variations
+    # Diverse parameterized SWE, debugging, parsing, caching, and repo-refactoring families
+    # (cleanly separated from arithmetic math prompts so MoE routing learns crisp code vs math!)
     for idx in range(count):
         if idx < len(templates):
             name, prompt, code, tests = templates[idx]
         else:
-            k_mod = int(rng.integers(3, 19))
-            offset = int(rng.integers(1, 9))
-            name = f"filter_mod_sum_{k_mod}_{offset}"
-            prompt = (
-                f"Write a Python function `sum_congruent(nums: list[int]) -> int` that returns the sum of all "
-                f"elements `x` in `nums` satisfying `x % {k_mod} == {offset % k_mod}`."
-            )
-            r_t = offset % k_mod
-            code = (
-                f"def sum_congruent(nums: list[int]) -> int:\n"
-                f"    return sum(x for x in nums if x % {k_mod} == {r_t})\n"
-            )
-            a, b, c = r_t, r_t + k_mod, r_t + 1
-            tests = (
-                f"assert sum_congruent([{a}, {b}, {c}]) == {a + b}\n"
-                f"assert sum_congruent([]) == 0\n"
-            )
+            fam = idx % 6
+            tag = int(rng.integers(2, 16))
+            if fam == 0:
+                name = f"fix_bug_clamp_{tag}"
+                prompt = (
+                    f"Fix the bug in this Python codebase helper: implement `clamp_scores(values: list[int]) -> list[int]` "
+                    f"to clamp each entry into `[0, {tag * 10}]` and pass unit tests."
+                )
+                hi = tag * 10
+                code = f"def clamp_scores(values: list[int]) -> list[int]:\n    return [max(0, min({hi}, int(v))) for v in values]\n"
+                tests = f"assert clamp_scores([-5, 0, {hi // 2}, {hi + 9}]) == [0, 0, {hi // 2}, {hi}]\nassert clamp_scores([]) == []\n"
+            elif fam == 1:
+                name = f"parse_kv_config_{tag}"
+                sep = "=" if (tag % 2 == 0) else ":"
+                prompt = (
+                    f"Refactor the config parser in Python: write `parse_pairs(lines: list[str]) -> dict[str, str]` "
+                    f"that splits non-comment lines on `{sep}`, strips whitespace, and skips malformed entries."
+                )
+                code = (
+                    f"def parse_pairs(lines: list[str]) -> dict[str, str]:\n"
+                    f"    out = {{}}\n"
+                    f"    for raw in lines:\n"
+                    f"        s = raw.strip()\n"
+                    f"        if not s or s.startswith('#') or '{sep}' not in s:\n"
+                    f"            continue\n"
+                    f"        k, v = s.split('{sep}', 1)\n"
+                    f"        out[k.strip()] = v.strip()\n"
+                    f"    return out\n"
+                )
+                tests = f"assert parse_pairs(['# c', 'host {sep} spark', 'bad', 'port{sep}8094']) == {{'host': 'spark', 'port': '8094'}}\n"
+            elif fam == 2:
+                name = f"dedupe_preserve_order_{tag}"
+                prompt = (
+                    f"Analyze the codebase deduplication utility and write a Python function "
+                    f"`unique_prefix(items: list[str]) -> list[str]` returning the first `{tag}` distinct strings preserving order."
+                )
+                code = (
+                    f"def unique_prefix(items: list[str]) -> list[str]:\n"
+                    f"    seen, out = set(), []\n"
+                    f"    for x in items:\n"
+                    f"        if x not in seen:\n"
+                    f"            seen.add(x)\n"
+                    f"            out.append(x)\n"
+                    f"            if len(out) >= {tag}:\n"
+                    f"                break\n"
+                    f"    return out\n"
+                )
+                tests = "assert unique_prefix(['a', 'b', 'a', 'c', 'b']) == ['a', 'b', 'c']\nassert unique_prefix([]) == []\n"
+            elif fam == 3:
+                name = f"lru_evict_keys_{tag}"
+                cap = max(2, tag % 5 + 2)
+                prompt = (
+                    f"Debug our Python cache layer: write `simulate_lru(ops: list[str]) -> list[str]` maintaining an LRU cache "
+                    f"of capacity `{cap}` where each key access moves it to most-recent and returns the final keys oldest-to-newest."
+                )
+                code = (
+                    f"def simulate_lru(ops: list[str]) -> list[str]:\n"
+                    f"    from collections import OrderedDict\n"
+                    f"    od = OrderedDict()\n"
+                    f"    for k in ops:\n"
+                    f"        if k in od:\n"
+                    f"            od.move_to_end(k)\n"
+                    f"        else:\n"
+                    f"            od[k] = True\n"
+                    f"            if len(od) > {cap}:\n"
+                    f"                od.popitem(last=False)\n"
+                    f"    return list(od.keys())\n"
+                )
+                seq = [f"k{j}" for j in range(cap + 1)] + ["k1"]
+                exp = [f"k{j}" for j in range(2, cap + 1)] + ["k1"]
+                tests = f"assert simulate_lru({seq!r}) == {exp!r}\n"
+            elif fam == 4:
+                name = f"flatten_nested_json_{tag}"
+                prompt = (
+                    f"Write a Python SWE utility `flatten_dict(obj: dict, prefix: str = '') -> dict` that flattens nested dicts "
+                    f"using `.` separators so unit tests pass cleanly."
+                )
+                code = (
+                    "def flatten_dict(obj: dict, prefix: str = '') -> dict:\n"
+                    "    out = {}\n"
+                    "    for k, v in obj.items():\n"
+                    "        nk = f'{prefix}.{k}' if prefix else str(k)\n"
+                    "        if isinstance(v, dict) and v:\n"
+                    "            out.update(flatten_dict(v, nk))\n"
+                    "        else:\n"
+                    "            out[nk] = v\n"
+                    "    return out\n"
+                )
+                tests = "assert flatten_dict({'a': {'b': 1}, 'c': 2}) == {'a.b': 1, 'c': 2}\nassert flatten_dict({}) == {}\n"
+            else:
+                name = f"batch_chunk_stream_{tag}"
+                chunk = max(2, tag % 4 + 2)
+                prompt = (
+                    f"Implement a Python repository helper `chunk_records(records: list[int]) -> list[list[int]]` "
+                    f"that splits `records` into fixed batches of size `{chunk}` for streaming inference."
+                )
+                code = f"def chunk_records(records: list[int]) -> list[list[int]]:\n    return [records[i:i+{chunk}] for i in range(0, len(records), {chunk})]\n"
+                tests = f"assert chunk_records(list(range({chunk + 1}))) == [list(range({chunk})), [{chunk}]]\nassert chunk_records([]) == []\n"
         # Self-verify EVERY ground-truth solution right at corpus generation time!
         ns: dict[str, Any] = {}
         exec(code + "\n" + tests, ns, ns)
@@ -514,8 +596,12 @@ def _gen_omni_cortex_items(rng: np.random.Generator, count: int) -> list[dict[st
             {"lobe": "spatial_3d", "engine": "moge2_plus_trellis2", "surgeon": "diffusion_step_surgeon", "precision": "int8_convrot"},
         ),
         (
-            lambda r: f"Synthesize spoken voice narration at {round(float(r.uniform(0.9, 1.2)), 2)}x cadence and ambient soundtrack at {int(r.integers(80, 128))} BPM.",
+            lambda r: f"Narrate this summary aloud with voice TTS at {round(float(r.uniform(0.9, 1.2)), 2)}x cadence and compose an ambient music soundtrack at {int(r.integers(80, 128))} BPM.",
             {"lobe": "audio_speech_music", "engine": "piper_int8_plus_musicgen", "surgeon": "audio_prosody_surgeon", "precision": "int8_fp16"},
+        ),
+        (
+            lambda r: f"Animate a cinematic {int(r.choice([4, 8]))}-second video clip from a reference image using Wan2.1 with TeaCache acceleration.",
+            {"lobe": "video_imagery", "engine": "wan21_video_int4", "surgeon": "diffusion_step_surgeon", "precision": "nvfp4_or_int4"},
         ),
         (
             lambda r: f"Serve a {int(r.choice([128, 256, 512]))}K-context coding session on DGX Spark 128GB with MTP speculative drafting.",

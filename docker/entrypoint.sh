@@ -6,10 +6,26 @@ shift || true
 
 cd /workspace/helix
 
+# Auto-prime lightweight 64KB Cerebellar Surgeons & Spark-Omni manifest if state volume is fresh
+if [[ ! -f "${HELIX_STATE_DIR:-/workspace/helix/state}/spark-omni/spark_omni_manifest.json" ]]; then
+  echo "[helix-ultimate] Fresh state dir detected — priming Spark-Omni manifest & 64KB surgeons..."
+  python3 /workspace/helix/scripts/prime_spark_omni.py >/dev/null 2>&1 || true
+fi
+
 case "$MODE" in
   serve)
-    echo "[helix-ultimate] Starting optimized HELIX Harness + MoE Surgeon Gateway on :${HELIX_PORT:-8092}"
-    exec python3 -m qwen_learning.service --host 0.0.0.0 --port "${HELIX_PORT:-8092}" "$@"
+    echo "[helix-ultimate] Starting optimized HELIX Harness on :${HELIX_PORT:-8092} -> upstream ${HELIX_UPSTREAM_URL:-http://127.0.0.1:8094}"
+    EXTRA_ARGS=()
+    if [[ -n "${HELIX_TOKEN:-}" ]]; then
+      EXTRA_ARGS+=(--token "${HELIX_TOKEN}")
+    fi
+    exec python3 -m qwen_learning.service \
+      --state "${HELIX_STATE_DIR:-/workspace/helix/state}" \
+      --host 0.0.0.0 \
+      --port "${HELIX_PORT:-8092}" \
+      --base-url "${HELIX_UPSTREAM_URL:-http://127.0.0.1:8094}" \
+      --model "${MODEL_NAME:-helix-spark-omni}" \
+      "${EXTRA_ARGS[@]}" "$@"
     ;;
 
   omni-gateway)

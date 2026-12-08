@@ -38,22 +38,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install latest transformers (with qwen4_moe support), safetensors, huggingface_hub, scipy
+# (HELIX service + Omni Gateway use zero-dependency stdlib ThreadingHTTPServer!)
 RUN pip install --no-cache-dir --upgrade \
         "git+https://github.com/huggingface/transformers.git" \
-        safetensors huggingface_hub scipy numpy fastapi uvicorn httpx pytest
+        safetensors huggingface_hub scipy numpy pytest
 
-# Copy HELIX codebase + trained 64KB Cerebellar Surgeons & Router artifacts
+# Copy HELIX codebase + scripts + tests
 COPY qwen_learning/ /workspace/helix/qwen_learning/
 COPY scripts/ /workspace/helix/scripts/
 COPY tests/ /workspace/helix/tests/
 COPY docker/entrypoint.sh /usr/local/bin/helix-entrypoint
 RUN chmod +x /usr/local/bin/helix-entrypoint \
-    && mkdir -p /workspace/helix/state /models
+    && mkdir -p /workspace/helix/state /opt/helix/seed-state /models
 
-EXPOSE 8092 8094
+EXPOSE 8092 8093 8094
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:${HELIX_PORT}/health || exit 1
+    CMD curl -fsS http://127.0.0.1:${OMNI_PORT:-8093}/health || curl -fsS http://127.0.0.1:${HELIX_PORT:-8092}/ || exit 1
 
 ENTRYPOINT ["/usr/local/bin/helix-entrypoint"]
 CMD ["serve"]

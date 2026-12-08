@@ -119,6 +119,73 @@ class TestSparkOmniBrain(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_omni_closed_loop_execute_chat_with_mock_qwen4_tool_call(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        calls = {"n": 0}
+
+        class _MockQwen4Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _body = json.loads(self.rfile.read(length).decode("utf-8"))
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    resp = {
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [{
+                                    "id": "tc_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "omni_spark_context_plan",
+                                        "arguments": json.dumps({"profile": "spark_balanced_1m"}),
+                                    },
+                                }],
+                            }
+                        }]
+                    }
+                else:
+                    resp = {
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Verified: spark_balanced_1m fits 1M context in 57.06 GB.",
+                            }
+                        }]
+                    }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockQwen4Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                orch = OmniHarnessOrchestrator(td)
+                res = orch.execute_chat(
+                    OmniTurnRequest(prompt="Check if 1M context fits on DGX Spark 128 GB."),
+                    base_url=f"http://127.0.0.1:{port}/v1",
+                    model="helix-spark-omni",
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual(len(res["tool_trace"]), 1)
+                self.assertEqual(res["tool_trace"][0]["tool"], "omni_spark_context_plan")
+                self.assertTrue(res["tool_trace"][0]["result"]["budget"]["fits_spark_128gb"])
+                self.assertIn("57.06", res["content"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

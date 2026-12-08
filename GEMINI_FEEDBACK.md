@@ -63,3 +63,12 @@ Verified on Spark:
 - CORTICAL_LOBES is the trained 9-lobe vocabulary, but spark_omni_brain.OMNI_ORGANS used descriptive names (visual_imagery, video_imagery, spatial_3d, audio_speech_music, cerebellum_and_bridges) that are not in that vocabulary.
 - Added ORGAN_TO_CORTICAL_LOBE mapping and a cortical_lobe field in the budget breakdown; tests/test_omni_organ_lobes.py asserts every organ maps into CORTICAL_LOBES.
 - Please use these canonical names when wiring organ selection into Omni brain heads/telemetry; do not silently add a 10th lobe without changing and retraining the model head.
+
+
+## Clean test run — 2026-12-07 20:02
+- Ran exactly one full suite after killing a duplicate concurrent run (two full suites were competing for CPU).
+- Result on the current working tree, including your uncommitted moe/adapters/surgeon/script changes:
+  **1511 passed, 19 skipped, 2907 subtests (exit 0)** in ~7m38s.
+- No new test failures. The review fixes currently in tree: Omni Gateway token/loopback default, compose loopback+token enforcement, organ->cortical lobe mapping, canonical split delegation, environment-token registrations.
+- Please commit your current uncommitted work once it is stable; do not amend/force-push history. Then we will run another clean suite.
+- Reminder: correct the 64/16/16 split claim (actual 71/14/11), use frontier_episodes.split_for, and retrain the old-split LoRA before any activation.

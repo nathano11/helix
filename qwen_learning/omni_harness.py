@@ -46,6 +46,7 @@ from urllib.request import Request, urlopen
 
 from .moe_router_surgeon import PromptRouterSteeringSurgeon
 from .omni_brain import HippocampalReplayBuffer
+from .omni_continual_learner import OmniContinualLearner
 from .sieve_surgeon_bridge import (
     CerebellarSurgeonBank,
     factor_gnfs_with_surgeon,
@@ -271,6 +272,7 @@ class OmniHarnessOrchestrator:
         self.state_dir = Path(state_dir)
         self.bank = CerebellarSurgeonBank(self.state_dir)
         self.hippocampus = HippocampalReplayBuffer(self.state_dir)
+        self.learner = OmniContinualLearner(self.state_dir)
         self.prompt_router = PromptRouterSteeringSurgeon(
             self.state_dir,
             domains=["math_frontier", "code_swe", "helix_arms", "omni_cortex"],
@@ -347,8 +349,20 @@ class OmniHarnessOrchestrator:
                 {"features": {"mode": a_mode, "bpm": 104.0, "urgency": 0.4}},
             )
 
-        # 3. Spark 1M budget snapshot
+        # 3. Spark 1M budget snapshot + LinUCB Contextual Bandit arm recommendation
         budget = compute_spark_1m_budget(turn.spark_profile)
+        bandit_domain = (
+            "frontier_math" if "frontier_math" in active_mods
+            else ("spatial_3d" if "spatial_3d" in active_mods
+                  else ("visual_imagery" if ("image_gen" in active_mods or "video_gen" in active_mods)
+                        else ("audio_speech_music" if ("audio_tts" in active_mods or "audio_music" in active_mods)
+                              else "prefrontal_serving")))
+        )
+        bandit_pick = self.learner.bandit.select(
+            bandit_domain,
+            {"ctx_k": ctx_k, "free_gb": float(turn.free_ram_gb), "res": 1024.0},
+            explore=True,
+        )
         plan_us = (time.perf_counter() - t0) * 1e6
 
         openai_payload = {
@@ -362,6 +376,11 @@ class OmniHarnessOrchestrator:
         return {
             "active_modalities": active_mods,
             "moe_routing": moe_routing,
+            "bandit_recommendation": {
+                "domain": bandit_domain,
+                "selected_arm": bandit_pick["selected_arm"],
+                "ucb": bandit_pick["ucb"],
+            },
             "surgeon_controls": controls,
             "spark_1m_budget": {
                 "profile": budget["profile"],
@@ -427,6 +446,14 @@ class OmniHarnessOrchestrator:
                         "reward": 1.0,
                         "telemetry": {"total_s": res.get("total_s"), "selection_ms": res.get("selection_ms")},
                     })
+                    self.learner.bandit.update(
+                        "frontier_math",
+                        "gnfs_kleinjung_nonmonic_surgeon",
+                        {"bits": float(n_int.bit_length())},
+                        verified=True,
+                        reward=1.0,
+                        latency_ms=float(res.get("total_s") or 0.1) * 1000.0,
+                    )
                 return {"ok": bool(res.get("verified")), "tool": name, "result": res}
             if op == "factor_spsc_gpu":
                 res = frontier_engines.factor_spsc(n_int, budget_s=float(args.get("budget_s", 30.0)), use_gpu=True)
@@ -658,6 +685,8 @@ def create_omni_http_handler(state_dir: str | Path = "state", *, token: str | No
                 self._send_json(200, {"tools": omni_harness_tools_schema()})
             elif path == "/api/omni/budget":
                 self._send_json(200, {k: compute_spark_1m_budget(k) for k in SPARK_OMNI_PROFILES})
+            elif path == "/api/omni/bandit":
+                self._send_json(200, orch.learner.bandit.summary())
             else:
                 self._send_json(404, {"error": f"Not found: {path}"})
 
@@ -706,6 +735,15 @@ def create_omni_http_handler(state_dir: str | Path = "state", *, token: str | No
                     base_url=body.get("base_url"),
                     model=body.get("model"),
                     max_tool_rounds=int(body.get("max_tool_rounds", 4)),
+                ))
+            elif path == "/api/omni/consolidate":
+                self._send_json(200, orch.learner.consolidate_hippocampus())
+            elif path == "/api/omni/compact":
+                msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+                self._send_json(200, orch.learner.salience.compact_history(
+                    msgs,
+                    max_tokens_budget=int(body.get("max_tokens_budget", 850_000)),
+                    keep_recent=int(body.get("keep_recent", 8)),
                 ))
             else:
                 self._send_json(404, {"error": f"Not found: {path}"})

@@ -494,7 +494,29 @@ class SelectiveFusedExpertDoRA(nn.Module):
             for slot_i in range(self.m_selected):
                 nn.init.kaiming_uniform_(self.lora_A[slot_i], a=math.sqrt(5.0))
             sub_w0 = base_weight_3d.detach()[self.selected_ids].float()  # (M, out, in)
-            self.magnitude = nn.Parameter(torch.linalg.vector_norm(sub_w0, ord=2, dim=2).clamp_min(1e-6))
+            w0_norm_sq = torch.sum(sub_w0 * sub_w0, dim=2).clamp_min(1e-12)  # (M, out)
+            self.register_buffer("_w0_norm_sq", w0_norm_sq, persistent=False)
+            self.magnitude = nn.Parameter(torch.sqrt(w0_norm_sq).clone())
+        self._norm_cache: dict[int, tuple[int, int, torch.Tensor]] = {}
+
+    @torch.no_grad()
+    def _detached_slot_norm(self, slot: int, expert_id: int) -> torch.Tensor:
+        """Exact rank-r algebraic row norm for 3D fused expert slice with ZERO (out, in) materialization!"""
+        ver_a, ver_b = self.lora_A._version, self.lora_B._version
+        hit = self._norm_cache.get(slot)
+        if hit is not None and hit[0] == ver_a and hit[1] == ver_b:
+            return hit[2]
+        a = self.lora_A[slot].detach()                                    # (r, in)
+        b = self.lora_B[slot].detach()                                    # (out, r)
+        w0 = self.base_weight_3d[expert_id].detach()                      # (out, in)
+        aw0t = F.linear(a.to(dtype=w0.dtype), w0).float()                 # (r, out)
+        cross = 2.0 * self.scaling * torch.sum(b * aw0t.T, dim=1)
+        gram_a = a @ a.T                                                  # (r, r)
+        quad = (self.scaling ** 2) * torch.sum((b @ gram_a) * b, dim=1)
+        norm_sq = (self._w0_norm_sq[slot].to(device=b.device) + cross + quad).clamp_min(1e-12)
+        val = torch.sqrt(norm_sq).clamp_min(1e-6)
+        self._norm_cache[slot] = (ver_a, ver_b, val)
+        return val
 
     def forward_expert(self, expert_id: int, x: torch.Tensor) -> torch.Tensor:
         """Compute exact DoRA-adapted linear output for a single routed expert `expert_id`."""
@@ -509,9 +531,7 @@ class SelectiveFusedExpertDoRA(nn.Module):
         a_s = self.lora_A[slot].to(dtype=x.dtype)
         b_s = self.lora_B[slot].to(dtype=x.dtype)
         lora_out = F.linear(F.linear(x, a_s), b_s) * self.scaling
-        with torch.no_grad():
-            dw = (self.lora_B[slot].detach() @ self.lora_A[slot].detach()) * self.scaling
-            norm_det = torch.linalg.vector_norm(w0.detach().float() + dw, ord=2, dim=1).clamp_min(1e-6)
+        norm_det = self._detached_slot_norm(slot, expert_id)
         mag_ratio = (self.magnitude[slot] / norm_det).to(dtype=x.dtype)
         return (base_out + lora_out) * mag_ratio
 

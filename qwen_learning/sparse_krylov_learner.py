@@ -247,6 +247,99 @@ def unpack_weights_int2_lut(bundle: dict[str, Any]) -> np.ndarray:
     return out[:, 0] if bundle.get("was_1d") else out
 
 
+def _refine_int2_codebooks_ls(
+    rp_tr: np.ndarray,
+    ci_tr: np.ndarray,
+    va_tr: np.ndarray,
+    y_tr_n: np.ndarray,
+    bundle: dict[str, Any],
+    bias: np.ndarray,
+    *,
+    val_csr: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    y_val_n: np.ndarray | None = None,
+    ridge: float = 1e-3,
+) -> tuple[dict[str, Any], np.ndarray, float]:
+    """Post-quantization 4x4 exact LS refinement of the 3 nonzero int2 centroids + bias per output.
+
+    Strictly monotonic: evaluates before vs after on held-out val (when provided) or train,
+    keeping each channel's refinement ONLY if quantized MSE strictly improves!
+    """
+    packed = bundle["packed_q2"]
+    scales = bundle["scales_f16"].astype(np.float32)
+    orig_cb = bundle.get("codebooks_f32")
+    if orig_cb is None:
+        return bundle, bias, 0.0
+
+    n_samples = int(rp_tr.size - 1)
+    n_out = int(bundle["n_out"])
+    bs = int(bundle["block_size"])
+    new_cb = orig_cb.astype(np.float32).copy()
+    new_bias = np.atleast_1d(np.asarray(bias, dtype=np.float32)).copy()
+    if new_bias.size == 1 and n_out > 1:
+        new_bias = np.full(n_out, float(new_bias[0]), dtype=np.float32)
+
+    if n_samples < 6:
+        return bundle, bias, 0.0
+
+    eval_csr = val_csr if (val_csr is not None and y_val_n is not None) else (rp_tr, ci_tr, va_tr)
+    eval_y = y_val_n if (val_csr is not None and y_val_n is not None) else y_tr_n
+
+    base_pred = sparse_predict_int2_nibble_lut(*eval_csr, bundle, bias=bias)
+    if base_pred.ndim == 1:
+        base_pred = base_pred[:, None]
+    base_mse = float(np.mean((base_pred - eval_y) ** 2))
+
+    byte_idx = ci_tr >> 2
+    shifts = ((ci_tr & 3) << 1).astype(np.uint8)
+    blk_idx = ci_tr // bs
+
+    for k in range(n_out):
+        # Only refine sparse zero-pinned codebooks (centroid 0 == 0.0)
+        if abs(float(orig_cb[k, 0])) > 1e-6:
+            continue
+        codes_all = (packed[k, byte_idx] >> shifts) & np.uint8(3)
+        sv = scales[k, blk_idx] * va_tr
+        z_mat = np.zeros((n_samples, 4), dtype=np.float64)
+        z_mat[:, 3] = 1.0
+        for i in range(n_samples):
+            s, e = int(rp_tr[i]), int(rp_tr[i + 1])
+            c_sub = codes_all[s:e]
+            v_sub = sv[s:e]
+            for ck in (1, 2, 3):
+                mk = c_sub == ck
+                if np.any(mk):
+                    z_mat[i, ck - 1] = float(np.sum(v_sub[mk]))
+        lhs = z_mat.T @ z_mat + np.diag([ridge, ridge, ridge, 1e-5])
+        rhs = z_mat.T @ y_tr_n[:, k].astype(np.float64)
+        try:
+            sol = np.linalg.solve(lhs, rhs)
+        except np.linalg.LinAlgError:
+            continue
+        cand_cb = new_cb.copy()
+        cand_cb[k, 0] = 0.0
+        cand_cb[k, 1:4] = sol[:3].astype(np.float32)
+        cand_bias = new_bias.copy()
+        cand_bias[k] = float(sol[3])
+        cand_bundle = {**bundle, "codebooks_f32": cand_cb}
+        cand_pred = sparse_predict_int2_nibble_lut(*eval_csr, cand_bundle, bias=cand_bias)
+        if cand_pred.ndim == 1:
+            cand_pred = cand_pred[:, None]
+        if float(np.mean((cand_pred[:, k] - eval_y[:, k]) ** 2)) < float(np.mean((base_pred[:, k] - eval_y[:, k]) ** 2)):
+            new_cb[k] = cand_cb[k]
+            new_bias[k] = cand_bias[k]
+
+    final_bundle = {**bundle, "codebooks_f32": new_cb}
+    final_bias_out = new_bias[0] if np.ndim(bias) == 0 else new_bias
+    final_pred = sparse_predict_int2_nibble_lut(*eval_csr, final_bundle, bias=final_bias_out)
+    if final_pred.ndim == 1:
+        final_pred = final_pred[:, None]
+    final_mse = float(np.mean((final_pred - eval_y) ** 2))
+    gain = base_mse - final_mse
+    if gain > 0.0:
+        return final_bundle, np.asarray(final_bias_out, dtype=np.float32), gain
+    return bundle, bias, 0.0
+
+
 def sparse_predict_int2_nibble_lut(
     row_ptr: np.ndarray,
     col_idx: np.ndarray,
@@ -637,6 +730,23 @@ class SparseKrylovInt2Model:
         self.bias = np.asarray(best_solve["bias"], dtype=np.float32)
         self.y_mean = y_mean
         self.y_std = y_std
+
+        # Round 28 Post-Quantization 4x4 Exact Least-Squares Codebook & Bias Refinement!
+        # Keeps centroid 0 pinned at exact 0.0 (zero drift on inactive features) and ONLY
+        # accepts the refined codebook when quantized validation (or train) MSE strictly drops.
+        refined_bundle, refined_bias, ref_gain = _refine_int2_codebooks_ls(
+            rp_tr, ci_tr, va_tr, y_tr_n, best_bundle, self.bias,
+            val_csr=val_csr, y_val_n=y_va_n,
+        )
+        if ref_gain > 0.0:
+            best_bundle = refined_bundle
+            self.bundle = best_bundle
+            self.bias = refined_bias
+            if val_csr is not None and y_va_n is not None:
+                pred_v2 = sparse_predict_int2_nibble_lut(*val_csr, best_bundle, bias=self.bias)
+                if pred_v2.ndim == 1:
+                    pred_v2 = pred_v2[:, None]
+                best_val_mse = float(np.mean((pred_v2 - y_va_n) ** 2))
 
         # Evaluate train R^2 on packed int2 LUT inference (honest post-quantization score)
         pred_tr_q = sparse_predict_int2_nibble_lut(rp_tr, ci_tr, va_tr, best_bundle, bias=self.bias)

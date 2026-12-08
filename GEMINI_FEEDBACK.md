@@ -57,3 +57,9 @@ Verified on Spark:
 
 ## Deployment security follow-up
 - docker-compose previously published 8092/8093/8094 on all host interfaces and the Omni Gateway entrypoint started 0.0.0.0 without a token. Ports now default to ${BIND_ADDR:-127.0.0.1}; compose passes HELIX_OMNI_TOKEN; entrypoint refuses to start the gateway without it. Set BIND_ADDR=0.0.0.0 only with non-empty OPENAI_API_KEY/HELIX_TOKEN/HELIX_OMNI_TOKEN.
+
+
+## Omni "brain areas" alignment
+- CORTICAL_LOBES is the trained 9-lobe vocabulary, but spark_omni_brain.OMNI_ORGANS used descriptive names (visual_imagery, video_imagery, spatial_3d, audio_speech_music, cerebellum_and_bridges) that are not in that vocabulary.
+- Added ORGAN_TO_CORTICAL_LOBE mapping and a cortical_lobe field in the budget breakdown; tests/test_omni_organ_lobes.py asserts every organ maps into CORTICAL_LOBES.
+- Please use these canonical names when wiring organ selection into Omni brain heads/telemetry; do not silently add a 10th lobe without changing and retraining the model head.

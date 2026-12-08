@@ -139,6 +139,18 @@ OMNI_ORGANS: dict[str, dict[str, Any]] = {
     },
 }
 
+# OMNI_ORGANS uses descriptive organ lobes; the trained CorticalOmniBrain
+# predicts a fixed CORTICAL_LOBES vocabulary.  Keep the descriptive field for
+# reports, but expose the canonical brain area used by the Omni model.
+ORGAN_TO_CORTICAL_LOBE = {
+    "visual_imagery": "visual_gen_image",
+    "video_imagery": "visual_gen_video",
+    "spatial_3d": "visual_see",
+    "audio_speech_music": "audio_speak_music",
+    "cerebellum_and_bridges": "prefrontal_text",
+}
+
+
 # Zero-Forgetting MoE Expert Partitioning across Qwen4-35B-A3B's 256 experts/layer
 MOE_EXPERT_PARTITIONS: dict[str, dict[str, Any]] = {
     "core_general_vision_frozen": {
@@ -309,6 +321,7 @@ def compute_spark_1m_budget(
         og = OMNI_ORGANS[name]
         organ_breakdown[name] = {
             "lobe": og["lobe"],
+            "cortical_lobe": ORGAN_TO_CORTICAL_LOBE.get(og["lobe"], "prefrontal_text"),
             "raw_gb": og["raw_gb"],
             "compressed_gb": og["compressed_gb"],
             "quant": og["quant"],

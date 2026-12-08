@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -44,6 +45,7 @@ from qwen_learning.omni_brain import (
     LOBE_TO_IDX,
     OMNI_ARMS_V3,
 )
+from qwen_learning.omni_media_heads import NativeVideoLatentDecoder
 from qwen_learning.qwen_benchmarks import (
     OFFICIAL_QWEN_BASELINES,
     grade_gsm8k,
@@ -71,15 +73,21 @@ from qwen_learning.unified_omni_model import (
     UnifiedOmniConfig,
     canonicalize_backbone_reference,
     estimate_spark_unified_omni_footprint,
+    is_host_specific_path,
     symmetric_infonce_loss,
+    unpack_nvfp4_cortical_state_dict,
 )
 
 
 def _find_local_qwen15b() -> Path:
-    snap_root = Path(r"C:\Users\natha\.cache\huggingface\hub\models--Qwen--Qwen2.5-1.5B-Instruct\snapshots")
-    snaps = [p for p in snap_root.iterdir() if p.is_dir()] if snap_root.is_dir() else []
+    hub_root = Path(
+        os.environ.get("HF_HUB_CACHE")
+        or (Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub")
+    )
+    snap_root = hub_root / "models--Qwen--Qwen2.5-1.5B-Instruct" / "snapshots"
+    snaps = sorted(p for p in snap_root.iterdir() if p.is_dir()) if snap_root.is_dir() else []
     if not snaps:
-        raise FileNotFoundError("Cached Qwen2.5-1.5B-Instruct snapshot not found")
+        raise FileNotFoundError(f"Cached Qwen2.5-1.5B-Instruct snapshot not found under {snap_root}")
     return snaps[0]
 
 
@@ -305,16 +313,14 @@ def _make_paired_multimodal_dataset(
     tokenizer: Any,
     *,
     image_size: int = 64,
+    video_frames: int = 8,
     audio_frames: int = 32,
+    music_frames: int = 64,
     audio_mels: int = 80,
     spatial_pts: int = 32,
 ) -> list[dict[str, Any]]:
-    """Build deterministic paired (RGB Image, Log-Mel/PCM Audio, 3D Geometry, Text, Lobe, Arm) concepts!
-
-    Each concept has a distinct, physically structured visual pattern (color/stripe/circle/gradient),
-    acoustic spectral signature (distinct mel harmonic bands), 3D geometry shape (sphere/cube/torus/cone/helix),
-    exact description prompt+caption, and exact canonical cortical lobe & Round 30 arm!
-    """
+    """Build deterministic paired (RGB Image, Spatiotemporal Video, Speech Mel, Stereo Music Mel+Harmony,
+    3D Geometry, Text, Lobe, Arm) concepts for true 7-head ONE-brain joint training!"""
     concepts = [
         ("crimson_sphere_bell", "red glowing sphere ringing a warm harmonic bell", "visual_gen_image", "media:zimage_turbo_6b", (0.92, 0.18, 0.15), 14, "sphere"),
         ("ocean_torus_pad", "deep blue ocean torus with ambient synth chord", "visual_gen_video", "media:wan21_video", (0.12, 0.42, 0.90), 26, "torus"),
@@ -356,6 +362,31 @@ def _make_paired_multimodal_dataset(
             for c_i in range(3):
                 img[c_i] = (0.08 + 0.88 * col[c_i] * mask).clamp(0.0, 1.0)
 
+            # 1b. Structured Spatiotemporal Video clip (F, 3, H, W) in [0, 1] with smooth phase evolution
+            vid_motion = round(0.25 + 0.05 * (idx % 10), 2)
+            v_frames_list = []
+            for fi in range(video_frames):
+                ph = 2.0 * math.pi * (fi / float(max(1, video_frames)))
+                dx = 0.14 * vid_motion * math.cos(ph)
+                dy = 0.14 * vid_motion * math.sin(ph)
+                rr_f = torch.sqrt((xx - dx) ** 2 + (yy - dy) ** 2)
+                if shape_kind == "sphere":
+                    m_f = torch.sigmoid((rad - rr_f) * 8.0)
+                elif shape_kind == "torus":
+                    m_f = torch.exp(-((rr_f - 0.52) ** 2) / 0.03)
+                elif shape_kind == "cube":
+                    m_f = (((xx - dx).abs() < rad * 0.85) & ((yy - dy).abs() < rad * 0.85)).float()
+                elif shape_kind == "helix":
+                    m_f = torch.exp(-((yy - 0.5 * torch.sin(3.5 * xx + ph + 0.3 * var)) ** 2) / 0.04)
+                else:
+                    m_f = ((yy > -0.6) & ((xx - dx).abs() < 0.55 * (1.0 - (yy + 0.6) / 1.4))).float()
+                pulse = 0.90 + 0.10 * math.cos(ph)
+                fr_rgb = torch.zeros(3, image_size, image_size, dtype=torch.float32)
+                for c_i in range(3):
+                    fr_rgb[c_i] = (0.08 + 0.88 * col[c_i] * pulse * m_f).clamp(0.0, 1.0)
+                v_frames_list.append(fr_rgb)
+            vid = torch.stack(v_frames_list, dim=0)  # (F, 3, H, W)
+
             # 2. Structured Log-Mel spectrogram (T_frames, n_mels) with clean harmonic peaks
             mel = torch.full((audio_frames, audio_mels), -4.5, dtype=torch.float32)
             m_bins = torch.arange(audio_mels, dtype=torch.float32)
@@ -365,6 +396,25 @@ def _make_paired_multimodal_dataset(
                 band = torch.exp(-0.5 * ((m_bins - float(center)) / 2.5) ** 2)
                 env = 0.7 + 0.3 * torch.sin(t_grid * (1.0 + 0.25 * var))
                 mel = mel + amp * env[:, None] * band[None, :]
+
+            # 2b. Structured Stereo Music Log-Mel (music_frames, n_mels) + 12-pitch-class stereo harmony (2, 12)
+            music_bpm = float(84 + (idx % 6) * 10)
+            root_pc = (idx * 5) % 12
+            chord_pcs = [root_pc, (root_pc + (4 if idx % 2 == 0 else 3)) % 12, (root_pc + 7) % 12, (root_pc + 11) % 12]
+            music_harm = torch.full((2, 12), 0.01, dtype=torch.float32)
+            for c_pos, pc in enumerate(chord_pcs):
+                music_harm[0, pc] += 0.35 if c_pos in (0, 2) else 0.15
+                music_harm[1, pc] += 0.35 if c_pos in (1, 3) else 0.15
+            music_harm = music_harm / music_harm.sum(dim=-1, keepdim=True)
+            t_mus = torch.linspace(0.0, 1.0, music_frames, dtype=torch.float32)
+            beat_env = 0.55 + 0.45 * torch.cos(2.0 * math.pi * (music_bpm / 30.0) * t_mus)
+            music_mel = torch.full((music_frames, audio_mels), -5.2, dtype=torch.float32)
+            for pc in chord_pcs:
+                for oct_i in range(3):
+                    ctr = min(audio_mels - 2, max(2, int(6 + pc * 1.8 + oct_i * 22)))
+                    bump = torch.exp(-0.5 * ((m_bins - float(ctr)) / 2.2) ** 2)
+                    music_mel = music_mel + 2.5 * beat_env[:, None] * bump[None, :]
+            music_mel = music_mel.clamp(-6.5, 0.8)
 
             # 3. Structured 3D surface point cloud + unit normals (N_pts, 6)
             u = torch.linspace(0.0, 2.0 * math.pi, spatial_pts)
@@ -402,7 +452,12 @@ def _make_paired_multimodal_dataset(
                 "cid": cid,
                 "split": split,
                 "rgb": img,
+                "video": vid,
+                "video_motion": vid_motion,
                 "mel": mel,
+                "music_mel": music_mel,
+                "music_harm": music_harm,
+                "music_bpm": music_bpm,
                 "geo": geo,
                 "prompt": prompt,
                 "target": target,
@@ -433,7 +488,9 @@ def train_unified_omni_joint(
     data = _make_paired_multimodal_dataset(
         tokenizer,
         image_size=omni.cfg.image_size,
+        video_frames=omni.cfg.video_default_frames,
         audio_frames=omni.cfg.audio_out_frames,
+        music_frames=omni.cfg.music_out_frames,
         audio_mels=omni.cfg.audio_n_mels,
         spatial_pts=omni.cfg.spatial_num_points,
     )
@@ -450,20 +507,30 @@ def train_unified_omni_joint(
         with torch.no_grad():
             z_txt_l, z_vis_l, z_aud_l, z_geo_l = [], [], [], []
             lobe_hits, arm_hits = 0, 0
-            rgb_mses, mel_mses, geo_mses, lm_losses = [], [], [], []
+            rgb_mses, vid_mses, vid_smooths, mel_mses, mus_mses, mus_kls, geo_mses, lm_losses = [], [], [], [], [], [], [], []
             for it in items:
                 ids = it["input_ids"].unsqueeze(0).to(device)
                 lbl = it["labels"].unsqueeze(0).to(device)
                 rgb = it["rgb"].unsqueeze(0).to(device)
+                vid = it["video"].unsqueeze(0).to(device)
                 mel = it["mel"].unsqueeze(0).to(device)
+                m_mel = it["music_mel"].unsqueeze(0).to(device)
+                m_harm = it["music_harm"].unsqueeze(0).to(device)
                 geo = it["geo"].unsqueeze(0).to(device)
-                # Full fused forward pass!
+                # Full fused forward pass across ALL 7 linked heads (conditioned on per-item motion & BPM)!
                 out_all = omni.forward_omni(
                     input_ids=ids, rgb_images=rgb, audio_mel=mel, spatial_3d=geo, labels=lbl, decode_modalities=True
                 )
+                h_eval_p = out_all["pooled_hidden"]
+                vid_pred = omni.video_decoder(h_eval_p, motion=it["video_motion"])
+                mus_mel_pred, mus_harm_pred = omni.music_decoder.decode_music_latents(h_eval_p, bpm=it["music_bpm"])
                 lm_losses.append(float(out_all["lm_loss"].item()))
                 rgb_mses.append(float(F.mse_loss(out_all["native_rgb_64x64"], rgb).item()))
+                vid_mses.append(float(F.mse_loss(vid_pred, vid).item()))
+                vid_smooths.append(float(NativeVideoLatentDecoder.temporal_smoothness_loss(vid_pred).item()))
                 mel_mses.append(float(F.mse_loss(out_all["native_log_mel"], mel).item()))
+                mus_mses.append(float(F.mse_loss(mus_mel_pred, m_mel).item()))
+                mus_kls.append(float(F.kl_div(mus_harm_pred.clamp_min(1e-7).log(), m_harm, reduction="batchmean").item()))
                 geo_mses.append(float(F.mse_loss(out_all["native_spatial_3d"], geo).item()))
                 if int(out_all["route"]["lobe_logits"][0].argmax().item()) == it["lobe_idx"]:
                     lobe_hits += 1
@@ -492,7 +559,11 @@ def train_unified_omni_joint(
                 "text_to_audio_R1": round(r1_ta, 4),
                 "text_to_3d_R1": round(r1_tg, 4),
                 "native_rgb_mse": round(float(np.mean(rgb_mses)), 5),
+                "native_video_mse": round(float(np.mean(vid_mses)), 5),
+                "native_video_smoothness": round(float(np.mean(vid_smooths)), 5),
                 "native_mel_mse": round(float(np.mean(mel_mses)), 5),
+                "native_music_mel_mse": round(float(np.mean(mus_mses)), 5),
+                "native_music_harmony_kl": round(float(np.mean(mus_kls)), 5),
                 "native_3d_mse": round(float(np.mean(geo_mses)), 5),
             }
 
@@ -522,10 +593,13 @@ def train_unified_omni_joint(
             ids = it["input_ids"].unsqueeze(0).to(device)
             lbl = it["labels"].unsqueeze(0).to(device)
             rgb = it["rgb"].unsqueeze(0).to(device)
+            vid = it["video"].unsqueeze(0).to(device)
             mel = it["mel"].unsqueeze(0).to(device)
+            m_mel = it["music_mel"].unsqueeze(0).to(device)
+            m_harm = it["music_harm"].unsqueeze(0).to(device)
             geo = it["geo"].unsqueeze(0).to(device)
 
-            # 1. Unified Fused Multimodal Forward Pass through the SINGLE Backbone!
+            # 1. Unified Fused Multimodal Forward Pass through the SINGLE Backbone (all 7 linked heads)!
             out_f = omni.forward_omni(
                 input_ids=ids, rgb_images=rgb, audio_mel=mel, spatial_3d=geo, labels=lbl, decode_modalities=True
             )
@@ -538,9 +612,16 @@ def train_unified_omni_joint(
                 + 1.5 * F.cross_entropy(out_f["route"]["arm_logits"], arm_t)
                 + 0.4 * F.mse_loss(out_f["route"]["ctrl_params"], ctrl_t)
             )
+            h_p = out_f["pooled_hidden"]
+            vid_pred_tr = omni.video_decoder(h_p, motion=it["video_motion"])
+            mus_mel_tr, mus_harm_tr = omni.music_decoder.decode_music_latents(h_p, bpm=it["music_bpm"])
             loss_dec_acc = loss_dec_acc + (
                 F.mse_loss(out_f["native_rgb_64x64"], rgb)
+                + F.mse_loss(vid_pred_tr, vid)
+                + 0.08 * NativeVideoLatentDecoder.temporal_smoothness_loss(vid_pred_tr)
                 + 0.25 * F.mse_loss(out_f["native_log_mel"], mel)
+                + 0.25 * F.mse_loss(mus_mel_tr, m_mel)
+                + 0.25 * F.kl_div(mus_harm_tr.clamp_min(1e-7).log(), m_harm, reduction="batchmean")
                 + F.mse_loss(out_f["native_spatial_3d"], geo)
             )
             o_txt = omni.forward_omni(input_ids=ids, decode_modalities=False)
@@ -556,18 +637,21 @@ def train_unified_omni_joint(
         za_m = omni.forward_omni(audio_mel=mel_batch, decode_modalities=False)["joint_embed"]
         zg_m = omni.forward_omni(spatial_3d=geo_batch, decode_modalities=False)["joint_embed"]
 
-        # 3. Batched Closed-Loop Cross-Modal Cycle Consistency: Text -> Native RGB/Mel/3D -> Re-Encode -> Text Space!
+        # 3. Batched Closed-Loop Cross-Modal Cycle Consistency: Text -> Native RGB/Video/Mel/3D -> Re-Encode -> Text Space!
         if (step_i % 2) == 0:
             h_t = torch.cat(h_txt_b, dim=0)
             rgb_gen = omni.image_decoder(h_t)
+            vid_gen = omni.video_decoder(h_t)
             mel_gen = omni.audio_decoder.decode_mel(h_t)
             geo_gen = omni.spatial_3d.decode(h_t)
             z_cyc_v = F.normalize(omni.contrastive_proj(omni.vision_encoder(rgb_gen).mean(dim=1)), dim=-1)
+            z_cyc_vid = F.normalize(omni.contrastive_proj(omni.vision_encoder(vid_gen[:, vid_gen.shape[1] // 2]).mean(dim=1)), dim=-1)
             z_cyc_a = F.normalize(omni.contrastive_proj(omni.audio_encoder(mel=mel_gen).mean(dim=1)), dim=-1)
             z_cyc_g = F.normalize(omni.contrastive_proj(omni.spatial_3d.encode(geo_gen).mean(dim=1)), dim=-1)
             zt_det = zt_m.detach()
             loss_cyc_acc = (
                 (1.0 - (z_cyc_v * zt_det).sum(dim=-1).mean())
+                + 0.5 * (1.0 - (z_cyc_vid * zt_det).sum(dim=-1).mean())
                 + (1.0 - (z_cyc_a * zt_det).sum(dim=-1).mean())
                 + (1.0 - (z_cyc_g * zt_det).sum(dim=-1).mean())
             ) * float(len(picked))
@@ -1064,6 +1148,8 @@ def main() -> int:
         audio_mel=sample_mel,
         spatial_3d=sample_3d,
         max_new_tokens=48,
+        omni_controls={"video_frames": 8, "video_fps": 8, "music_bpm": 112.0, "music_duration_s": 2.0, "music_stereo": True},
+        generate_modalities=("picture", "video", "music", "voice", "spatial_3d"),
     )
 
     # Live 4,194,304-Token (4M) Multimodal Memory & Flash Online-Softmax Retrieval Proof on RTX 5090!
@@ -1110,6 +1196,28 @@ def main() -> int:
         "hf_and_llama_4m_config": omni.export_4m_rope_config(),
     }
 
+    # Verify strict portability (zero host-specific paths) + NVFP4 vs BF16 round-trip parity!
+    exported_cfg = json.loads((out_dir / "unified_omni_config.json").read_text(encoding="utf-8"))
+    if is_host_specific_path(exported_cfg.get("backbone_name_or_path")) or is_host_specific_path(exported_cfg.get("backbone_model_name")):
+        raise RuntimeError(f"Non-portable backbone reference exported: {exported_cfg.get('backbone_name_or_path')!r}")
+    from safetensors.torch import load_file as _load_sf_verify  # noqa: PLC0415
+
+    bf16_sd = _load_sf_verify(str(out_dir / "omni_cortical_modules_bf16.safetensors"), device="cpu")
+    nvfp4_sd = unpack_nvfp4_cortical_state_dict(out_dir / "omni_cortical_modules_nvfp4.safetensors")
+    nv_cos_vals = []
+    for k_t, t_bf in bf16_sd.items():
+        if k_t in nvfp4_sd:
+            t_nv = nvfp4_sd[k_t].float()
+            if not torch.isfinite(t_nv).all():
+                raise RuntimeError(f"Non-finite unpacked NVFP4 tensor: {k_t}")
+            tb_f = t_bf.float()
+            if t_bf.numel() >= 16 and float(tb_f.norm().item()) > 1e-8:
+                nv_cos_vals.append(float(F.cosine_similarity(t_nv.reshape(-1), tb_f.reshape(-1), dim=0).item()))
+            elif float((t_nv - tb_f).abs().max().item()) > 1e-5:
+                raise RuntimeError(f"Zero-norm NVFP4 drift on {k_t}")
+    if not nv_cos_vals or float(np.mean(nv_cos_vals)) < 0.99:
+        raise RuntimeError(f"NVFP4 parity gate failed: compared={len(nv_cos_vals)} mean_cos={float(np.mean(nv_cos_vals)) if nv_cos_vals else 0.0:.6f}")
+
     # Verify cold single-checkpoint reload matches live forward output!
     reloaded = UnifiedOmniBrainModel.load_unified_checkpoint(
         out_dir,
@@ -1124,6 +1232,7 @@ def main() -> int:
         o2 = reloaded.forward_omni(input_ids=ids_chk, rgb_images=sample_rgb.to(dev), decode_modalities=False)
         reload_cos = float(F.cosine_similarity(o1["joint_embed"].reshape(-1), o2["joint_embed"].reshape(-1), dim=0).item())
 
+    nat_media = gen_res.get("native_media") or {}
     receipt = {
         "schema": "helix.unified_omni_single_model_receipt.v1",
         "device": dev_name,
@@ -1134,6 +1243,12 @@ def main() -> int:
         "native_4m_bridge_training": bridge_4m_rep,
         "live_4m_context_proof": proof_4m,
         "single_checkpoint_export": save_rep,
+        "nvfp4_parity_gate": {
+            "compared_tensors": len(nv_cos_vals),
+            "mean_cosine_vs_bf16": round(float(np.mean(nv_cos_vals)), 6),
+            "min_cosine_vs_bf16": round(float(np.min(nv_cos_vals)), 6),
+            "portable_checkpoint": True,
+        },
         "cold_reload_bf16_cosine": round(reload_cos, 6),
         "live_multimodal_generate_omni": {
             "text_preview": gen_res["text"][:160],
@@ -1143,6 +1258,7 @@ def main() -> int:
             "native_rgb_shape": gen_res["native_rgb_shape"],
             "native_pcm_samples": gen_res["native_pcm_samples"],
             "native_spatial_3d_shape": gen_res["native_spatial_3d_shape"],
+            "native_media_bytes": {k: int(v.get("bytes", 0)) for k, v in nat_media.items() if isinstance(v, dict) and "bytes" in v},
         },
         "spark_35b_single_model_footprint": estimate_spark_unified_omni_footprint(),
     }

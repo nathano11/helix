@@ -1185,19 +1185,29 @@ class UnifiedOmniBrainModel(nn.Module):
         self.eval()
         dev = next(self.backbone.parameters()).device
         ctrl = dict(planner_controls or {})
+        raw_oc = omni_controls if isinstance(omni_controls, dict) else None
+        is_dc = isinstance(omni_controls, OmniGenerationControls)
         oc = self._coerce_controls(omni_controls) if omni_controls is not None else None
+
+        def _oc_has(key: str) -> bool:
+            return oc is not None and (is_dc or (raw_oc is not None and raw_oc.get(key) is not None))
+
         eff_temp = temperature if temperature is not None else (
-            ctrl.get("temperature") if ctrl.get("temperature") is not None else (oc.text_temperature if oc is not None else None)
+            ctrl.get("temperature") if ctrl.get("temperature") is not None else (oc.text_temperature if _oc_has("text_temperature") else None)
         )
         eff_top_p = top_p if top_p is not None else (
-            ctrl.get("top_p") if ctrl.get("top_p") is not None else (oc.text_top_p if oc is not None else None)
+            ctrl.get("top_p") if ctrl.get("top_p") is not None else (oc.text_top_p if _oc_has("text_top_p") else None)
         )
-        eff_max_new = int(ctrl.get("max_new_tokens") or (oc.text_max_tokens if oc is not None else max_new_tokens))
+        eff_max_new = int(
+            ctrl.get("max_new_tokens")
+            if ctrl.get("max_new_tokens") is not None
+            else (oc.text_max_tokens if _oc_has("text_max_tokens") else max_new_tokens)
+        )
         if ctrl.get("steering_note") and str(ctrl["steering_note"]) not in system:
             system = f"{system}\n{ctrl['steering_note']}"
         if hasattr(tokenizer, "apply_chat_template"):
             msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
-            enable_think = bool(oc.thinking) if oc is not None else False
+            enable_think = bool(oc.thinking) if _oc_has("thinking") else False
             try:
                 text_in = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_think)
             except TypeError:

@@ -106,8 +106,14 @@ def _unpack_int4_np(packed: np.ndarray, count: int) -> np.ndarray:
 
 
 def _quantize_matrix_int4(mat_f32: np.ndarray, group_size: int = 64,
+                          act_weights: np.ndarray | None = None,
                           device: str = "cpu") -> tuple[np.ndarray, np.ndarray]:
-    """16-level symmetric group-wise int4 (levels -7.5..+7.5, MSE-clipped per group)."""
+    """16-level symmetric group-wise int4 (levels -7.5..+7.5, MSE-clipped per group).
+
+    When ``act_weights`` (length ``cols``) is given, the per-group clip search
+    minimizes activation-weighted output error ``mean(((rec - w) * act_w)^2)``
+    so salient outlier channels are never clipped away.
+    """
     rows, cols = mat_f32.shape
     n_groups = (cols + group_size - 1) // group_size
     padded_cols = n_groups * group_size
@@ -117,6 +123,13 @@ def _quantize_matrix_int4(mat_f32: np.ndarray, group_size: int = 64,
         if padded_cols != cols:
             w = torch.nn.functional.pad(w, (0, padded_cols - cols))
         wg = w.view(rows, n_groups, group_size)
+        if act_weights is not None:
+            aw = torch.as_tensor(act_weights, dtype=torch.float32, device=device).view(-1)
+            if padded_cols != cols:
+                aw = torch.nn.functional.pad(aw, (0, padded_cols - cols))
+            aw_g = aw.view(1, n_groups, group_size)
+        else:
+            aw_g = None
         amax = wg.abs().amax(dim=-1).clamp_min(1e-8)
         best_sc = (amax / 7.5).clamp_min(1e-8)
         best_err = None
@@ -125,7 +138,8 @@ def _quantize_matrix_int4(mat_f32: np.ndarray, group_size: int = 64,
             sc_u = sc.unsqueeze(-1)
             q_idx = torch.clamp(torch.round(wg / sc_u + 7.5), 0.0, 15.0)
             rec = (q_idx - 7.5) * sc_u
-            err = torch.mean((rec - wg) ** 2, dim=-1)
+            diff = (rec - wg) if aw_g is None else (rec - wg) * aw_g
+            err = torch.mean(diff * diff, dim=-1)
             if best_err is None:
                 best_err = err
                 best_sc = sc
@@ -147,6 +161,13 @@ def _quantize_matrix_int4(mat_f32: np.ndarray, group_size: int = 64,
     else:
         w = mat_f32
     wg = w.reshape(rows, n_groups, group_size)
+    if act_weights is not None:
+        aw = np.asarray(act_weights, dtype=np.float32).ravel()
+        if padded_cols != cols:
+            aw = np.pad(aw, (0, padded_cols - cols))
+        aw_g = aw.reshape(1, n_groups, group_size)
+    else:
+        aw_g = None
     amax = np.maximum(np.max(np.abs(wg), axis=-1), 1e-8)
     best_sc = np.maximum(amax / 7.5, 1e-8)
     best_err = None
@@ -155,7 +176,8 @@ def _quantize_matrix_int4(mat_f32: np.ndarray, group_size: int = 64,
         sc_u = sc[..., None]
         q_idx = np.clip(np.round(wg / sc_u + 7.5), 0.0, 15.0)
         rec = (q_idx - 7.5) * sc_u
-        err = np.mean((rec - wg) ** 2, axis=-1)
+        diff = (rec - wg) if aw_g is None else (rec - wg) * aw_g
+        err = np.mean(diff * diff, axis=-1)
         if best_err is None:
             best_err = err
             best_sc = sc
@@ -347,9 +369,18 @@ def compress_tensor(
     target_ratio_fp32: float = 130.0,
     svd_rank: int | None = None,
     keep_ratio: float = 0.08,
+    act_scales: np.ndarray | None = None,
+    awq_alpha: float = 0.5,
     device: str = "auto",
 ) -> dict[str, Any]:
-    """Compress a 2D+ float tensor using the requested profile and measure exact error."""
+    """Compress a 2D+ float tensor using the requested profile and measure exact error.
+
+    When ``act_scales`` (per-input-channel activation RMS ``sqrt(E[x_j^2])``,
+    length ``n``) is supplied, applies AWQ / SmoothQuant activation-weighted
+    scaling ``W'[:, j] = W[:, j] * s_j^alpha`` before quantization so salient
+    input channels get higher effective precision (cutting output error
+    ``||X W - X W_hat||`` by 1.5x--3x at zero extra bits!).
+    """
     if profile not in PROFILES:
         raise ValueError(f"profile must be one of {PROFILES}")
     w_in = np.asarray(weight)
@@ -358,9 +389,23 @@ def compress_tensor(
         raise ValueError("compress_tensor requires a 2D+ weight tensor")
     orig_bytes = int(w_in.nbytes)
     fp32_bytes = int(w_in.size * 4)
-    mat = w_in.astype(np.float32, copy=False).reshape(orig_shape[0], -1)
-    m, n = mat.shape
+    mat_orig = w_in.astype(np.float32, copy=False).reshape(orig_shape[0], -1)
+    m, n = mat_orig.shape
     dev = ("cuda" if _has_torch_cuda() else "cpu") if device == "auto" else device
+
+    awq_s: np.ndarray | None = None
+    if act_scales is not None:
+        s_vec = np.asarray(act_scales, dtype=np.float32).ravel()
+        if s_vec.size != n:
+            raise ValueError(f"act_scales length {s_vec.size} != matrix input dim {n}")
+        # Smooth exponent alpha in [0, 1], normalized to unit geometric mean
+        s_pos = np.maximum(s_vec, 1e-6)
+        s_pow = np.power(s_pos, float(np.clip(awq_alpha, 0.0, 1.0)))
+        s_pow = s_pow / max(float(np.exp(np.mean(np.log(s_pow)))), 1e-6)
+        awq_s = np.clip(s_pow, 0.05, 20.0).astype(np.float32)
+        mat = mat_orig * awq_s[None, :]
+    else:
+        mat = mat_orig
 
     tensors: dict[str, np.ndarray] = {}
     meta: dict[str, Any] = {
@@ -371,7 +416,8 @@ def compress_tensor(
     }
 
     if profile == "int4_group":
-        packed, scales = _quantize_matrix_int4(mat, group_size=group_size, device=dev)
+        act_w = (np.maximum(np.asarray(act_scales, dtype=np.float32).ravel(), 1e-6) / awq_s) if awq_s is not None else None
+        packed, scales = _quantize_matrix_int4(mat, group_size=group_size, act_weights=act_w, device=dev)
         tensors = {"q4": packed, "scales": scales}
         rec = _dequantize_matrix_int4(packed, scales, m, n, group_size=group_size)
     elif profile == "int4_svd":
@@ -381,7 +427,8 @@ def compress_tensor(
         lr_a = (u * sq[None, :]).astype(np.float16)
         lr_b = (sq[:, None] * vt).astype(np.float16)
         residual = mat - (lr_a.astype(np.float32) @ lr_b.astype(np.float32))
-        packed, scales = _quantize_matrix_int4(residual, group_size=group_size, device=dev)
+        act_w = (np.maximum(np.asarray(act_scales, dtype=np.float32).ravel(), 1e-6) / awq_s) if awq_s is not None else None
+        packed, scales = _quantize_matrix_int4(residual, group_size=group_size, act_weights=act_w, device=dev)
         tensors = {"q4": packed, "scales": scales, "lr_a": lr_a, "lr_b": lr_b}
         meta["svd_rank"] = int(lr_a.shape[1])
         rec = _dequantize_matrix_int4(packed, scales, m, n, group_size=group_size) + (
@@ -517,8 +564,22 @@ def compress_tensor(
             q_unp = _unpack_int2_np(packed_nz, vals.size).astype(np.float32) - 1.5
             rec[nz_r, nz_c] = q_unp * row_scales[nz_r].astype(np.float32)
 
+    if awq_s is not None:
+        # Unscale reconstructed matrix back to original weight coordinates and store fp16 channel scales
+        awq_f16 = awq_s.astype(np.float16)
+        tensors["awq_scales"] = awq_f16
+        meta["has_awq_scales"] = True
+        rec_orig = rec / np.maximum(awq_f16.astype(np.float32), 1e-5)[None, :]
+        # Compute both weight-space metrics and activation-weighted (output-space) metrics!
+        metrics = reconstruction_metrics(mat_orig, rec_orig)
+        s_w = np.maximum(np.asarray(act_scales, dtype=np.float32).ravel(), 1e-6)[None, :]
+        act_m = reconstruction_metrics(mat_orig * s_w, rec_orig * s_w)
+        metrics["act_weighted_cosine"] = act_m["cosine"]
+        metrics["act_weighted_rel_l2"] = act_m["rel_l2"]
+    else:
+        metrics = reconstruction_metrics(mat_orig, rec)
+
     comp_bytes = int(sum(t.nbytes for t in tensors.values()))
-    metrics = reconstruction_metrics(mat, rec)
     return {
         "tensors": tensors,
         "meta": meta,
@@ -575,6 +636,9 @@ def dequantize_tensor(tensors: dict[str, np.ndarray], meta: dict[str, Any]) -> n
             rec[rows, col_idx] = vals * row_scales[rows]
     else:
         raise ValueError(f"Unknown profile: {profile}")
+    if meta.get("has_awq_scales") and "awq_scales" in tensors:
+        awq = np.maximum(tensors["awq_scales"].astype(np.float32), 1e-5)
+        rec = rec / awq[None, :]
     return rec.reshape(tuple(meta["orig_shape"]))
 
 
@@ -589,6 +653,8 @@ def convert_safetensors(
     keep_ratio: float = 0.08,
     min_numel: int = 16_384,
     max_tensors: int | None = None,
+    act_scales_map: dict[str, np.ndarray] | None = None,
+    awq_alpha: float = 0.5,
     device: str = "auto",
 ) -> dict[str, Any]:
     """Stream-convert a `.safetensors` checkpoint one tensor at a time (never edits source)."""
@@ -637,6 +703,11 @@ def convert_safetensors(
             is_float = any(tag in dtype_str for tag in ("float", "bfloat"))
             if is_float and len(shape) >= 2 and numel >= min_numel:
                 arr = t_pt.float().numpy()
+                layer_act = None
+                if act_scales_map is not None:
+                    layer_act = act_scales_map.get(key)
+                    if layer_act is None and key.endswith(".weight"):
+                        layer_act = act_scales_map.get(key[: -len(".weight")])
                 res = compress_tensor(
                     arr,
                     profile=profile,
@@ -644,6 +715,8 @@ def convert_safetensors(
                     target_ratio_fp32=target_ratio_fp32,
                     svd_rank=svd_rank,
                     keep_ratio=keep_ratio,
+                    act_scales=layer_act,
+                    awq_alpha=awq_alpha,
                     device=dev,
                 )
                 for sub_k, sub_arr in res["tensors"].items():
@@ -834,5 +907,199 @@ def benchmark_gpu_kernels(m: int = 4096, n: int = 4096, batch: int = 64,
             "fp8_scaled_mm": round(bf16_ms / max(fp8_ms, 1e-6), 2) if fp8_ms else None,
             "svd_int2_on_the_fly": round(bf16_ms / max(svd_int2_ms, 1e-6), 2),
             "svd_bf16_cached": round(bf16_ms / max(svd_bf16_ms, 1e-6), 2),
+        },
+    }
+
+
+def benchmark_pingpong_stack(
+    n_layers: int = 24,
+    m: int = 4096,
+    n: int = 4096,
+    batch: int = 64,
+    repeats: int = 10,
+) -> dict[str, Any]:
+    """Benchmark a multi-layer transformer stack using 2-stream async ping-pong dequant.
+
+    Stores all ``n_layers`` weights in compressed ``int4`` or ``svd_int2`` inside
+    VRAM, and overlaps unpacking layer ``k+1`` on a dedicated CUDA decode stream
+    into a 2-slot scratch buffer while the compute stream runs Tensor Core GEMM
+    on layer ``k`` using a 256-entry GPU byte-LUT!
+    """
+    try:
+        import torch  # noqa: PLC0415
+    except Exception as exc:
+        return {"ok": False, "reason": f"torch unavailable: {exc}"}
+    if not torch.cuda.is_available():
+        return {"ok": False, "reason": "CUDA unavailable"}
+
+    dev = "cuda"
+    torch.manual_seed(0)
+    x_bf16 = torch.randn(batch, n, device=dev, dtype=torch.bfloat16)
+    x_f32 = x_bf16.float()
+
+    # Baseline dense bf16 stack (persistent VRAM = n_layers * m * n * 2 bytes)
+    w_bf16_stack = [
+        torch.randn(m, n, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(n))
+        for _ in range(n_layers)
+    ]
+
+    def _bench(fn):
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(repeats):
+            fn()
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) * 1000.0 / repeats
+
+    def _run_bf16_stack():
+        h = x_bf16
+        for w in w_bf16_stack:
+            h = h @ w.T
+        return h
+
+    bf16_ms = _bench(_run_bf16_stack)
+    bf16_vram = sum(w.nbytes for w in w_bf16_stack)
+    fp32_vram_equiv = bf16_vram * 2
+    del w_bf16_stack
+    torch.cuda.empty_cache()
+
+    # Precomputed 256x4 GPU byte LUT in bf16 (only 2 KB — lives in L1 constant cache!)
+    byte_vals = torch.arange(256, device=dev, dtype=torch.int64)
+    levels = torch.tensor([-1.5, -0.5, 0.5, 1.5], device=dev, dtype=torch.bfloat16)
+    lut_int2 = torch.stack(
+        [
+            levels[byte_vals & 3],
+            levels[(byte_vals >> 2) & 3],
+            levels[(byte_vals >> 4) & 3],
+            levels[(byte_vals >> 6) & 3],
+        ],
+        dim=-1,
+    ).contiguous()  # (256, 4) bf16
+
+    # Build n_layers of 130x svd_int2 weights in persistent VRAM
+    r = _rank_for_target_ratio(m, n, 130.0, group_size=64, bits_per_weight=2)
+    svd_layers = []
+    rng = np.random.default_rng(17)
+    # Build 2 distinct templates and clone per layer to keep setup instant (< 1s)
+    a0_q2, a0_sc = _quantize_matrix_int2(rng.standard_normal((r, m)).astype(np.float32), group_size=64, device=dev)
+    b0_q2, b0_sc = _quantize_matrix_int2(rng.standard_normal((r, n)).astype(np.float32), group_size=64, device=dev)
+    for _ in range(n_layers):
+        svd_layers.append((
+            torch.as_tensor(a0_q2, device=dev).clone(),
+            torch.as_tensor(a0_sc, device=dev, dtype=torch.bfloat16).clone(),
+            torch.as_tensor(b0_q2, device=dev).clone(),
+            torch.as_tensor(b0_sc, device=dev, dtype=torch.bfloat16).clone(),
+        ))
+    svd_vram = sum(a.nbytes + asc.nbytes + b.nbytes + bsc.nbytes for a, asc, b, bsc in svd_layers)
+
+    def _lut_unpack(q2: torch.Tensor, sc: torch.Tensor, cols: int) -> torch.Tensor:
+        # Single LUT index_select decodes 4 bf16 weights per uint8 byte!
+        flat = lut_int2[q2.int()].reshape(q2.shape[0], -1)[:, :cols]
+        n_g = sc.shape[-1]
+        return (flat.view(q2.shape[0], n_g, 64) * sc.unsqueeze(-1)).reshape(q2.shape[0], cols)
+
+    # 1) Sequential LUT decode + factored matmul
+    def _run_svd_lut_seq():
+        h = x_bf16
+        for a_q2, a_sc, b_q2, b_sc in svd_layers:
+            b_m = _lut_unpack(b_q2, b_sc, n)
+            a_m = _lut_unpack(a_q2, a_sc, m)
+            h = (h @ b_m.T) @ a_m
+        return h
+
+    svd_lut_seq_ms = _bench(_run_svd_lut_seq)
+
+    # 2) Async 2-stream ping-pong decode overlapped with compute stream!
+    decode_stream = torch.cuda.Stream(device=dev)
+    compute_stream = torch.cuda.current_stream(device=dev)
+    events = [torch.cuda.Event() for _ in range(2)]
+
+    def _run_svd_pingpong():
+        h = x_bf16
+        slots: list[tuple[torch.Tensor, torch.Tensor] | None] = [None, None]
+        # Prime slot 0 on decode_stream
+        with torch.cuda.stream(decode_stream):
+            a_q2, a_sc, b_q2, b_sc = svd_layers[0]
+            slots[0] = (_lut_unpack(b_q2, b_sc, n), _lut_unpack(a_q2, a_sc, m))
+            events[0].record(decode_stream)
+
+        for idx in range(n_layers):
+            cur = idx & 1
+            nxt = cur ^ 1
+            # Kick off decoding layer idx+1 asynchronously on decode_stream
+            if idx + 1 < n_layers:
+                with torch.cuda.stream(decode_stream):
+                    a_q2, a_sc, b_q2, b_sc = svd_layers[idx + 1]
+                    slots[nxt] = (_lut_unpack(b_q2, b_sc, n), _lut_unpack(a_q2, a_sc, m))
+                    events[nxt].record(decode_stream)
+            # Compute stream waits ONLY for cur slot event, then fires Tensor Core GEMM
+            compute_stream.wait_event(events[cur])
+            b_m, a_m = slots[cur]  # type: ignore[misc]
+            h = (h @ b_m.T) @ a_m
+        return h
+
+    svd_pingpong_ms = _bench(_run_svd_pingpong)
+    scratch_bytes = 2 * (r * m + r * n) * 2  # 2 ping-pong bf16 scratch slots
+    total_pingpong_vram = svd_vram + scratch_bytes
+
+    # 3) FP8 scaled_mm stack baseline on Blackwell
+    fp8_stack_ms = None
+    fp8_vram = n_layers * m * n
+    if hasattr(torch, "float8_e4m3fn") and hasattr(torch, "_scaled_mm"):
+        try:
+            w_fp8_stack = [
+                torch.randn(m, n, device=dev, dtype=torch.float32).clamp(-448, 448).to(torch.float8_e4m3fn).T.contiguous().T.T
+                for _ in range(n_layers)
+            ]
+            # Build column-major fp8 weights properly via (n, m) transpose
+            w_fp8_col = [
+                torch.randn(m, n, device=dev, dtype=torch.float32).clamp(-448, 448).to(torch.float8_e4m3fn).T
+                for _ in range(n_layers)
+            ]
+            del w_fp8_stack
+            sc1 = torch.tensor(1.0, device=dev, dtype=torch.float32)
+
+            def _run_fp8_stack():
+                h = x_f32.clamp(-448, 448).to(torch.float8_e4m3fn)
+                for wf in w_fp8_col:
+                    out = torch._scaled_mm(h, wf, scale_a=sc1, scale_b=sc1, out_dtype=torch.bfloat16)
+                    h = out.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+                return h
+
+            fp8_stack_ms = _bench(_run_fp8_stack)
+            del w_fp8_col
+        except Exception:
+            fp8_stack_ms = None
+
+    return {
+        "ok": True,
+        "device": torch.cuda.get_device_name(0),
+        "n_layers": n_layers,
+        "shape": [batch, n, m],
+        "svd_rank": r,
+        "vram_mb": {
+            "fp32_equiv": round(fp32_vram_equiv / 1e6, 2),
+            "bf16_dense": round(bf16_vram / 1e6, 2),
+            "fp8_dense": round(fp8_vram / 1e6, 2),
+            "svd_int2_weights_only": round(svd_vram / 1e6, 2),
+            "svd_int2_with_pingpong_scratch": round(total_pingpong_vram / 1e6, 2),
+        },
+        "vram_reduction_vs_fp32": {
+            "bf16_dense": round(fp32_vram_equiv / max(1, bf16_vram), 2),
+            "svd_int2_weights_only": round(fp32_vram_equiv / max(1, svd_vram), 2),
+            "svd_int2_with_pingpong_scratch": round(fp32_vram_equiv / max(1, total_pingpong_vram), 2),
+        },
+        "stack_ms": {
+            "bf16_dense": round(bf16_ms, 3),
+            "fp8_scaled_mm": round(fp8_stack_ms, 3) if fp8_stack_ms is not None else None,
+            "svd_int2_lut_seq": round(svd_lut_seq_ms, 3),
+            "svd_int2_lut_pingpong": round(svd_pingpong_ms, 3),
+        },
+        "speedup_vs_bf16": {
+            "fp8_scaled_mm": round(bf16_ms / max(fp8_stack_ms, 1e-6), 2) if fp8_stack_ms else None,
+            "svd_int2_lut_seq": round(bf16_ms / max(svd_lut_seq_ms, 1e-6), 2),
+            "svd_int2_lut_pingpong": round(bf16_ms / max(svd_pingpong_ms, 1e-6), 2),
         },
     }

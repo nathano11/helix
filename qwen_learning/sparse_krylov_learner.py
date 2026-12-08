@@ -305,14 +305,16 @@ def solve_sparse_cg(
     max_iters: int = 120,
     tol: float = 1e-5,
     heavy_col_thresh: int = 128,
+    precond: bool = False,
     device: str = "auto",
 ) -> dict[str, Any]:
     """Solve (X^T X + ridge * I) W = X^T Y without ever forming X^T X!
 
-    Supports multi-output Y (N, K) simultaneously via block Conjugate Gradient
-    (all K outputs share the exact same CSR SpMV traversal, pinning CSR indices
-    in RTX 5090's 96 MB L2 cache). Splits heavy columns (degree > thresh) from
-    light Zipf columns to report sparsity diagnostics and optimize memory traffic.
+    Supports multi-output Y (N, K) simultaneously via Jacobi-preconditioned
+    block Conjugate Gradient (all K outputs share the exact same CSR SpMV
+    traversal, pinning CSR indices in RTX 5090's 96 MB L2 cache). The diagonal
+    Jacobi preconditioner M_j = sum_i X_{ij}^2 + ridge costs O(nnz) once and
+    eliminates Zipf heavy-column condition-number stalls!
     """
     t0 = time.perf_counter()
     rp = np.asarray(row_ptr, dtype=np.int64)
@@ -326,10 +328,15 @@ def solve_sparse_cg(
     p_dim = int(n_features)
     lam = max(float(ridge), 1e-8)
 
-    # Heavy/Light column degree profile (diagnostics + cache partitioning)
+    # Heavy/Light column degree profile + exact O(nnz) diagonal of X^T X for Jacobi PCG
     col_deg = np.bincount(ci, minlength=p_dim) if ci.size else np.zeros(p_dim, dtype=np.int64)
     n_heavy_cols = int(np.sum(col_deg > heavy_col_thresh))
     nnz = int(ci.size)
+    if precond and ci.size:
+        col_sq = np.bincount(ci, weights=(va.astype(np.float64) ** 2), minlength=p_dim).astype(np.float32)
+        inv_diag = (1.0 / np.maximum(col_sq + lam, 1e-8)).astype(np.float32)
+    else:
+        inv_diag = None
 
     # Center targets via intercept bias so ridge does not shrink the mean
     y_mean = y_arr.mean(axis=0, keepdims=True).astype(np.float32)
@@ -351,39 +358,43 @@ def solve_sparse_cg(
             size=(n_samples, p_dim),
             device=dev,
         )
-        # Pre-build CSC/transposed CSR once for coalesced X^T @ t SpMV
         x_t_csr = x_csr.transpose(0, 1).to_sparse_csr()
         yt = torch.as_tensor(y_c, dtype=torch.float32, device=dev)
+        inv_d = (
+            torch.as_tensor(inv_diag, dtype=torch.float32, device=dev).unsqueeze(1)
+            if inv_diag is not None
+            else None
+        )
 
-        # RHS: b = X^T y_c  (P, K)
         b = torch.sparse.mm(x_t_csr, yt)
         w = torch.zeros((p_dim, n_out), dtype=torch.float32, device=dev)
         r = b.clone()
-        p = r.clone()
-        rs_old = torch.sum(r * r, dim=0)  # (K,)
-        b_norm = torch.sqrt(torch.clamp(rs_old, min=1e-20))
+        z = (r * inv_d) if inv_d is not None else r
+        p = z.clone()
+        rz_old = torch.sum(r * z, dim=0)
+        b_norm = torch.sqrt(torch.clamp(torch.sum(b * b, dim=0), min=1e-20))
 
         for it in range(1, max_iters + 1):
             iters_run = it
-            xp = torch.sparse.mm(x_csr, p)            # (N, K)
-            ap = torch.sparse.mm(x_t_csr, xp) + lam * p  # (P, K)
+            xp = torch.sparse.mm(x_csr, p)
+            ap = torch.sparse.mm(x_t_csr, xp) + lam * p
             pap = torch.sum(p * ap, dim=0).clamp_min(1e-20)
-            alpha = rs_old / pap
+            alpha = rz_old / pap
             w = w + p * alpha.unsqueeze(0)
             r = r - ap * alpha.unsqueeze(0)
-            rs_new = torch.sum(r * r, dim=0)
-            max_rel = float(torch.max(torch.sqrt(rs_new) / b_norm).item())
+            max_rel = float(torch.max(torch.sqrt(torch.sum(r * r, dim=0)) / b_norm).item())
             rel_res = max_rel
             if max_rel <= tol:
                 break
-            beta = rs_new / rs_old.clamp_min(1e-20)
-            p = r + p * beta.unsqueeze(0)
-            rs_old = rs_new
+            z = (r * inv_d) if inv_d is not None else r
+            rz_new = torch.sum(r * z, dim=0)
+            beta = rz_new / rz_old.clamp_min(1e-20)
+            p = z + p * beta.unsqueeze(0)
+            rz_old = rz_new
 
         torch.cuda.synchronize()
         peak_vram_bytes = int(torch.cuda.max_memory_allocated())
         w_np = w.cpu().numpy()
-        # Free transient GPU buffers immediately
         del x_csr, x_t_csr, yt, b, w, r, p
     else:
         from scipy import sparse as sp  # noqa: PLC0415
@@ -393,26 +404,29 @@ def solve_sparse_cg(
         b = np.asarray(x_t_csr @ y_c, dtype=np.float32)
         w_np = np.zeros((p_dim, n_out), dtype=np.float32)
         r = b.copy()
-        p = r.copy()
-        rs_old = np.sum(r * r, axis=0)
-        b_norm = np.sqrt(np.maximum(rs_old, 1e-20))
+        inv_d = inv_diag[:, None] if inv_diag is not None else None
+        z = (r * inv_d) if inv_d is not None else r
+        p = z.copy()
+        rz_old = np.sum(r * z, axis=0)
+        b_norm = np.sqrt(np.maximum(np.sum(b * b, axis=0), 1e-20))
 
         for it in range(1, max_iters + 1):
             iters_run = it
             xp = np.asarray(x_csr @ p, dtype=np.float32)
             ap = np.asarray(x_t_csr @ xp, dtype=np.float32) + lam * p
             pap = np.maximum(np.sum(p * ap, axis=0), 1e-20)
-            alpha = rs_old / pap
+            alpha = rz_old / pap
             w_np += p * alpha[None, :]
             r -= ap * alpha[None, :]
-            rs_new = np.sum(r * r, axis=0)
-            max_rel = float(np.max(np.sqrt(rs_new) / b_norm))
+            max_rel = float(np.max(np.sqrt(np.sum(r * r, axis=0)) / b_norm))
             rel_res = max_rel
             if max_rel <= tol:
                 break
-            beta = rs_new / np.maximum(rs_old, 1e-20)
-            p = r + p * beta[None, :]
-            rs_old = rs_new
+            z = (r * inv_d) if inv_d is not None else r
+            rz_new = np.sum(r * z, axis=0)
+            beta = rz_new / np.maximum(rz_old, 1e-20)
+            p = z + p * beta[None, :]
+            rz_old = rz_new
 
     elapsed_s = time.perf_counter() - t0
     csr_bytes = int(rp.nbytes + ci.nbytes + va.nbytes)

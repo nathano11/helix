@@ -56,7 +56,7 @@ CORTICAL_LOBES: tuple[str, ...] = (
     "audio_speak_music",
 )
 
-HELIX_ARMS: tuple[str, ...] = (
+OMNI_ARMS: tuple[str, ...] = (
     # Core bounded mathematical arms (qwen_learning/arms.py)
     "factor:ecm",
     "factor:pminus1",
@@ -87,7 +87,7 @@ HELIX_ARMS: tuple[str, ...] = (
 )
 
 LOBE_TO_IDX = {name: i for i, name in enumerate(CORTICAL_LOBES)}
-ARM_TO_IDX = {name: i for i, name in enumerate(HELIX_ARMS)}
+ARM_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS)}
 
 
 def canonical_arm_for_problem(problem: dict[str, Any]) -> tuple[str, str]:
@@ -184,7 +184,7 @@ def build_cortical_modules(
                 nn.SiLU(),
             )
             self.lobe_head = nn.Linear(hidden, len(CORTICAL_LOBES))
-            self.arm_head = nn.Linear(hidden, len(HELIX_ARMS))
+            self.arm_head = nn.Linear(hidden, len(OMNI_ARMS))
             # Continuous control head: [log_budget_s, fb_or_steps, skew_or_cfg, temp_or_rate]
             self.ctrl_head = nn.Linear(hidden, 4)
 
@@ -418,6 +418,17 @@ def execute_verified_helix_arm(problem: dict[str, Any], selected_arm: str) -> di
     t0 = time.perf_counter()
     kind = str(problem.get("kind") or "")
     try:
+        if selected_arm.startswith("frontier:gnfs") and "n" in problem:
+            from .sieve_surgeon_bridge import factor_gnfs_with_surgeon  # noqa: PLC0415
+            s_res = factor_gnfs_with_surgeon(int(problem["n"]), budget_s=float(problem.get("budget_s", 30.0)))
+            if s_res.get("available"):
+                return {**s_res, "arm": selected_arm, "elapsed_s": s_res.get("total_s", round(time.perf_counter() - t0, 4))}
+            # Clean fallback when Round 28 provider is absent (e.g. remote DGX Spark node)
+            n = int(problem["n"])
+            res = frontier_engines.factor_spsc(n, budget_s=15.0, use_gpu=True)
+            facs = [int(x) for x in (res.get("factors") or [])]
+            ok = len(facs) >= 2 and math.prod(facs) == n and all(1 < f < n for f in facs)
+            return {"verified": ok, "arm": selected_arm, "factors": facs, "elapsed_s": round(time.perf_counter() - t0, 4)}
         if selected_arm.startswith("frontier:spsc") and "n" in problem:
             n = int(problem["n"])
             res = frontier_engines.factor_spsc(n, budget_s=15.0, use_gpu=True)

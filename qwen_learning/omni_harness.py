@@ -386,9 +386,19 @@ class OmniHarnessOrchestrator:
         self.learner = OmniContinualLearner(self.state_dir)
         self.fast_memory = TextWoodburyEpisodicMemory(self.state_dir)
         self.sleep = ModelSleepConsolidator(self.state_dir)
+        router_domains = ["math_frontier", "code_swe", "helix_arms", "omni_cortex", "long_context_yarn"]
+        biases_npz = self.state_dir / "qwen4-router-surgeon" / "domain_steering_biases.npz"
+        if biases_npz.is_file():
+            try:
+                with np.load(biases_npz) as zf:
+                    saved_doms = list(zf.files)
+                if saved_doms:
+                    router_domains = saved_doms
+            except Exception:
+                pass
         self.prompt_router = PromptRouterSteeringSurgeon(
             self.state_dir,
-            domains=["math_frontier", "code_swe", "helix_arms", "omni_cortex"],
+            domains=router_domains,
             num_layers=40,
             num_experts=256,
         )

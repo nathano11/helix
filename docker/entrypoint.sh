@@ -69,8 +69,27 @@ case "$MODE" in
       --max-tokens "${BENCH_MAX_TOKENS:-1024}" "$@"
     ;;
 
+  sleep)
+    echo "[helix-ultimate] Running Automated Night-Shift Model-Weight Sleep Consolidation Cycle"
+    exec python3 /workspace/helix/scripts/run_sleep_cycle.py \
+      --state-dir "${HELIX_STATE_DIR:-/workspace/helix/state}" "$@"
+    ;;
+
   test)
-    exec python3 -B -m pytest -q tests/test_moe_router_surgeon.py tests/test_sieve_surgeon_bridge.py tests/test_omni_brain.py tests/test_qwen_benchmarks.py "$@"
+    exec python3 -B -m pytest -q \
+      tests/test_moe_router_surgeon.py \
+      tests/test_sieve_surgeon_bridge.py \
+      tests/test_omni_brain.py \
+      tests/test_spark_omni.py \
+      tests/test_omni_continual_learner.py \
+      tests/test_matrix_shortcuts.py \
+      tests/test_advanced_matrix_barriers.py \
+      tests/test_frontier_sorcery.py \
+      tests/test_sleep_and_omni_wiring.py \
+      tests/test_pass5_blackwell_r29_ifeval.py \
+      tests/test_pass6_impossible_barriers.py \
+      tests/test_pass7_beyond_classical.py \
+      tests/test_qwen_benchmarks.py "$@"
     ;;
 
   *)

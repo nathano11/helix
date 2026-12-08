@@ -325,29 +325,29 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         )
         results["experts"][dom] = {"params": pstats, "sft": sft_rep, "grpo": grpo_rep, "saved": save_rep}
 
-        # Record this domain's principal input subspace into OrthogonalNullspaceProjector before moving to next domain!
+        # Stream this domain's activations into O(1)-RAM Frequent-Directions OrthogonalNullspaceProjector!
         if nullspace_proj is not None and va_rows:
-            captured: dict[str, list[torch.Tensor]] = {lname: [] for lname in wrapped}
+            streamed_layers: set[str] = set()
             handles = []
             for lname, lmod in wrapped.items():
                 def _make_hook(key: str):
                     def _hook(_m: nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
                         if inp and isinstance(inp[0], torch.Tensor):
-                            captured[key].append(inp[0].detach().float().reshape(-1, inp[0].shape[-1])[:16].cpu())
+                            nullspace_proj.stream_update(key, inp[0].detach().float().reshape(-1, inp[0].shape[-1])[:64])
+                            streamed_layers.add(key)
                     return _hook
                 handles.append(lmod.register_forward_pre_hook(_make_hook(lname)))
             model.eval()
             dev_ns = next(model.parameters()).device
             with torch.no_grad():
-                for vr in va_rows[:6]:
+                for vr in va_rows[:16]:
                     txt = f"{vr['prompt']}\n{vr.get('completion', '')}"
-                    ids_ns = tok(txt, return_tensors="pt", truncation=True, max_length=192)["input_ids"].to(dev_ns)
+                    ids_ns = tok(txt, return_tensors="pt", truncation=True, max_length=256)["input_ids"].to(dev_ns)
                     model(input_ids=ids_ns, use_cache=False)
             for h in handles:
                 h.remove()
-            for lname, chunks in captured.items():
-                if chunks:
-                    nullspace_proj.record_task_activations(lname, torch.cat(chunks, dim=0))
+            for lname in streamed_layers:
+                nullspace_proj.finalize_stream(lname)
 
     # Stage C: Train 262,144-feature 64 KB/domain Packed-int2 Cerebellar Adapter / MoE Prompt Router!
     all_tr_p, all_tr_d, all_va_p, all_va_d = [], [], [], []

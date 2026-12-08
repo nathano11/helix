@@ -344,6 +344,50 @@ class OrthogonalNullspaceProjector:
         self.max_basis_rank = int(max_basis_rank)
         self.energy_threshold = float(energy_threshold)
         self.bases: dict[str, torch.Tensor] = {}  # layer_name -> U in R^{d_in x k} (orthonormal cols!)
+        self._fd_sketches: dict[str, Any] = {}
+
+    @torch.no_grad()
+    def stream_update(self, layer_name: str, activations: torch.Tensor) -> int:
+        """Ingest streaming activation chunks in O(ell * d_in) CONSTANT RAM via Frequent-Directions SVD!
+
+        Allows protecting a 4,194,304-token domain subspace in < 1 MB RAM without ever storing (T, d_in)!
+        """
+        from .beyond_classical import FrequentDirectionsSketch  # noqa: PLC0415
+
+        x = activations.detach().cpu()
+        if x.ndim > 2:
+            x = x.reshape(-1, x.shape[-1])
+        d_in = int(x.shape[1])
+        sk = self._fd_sketches.get(layer_name)
+        if sk is None:
+            sk = FrequentDirectionsSketch(dim=d_in, sketch_rows=min(self.max_basis_rank, d_in))
+            self._fd_sketches[layer_name] = sk
+        sk.update(x)
+        return sk.total_rows_seen
+
+    @torch.no_grad()
+    def finalize_stream(self, layer_name: str) -> dict[str, Any]:
+        """Merge a layer's O(1)-RAM Frequent-Directions sketch into the orthonormal nullspace basis."""
+        sk = self._fd_sketches.pop(layer_name, None)
+        if sk is None:
+            raise KeyError(f"No active Frequent-Directions stream for layer {layer_name!r}")
+        u_new = sk.principal_basis(max_rank=self.max_basis_rank, energy_threshold=self.energy_threshold)
+        if layer_name in self.bases:
+            combined = torch.cat([self.bases[layer_name], u_new], dim=1)
+            q, _r = torch.linalg.qr(combined, mode="reduced")
+            self.bases[layer_name] = q[:, : min(self.max_basis_rank, q.shape[1])].contiguous()
+        else:
+            q, _r = torch.linalg.qr(u_new, mode="reduced")
+            self.bases[layer_name] = q.contiguous()
+        rank_now = int(self.bases[layer_name].shape[1])
+        return {
+            "layer": layer_name,
+            "d_in": sk.dim,
+            "rows_streamed": sk.total_rows_seen,
+            "sketch_ram_kb": round(sk.ram_bytes() / 1024.0, 2),
+            "protected_basis_rank": rank_now,
+            "free_nullspace_dims": sk.dim - rank_now,
+        }
 
     @torch.no_grad()
     def record_task_activations(self, layer_name: str, activations: torch.Tensor) -> dict[str, Any]:

@@ -37,6 +37,12 @@ services:
         if [ -n "${QWEN4_MMPROJ:-}" ] && [ -f "/models/${QWEN4_MMPROJ}" ]; then
           EXTRA="$$EXTRA --mmproj /models/${QWEN4_MMPROJ}"
         fi
+        if [ -n "${QWEN4_LORA:-}" ] && [ -f "/models/${QWEN4_LORA}" ]; then
+          EXTRA="$$EXTRA --lora /models/${QWEN4_LORA}"
+        fi
+        if [ "${QWEN4_CTX:-1048576}" -gt 1048576 ]; then
+          EXTRA="$$EXTRA --rope-scaling yarn --rope-freq-scale 0.25 --yarn-orig-ctx 1048576 --yarn-attn-factor 1.138629"
+        fi
         if [ -n "${OPENAI_API_KEY:-}" ]; then
           EXTRA="$$EXTRA --api-key ${OPENAI_API_KEY}"
         fi
@@ -71,6 +77,7 @@ services:
       - MODEL_NAME=${MODEL_NAME:-helix-spark-omni}
       - HELIX_COMFYUI_URL=${HELIX_COMFYUI_URL:-}
       - HELIX_PIPER_URL=${HELIX_PIPER_URL:-}
+      - HELIX_WHISPER_URL=${HELIX_WHISPER_URL:-}
       - OMNI_PORT=8093
       # Required whenever BIND_ADDR is non-loopback; otherwise the gateway
       # refuses to bind (see omni_harness.serve_omni_gateway).
@@ -143,3 +150,21 @@ services:
     volumes:
       - ../state:/workspace/helix/state
     command: ["bench-model"]
+
+  sleep-cycle:
+    image: helix-ultimate:latest
+    profiles: ["sleep"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      - HELIX_STATE_DIR=/workspace/helix/state
+      - LLAMA_CPP_DIR=${LLAMA_CPP_DIR:-}
+    volumes:
+      - ../state:/workspace/helix/state
+      - ${MODELS_HOST_DIR:-./models}:/models
+    command: ["sleep"]

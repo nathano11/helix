@@ -74,10 +74,15 @@ tool suite filtered by the caller's role (qwen_learning/chat_tools.py: an
 operator gets every tool, a member the read-only and sandboxed ones) and adds
 the chat system prompt; with it off, chat is a plain completion.
 chat_priority takes the foreground lease (qwen_learning/foreground.py) for the
-length of the turn plus a two-minute grace, which the autonomy driver, company
-workers and the research scheduler already honour. chat_temperature only
-supplies a default: a temperature sent with the request always wins, and
-/api/chat and /v1 are unaffected.
+length of the turn plus a two-minute grace. Background model work routes
+through foreground.yielding (the autonomy driver, the company workers, the
+in-service research scheduler): each background model call waits for the lease
+to clear before it starts, and a call already generating is cut off and
+retried once a chat appears, so a person's reply is never stuck behind
+background generation. The night-autonomy driver also waits up to 60 seconds
+at the top of each cycle for the lease before beginning that cycle's work.
+chat_temperature only supplies a default: a temperature sent with the request
+always wins, and /api/chat and /v1 are unaffected.
 
 ### Sign-in by email
 
@@ -184,6 +189,8 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | music_port | HELIX_MUSIC_PORT | int | 8189 | endpoint | yes | Music loopback port. |
 | music_url | HELIX_MUSIC_URL | str | http://127.0.0.1:8189 | endpoint | yes | Music service URL. |
 | comfyui_url | HELIX_COMFYUI_URL | str | http://127.0.0.1:8188 | endpoint | yes | ComfyUI HTTP base URL for image/video workflows. |
+| reimann_root | HELIX_REIMANN_ROOT | str | (empty) | endpoint | yes | Provider checkout root alias (sieve_surgeon_bridge). |
+| frontier_provider_root | HELIX_FRONTIER_PROVIDER_ROOT | str | (empty) | endpoint | yes | Provider checkout root alias (sieve_surgeon_bridge). |
 | frontier_root | HELIX_FRONTIER_ROOT | str | (empty) | endpoint | no | Optional homonculus frontier checkout for the provider bridge. |
 | frontier_max_mersenne_exponent | HELIX_FRONTIER_MAX_MERSENNE_EXPONENT | int | 300000 | feature | yes | Mersenne exponent safety cap for the frontier bridge (2..4,000,000). |
 | inference_api_key | HELIX_INFERENCE_API_KEY | str | (empty) | secret | no | Bearer key for HELIX inference clients. |

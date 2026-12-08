@@ -419,6 +419,14 @@ REGISTRY = (
      "default": "http://127.0.0.1:8188",
      "description": "ComfyUI HTTP base URL for image/video workflows",
      "scope": "endpoint", "persistable": True},
+    {"name": "reimann_root", "env": "HELIX_REIMANN_ROOT", "kind": "str",
+     "default": "",
+     "description": "provider checkout root alias used by sieve_surgeon_bridge",
+     "scope": "endpoint", "persistable": True},
+    {"name": "frontier_provider_root", "env": "HELIX_FRONTIER_PROVIDER_ROOT", "kind": "str",
+     "default": "",
+     "description": "provider checkout root alias used by sieve_surgeon_bridge",
+     "scope": "endpoint", "persistable": True},
     {"name": "frontier_root", "env": "HELIX_FRONTIER_ROOT", "kind": "str",
      "default": "",
      "description": "optional homonculus frontier checkout for the provider bridge",
@@ -455,6 +463,11 @@ _BY_NAME = {entry["name"]: entry for entry in REGISTRY}
 _MISSING = object()
 _ORIGINAL_ENV = {}
 _ENV_LOCK = threading.Lock()
+# Serializes the read-modify-write in set/reset/toggle. POST /api/settings is
+# lock-free (it answers while a reply streams), so two operator changes can
+# arrive at once; without this the second read misses the first's write and
+# one change is silently lost. Reentrant so toggle() can call set() under it.
+_WRITE_LOCK = threading.RLock()
 
 
 # ---- small helpers --------------------------------------------------------
@@ -855,15 +868,16 @@ def set(name, value, state_dir, *, actor="operator"):
         raise ValueError(f"{name} is a secret; it is read from the environment "
                          "only and is never persisted")
     coerced = _coerce_value(entry, value)
-    overrides = _load_for_write(state_dir)
-    previous, _source = _effective(entry, overrides)
-    changed = previous != coerced
-    overrides[name] = coerced
-    _write_overrides(state_dir, overrides)
-    _audit(state_dir, "setting_changed",
-           {"name": name, "previous": previous, "value": coerced,
-            "actor": _actor(actor), "changed": changed})
-    apply_to_environ(state_dir)  # a live toggle reaches in-process env readers
+    with _WRITE_LOCK:
+        overrides = _load_for_write(state_dir)
+        previous, _source = _effective(entry, overrides)
+        changed = previous != coerced
+        overrides[name] = coerced
+        _write_overrides(state_dir, overrides)
+        _audit(state_dir, "setting_changed",
+               {"name": name, "previous": previous, "value": coerced,
+                "actor": _actor(actor), "changed": changed})
+        apply_to_environ(state_dir)  # a live toggle reaches in-process env readers
     return {"name": name, "previous": previous, "value": coerced,
             "source": "override", "changed": changed}
 
@@ -873,18 +887,19 @@ def reset(name, state_dir, *, actor="operator"):
     entry = _entry(name)
     if entry["scope"] == "secret" or not entry["persistable"]:
         raise ValueError(f"{name} is a secret; there is no persisted override")
-    overrides = _load_for_write(state_dir)
-    previous, source = _effective(entry, overrides)
-    if name not in overrides:
-        return {"name": name, "previous": previous, "value": previous,
-                "source": source, "removed": False, "changed": False}
-    del overrides[name]
-    _write_overrides(state_dir, overrides)
-    apply_to_environ(state_dir)  # restore the pre-override env value first
-    current, source = _effective(entry, overrides)
-    _audit(state_dir, "setting_reset",
-           {"name": name, "previous": previous, "value": current,
-            "actor": _actor(actor), "changed": previous != current})
+    with _WRITE_LOCK:
+        overrides = _load_for_write(state_dir)
+        previous, source = _effective(entry, overrides)
+        if name not in overrides:
+            return {"name": name, "previous": previous, "value": previous,
+                    "source": source, "removed": False, "changed": False}
+        del overrides[name]
+        _write_overrides(state_dir, overrides)
+        apply_to_environ(state_dir)  # restore the pre-override env value first
+        current, source = _effective(entry, overrides)
+        _audit(state_dir, "setting_reset",
+               {"name": name, "previous": previous, "value": current,
+                "actor": _actor(actor), "changed": previous != current})
     return {"name": name, "previous": previous, "value": current,
             "source": source, "removed": True, "changed": previous != current}
 
@@ -895,8 +910,9 @@ def toggle(name, state_dir, *, actor="operator"):
     if entry["kind"] != "bool":
         raise ValueError(f"toggle needs a boolean setting; "
                          f"{name} is {entry['kind']}")
-    current = enabled(name, state_dir)
-    result = set(name, not current, state_dir, actor=actor)
+    with _WRITE_LOCK:  # read-then-set must be atomic against a concurrent change
+        current = enabled(name, state_dir)
+        result = set(name, not current, state_dir, actor=actor)
     result["toggled"] = True
     return result
 

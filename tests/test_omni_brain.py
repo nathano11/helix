@@ -6,7 +6,7 @@ import unittest
 
 from qwen_learning.omni_brain import (
     CORTICAL_LOBES,
-    HELIX_ARMS,
+    OMNI_ARMS,
     EWCPlasticityAnchor,
     HippocampalReplayBuffer,
     build_cortical_modules,
@@ -34,7 +34,7 @@ class TestCorticalOmniBrain(unittest.TestCase):
 
         routed = shell.route(h_pool)
         self.assertEqual(tuple(routed["lobe_logits"].shape), (2, len(CORTICAL_LOBES)))
-        self.assertEqual(tuple(routed["arm_logits"].shape), (2, len(HELIX_ARMS)))
+        self.assertEqual(tuple(routed["arm_logits"].shape), (2, len(OMNI_ARMS)))
         self.assertEqual(tuple(routed["ctrl_params"].shape), (2, 4))
 
         vis_llm = shell.see(torch.randn(2, 16, 64))

@@ -36,7 +36,7 @@ from qwen_learning.neural_compress import convert_safetensors
 from qwen_learning.omni_brain import (
     ARM_TO_IDX,
     CORTICAL_LOBES,
-    HELIX_ARMS,
+    OMNI_ARMS,
     LOBE_TO_IDX,
     EWCPlasticityAnchor,
     HippocampalReplayBuffer,

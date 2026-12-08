@@ -114,13 +114,17 @@ header.topbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10
 .vote-track{flex:1;height:6px;background:var(--panel);border-radius:999px;overflow:hidden}
 .vote-fill{height:100%;background:var(--purple);border-radius:999px}
 label.chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer}
+.back-link{display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;color:var(--muted);text-decoration:none;padding:4px 8px;border:1px solid var(--line);border-radius:7px;background:var(--panel-2)}
+.back-link:hover{color:var(--ink);border-color:var(--accent)}
+body.embedded .brand-title,body.embedded .back-link{display:none}
 </style>
 </head>
 <body>
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <span>HELIX Team Studio</span>
+      <a id="backToChat" class="back-link" href="/">&#8592; HELIX Chat</a>
+      <span class="brand-title">HELIX Team Studio</span>
       <span id="liveBadge" class="live-pill off"><span class="dot"></span><span id="liveText">Connecting</span></span>
     </div>
     <div class="seg" id="topoSeg" role="group" aria-label="Coordination topology">
@@ -227,6 +231,11 @@ label.chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:va
 (() => {
   'use strict';
   const STATIC_TOKEN = __TOKEN__;
+  try {
+    if (window.self !== window.top) document.body.classList.add('embedded');
+  } catch (_e) {
+    document.body.classList.add('embedded');
+  }
   const state = {
     snap: null,
     activeChannel: 'all',

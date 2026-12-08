@@ -371,11 +371,13 @@ def compute_spark_1m_budget(
 
 
 def build_spark_1m_serve_command(profile_name: str = "spark_balanced_1m", *, gguf_path: str = "/models/Qwen4-35B-A3B-HELIX-Ultimate-Q4_K_M.gguf") -> list[str]:
-    """Generate the exact optimized llama-server command for 1,048,576 context on DGX Spark 128 GB."""
+    """Generate the exact optimized llama-server command for 1M or 4M (YaRN-4x) context on DGX Spark 128 GB."""
     prof = SPARK_OMNI_PROFILES[profile_name]
     ctx = int(prof["context_tokens"])
     slots = int(prof["concurrent_slots"])
-    return [
+    kv_k = "q4_0" if prof["kv_k_type"] == "hadamard_int4" else str(prof["kv_k_type"])
+    kv_v = "q4_0" if prof["kv_v_type"] == "hadamard_int2" else str(prof["kv_v_type"])
+    cmd = [
         "llama-server",
         "--model", gguf_path,
         "--alias", "helix-spark-omni",
@@ -385,13 +387,24 @@ def build_spark_1m_serve_command(profile_name: str = "spark_balanced_1m", *, ggu
         "--parallel", str(slots),
         "--n-gpu-layers", "999",
         "--flash-attn", "on",
-        "--cache-type-k", str(prof["kv_k_type"]),
-        "--cache-type-v", str(prof["kv_v_type"]),
+        "--cache-type-k", kv_k,
+        "--cache-type-v", kv_v,
+        "--cache-reuse", "256",
         "--batch-size", "2048",
         "--ubatch-size", "512",
         "--cont-batching",
         "--metrics",
     ]
+    if ctx > QWEN4_35B_A3B_SPEC["max_position_embeddings"]:
+        from .frontier_sorcery import YaRN4MRoPE  # noqa: PLC0415
+        yarn = YaRN4MRoPE(
+            head_dim=QWEN4_35B_A3B_SPEC["head_dim"],
+            partial_rotary_factor=0.25,
+            orig_max_pos=QWEN4_35B_A3B_SPEC["max_position_embeddings"],
+            target_max_pos=ctx,
+        )
+        cmd.extend(yarn.export_configs()["llama_server_flags"])
+    return cmd
 
 
 def compile_spark_omni_manifest(

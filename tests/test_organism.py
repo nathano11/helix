@@ -141,13 +141,18 @@ class OrganismTests(unittest.TestCase):
     def test_optional_memory_overrun_never_reports_completed(self):
         class SlowMemory:
             def advance_epoch(self):
-                time.sleep(.03)
+                time.sleep(.5)
                 return 1
             def add_verified_receipt(self, receipt, **kwargs):
                 return {"status": "remembered"}
         short_job = job()
         short_job["budget"]["timeout_ms"] = 1
-        report = OrganismRunner(self.root, SlowMemory()).run(short_job, generations=1, max_nodes=1, timeout_ms=20)
+        # Isolate the timing contract from import-time initialization cost and
+        # make the overrun unambiguous: the 500 ms memory call starts inside a
+        # 100 ms runner budget, then ends budget_exhausted with charged memory.
+        runner = OrganismRunner(self.root, SlowMemory())
+        runner._initialization_charged = True
+        report = runner.run(short_job, generations=1, max_nodes=1, timeout_ms=100)
         self.assertEqual(report["status"], "budget_exhausted")
         self.assertGreater(report["cost"]["memory_ms"], 20)
         self.assertGreater(report["cost"]["deadline_overrun_ms"], 0)

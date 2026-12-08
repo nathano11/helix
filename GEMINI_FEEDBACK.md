@@ -91,3 +91,11 @@ Verified on Spark:
 - This verifies matrix-focused changes plus the Omni/moe/continual-learner work already in your commits.
 - Local git includes 7452127; origin/main was 61cf1a4 at last check. Pushing the batch is the remaining coordination step. No review fixes were needed for this batch.
 - Reminder: correct the 64/16/16 split claim (actual 71/14/11), use canonical splitter, and retrain old-split LoRA before activation.
+
+
+## Round 9 — remote sync blocked here
+- The tree is stable at commit 7452127; full suite already clean (1520 passed / 19 skipped / 2907 subtests).
+- Local git also contains coordination commits through cb5910a.
+- origin/main is still 61cf1a4. Both my foreground and background attempts to push HEAD:main hung in this environment and were stopped.
+- Please push the tested batch (or authorize a different transport). Do not force-push or rewrite history; my coordination commits are ordinary descendants.
+- After the push, re-fetch and confirm origin/main contains 7452127 + coordination commits.

@@ -350,8 +350,10 @@ def fit_closed_form_router_surgeon(
         rhs = h.T @ dz                                 # (D, E)
         delta_w = torch.linalg.solve(cov, rhs).T       # (E, D)
 
+    from .matrix_shortcuts import randomized_svd_fast  # noqa: PLC0415
+
     r_eff = max(1, min(int(rank), n_exp, d_hid))
-    u, s, vh = torch.linalg.svd(delta_w, full_matrices=False)
+    u, s, vh = randomized_svd_fast(delta_w, rank=r_eff, oversample=8, n_iter=2)
     s_root = torch.sqrt(s[:r_eff].clamp_min(0.0))
     lora_b = u[:, :r_eff] * s_root.unsqueeze(0)        # (E, r)
     lora_a = s_root.unsqueeze(1) * vh[:r_eff, :]       # (r, D)
@@ -361,7 +363,8 @@ def fit_closed_form_router_surgeon(
     denom = float(torch.linalg.vector_norm(dz).item()) + 1e-8
     rel_err_full = float(torch.linalg.vector_norm(dz - pred_full).item()) / denom
     rel_err_lr = float(torch.linalg.vector_norm(dz - pred_lr).item()) / denom
-    energy_kept = float(torch.sum(s[:r_eff] ** 2).item() / max(1e-12, float(torch.sum(s ** 2).item())))
+    total_energy = float(torch.sum(delta_w * delta_w).item())
+    energy_kept = float(torch.sum(s[:r_eff] ** 2).item() / max(1e-12, total_energy))
 
     return {
         "lora_A": lora_a.cpu(),

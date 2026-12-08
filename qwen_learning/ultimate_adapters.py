@@ -136,10 +136,11 @@ class DoRArsLoRALinear(nn.Module):
             base_norm_sq = torch.sum(w_f32 * w_f32, dim=1).clamp_min(1e-12)
             self.register_buffer("_w0_norm_sq", base_norm_sq, persistent=False)
             self.magnitude = nn.Parameter(torch.sqrt(base_norm_sq).clone())
-            if svd_init and min(self.out_features, self.in_features) <= 4096:
-                # Optional randomized SVD alignment along top right singular vectors of W_0
+            if svd_init:
+                # Fast Halko-Martinsson-Tropp randomized SVD alignment along top right singular vectors of W_0!
                 try:
-                    _u, _s, vh = torch.linalg.svd(w_f32, full_matrices=False)
+                    from .matrix_shortcuts import randomized_svd_fast  # noqa: PLC0415
+                    _u, _s, vh = randomized_svd_fast(w_f32, rank=self.rank, oversample=8, n_iter=2)
                     self.lora_A.copy_(vh[: self.rank, :] * math.sqrt(self.in_features / float(self.rank)))
                 except Exception:
                     nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
@@ -428,6 +429,9 @@ def train_dora_sft(
     grad_accum: int = 4,
     max_length: int = 640,
     max_grad_norm: float = 1.0,
+    use_natural_grad: bool = False,
+    natural_damping: float = 1e-2,
+    kl_trust_radius: float = 0.05,
     seed: int = 42,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -493,6 +497,7 @@ def train_dora_sft(
     for ep in range(epochs):
         order = rng.permutation(len(encoded_train)).tolist()
         ep_loss = 0.0
+        micro_grads: list[torch.Tensor] = []
         for idx_i, s_idx in enumerate(order):
             inp_c, lab_c = encoded_train[s_idx]
             out = model(
@@ -500,10 +505,31 @@ def train_dora_sft(
                 labels=lab_c.to(device, non_blocking=True),
                 use_cache=False,
             )
-            loss = out.loss / float(grad_accum)
-            loss.backward()
             ep_loss += float(out.loss.detach().float().item())
+            if use_natural_grad:
+                opt.zero_grad(set_to_none=True)
+                out.loss.backward()
+                g_flat = torch.cat([
+                    (p.grad.detach().float().reshape(-1) if p.grad is not None else torch.zeros(p.numel(), device=p.device))
+                    for p in params
+                ])
+                micro_grads.append(g_flat.cpu())
+            else:
+                loss = out.loss / float(grad_accum)
+                loss.backward()
+
             if (idx_i + 1) % grad_accum == 0 or (idx_i + 1) == len(order):
+                if use_natural_grad and micro_grads:
+                    from .matrix_shortcuts import woodbury_natural_gradient_step  # noqa: PLC0415
+                    nat_vec, _nat_info = woodbury_natural_gradient_step(
+                        micro_grads, damping=natural_damping, kl_trust_radius=kl_trust_radius,
+                    )
+                    offset = 0
+                    for p in params:
+                        n_p = p.numel()
+                        p.grad = nat_vec[offset : offset + n_p].view_as(p).to(device=p.device, dtype=p.dtype)
+                        offset += n_p
+                    micro_grads.clear()
                 cur_lr = lr * _lr_mult(opt_step)
                 for pg in opt.param_groups:
                     pg["lr"] = cur_lr

@@ -64,9 +64,11 @@ QWEN4_35B_A3B_SPEC: dict[str, Any] = {
 KV_BYTES_PER_ELEM: dict[str, float] = {
     "fp16": 2.0,
     "bf16": 2.0,
-    "q8_0": 34.0 / 32.0,     # 32 int8 values + 1 fp16 scale = 1.0625 B/elem
-    "q4_0": 18.0 / 32.0,     # 32 int4 nibbles + 1 fp16 scale = 0.5625 B/elem
+    "q8_0": 34.0 / 32.0,                 # 32 int8 values + 1 fp16 scale = 1.0625 B/elem
+    "q4_0": 18.0 / 32.0,                 # 32 int4 nibbles + 1 fp16 scale = 0.5625 B/elem
     "fp8_e4m3": 1.0,
+    "hadamard_int4": 0.50 + 2.0 / 32.0,  # FWHT-rotated 4-bit K + fp16 scale/32 = 0.5625 B/elem
+    "hadamard_int2": 0.25 + 2.0 / 32.0,  # FWHT-rotated 2-bit V + fp16 scale/32 = 0.3125 B/elem
 }
 
 # Verified resident sizes (GB) of Qwen4-35B-A3B backbone quantizations on DGX Spark 128 GB
@@ -241,6 +243,16 @@ SPARK_OMNI_PROFILES: dict[str, dict[str, Any]] = {
         "concurrent_slots": 1,
         "kv_k_type": "q8_0",
         "kv_v_type": "q8_0",
+        "organs": ["qwen_image_2512", "spatial_3d_suite", "audio_voice_music_suite", "helix_neural_cortex_stack"],
+        "os_and_activation_gb": 16.0,
+    },
+    "spark_4m_hadamard_int2_omni": {
+        "description": "Barrier-Smashing 4,194,304-Token (4M!) Context + Qwen4-35B-A3B NVFP4 + ALL Omni Organs via Hadamard K4/V2 KV!",
+        "backbone_quant": "nvfp4",
+        "context_tokens": 4_194_304,
+        "concurrent_slots": 1,
+        "kv_k_type": "hadamard_int4",
+        "kv_v_type": "hadamard_int2",
         "organs": ["qwen_image_2512", "spatial_3d_suite", "audio_voice_music_suite", "helix_neural_cortex_stack"],
         "os_and_activation_gb": 16.0,
     },

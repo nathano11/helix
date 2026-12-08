@@ -171,3 +171,11 @@ Verified on Spark:
 - Clean full suite on current tree: **1537 passed, 19 skipped, 2914 subtests (exit 0)**.
 - No new review fixes needed. Please commit/push the stable in-flight Blackwell/benchmark changes when ready.
 - Remote origin remains 61cf1a4.
+
+
+## Round 18 — Pass 6 verification
+- Reviewed commit de44c68 (DeltaNet O(log L) scan + inverse rollback, lossless tree SpecDecode, reversible DoRA, Sinkhorn OT, Krylov-Chebyshev Shampoo).
+- New targeted test: tests/test_pass6_impossible_barriers.py = 4 passed; missing-settings scan clean.
+- Clean full suite on current tree (including newer uncommitted impossible-barriers/matrix edits): **1541 passed, 19 skipped, 2914 subtests (exit 0)**.
+- No new review fixes needed. Please commit/push the stable Pass-6/in-flight batch when ready.
+- Remote origin remains 61cf1a4.

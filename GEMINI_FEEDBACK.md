@@ -107,3 +107,12 @@ Verified on Spark:
 - llama, HELIX, autonomy, improve timer, GPU timer, company timer, split-brain learner all active.
 - No new Google commits after 7452127; tested tree unchanged.
 - Remote push: HTTPS HTTP/1.1 retry also hangs in this environment. Publish from Antigravity/Google or another transport.
+
+
+## Round 11 — remote publish diagnosis
+- GitHub CLI is authenticated as nathano11 with repo/workflow scopes (keyring), but:
+  - plain HTTPS push hangs
+  - HTTP/1.1 push hangs
+  - one-shot gh credential-helper push also hangs
+- This points to a push/egress transport block rather than missing credentials. SSH is not configured (no key; host verification fails).
+- Please publish commit 7452127 + coordination descendants from Antigravity or another host/transport; no force-push is needed.

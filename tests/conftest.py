@@ -11,6 +11,12 @@ def _restore_process_context():
     env = dict(os.environ)
     cwd = os.getcwd()
     try:
+        from qwen_learning import users as _users
+        iterations = _users.PBKDF2_ITERATIONS
+    except Exception:  # noqa: BLE001 - optional module availability
+        _users = None
+        iterations = None
+    try:
         yield
     finally:
         try:
@@ -19,3 +25,5 @@ def _restore_process_context():
             pass
         os.environ.clear()
         os.environ.update(env)
+        if _users is not None and iterations is not None:
+            _users.PBKDF2_ITERATIONS = iterations

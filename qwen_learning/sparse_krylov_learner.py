@@ -397,11 +397,21 @@ def solve_sparse_cg(
         w_np = w.cpu().numpy()
         del x_csr, x_t_csr, yt, b, w, r, p
     else:
-        from scipy import sparse as sp  # noqa: PLC0415
+        # Dependency-free CSR matvec fallback.  scipy is optional; a CPU
+        # reference path must still work on a bare Python install.
+        row_ids = np.repeat(np.arange(n_samples, dtype=np.int64), np.diff(rp).astype(np.int64))
 
-        x_csr = sp.csr_matrix((va, ci, rp), shape=(n_samples, p_dim), dtype=np.float32)
-        x_t_csr = x_csr.T.tocsr()
-        b = np.asarray(x_t_csr @ y_c, dtype=np.float32)
+        def _matvec(vector):
+            out = np.zeros((n_samples, n_out), dtype=np.float32)
+            np.add.at(out, row_ids, va[:, None] * vector[ci])
+            return out
+
+        def _rmatvec(vector):
+            out = np.zeros((p_dim, n_out), dtype=np.float32)
+            np.add.at(out, ci, va[:, None] * vector[row_ids])
+            return out
+
+        b = _rmatvec(y_c)
         w_np = np.zeros((p_dim, n_out), dtype=np.float32)
         r = b.copy()
         inv_d = inv_diag[:, None] if inv_diag is not None else None
@@ -412,8 +422,8 @@ def solve_sparse_cg(
 
         for it in range(1, max_iters + 1):
             iters_run = it
-            xp = np.asarray(x_csr @ p, dtype=np.float32)
-            ap = np.asarray(x_t_csr @ xp, dtype=np.float32) + lam * p
+            xp = _matvec(p)
+            ap = _rmatvec(xp) + lam * p
             pap = np.maximum(np.sum(p * ap, axis=0), 1e-20)
             alpha = rz_old / pap
             w_np += p * alpha[None, :]

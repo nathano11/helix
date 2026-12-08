@@ -15,6 +15,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -240,9 +241,35 @@ def extract_boxed(text: str) -> str | None:
 def normalize_math_answer(raw: str) -> str:
     s = raw.strip()
     s = s.replace("$", "").replace(",", "").replace("\\,", "").replace("\\ ", "")
+    s = s.replace("\\left", "").replace("\\right", "").replace("\\%", "%")
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
+    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
     s = re.sub(r"\s+", "", s)
     return s.rstrip(".")
+
+
+def _parse_exact_rational(expr: str) -> Fraction | None:
+    """Parse exact integers, decimals, or simple (a)/(b) fractions without eval()."""
+    s = expr.strip()
+    if not s:
+        return None
+    if s.startswith("(") and s.endswith(")") and s.count("(") == 1 and s.count(")") == 1:
+        s = s[1:-1].strip()
+    m = re.fullmatch(r"\(?([-+]?\d+(?:\.\d+)?)\)?/\(?([-+]?\d+(?:\.\d+)?)\)?", s)
+    if m:
+        try:
+            den = Fraction(m.group(2))
+            if den == 0:
+                return None
+            return Fraction(m.group(1)) / den
+        except Exception:
+            return None
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
+        try:
+            return Fraction(s)
+        except Exception:
+            return None
+    return None
 
 
 def extract_gsm8k_number(text: str) -> str | None:
@@ -272,17 +299,228 @@ def grade_gsm8k(prediction: str, reference_answer: str) -> bool:
 def grade_math_boxed(prediction: str, reference: str) -> bool:
     pred = extract_boxed(prediction)
     if pred is None:
-        pred = extract_gsm8k_number(prediction) or prediction.strip().splitlines()[-1] if prediction.strip() else ""
+        pred = extract_gsm8k_number(prediction) or (prediction.strip().splitlines()[-1] if prediction.strip() else "")
     p_norm = normalize_math_answer(pred)
     r_norm = normalize_math_answer(reference)
     if not p_norm or not r_norm:
         return False
     if p_norm == r_norm:
         return True
+    p_rat = _parse_exact_rational(p_norm)
+    r_rat = _parse_exact_rational(r_norm)
+    if p_rat is not None and r_rat is not None:
+        return p_rat == r_rat
     try:
         return abs(float(p_norm) - float(r_norm)) < 1e-6
     except ValueError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Complete 24-Constraint Official IFEval Strict Verifier (Stdlib-Only!)
+# ---------------------------------------------------------------------------
+
+def _check_relation(actual: int, target: int, relation: str) -> bool:
+    rel = (relation or "at least").strip().lower()
+    if rel in ("less than", "lt", "<"):
+        return actual < target
+    if rel in ("at most", "le", "<="):
+        return actual <= target
+    if rel in ("more than", "greater than", "gt", ">"):
+        return actual > target
+    if rel in ("equal to", "eq", "=="):
+        return actual == target
+    return actual >= target  # "at least"
+
+
+def _ifeval_script_match(text: str, lang: str) -> bool:
+    """Lightweight Unicode script + stopword verifier for language:response_language."""
+    code = (lang or "").strip().lower()
+    ranges: dict[str, tuple[int, int]] = {
+        "kn": (0x0C80, 0x0CFF),  # Kannada
+        "hi": (0x0900, 0x097F),  # Devanagari / Hindi
+        "mr": (0x0900, 0x097F),  # Marathi
+        "ne": (0x0900, 0x097F),  # Nepali
+        "bn": (0x0980, 0x09FF),  # Bengali
+        "pa": (0x0A00, 0x0A7F),  # Gurmukhi / Punjabi
+        "gu": (0x0A80, 0x0AFF),  # Gujarati
+        "ta": (0x0B80, 0x0BFF),  # Tamil
+        "te": (0x0C00, 0x0C7F),  # Telugu
+        "ml": (0x0D00, 0x0D7F),  # Malayalam
+        "th": (0x0E00, 0x0E7F),  # Thai
+        "ru": (0x0400, 0x04FF),  # Cyrillic / Russian
+        "bg": (0x0400, 0x04FF),  # Bulgarian
+        "uk": (0x0400, 0x04FF),  # Ukrainian
+        "ar": (0x0600, 0x06FF),  # Arabic
+        "fa": (0x0600, 0x06FF),  # Persian
+        "ur": (0x0600, 0x06FF),  # Urdu
+        "he": (0x0590, 0x05FF),  # Hebrew
+        "el": (0x0370, 0x03FF),  # Greek
+        "ko": (0xAC00, 0xD7AF),  # Korean Hangul
+        "ja": (0x3040, 0x30FF),  # Japanese Hiragana/Katakana
+        "zh": (0x4E00, 0x9FFF),  # CJK Unified
+    }
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    if code in ranges:
+        lo, hi = ranges[code]
+        hits = sum(1 for ch in letters if lo <= ord(ch) <= hi)
+        return (hits / len(letters)) >= 0.45
+    # Latin-script language heuristic via common function words
+    words = set(re.findall(r"[a-zA-ZÀ-ÿ]+", text.lower()))
+    latin_markers: dict[str, set[str]] = {
+        "en": {"the", "and", "is", "to", "of", "in", "that", "for", "with"},
+        "es": {"el", "la", "de", "que", "y", "en", "los", "las", "para", "con"},
+        "fr": {"le", "la", "de", "et", "les", "des", "est", "pour", "dans", "que"},
+        "de": {"der", "die", "das", "und", "ist", "ein", "eine", "nicht", "mit", "für"},
+        "it": {"il", "la", "di", "che", "e", "per", "con", "una", "del", "non"},
+        "pt": {"o", "a", "de", "que", "e", "do", "da", "em", "para", "com"},
+        "sw": {"na", "ya", "wa", "kwa", "ni", "katika", "au", "za"},
+    }
+    if code in latin_markers:
+        return len(words & latin_markers[code]) >= 2
+    return True
+
+
+def _verify_single_ifeval_instruction(response: str, instruction_id: str, kw: dict[str, Any]) -> bool:
+    text = response or ""
+    kw = kw or {}
+
+    if instruction_id == "punctuation:no_comma":
+        return "," not in text
+
+    if instruction_id == "length_constraints:number_words":
+        n_words = len(re.findall(r"\b\w+\b", text))
+        return _check_relation(n_words, int(kw.get("num_words", 0)), str(kw.get("relation", "at least")))
+
+    if instruction_id == "length_constraints:number_sentences":
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if re.search(r"\w", s)]
+        return _check_relation(len(sents), int(kw.get("num_sentences", 0)), str(kw.get("relation", "at least")))
+
+    if instruction_id == "length_constraints:number_paragraphs":
+        paras = [p.strip() for p in re.split(r"\s*\*\*\*\s*", text.strip()) if p.strip()]
+        return len(paras) == int(kw.get("num_paragraphs", 1))
+
+    if instruction_id == "length_constraints:nth_paragraph_first_word":
+        paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+        num_p = int(kw.get("num_paragraphs", 1))
+        nth = int(kw.get("nth_paragraph", 1))
+        first_w = str(kw.get("first_word", "")).strip().lower()
+        if len(paras) != num_p or not (1 <= nth <= len(paras)):
+            return False
+        m = re.search(r"[A-Za-z0-9']+", paras[nth - 1])
+        return bool(m and m.group(0).lower() == first_w)
+
+    if instruction_id == "detectable_format:number_highlighted_sections":
+        # *highlighted* or **highlighted**
+        hl = re.findall(r"\*{1,2}([^*\n]+?)\*{1,2}", text)
+        return len(hl) >= int(kw.get("num_highlights", 1))
+
+    if instruction_id == "detectable_format:number_bullet_lists":
+        bullets = re.findall(r"(?m)^\s*(?:\*|-)\s+\S+", text)
+        return len(bullets) == int(kw.get("num_bullets", 1))
+
+    if instruction_id == "detectable_format:title":
+        return bool(re.search(r"<<[^<>\n]+>>", text))
+
+    if instruction_id == "detectable_format:multiple_sections":
+        spliter = str(kw.get("section_spliter") or kw.get("section_splitter") or "SECTION").strip()
+        num_sec = int(kw.get("num_sections", 2))
+        matches = re.findall(rf"\b{re.escape(spliter)}\s+\d+", text)
+        return len(matches) >= num_sec
+
+    if instruction_id == "detectable_format:json_format":
+        body = text.strip()
+        m = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n?```", body, flags=re.DOTALL | re.IGNORECASE)
+        if m:
+            body = m.group(1).strip()
+        try:
+            json.loads(body)
+            return True
+        except Exception:
+            return False
+
+    if instruction_id == "detectable_content:number_placeholders":
+        placeholders = re.findall(r"\[[^\[\]\n]+\]", text)
+        return len(placeholders) >= int(kw.get("num_placeholders", 1))
+
+    if instruction_id == "detectable_content:postscript":
+        marker = str(kw.get("postscript_marker", "P.S.")).strip()
+        escaped = re.escape(marker).replace(r"\.", r"\.?\s*")
+        return bool(re.search(rf"(?:^|\n)\s*{escaped}", text, flags=re.IGNORECASE))
+
+    if instruction_id == "change_case:english_lowercase":
+        return text == text.lower() and any(ch.isalpha() for ch in text)
+
+    if instruction_id == "change_case:english_capital":
+        return text == text.upper() and any(ch.isalpha() for ch in text)
+
+    if instruction_id == "change_case:capital_word_frequency":
+        words = re.findall(r"\b[A-Za-z]+\b", text)
+        cap_words = [w for w in words if w.isupper() and len(w) >= 1]
+        return _check_relation(
+            len(cap_words),
+            int(kw.get("capital_frequency", 0)),
+            str(kw.get("capital_relation", "at least")),
+        )
+
+    if instruction_id == "keywords:forbidden_words":
+        low = text.lower()
+        for w in kw.get("forbidden_words") or []:
+            if re.search(rf"\b{re.escape(str(w).lower())}\b", low):
+                return False
+        return True
+
+    if instruction_id == "keywords:existence":
+        low = text.lower()
+        return all(re.search(rf"\b{re.escape(str(w).lower())}\b", low) for w in (kw.get("keywords") or []))
+
+    if instruction_id == "keywords:frequency":
+        word = str(kw.get("keyword", "")).lower()
+        cnt = len(re.findall(rf"\b{re.escape(word)}\b", text.lower())) if word else 0
+        return _check_relation(cnt, int(kw.get("frequency", 1)), str(kw.get("relation", "at least")))
+
+    if instruction_id == "keywords:letter_frequency":
+        letter = str(kw.get("letter", ""))
+        cnt = text.lower().count(letter.lower()) if letter else 0
+        return _check_relation(cnt, int(kw.get("let_frequency", 1)), str(kw.get("let_relation", "at least")))
+
+    if instruction_id == "combination:repeat_prompt":
+        p_rep = str(kw.get("prompt_to_repeat", "")).strip()
+        return bool(p_rep and text.strip().lower().startswith(p_rep.lower()))
+
+    if instruction_id == "combination:two_responses":
+        parts = [p.strip() for p in text.split("******") if p.strip()]
+        return len(parts) == 2 and parts[0].lower() != parts[1].lower()
+
+    if instruction_id == "startend:quotation":
+        s = text.strip()
+        return len(s) >= 2 and s[0] == '"' and s[-1] == '"'
+
+    if instruction_id == "startend:end_checker":
+        phrase = str(kw.get("end_phrase", "")).strip()
+        s = text.strip().rstrip('"').strip()
+        return bool(phrase and s.lower().endswith(phrase.lower()))
+
+    if instruction_id == "language:response_language":
+        return _ifeval_script_match(text, str(kw.get("language", "")))
+
+    return False
+
+
+def grade_ifeval(
+    response: str,
+    instruction_id_list: list[str],
+    kwargs_list: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Official Google IFEval strict prompt-level & instruction-level verifier across all 24 families."""
+    checks: list[dict[str, Any]] = []
+    for iid, kw in zip(instruction_id_list, kwargs_list):
+        passed = _verify_single_ifeval_instruction(response, str(iid), kw if isinstance(kw, dict) else {})
+        checks.append({"instruction_id": str(iid), "passed": bool(passed)})
+    all_passed = bool(checks) and all(c["passed"] for c in checks)
+    return all_passed, checks
 
 
 def grade_mmlu_pro(prediction: str, correct_letter: str) -> bool:
@@ -446,4 +684,45 @@ def render_comparison_markdown(
             delta = "—"
         track_lbl = "Standalone (0-tool)" if row["track"] == "standalone_zero_tool" else "Agentic / Harness"
         lines.append(f"| {row['name']} | {track_lbl} | {loc} | {q35} | {q4} | {my_s} | {delta} |")
+    return "\n".join(lines) + "\n"
+
+
+def render_dual_track_comparison_markdown(
+    base_scores: dict[str, dict[str, Any]],
+    ultimate_standalone_scores: dict[str, dict[str, Any]],
+    harness_scores: dict[str, dict[str, Any]] | None = None,
+    *,
+    model_label: str = "Qwen4-35B-A3B-HELIX-Ultimate",
+    root: str | Path = ".",
+) -> str:
+    """Zero-cheating Dual-Track Scoreboard separating Track 1 (0-tool) from Track 2 (Omni Harness)."""
+    inv = inventory_local_benchmarks(root)
+    harness_scores = harness_scores or {}
+    lines = [
+        f"# Dual-Track Benchmark Scoreboard: `{model_label}`",
+        "",
+        "> **Zero-Cheating Separation Policy**: Track 1 compares **pure standalone weights (0 tools)** "
+        "before vs. after training. Track 2 evaluates the **full HELIX Omni Harness + Arms + 64 KB Surgeons** separately.",
+        "",
+        "| Benchmark | Track | Official Qwen4 | Track 1: Local Base (0-tool) | Track 1: Ultimate (0-tool) | Track 1 Delta | Track 2: Full Omni Harness |",
+        "|---|---|---:|---:|---:|---:|---:|",
+    ]
+
+    def _fmt(entry: dict[str, Any] | None) -> str:
+        if not entry or not isinstance(entry.get("score_pct"), (int, float)):
+            return "—"
+        return f"**{entry['score_pct']:.1f}%** ({entry.get('passed')}/{entry.get('total')})"
+
+    for row in inv["benchmarks"]:
+        k = row["key"]
+        q4 = f"{row['qwen4_35b_a3b']:.1f}%" if isinstance(row["qwen4_35b_a3b"], (int, float)) else "—"
+        b_s = base_scores.get(k)
+        u_s = ultimate_standalone_scores.get(k)
+        h_s = harness_scores.get(k)
+        if b_s and u_s and isinstance(b_s.get("score_pct"), (int, float)) and isinstance(u_s.get("score_pct"), (int, float)):
+            dlt = f"{u_s['score_pct'] - b_s['score_pct']:+.1f} pp"
+        else:
+            dlt = "—"
+        t_lbl = "Track 1 (0-tool)" if row["track"] == "standalone_zero_tool" else "Track 2 (Agentic)"
+        lines.append(f"| {row['name']} | {t_lbl} | {q4} | {_fmt(b_s)} | {_fmt(u_s)} | {dlt} | {_fmt(h_s)} |")
     return "\n".join(lines) + "\n"

@@ -57,7 +57,10 @@ from .sieve_surgeon_bridge import (
     CerebellarSurgeonBank,
     factor_gnfs_with_surgeon,
     ingest_surgeon_rlvr_episodes,
+    prove_prime_fast_ecpp,
     select_gnfs_poly_surgeon,
+    select_kleinjung_nonmonic_gnfs,
+    select_siqs_params_surgeon,
     surgeon_status,
 )
 from .sleep_consolidator import ModelSleepConsolidator
@@ -166,9 +169,12 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                     "enum": [
                         "status",
                         "select_gnfs_poly",
+                        "select_kleinjung",
+                        "select_siqs",
                         "factor_gnfs_surgeon",
                         "factor_spsc_gpu",
                         "prove_ecpp",
+                        "prove_prime_fecpp",
                         "batch_gcd",
                         "solve_gf2",
                         "ingest_rlvr",
@@ -560,6 +566,36 @@ class OmniHarnessOrchestrator:
             if op == "select_gnfs_poly":
                 res = select_gnfs_poly_surgeon(n_int)
                 return {"ok": bool(res.get("ok")), "tool": name, "result": res}
+            if op == "select_kleinjung":
+                res = select_kleinjung_nonmonic_gnfs(n_int)
+                return {"ok": bool(res.get("ok")), "tool": name, "result": res}
+            if op == "select_siqs":
+                res = select_siqs_params_surgeon(n_int)
+                return {"ok": bool(res.get("ok")), "tool": name, "result": res}
+            if op == "prove_prime_fecpp":
+                res = prove_prime_fast_ecpp(n_int, time_budget_s=float(args.get("budget_s", 30.0)))
+                if res.get("verified"):
+                    self.hippocampus.append_verified({
+                        "domain": "round29_fecpp_prime",
+                        "lobe": "frontier_math",
+                        "arm": "frontier:fecpp_bernstein",
+                        "prompt": f"prove_prime_fecpp:bits={n_int.bit_length()}",
+                        "verified": True,
+                        "reward": 1.0,
+                        "telemetry": {
+                            "elapsed_s": res.get("elapsed_s"),
+                            "certificate_steps": res.get("certificate_steps"),
+                        },
+                    })
+                    self.learner.bandit.update(
+                        "frontier_math",
+                        "fecpp_bernstein_tree",
+                        {"bits": float(n_int.bit_length())},
+                        verified=True,
+                        reward=1.0,
+                        latency_ms=float(res.get("elapsed_s") or 0.1) * 1000.0,
+                    )
+                return {"ok": bool(res.get("verified")), "tool": name, "verified": bool(res.get("verified")), "result": res}
             if op == "factor_gnfs_surgeon":
                 res = factor_gnfs_with_surgeon(n_int, budget_s=float(args.get("budget_s", 45.0)))
                 if res.get("verified"):

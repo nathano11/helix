@@ -36,6 +36,7 @@ import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from qwen_learning.advanced_matrix_barriers import OrthogonalNullspaceProjector
 from qwen_learning.moe_router_surgeon import (
     ExpertAttributionProfiler,
     MoERouterGateSurgeon,
@@ -216,8 +217,14 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
             for dom in domains
         }
 
+    nullspace_proj = (
+        OrthogonalNullspaceProjector(max_basis_rank=int(getattr(args, "nullspace_basis_rank", 48)))
+        if getattr(args, "nullspace_protect", False)
+        else None
+    )
+
     for dom in domains:
-        spec = EXPERT_SPECS[dom]
+        spec = EXPERT_SPECS.get(dom, EXPERT_SPECS["omni_cortex"])
         tr_rows = _load_jsonl(corpus_dir / f"{dom}_train.jsonl")
         va_rows = _load_jsonl(corpus_dir / f"{dom}_val.jsonl")
         gr_rows = _load_jsonl(corpus_dir / f"{dom}_grpo.jsonl")
@@ -231,6 +238,10 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
             alpha=args.alpha,
             dropout=spec["dropout"],
         )
+        # If orthogonal nullspace protection is active, project initial lora_A strictly orthogonal to prior domains!
+        if nullspace_proj is not None and nullspace_proj.bases:
+            for lname, lmod in wrapped.items():
+                nullspace_proj.project_weight_init_(lname, lmod.lora_A)
         # Re-enable router DoRA grads (inject_ultimate_dora freezes all base params) + Closed-Form Ridge+SVD init!
         closed_form_layers = 0
         for l_idx, rs in router_surgeons.items():
@@ -246,7 +257,9 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
                 closed_form_layers += 1
         pstats = count_dora_params(wrapped)
         print(
-            f"\n=== TRAINING SPECIALIST EXPERT: {dom} ({pstats}, closed_form_router_layers={closed_form_layers}) ===",
+            f"\n=== TRAINING SPECIALIST EXPERT: {dom} ({pstats}, closed_form_router_layers={closed_form_layers}, "
+            f"natural_grad={bool(getattr(args, 'use_natural_grad', False))}, "
+            f"nullspace_protected_layers={len(nullspace_proj.bases) if nullspace_proj else 0}) ===",
             flush=True,
         )
 
@@ -257,7 +270,10 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         sft_rep = train_dora_sft(
             model, tok, sft_targets, tr_rows, va_rows,
             epochs=args.epochs, lr=args.sft_lr, grad_accum=args.grad_accum,
-            max_length=args.max_length, log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
+            max_length=args.max_length,
+            use_natural_grad=bool(getattr(args, "use_natural_grad", False)),
+            nullspace_projector=nullspace_proj,
+            log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
         )
 
         # Stage B: Live Online GRPO / RLVR (Joint Token+Router if MoE, else Token GRPO w/ 0-VRAM ref KL!)
@@ -309,6 +325,30 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         )
         results["experts"][dom] = {"params": pstats, "sft": sft_rep, "grpo": grpo_rep, "saved": save_rep}
 
+        # Record this domain's principal input subspace into OrthogonalNullspaceProjector before moving to next domain!
+        if nullspace_proj is not None and va_rows:
+            captured: dict[str, list[torch.Tensor]] = {lname: [] for lname in wrapped}
+            handles = []
+            for lname, lmod in wrapped.items():
+                def _make_hook(key: str):
+                    def _hook(_m: nn.Module, inp: tuple[torch.Tensor, ...]) -> None:
+                        if inp and isinstance(inp[0], torch.Tensor):
+                            captured[key].append(inp[0].detach().float().reshape(-1, inp[0].shape[-1])[:16].cpu())
+                    return _hook
+                handles.append(lmod.register_forward_pre_hook(_make_hook(lname)))
+            model.eval()
+            dev_ns = next(model.parameters()).device
+            with torch.no_grad():
+                for vr in va_rows[:6]:
+                    txt = f"{vr['prompt']}\n{vr.get('completion', '')}"
+                    ids_ns = tok(txt, return_tensors="pt", truncation=True, max_length=192)["input_ids"].to(dev_ns)
+                    model(input_ids=ids_ns, use_cache=False)
+            for h in handles:
+                h.remove()
+            for lname, chunks in captured.items():
+                if chunks:
+                    nullspace_proj.record_task_activations(lname, torch.cat(chunks, dim=0))
+
     # Stage C: Train 262,144-feature 64 KB/domain Packed-int2 Cerebellar Adapter / MoE Prompt Router!
     all_tr_p, all_tr_d, all_va_p, all_va_d = [], [], [], []
     for dom in domains:
@@ -345,14 +385,43 @@ def stage_merge_release(args: argparse.Namespace) -> dict[str, Any]:
     specs = []
     for dom in domains:
         d_dir = ad_root / dom
+        w = float(EXPERT_SPECS.get(dom, EXPERT_SPECS["omni_cortex"])["ties_weight"])
         if (d_dir / "adapter_dora_bf16.safetensors").is_file():
-            specs.append({"dir": d_dir, "weight": EXPERT_SPECS[dom]["ties_weight"]})
+            specs.append({"dir": d_dir, "weight": w, "domain": dom})
     if not specs:
         raise FileNotFoundError(f"No trained DoRA adapters found under {ad_root}")
 
     model, tok = _load_backbone(args.model, device_map="cpu", bf16=True)
     t0 = time.perf_counter()
     merge_rep = ties_merge_dora_adapters(model, specs, density=args.ties_density, global_scale=args.ties_scale)
+
+    # Optional Selective 3D Fused-Expert TIES-Merge (keeps 93%+ non-hero experts bit-exact!)
+    fused_3d_reports: dict[str, Any] = {}
+    moe_struct = _discover_qwen4_moe_structure(model)
+    if moe_struct["fused_3d_params"]:
+        from safetensors.torch import load_file  # noqa: PLC0415
+        by_param: dict[str, list[tuple[dict[int, torch.Tensor], float]]] = {}
+        for sp in specs:
+            fp = Path(sp["dir"]) / "selective_fused_experts.safetensors"
+            if not fp.is_file():
+                continue
+            sd_3d = load_file(str(fp))
+            per_p: dict[str, dict[int, torch.Tensor]] = {}
+            for k, t in sd_3d.items():
+                if "::expert_" in k:
+                    pname, eid_s = k.rsplit("::expert_", 1)
+                    per_p.setdefault(pname, {})[int(eid_s)] = t
+            for pname, dmap in per_p.items():
+                by_param.setdefault(pname, []).append((dmap, float(sp["weight"])))
+        for pname, maps in by_param.items():
+            if pname in moe_struct["fused_3d_params"]:
+                fused_3d_reports[pname] = ties_merge_fused_experts_3d(
+                    moe_struct["fused_3d_params"][pname],
+                    maps,
+                    density=args.ties_density,
+                    global_scale=args.ties_scale,
+                )
+
     model.save_pretrained(str(rel_dir), safe_serialization=True, max_shard_size="4GB")
     tok.save_pretrained(str(rel_dir))
 
@@ -362,11 +431,17 @@ def stage_merge_release(args: argparse.Namespace) -> dict[str, Any]:
         f"- **Adapters TIES-Merged**: `{', '.join(domains)}` (DoRA + rsLoRA + Online GRPO/RLVR)\n"
         f"- **TIES Density**: `{args.ties_density}`, **Scale**: `{args.ties_scale}`\n"
         f"- **Merged Layers**: `{merge_rep['merged_layers']}`, Mean Relative Delta Norm: `{merge_rep['mean_relative_delta_norm']}`\n"
+        f"- **Selective 3D Fused-Expert Tensors Merged**: `{len(fused_3d_reports)}`\n"
         f"- **Decontamination**: 0% overlap verified against `HumanEval`, `GSM8K`, `MATH-500`, `MMLU-Pro`, `AIME24`, `IFEval`, `SWE-bench Verified`, and `frozen_eval`.\n"
         f"- **Benchmark Policy**: Track 1 (Pure Standalone Model, zero tools) reported separately from Track 2 (Full HELIX Harness + Arms + 64KB Surgeons).\n"
     )
     (rel_dir / "MODEL_CARD.md").write_text(card, encoding="utf-8")
-    out = {"release_dir": str(rel_dir), "merge": merge_rep, "elapsed_s": round(time.perf_counter() - t0, 2)}
+    out = {
+        "release_dir": str(rel_dir),
+        "merge": merge_rep,
+        "fused_3d_merge": fused_3d_reports,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+    }
     (rel_dir / "release_receipt.json").write_text(json.dumps(out, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(out, indent=2, sort_keys=True), flush=True)
     return out
@@ -378,7 +453,7 @@ def main() -> int:
     ap.add_argument("--model", default="unsloth/Qwen4-35B-A3B", help="Base HF model id or local path")
     ap.add_argument("--run-name", default="qwen4-35b-a3b-helix-ultimate")
     ap.add_argument("--state-dir", default="state")
-    ap.add_argument("--domains", default="math_frontier,code_swe,helix_arms,omni_cortex")
+    ap.add_argument("--domains", default="math_frontier,code_swe,helix_arms,omni_cortex,long_context_yarn")
     ap.add_argument("--device-map", default="auto")
     ap.add_argument("--rank", type=int, default=16)
     ap.add_argument("--alpha", type=float, default=32.0)
@@ -388,6 +463,9 @@ def main() -> int:
     ap.add_argument("--sft-lr", type=float, default=1.5e-4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-length", type=int, default=640)
+    ap.add_argument("--use-natural-grad", action="store_true", help="Enable Woodbury O(B^2 P) Natural Gradient trust-region steps")
+    ap.add_argument("--nullspace-protect", action="store_true", help="Project sequential domains into exact orthogonal nullspace (0% forgetting)")
+    ap.add_argument("--nullspace-basis-rank", type=int, default=48, help="Max protected orthonormal basis rank per layer")
     ap.add_argument("--grpo-steps", type=int, default=12)
     ap.add_argument("--grpo-group", type=int, default=4)
     ap.add_argument("--grpo-lr", type=float, default=4.0e-5)

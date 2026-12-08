@@ -31,10 +31,12 @@ from qwen_learning.qwen_benchmarks import (
     call_openai_chat,
     grade_gsm8k,
     grade_humaneval,
+    grade_ifeval,
     grade_math_boxed,
     grade_mmlu_pro,
     inventory_local_benchmarks,
     render_comparison_markdown,
+    render_dual_track_comparison_markdown,
 )
 
 
@@ -166,6 +168,17 @@ def run_suite(
             ok = grade_mmlu_pro(out, str(row.get("answer") or ""))
             reason = "exact" if ok else "mismatch"
             item_id = str(row.get("question_id", idx))
+        elif suite == "ifeval":
+            prompt = str(row.get("prompt") or "")
+            out, dt = caller(prompt, None)
+            ok, checks = grade_ifeval(
+                out,
+                list(row.get("instruction_id_list") or []),
+                list(row.get("kwargs") or []),
+            )
+            failed_ids = [c["instruction_id"] for c in checks if not c["passed"]]
+            reason = "exact" if ok else f"failed:{','.join(failed_ids[:3])}"
+            item_id = str(row.get("key", idx))
         else:
             raise ValueError(f"Unsupported standalone suite: {suite}")
 
@@ -189,7 +202,7 @@ def run_suite(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--action", choices=["status", "run", "scoreboard"], default="status")
+    parser.add_argument("--action", choices=["status", "run", "scoreboard", "dual-scoreboard"], default="status")
     parser.add_argument("--backend", choices=["openai", "local-hf"], default="local-hf")
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL", "http://192.168.68.63:8094/v1"))
     parser.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY"))
@@ -197,15 +210,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hf-model", default="Qwen2.5-1.5B-Instruct")
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--label", default=None)
-    parser.add_argument("--suites", nargs="+", default=["humaneval", "gsm8k", "mmlu_pro"])
+    parser.add_argument("--suites", nargs="+", default=["humaneval", "gsm8k", "mmlu_pro", "ifeval"])
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--out", default="state/benchmarks/results")
+    parser.add_argument("--base-json", default=None)
+    parser.add_argument("--ultimate-json", default=None)
+    parser.add_argument("--harness-json", default=None)
     args = parser.parse_args(argv)
 
     if args.action == "status":
         inv = inventory_local_benchmarks(".")
         print(json.dumps(inv, indent=2))
+        return 0
+
+    if args.action == "dual-scoreboard":
+        def _rd(p: str | None) -> dict[str, Any]:
+            if not p or not Path(p).is_file():
+                return {}
+            return json.loads(Path(p).read_text(encoding="utf-8")).get("suites", {})
+        md = render_dual_track_comparison_markdown(
+            _rd(args.base_json),
+            _rd(args.ultimate_json),
+            _rd(args.harness_json),
+            model_label=args.label or "Qwen4-35B-A3B-HELIX-Ultimate",
+        )
+        print(md)
         return 0
 
     if args.action == "scoreboard":

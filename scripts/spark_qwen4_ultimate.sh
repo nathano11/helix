@@ -19,12 +19,10 @@ print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),
 print('transformers:', transformers.__version__)
 "
 
-echo "=== [2/6] Generate 100% Zero-Leakage 4-Domain + Round 28/29 RLVR Corpus ==="
+echo "=== [2/6] Generate 100% Zero-Leakage 5-Domain spark_5k (6,280-Task) + Round 28/29 RLVR Corpus ==="
 "$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
   --stage corpus \
-  --train-per-domain 96 \
-  --val-per-domain 24 \
-  --grpo-per-domain 32
+  --scale-preset spark_5k
 
 echo "=== [3/6] Track 1 BASELINE — Pure Standalone Qwen4-35B-A3B (Zero Tools!) ==="
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
@@ -35,22 +33,26 @@ if [[ -n "${OPENAI_API_KEY:-}" ]]; then
     --model helix \
     --suites humaneval gsm8k math500 mmlu_pro aime24 ifeval \
     --limit "$BENCH_LIMIT" \
-    --max-tokens 1024 || echo "[warn] Baseline live endpoint skipped"
+    --max-tokens 1024 \
+    --out "state/benchmarks/results/base" || echo "[warn] Baseline live endpoint skipped"
 else
   echo "[info] Set OPENAI_API_KEY to record live baseline against $SPARK_API_URL before training."
 fi
 
-echo "=== [4/6] Train 4 Specialist Selective-Top-M DoRA Experts + Joint MoE Router GRPO ==="
+echo "=== [4/6] Train 5 Specialist Selective-Top-M DoRA Experts (Woodbury NatGrad + Nullspace + Joint MoE GRPO) ==="
 "$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
   --stage train-all \
   --model "$MODEL_ID" \
   --run-name "$RUN_NAME" \
+  --domains math_frontier,code_swe,helix_arms,omni_cortex,long_context_yarn \
   --rank 16 \
   --alpha 32.0 \
   --moe-top-k 8 \
   --epochs 2 \
   --grpo-steps 24 \
   --grpo-group 4 \
+  --use-natural-grad \
+  --nullspace-protect \
   --ties-density 0.45
 
 echo "=== [5/6] Sign-Resolved TIES-Merge -> Standalone Qwen4-35B-A3B-HELIX-Ultimate Release ==="
@@ -58,6 +60,7 @@ echo "=== [5/6] Sign-Resolved TIES-Merge -> Standalone Qwen4-35B-A3B-HELIX-Ultim
   --stage merge-release \
   --model "$MODEL_ID" \
   --run-name "$RUN_NAME" \
+  --domains math_frontier,code_swe,helix_arms,omni_cortex,long_context_yarn \
   --ties-density 0.45 \
   --ties-scale 1.0
 

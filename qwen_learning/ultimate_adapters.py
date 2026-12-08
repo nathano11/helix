@@ -56,6 +56,10 @@ TARGET_PRESETS: dict[str, tuple[str, ...]] = {
         "gate_proj", "up_proj", "down_proj",
         "linear_fc1", "linear_fc2",
     ),
+    "yarn_long_ctx": (
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "in_proj_qkv", "out_proj",
+    ),
 }
 
 EXPERT_SPECS: dict[str, dict[str, Any]] = {
@@ -90,6 +94,14 @@ EXPERT_SPECS: dict[str, dict[str, Any]] = {
         "dropout": 0.03,
         "ties_weight": 0.90,
         "description": "Brain-area multimodal orchestration across Vision, Image/Edit, 3D, Audio, and Surgeons",
+    },
+    "long_context_yarn": {
+        "preset": "yarn_long_ctx",
+        "rank": 16,
+        "alpha": 32.0,
+        "dropout": 0.02,
+        "ties_weight": 0.85,
+        "description": "YaRN-4x (1M -> 4M) long-context attention needle-in-a-haystack & retrieval calibration",
     },
 }
 
@@ -546,6 +558,11 @@ def train_dora_sft(
                     pg["lr"] = cur_lr
                 torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
                 opt.step()
+                if nullspace_projector is not None and hasattr(nullspace_projector, "project_weight_init_"):
+                    # Exact post-step manifold retraction: AdamW's elementwise 1/sqrt(v_t) can tilt
+                    # slightly out of U^perp; re-projecting lora_A enforces A_t @ U_old == 0 identically!
+                    for mod_name, mod in wrapped.items():
+                        nullspace_projector.project_weight_init_(mod_name, mod.lora_A)
                 opt.zero_grad(set_to_none=True)
                 opt_step += 1
         avg_ep = ep_loss / len(order)

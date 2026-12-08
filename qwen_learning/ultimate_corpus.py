@@ -468,7 +468,8 @@ def _gen_code_swe_items(rng: np.random.Generator, count: int) -> list[dict[str, 
                     f"                break\n"
                     f"    return out\n"
                 )
-                tests = "assert unique_prefix(['a', 'b', 'a', 'c', 'b']) == ['a', 'b', 'c']\nassert unique_prefix([]) == []\n"
+                exp_u = ["a", "b", "c"][:tag]
+                tests = f"assert unique_prefix(['a', 'b', 'a', 'c', 'b']) == {exp_u!r}\nassert unique_prefix([]) == []\n"
             elif fam == 3:
                 name = f"lru_evict_keys_{tag}"
                 cap = max(2, tag % 5 + 2)
@@ -626,15 +627,75 @@ def _gen_omni_cortex_items(rng: np.random.Generator, count: int) -> list[dict[st
     return items
 
 
+def _gen_long_context_yarn_items(
+    rng: np.random.Generator,
+    count: int,
+    *,
+    haystack_blocks: int = 18,
+) -> list[dict[str, Any]]:
+    """Generate zero-leakage multi-needle long-context retrieval tasks for YaRN-4x (1M -> 4M) calibration!"""
+    sys_p = "You are HELIX-Qwen4-Ultimate. Locate the exact requested fact inside the long context and finish with '#### <exact_value>'."
+    decoy_templates = [
+        "Telemetry chunk #{j}: node=spark-gb10 layer={l} kv_cache=q8_k_q4_v deltanet_state_mb=30.0 load_cv=0.042.",
+        "Build log #{j}: compiled kernel block_{l} crc32={h} throughput_gbs=271.4 status=OK.",
+        "Archive note #{j}: shard_{l} verified_rows={r} checksum={h} retention_policy=salience_64kb.",
+        "Routing trace #{j}: prompt_hash={h} expert_slot={l} sinkhorn_dual_bias=0.011 latency_us=84.",
+    ]
+    items: list[dict[str, Any]] = []
+    for i in range(count):
+        n_blocks = max(6, int(haystack_blocks))
+        needle_pos = int(rng.integers(1, n_blocks - 1))
+        code_id = f"HX-{int(rng.integers(10000, 99999))}"
+        key_tag = f"SECTOR_{int(rng.integers(10, 99))}_KEY_{i % 17}"
+        kind = i % 3
+        lines: list[str] = []
+        for j in range(n_blocks):
+            if j == needle_pos:
+                if kind == 0:
+                    lines.append(f"[PINNED_FACT] The verified calibration passcode for {key_tag} is {code_id}.")
+                    expected = code_id
+                    q = f"What is the exact verified calibration passcode for {key_tag}?"
+                elif kind == 1:
+                    val_num = int(rng.integers(100003, 999983))
+                    lines.append(f"[PINNED_RECEIPT] Exact verified divisor constant for {key_tag} equals {val_num}.")
+                    expected = str(val_num)
+                    q = f"From the log above, what exact integer does the verified divisor constant for {key_tag} equal?"
+                else:
+                    sym = f"fn_kernel_{int(rng.integers(100, 999))}"
+                    lines.append(f"[PINNED_SYMBOL] Primary entry function registered for {key_tag} is `{sym}`.")
+                    expected = sym
+                    q = f"What is the exact primary entry function name registered for {key_tag}?"
+            else:
+                tpl = decoy_templates[(i + j) % len(decoy_templates)]
+                lines.append(tpl.format(
+                    j=j,
+                    l=(i * 7 + j) % 40,
+                    r=100 + ((i + j) * 31) % 900,
+                    h=hashlib.sha256(f"{i}:{j}".encode()).hexdigest()[:10],
+                ))
+        prompt = "\n".join(lines) + f"\n\nQuestion: {q}"
+        items.append({
+            "domain": "long_context_yarn",
+            "verifier": "needle_exact",
+            "system": sys_p,
+            "prompt": prompt,
+            "completion": f"Scanning the context locates the pinned record for {key_tag}: {expected}.\n#### {expected}",
+            "expected": expected,
+            "needle_depth_frac": round(needle_pos / float(n_blocks), 3),
+        })
+    return items
+
+
 def generate_ultimate_corpus(
     state_dir: str | Path,
     *,
     per_domain_train: int = 48,
     per_domain_val: int = 12,
     per_domain_grpo: int = 16,
+    haystack_blocks: int = 18,
     seed: int = 2026,
 ) -> dict[str, Any]:
-    """Build strictly decontaminated 4-domain SFT + Online GRPO datasets on disk."""
+    """Build strictly decontaminated 5-domain SFT + Online GRPO datasets on disk."""
     sd = Path(state_dir)
     out_dir = sd / "ultimate-corpus"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -647,6 +708,7 @@ def generate_ultimate_corpus(
         "code_swe": _gen_code_swe_items(rng, total_need),
         "helix_arms": _gen_helix_arms_items(rng, total_need),
         "omni_cortex": _gen_omni_cortex_items(rng, total_need),
+        "long_context_yarn": _gen_long_context_yarn_items(rng, total_need, haystack_blocks=haystack_blocks),
     }
 
     summary: dict[str, Any] = {
@@ -742,5 +804,15 @@ def verify_ultimate_task(task: dict[str, Any], response_text: str) -> float:
         if hits == len(exp_obj):
             return 1.0
         return round(0.5 * (hits / len(exp_obj)), 3) if hits > 0 else 0.0
+
+    if kind == "needle_exact":
+        exp = str(task.get("expected", "")).strip()
+        if not exp:
+            return 0.0
+        m = re.search(r"####\s*([^\n]+)", text)
+        got = m.group(1).strip().strip("`").rstrip(".") if m else ""
+        if got == exp:
+            return 1.0
+        return 0.5 if exp in text else 0.0
 
     return 0.0

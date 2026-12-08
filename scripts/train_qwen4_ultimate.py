@@ -395,12 +395,27 @@ def main() -> int:
     ap.add_argument("--train-per-domain", type=int, default=48)
     ap.add_argument("--val-per-domain", type=int, default=12)
     ap.add_argument("--grpo-per-domain", type=int, default=16)
+    ap.add_argument("--haystack-blocks", type=int, default=18, help="Decoy log blocks per long_context_yarn task")
+    ap.add_argument("--scale-preset", choices=["custom", "spark_5k"], default="custom")
     ap.add_argument("--ties-density", type=float, default=0.45)
     ap.add_argument("--ties-scale", type=float, default=1.0)
     args = ap.parse_args()
 
+    if args.scale_preset == "spark_5k":
+        args.train_per_domain = 1000
+        args.val_per_domain = 128
+        args.grpo_per_domain = 128
+        args.haystack_blocks = max(args.haystack_blocks, 48)
+
     if args.stage == "corpus":
-        stage_corpus(Path(args.state_dir), args.train_per_domain, args.val_per_domain, args.grpo_per_domain)
+        rep = generate_ultimate_corpus(
+            Path(args.state_dir),
+            per_domain_train=args.train_per_domain,
+            per_domain_val=args.val_per_domain,
+            per_domain_grpo=args.grpo_per_domain,
+            haystack_blocks=args.haystack_blocks,
+        )
+        print(json.dumps({"stage": "corpus", **rep}, indent=2, sort_keys=True), flush=True)
     elif args.stage == "train-all":
         stage_train_all(args)
     elif args.stage == "merge-release":

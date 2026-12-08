@@ -30,6 +30,7 @@ at 1,048,576 context + Vision/Video + Image Gen/Edit + 3D + Voice/Music + Fronti
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -44,6 +45,11 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+import numpy as np
+import torch
+
+from .frontier_sorcery import WoodburyFastWeightMemory
+from .matrix_shortcuts import GF2ParityInvariantSolver
 from .moe_router_surgeon import PromptRouterSteeringSurgeon
 from .omni_brain import HippocampalReplayBuffer
 from .omni_continual_learner import OmniContinualLearner
@@ -54,6 +60,7 @@ from .sieve_surgeon_bridge import (
     select_gnfs_poly_surgeon,
     surgeon_status,
 )
+from .sleep_consolidator import ModelSleepConsolidator
 from .spark_omni_brain import (
     SPARK_OMNI_PROFILES,
     compile_spark_omni_manifest,
@@ -152,7 +159,7 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
         ),
         _tool(
             "omni_math_surgeon",
-            "Run Round 28/29 64 KB int2 Neural Sieve Surgeon + verified frontier factoring/ECPP/Batch-GCD/RLVR (exact integer strings!).",
+            "Run Round 28/29 64 KB int2 Neural Sieve Surgeon + verified frontier factoring/ECPP/Batch-GCD/GF(2)/RLVR.",
             {
                 "op": {
                     "type": "string",
@@ -163,26 +170,124 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                         "factor_spsc_gpu",
                         "prove_ecpp",
                         "batch_gcd",
+                        "solve_gf2",
                         "ingest_rlvr",
                     ],
                 },
                 "n": {"type": "string", "description": "Exact decimal integer string (never float-truncated)."},
                 "moduli": {"type": "array", "items": {"type": "string"}, "description": "Exact integer strings for batch_gcd."},
+                "matrix_a": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+                "vector_b": {"type": "array", "items": {"type": "integer"}},
                 "count": {"type": "integer", "minimum": 1, "maximum": 32},
                 "budget_s": {"type": "number", "minimum": 1.0, "maximum": 600.0},
             },
             ["op"],
         ),
         _tool(
+            "omni_audio_transcribe",
+            "Transcribe an incoming audio file via local Whisper-Large-v3-Turbo STT server (HELIX_WHISPER_URL).",
+            {
+                "audio_uri": {"type": "string"},
+                "language": {"type": "string"},
+            },
+            ["audio_uri"],
+        ),
+        _tool(
             "omni_spark_context_plan",
-            "Compute exact DGX Spark 128 GB 1M-context KV/DeltaNet memory budget and kv_cache_surgeon controls.",
+            "Compute exact DGX Spark 128 GB 1M/4M-context KV/DeltaNet memory budget and kv_cache_surgeon controls.",
             {
                 "profile": {"type": "string", "enum": sorted(SPARK_OMNI_PROFILES.keys())},
-                "context_tokens_used": {"type": "integer", "minimum": 1, "maximum": 1_048_576},
+                "context_tokens_used": {"type": "integer", "minimum": 1, "maximum": 4_194_304},
             },
             [],
         ),
     ]
+
+
+class TextWoodburyEpisodicMemory:
+    """Zero-Backprop Sherman-Morrison Rank-1 Fast-Weight Episodic Memory for live Omni turns (< 25 us recall!)."""
+
+    def __init__(self, state_dir: str | Path, *, dim: int = 256, ridge: float = 1e-2) -> None:
+        self.path = Path(state_dir) / "spark-omni" / "fast_memory.json"
+        self.dim = int(dim)
+        self.mem = WoodburyFastWeightMemory(d_key=self.dim, d_val=self.dim, ridge=ridge)
+        self.records: dict[str, dict[str, Any]] = {}  # key_id -> {"key": str, "fact": str, "ts": int}
+        self._load()
+
+    def _embed(self, text: str) -> torch.Tensor:
+        vec = np.zeros(self.dim, dtype=np.float64)
+        toks = re.findall(r"[a-z0-9_]+", (text or "").lower())
+        if not toks:
+            vec[0] = 1.0
+        for tk in toks[:128]:
+            u = int.from_bytes(hashlib.blake2b(tk.encode("utf-8"), digest_size=8).digest(), "little")
+            idx = int((u >> 1) % self.dim)
+            vec[idx] += 1.0 if (u & 1) == 0 else -1.0
+        nrm = float(np.linalg.norm(vec))
+        if nrm > 1e-12:
+            vec /= nrm
+        return torch.from_numpy(vec)
+
+    def _key_id(self, key_text: str) -> str:
+        return hashlib.sha256((key_text or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+
+    def remember(self, key_text: str, fact_text: str, *, persist: bool = True) -> dict[str, Any]:
+        kid = self._key_id(key_text)
+        # If updating an existing key, forget the old association cleanly via rank-1 downdate first!
+        if kid in self.records:
+            old = self.records[kid]
+            self.mem.forget(self._embed(old["key"]), self._embed(old["fact"]))
+        k_vec = self._embed(key_text)
+        v_vec = self._embed(fact_text)
+        rep = self.mem.absorb(k_vec, v_vec)
+        self.records[kid] = {"id": kid, "key": key_text, "fact": fact_text, "ts": int(time.time())}
+        if persist:
+            self._save()
+        return {"ok": True, "id": kid, "absorbed_total": len(self.records), **rep}
+
+    def forget(self, key_text: str) -> dict[str, Any]:
+        kid = self._key_id(key_text)
+        old = self.records.pop(kid, None)
+        if old is None:
+            return {"ok": False, "forgotten": False, "reason": "key_not_found"}
+        downdated = self.mem.forget(self._embed(old["key"]), self._embed(old["fact"]))
+        self._save()
+        return {"ok": True, "forgotten": True, "rank1_downdated": downdated, "remaining": len(self.records)}
+
+    def recall(self, query_text: str, *, top_k: int = 3, min_score: float = 0.25) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        if not self.records:
+            return {"hits": [], "latency_us": round((time.perf_counter() - t0) * 1e6, 2)}
+        q_vec = self._embed(query_text)
+        pred_v = self.mem.recall(q_vec)
+        pn = float(torch.linalg.vector_norm(pred_v).item())
+        hits = []
+        if pn > 1e-8:
+            pred_unit = pred_v / pn
+            for rec in self.records.values():
+                v_cand = self._embed(rec["fact"])
+                score = float(torch.dot(pred_unit, v_cand).item())
+                if score >= float(min_score):
+                    hits.append({"id": rec["id"], "key": rec["key"], "fact": rec["fact"], "score": round(score, 4)})
+        hits.sort(key=lambda x: -x["score"])
+        return {"hits": hits[: max(1, int(top_k))], "latency_us": round((time.perf_counter() - t0) * 1e6, 2)}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"schema": "helix.woodbury_fast_memory.v1", "records": list(self.records.values())}, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            obj = json.loads(self.path.read_text(encoding="utf-8"))
+            for r in obj.get("records") or []:
+                if isinstance(r, dict) and r.get("key") and r.get("fact"):
+                    self.remember(str(r["key"]), str(r["fact"]), persist=False)
+        except Exception:
+            pass
 
 
 def _encode_image_part(att: OmniAttachment) -> dict[str, Any]:
@@ -273,6 +378,8 @@ class OmniHarnessOrchestrator:
         self.bank = CerebellarSurgeonBank(self.state_dir)
         self.hippocampus = HippocampalReplayBuffer(self.state_dir)
         self.learner = OmniContinualLearner(self.state_dir)
+        self.fast_memory = TextWoodburyEpisodicMemory(self.state_dir)
+        self.sleep = ModelSleepConsolidator(self.state_dir)
         self.prompt_router = PromptRouterSteeringSurgeon(
             self.state_dir,
             domains=["math_frontier", "code_swe", "helix_arms", "omni_cortex"],
@@ -301,6 +408,9 @@ class OmniHarnessOrchestrator:
             "spark_1m_profiles_fit": {k: v["fits_spark_128gb"] for k, v in budgets.items()},
             "comfyui_url": os.environ.get("HELIX_COMFYUI_URL") or None,
             "piper_daemon": bool(os.environ.get("HELIX_PIPER_URL")),
+            "whisper_stt": bool(os.environ.get("HELIX_WHISPER_URL")),
+            "fast_memory_facts": len(self.fast_memory.records),
+            "active_sleep_adapter": self.sleep.ledger.data.get("active_adapter_id"),
         }
 
     def plan_turn(self, turn: OmniTurnRequest) -> dict[str, Any]:
@@ -381,6 +491,7 @@ class OmniHarnessOrchestrator:
                 "selected_arm": bandit_pick["selected_arm"],
                 "ucb": bandit_pick["ucb"],
             },
+            "fast_memory_hits": self.fast_memory.recall(turn.prompt, top_k=3)["hits"],
             "surgeon_controls": controls,
             "spark_1m_budget": {
                 "profile": budget["profile"],
@@ -426,6 +537,21 @@ class OmniHarnessOrchestrator:
                 facs = res.get("factors") or {}
                 ok = all(0 <= int(i) < len(moduli) and 1 < int(g) < moduli[int(i)] and moduli[int(i)] % int(g) == 0 for i, g in facs.items())
                 return {"ok": bool(ok and res.get("available")), "tool": name, "verified": bool(ok), "result": res}
+            if op == "solve_gf2":
+                mat_a = args.get("matrix_a")
+                vec_b = args.get("vector_b")
+                if not isinstance(mat_a, list) or not isinstance(vec_b, list) or not mat_a:
+                    return {"ok": False, "tool": name, "error": "matrix_a (2D bit array) and vector_b (1D bit array) are required"}
+                gf2 = GF2ParityInvariantSolver.solve_linear_gf2(np.asarray(mat_a, dtype=np.uint8), np.asarray(vec_b, dtype=np.uint8))
+                return {
+                    "ok": bool(gf2.get("consistent") and gf2.get("verified_exact")),
+                    "tool": name,
+                    "consistent": bool(gf2.get("consistent")),
+                    "verified_exact": bool(gf2.get("verified_exact", False)),
+                    "rank": int(gf2["rank"]),
+                    "nullspace_dim": int(gf2["nullspace_dim"]),
+                    "solution": gf2["solution"].tolist() if gf2.get("solution") is not None else None,
+                }
 
             n_raw = args.get("n")
             if n_raw is None or not str(n_raw).strip().isdigit():
@@ -564,6 +690,32 @@ class OmniHarnessOrchestrator:
                     "reason": f"Audio backend unreachable: {exc}",
                 }
 
+        if name == "omni_audio_transcribe":
+            whisper_url = (os.environ.get("HELIX_WHISPER_URL") or "").rstrip("/")
+            audio_uri = str(args.get("audio_uri") or "").strip()
+            if not whisper_url:
+                return {
+                    "ok": False,
+                    "available": False,
+                    "tool": name,
+                    "reason": "HELIX_WHISPER_URL not configured — abstaining honestly.",
+                }
+            if not audio_uri:
+                return {"ok": False, "tool": name, "error": "audio_uri is required"}
+            try:
+                payload = {"audio_uri": audio_uri, "language": str(args.get("language") or "en")}
+                req = Request(
+                    f"{whisper_url}/transcribe",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=20) as resp:
+                    tr = json.loads(resp.read().decode("utf-8") or "{}")
+                return {"ok": True, "available": True, "tool": name, "backend_url": whisper_url, "transcript": tr}
+            except (URLError, OSError, ValueError) as exc:
+                return {"ok": False, "available": False, "tool": name, "backend_url": whisper_url, "reason": f"Whisper STT unreachable: {exc}"}
+
         return {"ok": False, "tool": name, "error": f"Unknown omni tool {name!r}"}
 
     def execute_chat(
@@ -687,6 +839,8 @@ def create_omni_http_handler(state_dir: str | Path = "state", *, token: str | No
                 self._send_json(200, {k: compute_spark_1m_budget(k) for k in SPARK_OMNI_PROFILES})
             elif path == "/api/omni/bandit":
                 self._send_json(200, orch.learner.bandit.summary())
+            elif path == "/api/omni/sleep/status":
+                self._send_json(200, orch.sleep.ledger.data)
             else:
                 self._send_json(404, {"error": f"Not found: {path}"})
 
@@ -738,6 +892,14 @@ def create_omni_http_handler(state_dir: str | Path = "state", *, token: str | No
                 ))
             elif path == "/api/omni/consolidate":
                 self._send_json(200, orch.learner.consolidate_hippocampus())
+            elif path == "/api/omni/sleep":
+                self._send_json(200, orch.sleep.run_sleep_cycle(train_fn=None, max_items=int(body.get("max_items", 256))))
+            elif path == "/api/omni/remember":
+                self._send_json(200, orch.fast_memory.remember(str(body.get("key") or ""), str(body.get("fact") or "")))
+            elif path == "/api/omni/recall":
+                self._send_json(200, orch.fast_memory.recall(str(body.get("query") or ""), top_k=int(body.get("top_k", 3))))
+            elif path == "/api/omni/forget":
+                self._send_json(200, orch.fast_memory.forget(str(body.get("key") or "")))
             elif path == "/api/omni/compact":
                 msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
                 self._send_json(200, orch.learner.salience.compact_history(

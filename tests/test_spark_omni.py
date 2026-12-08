@@ -70,7 +70,7 @@ class TestSparkOmniBrain(unittest.TestCase):
 
     def test_omni_harness_plan_dispatch_and_http_gateway(self) -> None:
         tools = omni_harness_tools_schema()
-        self.assertEqual(len(tools), 7)
+        self.assertEqual(len(tools), 8)
         for t in tools:
             self.assertEqual(t["type"], "function")
             self.assertIn("name", t["function"])

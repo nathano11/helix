@@ -46,3 +46,9 @@ packages = ["qwen_learning", "qwen_learning.vendor"]
 
 [tool.setuptools.package-data]
 qwen_learning = ["ui.html", "geometry_ui.html"]
+
+
+[tool.pytest.ini_options]
+# state/ contains benchmark task checkouts downloaded at runtime; their tests are
+# not part of the HELIX harness suite and may require external toolchains.
+testpaths = ["tests"]

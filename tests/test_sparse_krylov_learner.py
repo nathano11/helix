@@ -6,7 +6,10 @@ import tempfile
 import unittest
 
 import numpy as np
-from scipy import sparse as sp
+try:
+    from scipy import sparse as sp
+except ImportError:  # optional fast-matrix dependency; skip the reference tests
+    sp = None
 
 from qwen_learning.sparse_krylov_learner import (
     SparseKrylovInt2Model,
@@ -18,6 +21,7 @@ from qwen_learning.sparse_krylov_learner import (
 )
 
 
+@unittest.skipUnless(sp is not None, 'scipy is an optional dependency')
 class TestSparseKrylovInt2(unittest.TestCase):
     def test_sparse_cg_matches_dense_normal_equations_exact(self) -> None:
         rng = np.random.default_rng(123)

@@ -66,11 +66,16 @@ def _load_surgeon_provider() -> tuple[Any | None, Any | None, str | None]:
 
 
 def surgeon_status() -> dict[str, Any]:
-    """Report honest availability of Round 28/29 64 KB int2 Neural Sieve Surgeon (abstains cleanly on Spark)."""
+    """Report honest availability of Round 28-30 64 KB int2 Neural Sieve Surgeon (abstains cleanly on Spark)."""
     nss, gnfs_mod, err = _load_surgeon_provider()
     available = nss is not None and gnfs_mod is not None
     has_bernstein = False
     has_weber_r29 = False
+    has_hilbert_r29 = False
+    has_ecm_r30 = False
+    has_fecpp_r30 = False
+    has_kleinjung_r30 = False
+    has_m13m_r30 = False
     if available:
         try:
             import homonculus.helix_math_bridge as hmb  # noqa: PLC0415
@@ -87,8 +92,15 @@ def surgeon_status() -> dict[str, Any]:
         except Exception:
             has_weber_r29 = False
             has_hilbert_r29 = False
-    else:
-        has_hilbert_r29 = False
+        try:
+            from homonculus.unified_hub import HomonculusHub  # noqa: PLC0415
+            rep = HomonculusHub().engine_report()
+            has_ecm_r30 = bool(rep.get("ecm_rust_cios_1024bit"))
+            has_fecpp_r30 = bool(rep.get("fecpp_rust_cios_4096bit"))
+            has_kleinjung_r30 = bool(rep.get("gnfs_kleinjung_nonmonic_deg3_deg5"))
+            has_m13m_r30 = int(rep.get("mersenne_gpu_ibdwt_verified_bits") or 0) >= 13_466_917
+        except Exception:
+            pass
     return {
         "available": available,
         "provider_root": str(_provider_root()),
@@ -108,6 +120,11 @@ def surgeon_status() -> dict[str, Any]:
             "round29_siqs_neural_advisor": bool(available and hasattr(nss, "select_siqs_params_neural")),
             "round29_yui_zagier_weber": bool(has_weber_r29),
             "round29_hilbert_synth": bool(has_hilbert_r29),
+            # Dynamic Round 30 capability probes (18 Rust symbols!)
+            "round30_ecm_rust_1024": bool(has_ecm_r30),
+            "round30_fecpp_rust_4096": bool(has_fecpp_r30),
+            "round30_kleinjung_deg5_delta": bool(has_kleinjung_r30),
+            "round30_mersenne_m13m_ibdwt": bool(has_m13m_r30),
         },
         "error": err,
     }
@@ -170,11 +187,12 @@ def factor_gnfs_with_surgeon(
     n: int,
     *,
     budget_s: float = 60.0,
+    degree: int | None = None,
     search_radius: int = 720,
     top_k_polys: int = 12,
     use_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Closed-loop Round 29 Non-Monic 64 KB int2 Surgeon -> Kleinjung Special-q GNFS with exact local re-check."""
+    """Closed-loop Round 30 Non-Monic 64 KB int2 Surgeon -> Kleinjung delta-shift deg-3/5 GNFS with exact local re-check."""
     if type(n) is not int or n < 16:
         raise ValueError("n must be an exact integer >= 16")
     nss, gnfs_mod, err = _load_surgeon_provider()
@@ -184,18 +202,20 @@ def factor_gnfs_with_surgeon(
     t0 = time.perf_counter()
     surgeon = _get_default_surgeon(nss)
     (coeffs, m_val, alpha), params_ov, diag = nss.select_gnfs_poly_and_skew_neural(
-        n, surgeon=surgeon, search_radius=search_radius, top_k_polys=top_k_polys,
+        n, surgeon=surgeon, degree=degree, search_radius=search_radius, top_k_polys=top_k_polys,
     )
     sel_ms = (time.perf_counter() - t0) * 1000.0
 
     t_gnfs = time.perf_counter()
-    fac, info = gnfs_mod.gnfs_factor(
-        n,
-        use_gpu=bool(use_gpu),
-        time_budget_s=float(budget_s),
-        poly_override=(coeffs, m_val, alpha),
-        params_override=params_ov,
-    )
+    gnfs_kwargs: dict[str, Any] = {
+        "use_gpu": bool(use_gpu),
+        "time_budget_s": float(budget_s),
+        "poly_override": (coeffs, m_val, alpha),
+        "params_override": params_ov,
+    }
+    if degree is not None:
+        gnfs_kwargs["degree"] = int(degree)
+    fac, info = gnfs_mod.gnfs_factor(n, **gnfs_kwargs)
     gnfs_s = time.perf_counter() - t_gnfs
     raw_factors: list[int] = []
     if isinstance(fac, int) and 1 < fac < n and (n % fac) == 0:
@@ -210,10 +230,17 @@ def factor_gnfs_with_surgeon(
         "n": str(n),
         "bits": n.bit_length(),
         "factors": [str(f) for f in check.get("factors", [])],
+        "degree": int(info_d.get("degree", len(coeffs) - 1 if coeffs else 3)),
         "nonmonic": bool(info_d.get("nonmonic", c_d > 1)),
         "c_d": int(info_d.get("c_d", c_d)),
+        "murphy_alpha": info_d.get("murphy_alpha", float(alpha)),
         "projective_ideals": info_d.get("projective_ideals"),
-        "alg_vs_siqs": info_d.get("alg_vs_siqs"),
+        "alg_norm_vs_siqs_ratio": info_d.get("alg_norm_vs_siqs_ratio", info_d.get("alg_vs_siqs")),
+        "alg_vs_siqs": info_d.get("alg_norm_vs_siqs_ratio", info_d.get("alg_vs_siqs")),
+        "special_qs_sieved": info_d.get("special_qs_sieved"),
+        "two_lp_relations": info_d.get("two_lp_relations"),
+        "gf2_s": info_d.get("gf2_s"),
+        "surviving_matrix": info_d.get("surviving_matrix"),
         "selection_ms": round(sel_ms, 2),
         "gnfs_s": round(gnfs_s, 3),
         "total_s": round(time.perf_counter() - t0, 3),
@@ -323,11 +350,11 @@ def select_siqs_params_surgeon(n: int) -> dict[str, Any]:
 def prove_prime_fast_ecpp(
     n: int,
     *,
-    b_smooth: int = 1_200_000,
-    max_depth: int = 180,
+    b_smooth: int = 2_400_000,
+    max_depth: int = 360,
     time_budget_s: float = 240.0,
 ) -> dict[str, Any]:
-    """Round 29 Bernstein-tree + Yui-Zagier / Hilbert Fast-ECPP (up to 2,048b!) with mandatory verification."""
+    """Round 30 5-kernel 5,120b Rust CIOS + Gauss Principal-Genus Fast-ECPP (up to 4,096b!) with verification."""
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
     _nss, _gnfs, err = _load_surgeon_provider()
@@ -549,6 +576,18 @@ class CerebellarSurgeonBank:
             "dim": 262_144,
             "outputs": ["poly_yield_score"],
             "backend": "round28_provider_bridge",
+        },
+        "gnfs_poly_surgeon_v2": {
+            "domain": "frontier_math",
+            "dim": 262_144,
+            "outputs": ["log_cd", "delta_shift_norm", "log_skew", "prefer_deg5"],
+            "backend": "sparse_krylov_int2",
+        },
+        "ecm_gnfs_triage_surgeon": {
+            "domain": "frontier_math",
+            "dim": 262_144,
+            "outputs": ["ecm_probe_log_budget_s", "prefer_ecm_first", "prefer_gnfs_over_siqs"],
+            "backend": "sparse_krylov_int2",
         },
         "diffusion_step_surgeon": {
             "domain": "visual_gen_image_video",

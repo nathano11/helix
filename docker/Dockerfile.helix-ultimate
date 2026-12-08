@@ -32,9 +32,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 WORKDIR /workspace/helix
 
-# Minimal system utilities for OpenCL/native libs & GGUF/llama.cpp interoperability
+# Minimal system utilities for OpenCL/native libs, GGUF/llama.cpp, & portable Rust CIOS kernels (aarch64/amd64)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git curl ca-certificates jq libopencl1 ocl-icd-libopencl1 \
+        git curl ca-certificates jq libopencl1 ocl-icd-libopencl1 rustc \
     && rm -rf /var/lib/apt/lists/*
 
 # Install latest transformers (with qwen4_moe support), safetensors, huggingface_hub, scipy

@@ -47,7 +47,10 @@ DEFAULT_DOMAIN_ARMS: dict[str, list[str]] = {
         "spsc_gpu_rsa118_2lp34",
         "gnfs_monic_surgeon",
         "gnfs_kleinjung_nonmonic_surgeon",
+        "gnfs_kleinjung_deg5_delta",
+        "ecm_rust_1024",
         "fecpp_bernstein_2048",
+        "fecpp_rust_4096",
     ],
     "visual_imagery": [
         "zimage_turbo_int4_teacache",

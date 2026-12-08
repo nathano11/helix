@@ -97,6 +97,7 @@ case "$MODE" in
       tests/test_pass8_mathematical_horizons.py \
       tests/test_pass9_final_horizons_and_consolidation.py \
       tests/test_round29_full_integration.py \
+      tests/test_round30_full_integration.py \
       tests/test_qwen_benchmarks.py "$@"
     ;;
 

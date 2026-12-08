@@ -164,7 +164,7 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
         ),
         _tool(
             "omni_math_surgeon",
-            "Run Round 28/29 64 KB int2 Neural Sieve Surgeon + verified frontier factoring/ECPP/Batch-GCD/GF(2)/RLVR.",
+            "Run Round 28-30 64 KB int2 Neural Sieve Surgeon + verified Rust 1,140b ECM / Kleinjung deg-3/5 GNFS / 4,096b Fast-ECPP / M13M GPU IBDWT / Batch-GCD / GF(2) / RLVR.",
             {
                 "op": {
                     "type": "string",
@@ -173,10 +173,12 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                         "select_gnfs_poly",
                         "select_kleinjung",
                         "select_siqs",
+                        "factor_ecm_deep",
                         "factor_gnfs_surgeon",
                         "factor_spsc_gpu",
                         "prove_ecpp",
                         "prove_prime_fecpp",
+                        "mersenne_gpu",
                         "synthesize_class_poly",
                         "batch_gcd",
                         "solve_gf2",
@@ -184,6 +186,8 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                     ],
                 },
                 "n": {"type": "string", "description": "Exact decimal integer string (never float-truncated)."},
+                "exponent": {"type": "integer", "minimum": 2, "maximum": 20_000_000},
+                "degree": {"type": "integer", "enum": [3, 4, 5]},
                 "discriminant": {"type": "integer", "description": "Negative fundamental discriminant D for synthesize_class_poly."},
                 "poly_kind": {"type": "string", "enum": ["auto", "weber", "hilbert"]},
                 "lp2_slack_bits": {"type": "integer", "minimum": 16, "maximum": 48},
@@ -191,7 +195,7 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                 "matrix_a": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                 "vector_b": {"type": "array", "items": {"type": "integer"}},
                 "count": {"type": "integer", "minimum": 1, "maximum": 32},
-                "budget_s": {"type": "number", "minimum": 1.0, "maximum": 600.0},
+                "budget_s": {"type": "number", "minimum": 0.2, "maximum": 1800.0},
             },
             ["op"],
         ),
@@ -574,6 +578,24 @@ class OmniHarnessOrchestrator:
                     "nullspace_dim": int(gf2["nullspace_dim"]),
                     "solution": gf2["solution"].tolist() if gf2.get("solution") is not None else None,
                 }
+            if op == "mersenne_gpu":
+                exp_raw = args.get("exponent")
+                if exp_raw is None or not str(exp_raw).strip().isdigit():
+                    return {"ok": False, "tool": name, "error": "exponent must be an exact integer >= 2"}
+                p_exp = int(str(exp_raw).strip())
+                res = frontier_engines.mersenne_gpu(p_exp)
+                ok = bool(res.get("proven") and float(res.get("max_round_err", 1.0)) < 0.20)
+                if ok:
+                    self.hippocampus.append_verified({
+                        "domain": "round30_mersenne_ibdwt",
+                        "lobe": "frontier_math",
+                        "arm": "frontier:mersenne_ibdwt",
+                        "prompt": f"mersenne_gpu:M{p_exp}",
+                        "verified": True,
+                        "reward": 1.0,
+                        "telemetry": {"digits": res.get("digits"), "max_round_err": res.get("max_round_err")},
+                    })
+                return {"ok": ok, "tool": name, "verified": ok, "result": res}
             if op == "synthesize_class_poly":
                 d_raw = args.get("discriminant")
                 if d_raw is None or not str(d_raw).strip().lstrip("-").isdigit():
@@ -588,11 +610,33 @@ class OmniHarnessOrchestrator:
             if n_raw is None or not str(n_raw).strip().isdigit():
                 return {"ok": False, "tool": name, "error": "n must be an exact positive decimal integer string"}
             n_int = int(str(n_raw).strip())
+            if op == "factor_ecm_deep":
+                res = frontier_engines.factor_ecm_deep(n_int, budget_s=float(args.get("budget_s", 30.0)))
+                ok = bool(res.get("complete"))
+                if ok:
+                    self.hippocampus.append_verified({
+                        "domain": "round30_ecm_rust_1024",
+                        "lobe": "frontier_math",
+                        "arm": "frontier:ecm_rust_1024",
+                        "prompt": f"factor_ecm_deep:bits={n_int.bit_length()}",
+                        "verified": True,
+                        "reward": 1.0,
+                        "telemetry": res.get("telemetry") or {},
+                    })
+                    self.learner.bandit.update(
+                        "frontier_math",
+                        "ecm_rust_1024",
+                        {"bits": float(n_int.bit_length())},
+                        verified=True,
+                        reward=1.0,
+                        latency_ms=float((res.get("telemetry") or {}).get("elapsed_s") or 0.1) * 1000.0,
+                    )
+                return {"ok": ok, "tool": name, "verified": ok, "result": res}
             if op == "select_gnfs_poly":
-                res = select_gnfs_poly_surgeon(n_int)
+                res = select_gnfs_poly_surgeon(n_int, degree=(int(args["degree"]) if args.get("degree") is not None else None))
                 return {"ok": bool(res.get("ok")), "tool": name, "result": res}
             if op == "select_kleinjung":
-                res = select_kleinjung_nonmonic_gnfs(n_int)
+                res = select_kleinjung_nonmonic_gnfs(n_int, degree=(int(args["degree"]) if args.get("degree") is not None else None))
                 return {"ok": bool(res.get("ok")), "tool": name, "result": res}
             if op == "select_siqs":
                 res = select_siqs_params_surgeon(n_int)

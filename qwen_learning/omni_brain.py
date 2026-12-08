@@ -94,9 +94,16 @@ OMNI_ARMS_V2: tuple[str, ...] = OMNI_ARMS + (
     "frontier:class_poly_r29",
 )
 
+# Round 30 v3 arm registry (extends OMNI_ARMS_V2 cleanly without breaking v1 or v2 logit indices!)
+OMNI_ARMS_V3: tuple[str, ...] = OMNI_ARMS_V2 + (
+    "frontier:ecm_rust_1024",
+    "frontier:fecpp_rust_4096",
+)
+
 LOBE_TO_IDX = {name: i for i, name in enumerate(CORTICAL_LOBES)}
 ARM_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS)}
 ARM_V2_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS_V2)}
+ARM_V3_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS_V3)}
 
 
 def canonical_arm_for_problem(problem: dict[str, Any]) -> tuple[str, str]:
@@ -108,6 +115,10 @@ def canonical_arm_for_problem(problem: dict[str, Any]) -> tuple[str, str]:
             return "math_arms", "factor:fermat_wheel"
         if problem.get("special_form") == "p_minus_1_smooth":
             return "math_arms", "factor:pminus1"
+        if bits > 400 or problem.get("special_form") == "unbalanced":
+            return "frontier_math", "frontier:ecm_rust_1024"
+        if 180 <= bits <= 245 and problem.get("prefer_gnfs"):
+            return "frontier_math", "frontier:kleinjung_nonmonic_gnfs"
         if bits >= 180:
             return "frontier_math", "frontier:spsc_gpu"
         if bits >= 96 and problem.get("prefer_gnfs"):
@@ -120,6 +131,8 @@ def canonical_arm_for_problem(problem: dict[str, Any]) -> tuple[str, str]:
     if kind == "batch_gcd":
         return "frontier_math", "frontier:batch_gcd"
     if kind == "primality":
+        if bits >= 512:
+            return "frontier_math", "frontier:fecpp_bernstein_2048"
         return "frontier_math", "frontier:ecpp_weber242"
     if kind == "mersenne_prime":
         return "frontier_math", "frontier:mersenne_ibdwt"
@@ -429,9 +442,71 @@ def execute_verified_helix_arm(problem: dict[str, Any], selected_arm: str) -> di
     t0 = time.perf_counter()
     kind = str(problem.get("kind") or "")
     try:
-        if selected_arm.startswith("frontier:gnfs") and "n" in problem:
+        if selected_arm in ("frontier:ecm_rust_1024",) and "n" in problem:
+            n = int(problem["n"])
+            res = frontier_engines.factor_ecm_deep(n, budget_s=float(problem.get("budget_s", 30.0)))
+            facs = [int(x) for x in (res.get("factors") or [])]
+            ok = len(facs) == 2 and facs[0] * facs[1] == n and 1 < facs[0] < n
+            return {
+                "verified": ok,
+                "arm": selected_arm,
+                "factors": facs,
+                "telemetry": res.get("telemetry") or {},
+                "elapsed_s": round(time.perf_counter() - t0, 4),
+            }
+        if selected_arm in ("frontier:ecpp_weber242", "frontier:fecpp_bernstein_2048", "frontier:fecpp_rust_4096") and "n" in problem:
+            n = int(problem["n"])
+            res = frontier_engines.prove_prime_fecpp(
+                n,
+                budget_s=float(problem.get("budget_s", 120.0)),
+                b_smooth=int(problem.get("b_smooth", 2_400_000)),
+                max_depth=int(problem.get("max_depth", 360)),
+            )
+            ok = bool(res.get("proven") and res.get("certificate_verified"))
+            return {
+                "verified": ok,
+                "arm": selected_arm,
+                "steps": res.get("steps"),
+                "verify_s": res.get("verify_s"),
+                "elapsed_s": round(time.perf_counter() - t0, 4),
+            }
+        if selected_arm == "frontier:mersenne_ibdwt" and "exponent" in problem:
+            p_exp = int(problem["exponent"])
+            try:
+                res = frontier_engines.mersenne_gpu(p_exp)
+                ok = bool(res.get("proven") and float(res.get("max_round_err", 1.0)) < 0.20)
+            except frontier_engines.FrontierUnavailable:
+                res = frontier_engines.mersenne_certificate(p_exp)
+                ok = bool(res.get("proven") and res.get("certificate_verified"))
+            return {
+                "verified": ok,
+                "arm": selected_arm,
+                "digits": res.get("digits"),
+                "max_round_err": res.get("max_round_err"),
+                "elapsed_s": round(time.perf_counter() - t0, 4),
+            }
+        if selected_arm == "frontier:class_poly_r29" and "discriminant" in problem:
+            d_val = int(problem["discriminant"])
+            res = frontier_engines.synthesize_class_poly(
+                d_val,
+                kind=str(problem.get("poly_kind", "auto")),
+                max_class_number=int(problem.get("max_class_number", 36)),
+            )
+            ok = bool(res.get("found") and res.get("monic"))
+            return {
+                "verified": ok,
+                "arm": selected_arm,
+                "kind": res.get("kind"),
+                "degree": res.get("degree"),
+                "elapsed_s": round(time.perf_counter() - t0, 4),
+            }
+        if (selected_arm.startswith("frontier:gnfs") or selected_arm == "frontier:kleinjung_nonmonic_gnfs") and "n" in problem:
             from .sieve_surgeon_bridge import factor_gnfs_with_surgeon  # noqa: PLC0415
-            s_res = factor_gnfs_with_surgeon(int(problem["n"]), budget_s=float(problem.get("budget_s", 30.0)))
+            s_res = factor_gnfs_with_surgeon(
+                int(problem["n"]),
+                budget_s=float(problem.get("budget_s", 30.0)),
+                degree=problem.get("degree"),
+            )
             if s_res.get("available"):
                 return {**s_res, "arm": selected_arm, "elapsed_s": s_res.get("total_s", round(time.perf_counter() - t0, 4))}
             # Clean fallback when Round 28 provider is absent (e.g. remote DGX Spark node)

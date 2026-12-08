@@ -12,7 +12,23 @@ BENCH_LIMIT="${BENCH_LIMIT:-50}"
 OPTIMIZER="${OPTIMIZER:-muon}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
-echo "=== [1/6] Verify Blackwell GB10 CUDA + Qwen4 transformers support ==="
+echo "=== [1/6] Verify Blackwell GB10 CUDA + Qwen4 transformers + Rust (aarch64 CIOS kernels) ==="
+if [[ -d "$HOME/.cargo/bin" && ":$PATH:" != *":$HOME/.cargo/bin:"* ]]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
+if command -v rustc >/dev/null 2>&1; then
+  echo "rustc: $(rustc --version) ($(uname -m))"
+  # If the optional Round 30 homonculus checkout is mounted, auto-compile portable aarch64 libhomonculus_kernels.so
+  FRONTIER_ROOT="${HELIX_FRONTIER_ROOT:-../Reimann}"
+  if [[ -f "${FRONTIER_ROOT}/homonculus/rust_src/homonculus_kernels.rs" && ! -f "${FRONTIER_ROOT}/homonculus/libhomonculus_kernels.so" ]]; then
+    echo "[spark-rust] Compiling portable Round 30 Rust CIOS kernels for $(uname -m)..."
+    rustc --edition 2021 --crate-type cdylib -C opt-level=3 -C target-cpu=native \
+      "${FRONTIER_ROOT}/homonculus/rust_src/homonculus_kernels.rs" \
+      -o "${FRONTIER_ROOT}/homonculus/libhomonculus_kernels.so" || true
+  fi
+else
+  echo "[warn] rustc not found on PATH; install rustc (apt-get install -y rustc) to auto-compile Round 30 aarch64 CIOS kernels."
+fi
 "$PYTHON_BIN" -c "
 import torch, transformers
 print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available(),

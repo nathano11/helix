@@ -145,17 +145,18 @@ class TestFrontierEngines(unittest.TestCase):
         from unittest import mock
         import types
 
-        # 1. Mersenne hard cap raised to 4,000,000 + O(1) digit count for M3,021,377
+        # 1. Mersenne hard cap raised to 20,000,000 (Round 30 M13,466,917) + O(1) digit counts
         old = os.environ.get("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT")
         try:
-            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "4000000"
+            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "20000000"
             limits = frontier_engines.frontier_limits()
-            self.assertEqual(limits["mersenne_exponent_cap"], 4_000_000)
-            self.assertEqual(limits["mersenne_exponent_hard_cap"], 4_000_000)
+            self.assertEqual(limits["mersenne_exponent_cap"], 20_000_000)
+            self.assertEqual(limits["mersenne_exponent_hard_cap"], 20_000_000)
             self.assertEqual(limits["spsc_max_polys_350b"], 32_000_000)
             self.assertEqual(limits["batch_gcd_max_keys"], 8_192)
             self.assertEqual(frontier_engines._mersenne_digits(3_021_377), 909_526)
-            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "4000001"
+            self.assertEqual(frontier_engines._mersenne_digits(13_466_917), 4_053_946)
+            os.environ["HELIX_FRONTIER_MAX_MERSENNE_EXPONENT"] = "20000001"
             with self.assertRaises(ValueError):
                 frontier_engines.frontier_limits()
         finally:

@@ -99,15 +99,17 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {}, []),
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
-        tool("harness_frontier", "Optional external frontier math engines (Round 29 Kleinjung Non-Monic Skewed GNFS, 2048b Bernstein-Tree + Yui-Zagier/Hilbert Fast-ECPP, exact Mersenne IBDWT Lucas-Lehmer, RSA-118 RTX GPU+26t AVX2 SIQS, Sparse Block Lanczos, 64KB int2 Sieve Surgeon, batch GCD). Reports honest unavailability when the research checkout is absent.",
-             {"sub": {"type": "string", "enum": ["status", "prove", "fecpp_prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise", "class_poly", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
+        tool("harness_frontier", "Optional external frontier math engines (Round 30 28t Rust 1,152b CIOS Wheel-2310 ECM, Kleinjung delta-shift deg-3/5 Non-Monic GNFS up to 233b/71d, 4,096b Rust CIOS + Gauss Principal-Genus Fast-ECPP, M13.47M RTX GPU IBDWT Lucas-Lehmer, RSA-118 RTX GPU+26t AVX2 SIQS, Sparse Block Lanczos, 64KB int2 Sieve Surgeon, batch GCD). Reports honest unavailability when the research checkout is absent.",
+             {"sub": {"type": "string", "enum": ["status", "prove", "fecpp_prove", "mersenne", "mersenne_gpu", "factor", "ecm_deep", "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise", "class_poly", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
               "n": {"description": "Exact integer or decimal integer string (>= 2; pass as string for >53-bit integers to avoid JSON float truncation)."},
               "discriminant": {"type": "integer", "description": "Negative fundamental discriminant D for class_poly synthesis."},
               "poly_kind": {"type": "string", "enum": ["auto", "weber", "hilbert"]},
-              "max_class_number": {"type": "integer", "minimum": 1, "maximum": 64},
+              "max_class_number": {"type": "integer", "minimum": 1, "maximum": 96},
               "b_smooth": {"type": "integer", "minimum": 10000, "maximum": 4000000},
               "exponent": {"type": "integer", "minimum": 2},
-              "budget_s": {"type": "number", "minimum": 1, "maximum": 3600},
+              "budget_s": {"type": "number", "minimum": 0.2, "maximum": 3600},
+              "threads": {"type": "integer", "minimum": 1, "maximum": 64},
+              "degree": {"type": "integer", "enum": [3, 4, 5]},
               "use_gpu": {"type": "boolean"},
               "use_cpu_cosieve": {"type": "boolean"},
               "lp2_slack_bits": {"type": "integer", "minimum": 16, "maximum": 48},
@@ -130,7 +132,7 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_self_improve", "Run/read the recursive self-improvement controller: per-domain exploit/explore/hold modes, preserved branches, bounded meta-policy adaptation (advisory only).",
              {"sub": {"type": "string", "enum": ["status", "cycle"]}}, ["sub"]),
         tool("harness_mersenne", "Prove/independently verify a Mersenne number M_p = 2^p - 1 with HELIX's native exact IBDWT Lucas-Lehmer engine (dual-radix verification).",
-             {"exponent": {"type": "integer", "minimum": 2, "maximum": 4000000}},
+             {"exponent": {"type": "integer", "minimum": 2, "maximum": 20000000}},
              ["exponent"]),
         tool("harness_learner_artifacts", "Pack learned scalar artifacts to 2 bits with measured NMSE/R^2 (lossy, not decision-invariant) or report the artifact format status.",
              {"sub": {"type": "string", "enum": ["status", "quantize"]},
@@ -471,6 +473,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             from .frontier_engines import (
                 FrontierUnavailable,
                 factor as frontier_factor,
+                factor_ecm_deep as frontier_factor_ecm_deep,
                 factor_spsc as frontier_factor_spsc,
                 mersenne_certificate as frontier_mersenne,
                 mersenne_watched as frontier_mersenne_watched,
@@ -507,7 +510,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return frontier_prove_fecpp(
                     _parse_exact_int(arguments.get("n", 0)),
                     float(arguments.get("budget_s", 240.0)),
-                    b_smooth=int(arguments.get("b_smooth", 1_200_000)),
+                    b_smooth=int(arguments.get("b_smooth", 2_400_000)),
                 )
             if sub == "class_poly":
                 return frontier_synth_class_poly(
@@ -516,7 +519,11 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                     max_class_number=int(arguments.get("max_class_number", 36)),
                 )
             if sub == "kleinjung_poly":
-                return select_kleinjung_nonmonic_gnfs(_parse_exact_int(arguments.get("n", 0)))
+                raw_deg = arguments.get("degree")
+                return select_kleinjung_nonmonic_gnfs(
+                    _parse_exact_int(arguments.get("n", 0)),
+                    degree=(int(raw_deg) if raw_deg is not None else None),
+                )
             if sub == "siqs_advise":
                 return select_siqs_params_surgeon(_parse_exact_int(arguments.get("n", 0)))
             if sub == "mersenne":
@@ -524,6 +531,13 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if sub == "factor":
                 return frontier_factor(_parse_exact_int(arguments.get("n", 0)),
                                        float(arguments.get("budget_s", 60.0)))
+            if sub == "ecm_deep":
+                raw_thr = arguments.get("threads")
+                return frontier_factor_ecm_deep(
+                    _parse_exact_int(arguments.get("n", 0)),
+                    float(arguments.get("budget_s", 60.0)),
+                    threads=(int(raw_thr) if raw_thr is not None else None),
+                )
             if sub == "spsc_factor":
                 raw_polys = arguments.get("max_polys")
                 raw_slack = arguments.get("lp2_slack_bits")
@@ -536,10 +550,14 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                     lp2_slack_bits=(int(raw_slack) if raw_slack is not None else None),
                 )
             if sub == "gnfs_factor":
-                return frontier_factor_gnfs(_parse_exact_int(arguments.get("n", 0)),
-                                            float(arguments.get("budget_s", 300.0)),
-                                            use_gpu=bool(arguments.get("use_gpu", True)),
-                                            sieve_mode=str(arguments.get("sieve_mode", "hybrid")))
+                raw_deg = arguments.get("degree")
+                return frontier_factor_gnfs(
+                    _parse_exact_int(arguments.get("n", 0)),
+                    float(arguments.get("budget_s", 300.0)),
+                    use_gpu=bool(arguments.get("use_gpu", True)),
+                    sieve_mode=str(arguments.get("sieve_mode", "hybrid")),
+                    degree=(int(raw_deg) if raw_deg is not None else None),
+                )
             if sub == "batch_gcd":
                 return frontier_batch_gcd(arguments.get("moduli") or [])
             if sub == "gf2_nullspace":
@@ -556,8 +574,8 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 "error": "unknown frontier subcommand",
                 "allowed": [
                     "status", "prove", "fecpp_prove", "mersenne", "mersenne_gpu", "factor",
-                    "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise", "class_poly",
-                    "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp",
+                    "ecm_deep", "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise",
+                    "class_poly", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp",
                 ],
             }
 

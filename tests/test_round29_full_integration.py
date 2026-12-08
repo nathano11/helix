@@ -33,7 +33,9 @@ def test_round29_frontier_limits_and_schemas() -> None:
     limits = frontier_engines.frontier_limits()
     assert limits["spsc_max_polys_350b"] == 32_000_000
     assert limits["spsc_max_polys_380b"] == 64_000_000
-    assert limits["fecpp_budget_max_s"] == 900
+    assert limits["fecpp_budget_max_s"] == 1800
+    assert limits["mersenne_exponent_hard_cap"] == 20_000_000
+    assert limits["ecm_deep_max_bits"] == 1140
     assert limits["spsc_budget_max_s"] == 3600
 
     # Bandit arms include Round 29 flagship arms

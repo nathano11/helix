@@ -30,13 +30,15 @@ import sys
 from typing import Any
 
 _HUB_CACHE: dict[str, Any] = {"root": None, "hub": None, "report": None}
-MERSENNE_HARD_CAP = 4_000_000
+MERSENNE_HARD_CAP = 20_000_000
 BATCH_GCD_MAX_KEYS = 8_192
 SPSC_MAX_POLYS = 20_000_000
 SPSC_MAX_POLYS_350B = 32_000_000
 SPSC_MAX_POLYS_380B = 64_000_000
-FECPP_BUDGET_MAX_S = 900
+FECPP_BUDGET_MAX_S = 1800
 SPSC_BUDGET_MAX_S = 3600
+ECM_DEEP_MAX_BITS = 1140
+ECM_DEEP_BUDGET_MAX_S = 600
 
 
 def _mersenne_digits(exponent: int) -> int:
@@ -68,7 +70,7 @@ def frontier_root() -> Path | None:
 
 
 def _mersenne_safety_cap() -> int:
-    """Default 300,000 (~M216091, ~60 s); explicit override up to the hard 4,000,000 cap."""
+    """Default 300,000 (~M216091, ~60 s); explicit override up to the hard 20,000,000 cap."""
     raw = os.environ.get("HELIX_FRONTIER_MAX_MERSENNE_EXPONENT", "").strip()
     if not raw:
         return 300_000
@@ -82,13 +84,15 @@ def _mersenne_safety_cap() -> int:
 
 
 def frontier_limits() -> dict[str, int]:
-    """Bounded safety limits of the frontier adapter (Round 29 RSA-118 & 2048b FECPP ready)."""
+    """Bounded safety limits of the frontier adapter (Round 30 ECM-1140b, 4096b FECPP, 20M Mersenne)."""
     return {
         "mersenne_exponent_cap": _mersenne_safety_cap(),
         "mersenne_exponent_hard_cap": MERSENNE_HARD_CAP,
         "prove_budget_max_s": 300,
         "fecpp_budget_max_s": FECPP_BUDGET_MAX_S,
         "factor_budget_max_s": 1800,
+        "ecm_deep_max_bits": ECM_DEEP_MAX_BITS,
+        "ecm_deep_budget_max_s": ECM_DEEP_BUDGET_MAX_S,
         "spsc_budget_max_s": SPSC_BUDGET_MAX_S,
         "spsc_max_polys": SPSC_MAX_POLYS,
         "spsc_max_polys_350b": SPSC_MAX_POLYS_350B,
@@ -173,7 +177,8 @@ def frontier_status() -> dict[str, Any]:
                              "yui_zagier_weber_synth": False,
                              "hilbert_poly_synth": False,
                              "neural_sieve_surgeon_r29": False,
-                             "spsc_lp2_slack": False}
+                             "spsc_lp2_slack": False,
+                             "ecm_deep_rust": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
         fn = getattr(siqs_mod, "siqs_factor_spsc", None)
@@ -181,6 +186,7 @@ def frontier_status() -> dict[str, Any]:
         extra["spsc_siqs"] = callable(fn)
         extra["gpu_siqs"] = bool(callable(fn) and "use_gpu" in sig_p)
         extra["spsc_lp2_slack"] = bool(callable(fn) and "lp2_slack_bits" in sig_p)
+        extra["ecm_deep_rust"] = callable(getattr(siqs_mod, "ecm_factor_deep", None))
     except FrontierUnavailable:
         pass
     try:
@@ -252,10 +258,10 @@ def prove_prime_fecpp(
     n: int,
     budget_s: float = 240.0,
     *,
-    b_smooth: int = 1_200_000,
-    max_depth: int = 180,
+    b_smooth: int = 2_400_000,
+    max_depth: int = 360,
 ) -> dict[str, Any]:
-    """Round 29 Bernstein Remainder-Tree + Yui-Zagier / Hilbert Fast-ECPP (up to 2,048b / 617d!).
+    """Round 30 5-kernel 5,120b Rust CIOS Montgomery + Gauss Principal-Genus Fast-ECPP (up to 4,096b / 1,233d!).
 
     Always independently verifies the returned Atkin-Morain-Goldwasser-Kilian certificate via
     `verify_ecpp_certificate(n, cert)` before setting `certificate_verified=True`.
@@ -266,12 +272,12 @@ def prove_prime_fecpp(
         raise ValueError("n must be an exact integer >= 2")
     budget = min(float(FECPP_BUDGET_MAX_S), max(1.0, float(budget_s)))
     b_sm = max(10_000, min(4_000_000, int(b_smooth)))
-    depth_lim = max(16, min(400, int(max_depth)))
+    depth_lim = max(16, min(512, int(max_depth)))
     bridge = _provider_module("homonculus.helix_math_bridge")
     fn = getattr(bridge, "fecpp_prove_prime", None)
     verifier = getattr(bridge, "verify_ecpp_certificate", None)
     if not callable(fn) or not callable(verifier):
-        raise FrontierUnavailable("provider Round 29 fecpp_prove_prime / verify_ecpp_certificate unavailable")
+        raise FrontierUnavailable("provider Round 30 fecpp_prove_prime / verify_ecpp_certificate unavailable")
     t0 = _time.perf_counter()
     cert = fn(n, max_depth=depth_lim, b_smooth=b_sm, time_budget_s=budget)
     prove_s = _time.perf_counter() - t0
@@ -283,7 +289,7 @@ def prove_prime_fecpp(
     discriminants = [int(s["d"]) for s in steps if isinstance(s, dict) and isinstance(s.get("d"), int)]
     avg_drop = round(float(n.bit_length()) / max(1, len(steps)), 2) if steps else 0.0
     return {
-        "engine": "homonculus:fecpp_bernstein_r29",
+        "engine": "homonculus:fecpp_rust_cios_r30",
         "n": str(n),
         "bits": n.bit_length(),
         "digits": len(str(n)),
@@ -291,12 +297,13 @@ def prove_prime_fecpp(
         "certificate_verified": cert_ok,
         "fecpp_bernstein_tree": bool(cert.get("fecpp_bernstein_tree")) if isinstance(cert, dict) else False,
         "b_smooth": b_sm,
+        "max_depth": depth_lim,
         "steps": len(steps),
         "avg_bits_per_step": avg_drop,
         "deepest_discriminant": min(discriminants) if discriminants else None,
         "prove_s": round(prove_s, 3),
         "verify_s": round(verify_s, 4),
-        "provenance": "external:homonculus; Round 29 Bernstein-Tree + Yui-Zagier/Hilbert Fast-ECPP independently verified",
+        "provenance": "external:homonculus; Round 30 5-kernel 5,120b Rust CIOS + Gauss Principal-Genus Fast-ECPP independently verified",
     }
 
 
@@ -306,12 +313,12 @@ def synthesize_class_poly(
     kind: str = "auto",
     max_class_number: int = 36,
 ) -> dict[str, Any]:
-    """Round 29 on-the-fly Yui-Zagier Weber W_D(x) (D=1 mod 8, 3!|D) or Hilbert H_D(x) synthesis."""
+    """Round 30 on-the-fly Yui-Zagier Weber W_D(x) (h<=96, D=1 mod 8, 3!|D) or Hilbert H_D(x) (h<=32) synthesis."""
     if type(discriminant) is not int or discriminant >= 0:
         raise ValueError("discriminant must be a negative exact integer")
     if kind not in ("auto", "weber", "hilbert"):
         raise ValueError("kind must be 'auto', 'weber', or 'hilbert'")
-    h_cap = max(1, min(64, int(max_class_number)))
+    h_cap = max(1, min(96, int(max_class_number)))
     wt = _provider_module("homonculus.weber_tables")
     use_weber = (kind == "weber") or (kind == "auto" and (discriminant % 8) == 1 and (discriminant % 3) != 0)
     if use_weber:
@@ -419,12 +426,52 @@ def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
             "residuals": [] if ok else [str(n)],
             "gpu_requested": bool(use_gpu), "sieve_mode": sieve_mode,
             "gnfs_info": {k: info.get(k) for k in
-                           ("method", "elapsed_s", "sqrt_s", "deps_found",
-                            "relations", "polys", "degree", "sieve_mode",
-                            "nonmonic", "c_d", "skew", "projective_ideals",
+                           ("method", "elapsed_s", "sieve_s", "gf2_s", "sqrt_s",
+                            "deps_found", "deps_tried", "relations",
+                            "two_lp_relations", "special_qs_sieved", "polys",
+                            "degree", "sieve_mode", "nonmonic", "c_d",
+                            "murphy_alpha", "skew", "projective_ideals",
+                            "avg_alg_norm_bits", "siqs_equiv_norm_bits",
+                            "alg_norm_vs_siqs_ratio", "surviving_matrix",
                             "alg_vs_siqs", "special_q_count", "merges_2lp")
                            if isinstance(info, dict) and k in info},
-            "provenance": "external:homonculus; Round 29 Kleinjung non-monic GNFS factor re-checked by exact division"}
+            "provenance": "external:homonculus; Round 30 Kleinjung delta-shift deg-3/5 non-monic GNFS factor re-checked by exact division"}
+
+
+def factor_ecm_deep(
+    n: int,
+    budget_s: float = 60.0,
+    *,
+    threads: int | None = None,
+) -> dict[str, Any]:
+    """Round 30 28-thread native Rust 1,152-bit CIOS Montgomery Suyama + Wheel-2310 BSGS ECM."""
+    if type(n) is not int or n < 4:
+        raise ValueError("n must be an exact integer >= 4")
+    if n.bit_length() > ECM_DEEP_MAX_BITS:
+        raise ValueError(f"factor_ecm_deep supports moduli up to {ECM_DEEP_MAX_BITS:,} bits")
+    budget = min(float(ECM_DEEP_BUDGET_MAX_S), max(0.2, float(budget_s)))
+    if threads is not None:
+        threads = max(1, min(int(threads), 64))
+    hub = _load_hub()
+    fn = getattr(hub, "ecm_factor_deep", None)
+    if not callable(fn):
+        raise FrontierUnavailable("provider Round 30 ecm_factor_deep is unavailable")
+    res = fn(n, time_budget_s=budget, threads=threads)
+    found = bool(isinstance(res, dict) and res.get("found"))
+    fac = int(res["factor"]) if found and res.get("factor") is not None else None
+    cof = int(res["cofactor"]) if found and res.get("cofactor") is not None else None
+    ok = bool(fac is not None and cof is not None and 1 < fac < n and fac * cof == n)
+    factors = [str(min(fac, cof)), str(max(fac, cof))] if ok else []
+    return {
+        "engine": "homonculus:ecm_rust_cios_1024",
+        "n": str(n),
+        "bits": n.bit_length(),
+        "complete": ok,
+        "factors": factors,
+        "residuals": [] if ok else [str(n)],
+        "telemetry": (res.get("telemetry") if isinstance(res, dict) else None) or {},
+        "provenance": "external:homonculus; Round 30 28t Rust CIOS Wheel-2310 ECM factor re-checked by exact product",
+    }
 
 
 def gf2_sparse_nullspace(row_sparse_cols: list[list[int]], *, max_deps: int = 64) -> dict[str, Any]:
@@ -519,9 +566,9 @@ def verify_ecpp(n: int, certificate: dict[str, Any]) -> dict[str, Any]:
 def mersenne_certificate(exponent: int) -> dict[str, Any]:
     """Exact Lucas-Lehmer certificate summary for M_p = 2^p - 1.
 
-    A default safety cap of exponent 300,000 prevents an accidental hour-long
+    A default safety cap of exponent 300,000 prevents an accidental marathon
     call from the model loop; set HELIX_FRONTIER_MAX_MERSENNE_EXPONENT (up to
-    4,000,000) explicitly for a deliberate marathon such as M3,021,377.
+    20,000,000) explicitly for a deliberate marathon such as M13,466,917.
     """
     if type(exponent) is not int or exponent < 2:
         raise ValueError("exponent must be an exact integer >= 2")

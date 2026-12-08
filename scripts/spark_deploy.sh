@@ -128,16 +128,28 @@ install_unit "$ROOT/deploy/helix-improve.service" helix-improve.service
 install_unit "$ROOT/deploy/helix-improve.timer" helix-improve.timer
 # Unified Omni Gateway (verified Unified/Cortical checkpoint + /api/omni/chat).
 install_unit "$ROOT/deploy/helix-omni-gateway.service" helix-omni-gateway.service
+# Node B split-brain learner endpoint (token-gated; refresh when learner.env or unit exists).
+if [ -f "$ROOT/deploy/helix-split-brain-learner.service" ] && { [ -f "$HOME/.config/helix/learner.env" ] || [ -f "$SYSTEMD/helix-split-brain-learner.service" ]; }; then
+  install_unit "$ROOT/deploy/helix-split-brain-learner.service" helix-split-brain-learner.service
+fi
 # Nightly sleep consolidation & Node B training units: installed ONLY behind
 # their maintenance-gate wrappers (scripts/spark_sleep_maintenance.sh and
 # scripts/spark_node_b_maintenance.sh) and NEVER enabled without explicit opt-in.
 if [ "$ENABLE_SLEEP" = 1 ]; then
   install_unit "$ROOT/deploy/helix-sleep.service" helix-sleep.service
   install_unit "$ROOT/deploy/helix-sleep.timer" helix-sleep.timer
+elif [ -f "$SYSTEMD/helix-sleep.service" ]; then
+  # Upgrade safety: refresh any previously installed ungated unit and disable timer.
+  install_unit "$ROOT/deploy/helix-sleep.service" helix-sleep.service
+  sudo_run systemctl disable --now helix-sleep.timer >/dev/null 2>&1 || true
 fi
 if [ "$ENABLE_NODE_B_TRAIN" = 1 ]; then
   install_unit "$ROOT/deploy/helix-node-b-train.service" helix-node-b-train.service
   install_unit "$ROOT/deploy/helix-node-b-train.timer" helix-node-b-train.timer
+elif [ -f "$SYSTEMD/helix-node-b-train.service" ]; then
+  # Upgrade safety: refresh any previously installed ungated unit and disable timer.
+  install_unit "$ROOT/deploy/helix-node-b-train.service" helix-node-b-train.service
+  sudo_run systemctl disable --now helix-node-b-train.timer >/dev/null 2>&1 || true
 fi
 # Fast-forward-only repo & artifact sync timer (never force-pushes or resets).
 install_unit "$ROOT/deploy/helix-sync.service" helix-sync.service
@@ -150,6 +162,9 @@ if [ -x "$HOME/ft-venv/bin/python" ]; then
   sudo_run systemctl enable helix-omni-gateway.service >/dev/null 2>&1
 else
   echo "helix-omni-gateway.service NOT enabled (missing ~/ft-venv/bin/python with torch)"
+fi
+if [ -f "$HOME/.config/helix/learner.env" ] && [ -f "$SYSTEMD/helix-split-brain-learner.service" ]; then
+  sudo_run systemctl enable helix-split-brain-learner.service >/dev/null 2>&1 || true
 fi
 # Enable + (re)start only the timer; restarting is harmless and makes the
 # schedule pick up a changed unit after deploy. Never enable the oneshot
@@ -262,6 +277,10 @@ if [ -x "$HOME/ft-venv/bin/python" ]; then
   sudo_run systemctl restart helix-omni-gateway.service 2>/dev/null \
     || sudo_run systemctl start helix-omni-gateway.service 2>/dev/null || true
 fi
+if systemctl is-active --quiet helix-split-brain-learner.service || [ -f "$HOME/.config/helix/learner.env" ]; then
+  sudo_run systemctl restart helix-split-brain-learner.service 2>/dev/null \
+    || sudo_run systemctl start helix-split-brain-learner.service 2>/dev/null || true
+fi
 
 # --- verify -------------------------------------------------------------
 hok=0
@@ -280,14 +299,16 @@ fi
 TOKEN=$(awk '/--token/ {for (i=1;i<=NF;i++) if ($i=="--token") print $(i+1)}' "$SYSTEMD/helix.service" 2>/dev/null | tail -1)
 TOKEN=${TOKEN:-spark-helix-token}
 echo "=== units ==="
-for unit in llama.service helix.service helix-autonomy.service; do
-  printf '%-24s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"
+for unit in llama.service helix.service helix-autonomy.service helix-omni-gateway.service helix-split-brain-learner.service; do
+  printf '%-36s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"
 done
 if [ -f "$SYSTEMD/helix-worker@.service" ]; then
-  printf '%-24s %s\n' "helix-worker@ (template)" "installed"
+  printf '%-36s %s\n' "helix-worker@ (template)" "installed"
   systemctl list-units --type=service --all --no-legend 'helix-worker@*.service' 2>/dev/null | head -8 || true
 fi
-printf '%-24s %s\n' "helix-company-tick.timer" "$(systemctl is-active helix-company-tick.timer 2>/dev/null)"
+for tunit in helix-company-tick.timer helix-improve.timer helix-sync.timer; do
+  printf '%-36s %s\n' "$tunit" "$(systemctl is-active "$tunit" 2>/dev/null)"
+done
 if command -v systemctl >/dev/null 2>&1; then
   systemctl list-timers helix-company-tick.timer --no-legend 2>/dev/null | head -1 || true
 fi

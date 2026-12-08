@@ -49,10 +49,20 @@ unit_active() {
   return 1
 }
 
-acquire_lease() {
+resolve_python() {
   local py_bin="$SLEEP_PYTHON"
   [ -x "$py_bin" ] || py_bin="$ROOT/.venv/bin/python"
-  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python)
+  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python || true)
+  if [ -z "$py_bin" ] || [ ! -x "$py_bin" ]; then
+    echo "FATAL: no executable Python found (checked $SLEEP_PYTHON and $ROOT/.venv/bin/python)" >&2
+    return 1
+  fi
+  printf '%s\n' "$py_bin"
+}
+
+acquire_lease() {
+  local py_bin
+  py_bin=$(resolve_python) || exit 1
   LEASE_TOKEN=$("$py_bin" -B -c '
 import sys
 from qwen_learning import foreground
@@ -68,9 +78,8 @@ print(p.get("token", ""))
 
 release_lease() {
   [ -n "$LEASE_TOKEN" ] || return 0
-  local py_bin="$SLEEP_PYTHON"
-  [ -x "$py_bin" ] || py_bin="$ROOT/.venv/bin/python"
-  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python)
+  local py_bin
+  py_bin=$(resolve_python) || { LEASE_TOKEN=""; return 0; }
   "$py_bin" -B -c '
 import sys
 from qwen_learning import foreground
@@ -106,13 +115,15 @@ resume_services() {
   local rc=$? i code hcode wunit
   set +e
   echo "=== maintenance gate EXIT trap (rc=$rc): restoring serving ==="
-  if [ "$LLAMA_WAS_ACTIVE" = 1 ] || ! unit_active llama.service; then
-    sudo -n systemctl start llama.service 2>/dev/null || echo "WARN: could not start llama.service" >&2
+  if [ "$LLAMA_WAS_ACTIVE" = 1 ]; then
+    if ! unit_active llama.service; then
+      sudo -n systemctl start llama.service 2>/dev/null || echo "WARN: could not start llama.service" >&2
+    fi
+    for i in $(seq 1 180); do
+      [ "$(llama_health)" = "200" ] && break
+      sleep 2
+    done
   fi
-  for i in $(seq 1 180); do
-    [ "$(llama_health)" = "200" ] && break
-    sleep 2
-  done
   if [ "$AUTONOMY_WAS_ACTIVE" = 1 ] && ! unit_active helix-autonomy.service; then
     sudo -n systemctl start helix-autonomy.service 2>/dev/null || echo "WARN: could not start helix-autonomy.service" >&2
   fi
@@ -123,7 +134,7 @@ resume_services() {
   code=$(llama_health)
   hcode=$(helix_health)
   echo "=== restored: llama_http=$code helix_http=$hcode ==="
-  if [ "$code" = "200" ]; then
+  if [ "$LLAMA_WAS_ACTIVE" = 0 ] || [ "$code" = "200" ]; then
     echo "SLEEP_MAINTENANCE_RESTORED_OK"
   else
     echo "SLEEP_MAINTENANCE_RESTORE_FAIL llama=$code helix=$hcode" >&2
@@ -166,9 +177,10 @@ export SLEEP_MAINTENANCE_GATE_ACTIVE=1
 export FINETUNE_BASE_MODEL="${FINETUNE_BASE_MODEL:-$HOME/models/Qwen4-35B-A3B-HF}"
 export LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/qwen4-spark/llama.cpp-b12994}"
 
+RUN_PYTHON=$(resolve_python) || exit 1
 echo "=== running gated sleep cycle (MemAvailable $(awk '/^MemAvailable:/{printf "%.1fGiB", $2/1048576}' /proc/meminfo 2>/dev/null || echo unknown)) ==="
 timeout --signal=TERM --kill-after=120 "$SLEEP_TIMEOUT" \
-  "$SLEEP_PYTHON" -B "$ROOT/scripts/run_sleep_cycle.py" \
+  "$RUN_PYTHON" -B "$ROOT/scripts/run_sleep_cycle.py" \
   --state-dir "$SLEEP_STATE_DIR" \
   --max-items "$SLEEP_MAX_ITEMS" \
   --stage-adapter \

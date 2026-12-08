@@ -34,10 +34,20 @@ unit_active() {
   return 1
 }
 
-acquire_lease() {
+resolve_python() {
   local py_bin="$NODE_B_PYTHON"
   [ -x "$py_bin" ] || py_bin="$ROOT/.venv/bin/python"
-  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python)
+  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python || true)
+  if [ -z "$py_bin" ] || [ ! -x "$py_bin" ]; then
+    echo "FATAL: no executable Python found (checked $NODE_B_PYTHON and $ROOT/.venv/bin/python)" >&2
+    return 1
+  fi
+  printf '%s\n' "$py_bin"
+}
+
+acquire_lease() {
+  local py_bin
+  py_bin=$(resolve_python) || exit 1
   LEASE_TOKEN=$("$py_bin" -B -c '
 import sys
 from qwen_learning import foreground
@@ -49,9 +59,8 @@ print(p.get("token", ""))
 
 release_lease() {
   [ -n "$LEASE_TOKEN" ] || return 0
-  local py_bin="$NODE_B_PYTHON"
-  [ -x "$py_bin" ] || py_bin="$ROOT/.venv/bin/python"
-  [ -x "$py_bin" ] || py_bin=$(command -v python3 || command -v python)
+  local py_bin
+  py_bin=$(resolve_python) || { LEASE_TOKEN=""; return 0; }
   "$py_bin" -B -c '
 import sys
 from qwen_learning import foreground
@@ -63,13 +72,15 @@ foreground.release(sys.argv[1], token=sys.argv[2])
 resume_services() {
   local rc=$? i wunit
   set +e
-  if [ "$LLAMA_WAS_ACTIVE" = 1 ] || ! unit_active llama.service; then
-    sudo -n systemctl start llama.service 2>/dev/null || true
+  if [ "$LLAMA_WAS_ACTIVE" = 1 ]; then
+    if ! unit_active llama.service; then
+      sudo -n systemctl start llama.service 2>/dev/null || true
+    fi
+    for i in $(seq 1 180); do
+      [ "$(llama_health)" = "200" ] && break
+      sleep 2
+    done
   fi
-  for i in $(seq 1 180); do
-    [ "$(llama_health)" = "200" ] && break
-    sleep 2
-  done
   if [ "$AUTONOMY_WAS_ACTIVE" = 1 ] && ! unit_active helix-autonomy.service; then
     sudo -n systemctl start helix-autonomy.service 2>/dev/null || true
   fi
@@ -121,8 +132,9 @@ fi
 export FINETUNE_BASE_MODEL="${FINETUNE_BASE_MODEL:-$HOME/models/Qwen4-35B-A3B-HF}"
 export LLAMA_CPP_DIR="${LLAMA_CPP_DIR:-$HOME/qwen4-spark/llama.cpp-b12994}"
 
+RUN_PYTHON=$(resolve_python) || exit 1
 timeout --signal=TERM --kill-after=120 "$NODE_B_TIMEOUT" \
-  "$NODE_B_PYTHON" -B "$ROOT/scripts/node_b_scheduled_train.py" \
+  "$RUN_PYTHON" -B "$ROOT/scripts/node_b_scheduled_train.py" \
   --state-dir "$NODE_B_STATE_DIR" \
   --params-b 35.0 \
   --weight-dtype nf4 \

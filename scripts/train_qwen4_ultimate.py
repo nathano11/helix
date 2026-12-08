@@ -267,10 +267,11 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         sft_targets = dict(wrapped)
         for l_idx, rs in router_surgeons.items():
             sft_targets[f"__router_gate__.{l_idx}"] = rs.dora
+        eff_max_len = max(int(args.max_length), int(spec.get("min_max_length", 0)))
         sft_rep = train_dora_sft(
             model, tok, sft_targets, tr_rows, va_rows,
             epochs=args.epochs, lr=args.sft_lr, grad_accum=args.grad_accum,
-            max_length=args.max_length,
+            max_length=eff_max_len,
             use_natural_grad=bool(getattr(args, "use_natural_grad", False)),
             nullspace_projector=nullspace_proj,
             optimizer=str(getattr(args, "optimizer", "adamw")),

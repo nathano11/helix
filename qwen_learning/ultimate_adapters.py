@@ -101,6 +101,7 @@ EXPERT_SPECS: dict[str, dict[str, Any]] = {
         "alpha": 32.0,
         "dropout": 0.02,
         "ties_weight": 0.85,
+        "min_max_length": 2560,
         "description": "YaRN-4x (1M -> 4M) long-context attention needle-in-a-haystack & retrieval calibration",
     },
 }
@@ -464,12 +465,24 @@ def train_dora_sft(
         sys_p = ex.get("system", "You are HELIX-Ultimate, a precise mathematical, coding, and tool-orchestrating assistant.")
         prompt_text = _format_chat_prompt(tokenizer, sys_p, ex["prompt"], enable_thinking=False)
         eos = tokenizer.eos_token or ""
-        full_text = prompt_text + ex["completion"].strip() + eos
+        comp_text = ex["completion"].strip() + eos
         p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
-        f_ids = tokenizer(full_text, add_special_tokens=False, truncation=True, max_length=max_length)["input_ids"]
-        if len(f_ids) <= len(p_ids) + 1:
+        c_ids = tokenizer(comp_text, add_special_tokens=False)["input_ids"]
+        if not c_ids:
             return None
-        labels = [-100] * len(p_ids) + f_ids[len(p_ids) :]
+        # Never truncate away the assistant completion! If prompt exceeds budget, keep head + tail
+        # (preserving both task instruction and trailing question/assistant delimiter).
+        max_c = min(len(c_ids), max(32, max_length // 3))
+        c_ids = c_ids[:max_c]
+        max_p = max_length - len(c_ids)
+        if max_p < 8:
+            return None
+        if len(p_ids) > max_p:
+            head_k = max_p // 2
+            tail_k = max_p - head_k
+            p_ids = p_ids[:head_k] + p_ids[-tail_k:]
+        f_ids = p_ids + c_ids
+        labels = [-100] * len(p_ids) + c_ids
         # Keep dataset tensors on CPU (0 idle GPU VRAM for large corpora); move per microbatch!
         return (
             torch.tensor([f_ids], dtype=torch.long),

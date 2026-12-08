@@ -72,7 +72,7 @@ class SuperpositionSparseMemory:
     def _phi_forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply y = sqrt(N/m) * P_Omega H (D x) in O(N log N) without storing Phi!"""
         xf = x.to(torch.float64)
-        rot64 = self._fwht_f64(xf * self.signs.to(xf.device))
+        rot64 = fwht_torch(xf * self.signs.to(xf.device))
         return rot64.index_select(-1, self.row_indices.to(xf.device)) * self._scale
 
     def _phi_adjoint(self, y: torch.Tensor) -> torch.Tensor:
@@ -80,20 +80,7 @@ class SuperpositionSparseMemory:
         yf = y.to(torch.float64)
         pad = torch.zeros(self.ambient_dim, dtype=torch.float64, device=yf.device)
         pad[self.row_indices.to(yf.device)] = yf
-        return self._fwht_f64(pad) * self.signs.to(yf.device) * self._scale
-
-    @staticmethod
-    def _fwht_f64(x: torch.Tensor) -> torch.Tensor:
-        d = int(x.shape[-1])
-        y = x.reshape(-1, d).to(torch.float64)
-        h = 1
-        while h < d:
-            y = y.view(-1, d // (2 * h), 2, h)
-            a = y[:, :, 0, :]
-            b = y[:, :, 1, :]
-            y = torch.stack((a + b, a - b), dim=2).reshape(-1, d)
-            h *= 2
-        return (y * (1.0 / math.sqrt(float(d)))).reshape(x.shape)
+        return fwht_torch(pad) * self.signs.to(yf.device) * self._scale
 
     def _phi_column(self, col_idx: int, device: torch.device) -> torch.Tensor:
         """Compute exact column col_idx of Phi in O(N log N) without materializing Phi."""

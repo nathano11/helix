@@ -86,8 +86,17 @@ OMNI_ARMS: tuple[str, ...] = (
     "voice:piper_tts",
 )
 
+# Round 29 + Qwen4-35B-A3B v2 arm registry (extends OMNI_ARMS cleanly without breaking v1!)
+OMNI_ARMS_V2: tuple[str, ...] = OMNI_ARMS + (
+    "frontier:kleinjung_nonmonic_gnfs",
+    "frontier:fecpp_bernstein_2048",
+    "frontier:spsc_gpu_rsa118_2lp34",
+    "frontier:class_poly_r29",
+)
+
 LOBE_TO_IDX = {name: i for i, name in enumerate(CORTICAL_LOBES)}
 ARM_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS)}
+ARM_V2_TO_IDX = {name: i for i, name in enumerate(OMNI_ARMS_V2)}
 
 
 def canonical_arm_for_problem(problem: dict[str, Any]) -> tuple[str, str]:
@@ -152,6 +161,7 @@ def build_cortical_modules(
     meta_queries: int = 16,
     rvq_codebooks: int = 4,
     rvq_vocab: int = 256,
+    num_arms: int | None = None,
     dtype: Any = None,
     device: str = "cpu",
 ):
@@ -160,6 +170,7 @@ def build_cortical_modules(
     import torch.nn as nn  # noqa: PLC0415
 
     dt = dtype if dtype is not None else torch.float32
+    n_arms_eff = len(OMNI_ARMS) if num_arms is None else int(num_arms)
 
     class RMSNorm(nn.Module):
         def __init__(self, dim: int, eps: float = 1e-6):
@@ -184,7 +195,7 @@ def build_cortical_modules(
                 nn.SiLU(),
             )
             self.lobe_head = nn.Linear(hidden, len(CORTICAL_LOBES))
-            self.arm_head = nn.Linear(hidden, len(OMNI_ARMS))
+            self.arm_head = nn.Linear(hidden, n_arms_eff)
             # Continuous control head: [log_budget_s, fb_or_steps, skew_or_cfg, temp_or_rate]
             self.ctrl_head = nn.Linear(hidden, 4)
 

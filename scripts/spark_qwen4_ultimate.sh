@@ -9,6 +9,7 @@ MODEL_ID="${MODEL_ID:-unsloth/Qwen4-35B-A3B}"
 RUN_NAME="${RUN_NAME:-qwen4-35b-a3b-helix-ultimate}"
 SPARK_API_URL="${SPARK_API_URL:-http://127.0.0.1:8094/v1}"
 BENCH_LIMIT="${BENCH_LIMIT:-50}"
+OPTIMIZER="${OPTIMIZER:-muon}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
 echo "=== [1/6] Verify Blackwell GB10 CUDA + Qwen4 transformers support ==="
@@ -39,12 +40,13 @@ else
   echo "[info] Set OPENAI_API_KEY to record live baseline against $SPARK_API_URL before training."
 fi
 
-echo "=== [4/6] Train 5 Specialist Selective-Top-M DoRA Experts (Woodbury NatGrad + Nullspace + Joint MoE GRPO) ==="
+echo "=== [4/6] Train 5 Specialist Selective-Top-M DoRA Experts (Muon/NatGrad + Nullspace + Joint MoE GRPO) ==="
 "$PYTHON_BIN" scripts/train_qwen4_ultimate.py \
   --stage train-all \
   --model "$MODEL_ID" \
   --run-name "$RUN_NAME" \
   --domains math_frontier,code_swe,helix_arms,omni_cortex,long_context_yarn \
+  --optimizer "$OPTIMIZER" \
   --rank 16 \
   --alpha 32.0 \
   --moe-top-k 8 \

@@ -91,16 +91,17 @@ except Exception:
 
 
 def fwht_torch(x: torch.Tensor) -> torch.Tensor:
-    """Normalized orthogonal Fast Walsh-Hadamard Transform along the last dimension (power-of-2).
+    """Canonical normalized orthogonal Fast Walsh-Hadamard Transform along the last dim (power-of-2).
 
-    Exact self-inverse: fwht_torch(fwht_torch(x)) == x up to float rounding (~1e-6 in fp32).
-    Zero Python loops over batch/heads/tokens; only log2(D) vectorized butterfly stages!
+    Preserves exact float64 precision when input is float64 (used by compressed-sensing OMP!) and
+    runs in fast float32 on CPU/CUDA otherwise. Exact self-inverse: fwht_torch(fwht_torch(x)) == x.
     """
     d = int(x.shape[-1])
     if d < 1 or (d & (d - 1)) != 0:
         raise ValueError(f"fwht_torch requires power-of-2 last dim, got {d}")
     orig_shape = x.shape
-    y = x.reshape(-1, d).to(torch.float32)
+    work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    y = x.reshape(-1, d).to(work_dtype)
     h = 1
     while h < d:
         y = y.view(-1, d // (2 * h), 2, h)
@@ -349,12 +350,37 @@ class Blackwell4MHadamardCache:
         return (d - hamming).reshape(h_q, n_tok)
 
     @torch.no_grad()
+    def truncate(self, new_len: int) -> int:
+        """O(1) zero-copy KV cache truncation for speculative decoding / MCTS backtracking."""
+        target = max(0, min(int(new_len), self.seq_len))
+        if target == self.seq_len:
+            return self.seq_len
+        self._materialize()
+        assert self._k_packed is not None and self._k_scales is not None
+        assert self._v_packed is not None and self._v_scales is not None
+        assert self._k_signs is not None
+        self._k_packed = self._k_packed[:, :target, :]
+        self._k_scales = self._k_scales[:, :target, :]
+        self._v_packed = self._v_packed[:, :target, :]
+        self._v_scales = self._v_scales[:, :target, :]
+        self._k_signs = self._k_signs[:, :target, :]
+        self._k_packed_chunks = [self._k_packed]
+        self._k_scales_chunks = [self._k_scales]
+        self._v_packed_chunks = [self._v_packed]
+        self._v_scales_chunks = [self._v_scales]
+        self._k_signs_chunks = [self._k_signs]
+        self._flat_dirty = False
+        self.seq_len = target
+        return self.seq_len
+
+    @torch.no_grad()
     def attend(
         self,
         q: torch.Tensor,
         *,
         position: int | None = None,
         exact_full_scan: bool = False,
+        tile_size: int | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Run single-step decode GQA attention over up to 4M tokens using ONLY 2 FWHTs per head!
 
@@ -419,22 +445,52 @@ class Blackwell4MHadamardCache:
             sel_indices = torch.cat(parts, dim=-1)  # (H_q, M_attended)
 
         m_att = int(sel_indices.shape[1])
-        # Gather ONLY the M_attended packed K4/V2 rows per query head (H_q, M, ...)
-        kv_head_ids = (torch.arange(h_q, device=self.device) // self.gqa_group).unsqueeze(1).expand(h_q, m_att)
-        kp_sel = self._k_packed[kv_head_ids, sel_indices]  # (H_q, M, D/2)
-        ks_sel = self._k_scales[kv_head_ids, sel_indices]  # (H_q, M, D/G)
-        vp_sel = self._v_packed[kv_head_ids, sel_indices]  # (H_q, M, D/4)
-        vs_sel = self._v_scales[kv_head_ids, sel_indices]  # (H_q, M, D/G)
+        kv_head_base = torch.arange(h_q, device=self.device) // self.gqa_group
 
-        # Dequantize inside Hadamard domain — ZERO inverse FWHT on K or V!
-        k_rot_sel = unpack_k_int4_groups(kp_sel, ks_sel, self.cfg.group_size)  # (H_q, M, D)
-        v_rot_sel = unpack_v_int2_groups(vp_sel, vs_sel, self.cfg.group_size)  # (H_q, M, D)
+        if tile_size is not None and int(tile_size) > 0 and m_att > int(tile_size):
+            # Exact FlashAttention-3 / Milakov-Gimelshein Online-Softmax Tiling inside Hadamard domain!
+            # Peak dequantized K/V SRAM is O(tile_size) regardless of how large M_attended is!
+            ts = int(tile_size)
+            m_run = torch.full((h_q,), -float("inf"), dtype=torch.float32, device=self.device)
+            l_run = torch.zeros((h_q,), dtype=torch.float32, device=self.device)
+            o_run = torch.zeros((h_q, d), dtype=torch.float32, device=self.device)
+            n_tiles = 0
+            for t_start in range(0, m_att, ts):
+                t_end = min(m_att, t_start + ts)
+                n_tiles += 1
+                idx_t = sel_indices[:, t_start:t_end]                        # (H_q, B_t)
+                kvh_t = kv_head_base.unsqueeze(1).expand(h_q, t_end - t_start)
+                k_tile = unpack_k_int4_groups(self._k_packed[kvh_t, idx_t], self._k_scales[kvh_t, idx_t], self.cfg.group_size)
+                v_tile = unpack_v_int2_groups(self._v_packed[kvh_t, idx_t], self._v_scales[kvh_t, idx_t], self.cfg.group_size)
+                s_tile = torch.einsum("hd,hbd->hb", q_rot, k_tile) * inv_sqrt_d
+                m_tile = s_tile.amax(dim=-1)
+                m_new = torch.maximum(m_run, m_tile)
+                exp_old = torch.exp((m_run - m_new).clamp(-80.0, 0.0))
+                p_tile = torch.exp((s_tile - m_new.unsqueeze(-1)).clamp(-80.0, 0.0))
+                l_new = l_run * exp_old + p_tile.sum(dim=-1)
+                o_run = o_run * exp_old.unsqueeze(-1) + torch.einsum("hb,hbd->hd", p_tile, v_tile)
+                m_run = m_new
+                l_run = l_new
+            out_rot = o_run / l_run.clamp_min(1e-12).unsqueeze(-1)
+            flash_tiles_used = n_tiles
+        else:
+            # Gather ONLY the M_attended packed K4/V2 rows per query head (H_q, M, ...)
+            kv_head_ids = kv_head_base.unsqueeze(1).expand(h_q, m_att)
+            kp_sel = self._k_packed[kv_head_ids, sel_indices]  # (H_q, M, D/2)
+            ks_sel = self._k_scales[kv_head_ids, sel_indices]  # (H_q, M, D/G)
+            vp_sel = self._v_packed[kv_head_ids, sel_indices]  # (H_q, M, D/4)
+            vs_sel = self._v_scales[kv_head_ids, sel_indices]  # (H_q, M, D/G)
 
-        # Exact orthogonal inner product: (H q)^T (H k) == q^T k!
-        logits = torch.einsum("hd,hmd->hm", q_rot, k_rot_sel) * inv_sqrt_d
-        attn = F.softmax(logits, dim=-1)
-        # Exact linear aggregation in Hadamard domain: sum_j a_j (H v_j)
-        out_rot = torch.einsum("hm,hmd->hd", attn, v_rot_sel)
+            # Dequantize inside Hadamard domain — ZERO inverse FWHT on K or V!
+            k_rot_sel = unpack_k_int4_groups(kp_sel, ks_sel, self.cfg.group_size)  # (H_q, M, D)
+            v_rot_sel = unpack_v_int2_groups(vp_sel, vs_sel, self.cfg.group_size)  # (H_q, M, D)
+
+            # Exact orthogonal inner product: (H q)^T (H k) == q^T k!
+            logits = torch.einsum("hd,hmd->hm", q_rot, k_rot_sel) * inv_sqrt_d
+            attn = F.softmax(logits, dim=-1)
+            # Exact linear aggregation in Hadamard domain: sum_j a_j (H v_j)
+            out_rot = torch.einsum("hm,hmd->hd", attn, v_rot_sel)
+            flash_tiles_used = 1
 
         # Transform #2 (ONLY inverse FWHT on the single output vector per head!):
         out = fwht_torch(out_rot)
@@ -445,6 +501,7 @@ class Blackwell4MHadamardCache:
         telemetry = {
             "seq_len": n_tok,
             "attended_tokens": m_att,
+            "flash_online_softmax_tiles": flash_tiles_used,
             "xnor_prefilter_used": xnor_used,
             "triton_cuda_active": bool(_TRITON_AVAILABLE and self.device.type == "cuda"),
             "fwhts_per_head_actual": actual_fwhts_per_head,

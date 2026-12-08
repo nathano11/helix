@@ -677,7 +677,11 @@ def _gen_long_context_yarn_items(
                     r=100 + ((i + j) * 31) % 900,
                     h=hashlib.sha256(f"{i}:{j}".encode()).hexdigest()[:10],
                 ))
-        prompt = "\n".join(lines) + f"\n\nQuestion: {q}"
+        prompt = (
+            "Long-context 4M-token retrieval task: scan the log stream below and retrieve the exact needle value.\n"
+            + "\n".join(lines)
+            + f"\n\nQuestion: {q}"
+        )
         items.append({
             "domain": "long_context_yarn",
             "verifier": "needle_exact",

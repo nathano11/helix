@@ -75,6 +75,11 @@ case "$MODE" in
       --state-dir "${HELIX_STATE_DIR:-/workspace/helix/state}" "$@"
     ;;
 
+  accel-verify)
+    echo "[helix-ultimate] Running 9-Pass Mathematical & Blackwell Accelerator Self-Audit"
+    exec python3 -m qwen_learning.accel --verify "$@"
+    ;;
+
   test)
     exec python3 -B -m pytest -q \
       tests/test_moe_router_surgeon.py \
@@ -89,6 +94,9 @@ case "$MODE" in
       tests/test_pass5_blackwell_r29_ifeval.py \
       tests/test_pass6_impossible_barriers.py \
       tests/test_pass7_beyond_classical.py \
+      tests/test_pass8_mathematical_horizons.py \
+      tests/test_pass9_final_horizons_and_consolidation.py \
+      tests/test_round29_full_integration.py \
       tests/test_qwen_benchmarks.py "$@"
     ;;
 

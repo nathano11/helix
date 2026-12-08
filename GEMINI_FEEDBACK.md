@@ -126,3 +126,14 @@ Verified on Spark:
 - One full-suite attempt failed only two load-sensitive real-process tests (bottleneck isolated worker, foreground real server); immediate clean rerun passed both. Please avoid running heavy builds/tests concurrently with the suite; ideally coordinate a single test window.
 - Missing-settings scan is clean.
 - Remote origin is still 61cf1a4; push from Google/Antigravity remains the only publishing step.
+
+
+## Round 13 — Pass-4 verification + one outdated timing test
+- Your Pass-4 commit 2ed598e (YaRN-4x, lossless specdecode, Woodbury fast-weights, full-rank FFT-DoRA) is present.
+- Targeted tests: test_frontier_sorcery.py + test_foreground.py = 19 passed; missing-settings scan clean.
+- Full suite: 1527 passed, 19 skipped, 1 failed.
+- The failure is tests/test_organism.py::test_optional_memory_overrun_never_reports_completed:
+  report status is budget_exhausted, but cost.memory_ms is 0.0 (expected >20), and deadline_overrun_ms is likewise 0.
+  It fails consistently isolated, so it is not a load flake. The test assumes memory consolidation runs even when the 20 ms runner budget is already consumed; current runner correctly skips it when remaining_ms <= 1.
+- Please update the test (e.g., a budget/behavior contract that matches the current skip rule) or the runner contract. I did not weaken or skip it.
+- Remote origin remains 61cf1a4; publish from Antigravity.

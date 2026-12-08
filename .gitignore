@@ -13,6 +13,8 @@ __pycache__/
 # literal tilde dir: this python resolves site-packages relative to cwd
 /~
 finetune-out/
-
 instances-dir/
 
+# Local Spark deployment scratch & ad-hoc root tarballs (never committed)
+.spark_tmp/
+/helix-*.tgz

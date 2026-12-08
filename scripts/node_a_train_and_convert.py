@@ -135,10 +135,15 @@ def run_train_split_brain(state_dir: Path, *, bands: list[int] | None = None,
                     bucket.append(ep)
                     # Also emit root-schema certified record for Node B bundle transport
                     prob = {"kind": "semiprime", "n": str(it["n"]), "bits": int(it["bits"])}
+                    bundle_split = frontier_episodes.split_for(prob)
+                    if bundle_split != split_name:
+                        raise ValueError(
+                            f"Split mismatch for n={it['n']}: trainer={split_name} != bundle={bundle_split}"
+                        )
                     rec = {
                         "schema": frontier_episodes.SCHEMA,
                         "created_at": int(time.time()),
-                        "split": frontier_episodes.split_for(prob),
+                        "split": bundle_split,
                         "problem": prob,
                         "engine": "helix:siqs",
                         "action": ep["optimal_params"],
@@ -445,12 +450,22 @@ def run_train_lora_gpu(state_dir: Path, *, steps: int = 36, rank: int = 8,
         min_numel=1024,
         device="cuda",
     )
-    # Stage checksummed compressed delta into SparkLearnerBridge
+    # Stage checksummed compressed delta into SparkLearnerBridge + auditable delta_gate receipt (never auto-activated!)
+    from qwen_learning import delta_gate
     from qwen_learning.split_brain_trainer import SparkLearnerBridge
     delta_bytes = adapter_int2_path.read_bytes()
     delta_sha = hashlib.sha256(delta_bytes).hexdigest()
     bridge = SparkLearnerBridge(state_dir)
     staged = bridge.receive_weight_delta(delta_bytes, step=steps, expected_sha256=delta_sha)
+    gate_receipt = delta_gate.gate_delta(
+        staged["path"],
+        delta_sha,
+        baseline_metric=round(-val_loss_before, 6),
+        candidate_metric=round(-val_loss_after, 6),
+        min_improvement=0.02,
+        frozen_eval_touched=False,
+        state_dir=state_dir / "split-brain" / "delta-gates",
+    )
 
     base_fp32_bytes = 1_543_714_304 * 4
     report = {
@@ -477,6 +492,7 @@ def run_train_lora_gpu(state_dir: Path, *, steps: int = 36, rank: int = 8,
         "adapter_int2_cosine": int2_rep["mean_cosine"],
         "delta_compression_vs_full_1.5b_fp32": round(base_fp32_bytes / max(1, len(delta_bytes)), 1),
         "staged_delta": staged,
+        "delta_gate": gate_receipt,
         "step_losses": step_losses,
     }
     (out_dir / "train_receipt.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -66,7 +66,7 @@ def assign_split(n: int, *, salt: str = DEFAULT_SPLIT_SALT) -> str:
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
     from .frontier_episodes import split_for  # local import avoids a cycle
-    return split_for({"kind": "semiprime", "n": str(n)}, salt=salt)
+    return split_for({"kind": "semiprime", "n": str(n), "bits": n.bit_length()}, salt=salt)
 
 
 def assert_split_disjoint(train_ns: list[int], val_ns: list[int], frozen_ns: list[int],

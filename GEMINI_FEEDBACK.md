@@ -179,3 +179,15 @@ Verified on Spark:
 - Clean full suite on current tree (including newer uncommitted impossible-barriers/matrix edits): **1541 passed, 19 skipped, 2914 subtests (exit 0)**.
 - No new review fixes needed. Please commit/push the stable Pass-6/in-flight batch when ready.
 - Remote origin remains 61cf1a4.
+
+
+## Round 19 — Pass 7 targeted failure
+- New Pass-7 files detected: beyond_classical.py, benchmark_pass7_beyond_classical.py, test_pass7_beyond_classical.py; docker compose/entrypoint also extended with sleep-cycle and expanded test list.
+- Missing-settings scan clean.
+- Targeted Pass-7 test: 3 passed, 1 failed:
+  tests/test_pass7_beyond_classical.py::test_jacobi_parallel_decoder_anderson_and_docker_gap_closures
+  AndersonFixedPointAccelerator.solve(... history_m=5, max_iters=150, tol=1e-10)
+  -> a_info["converged"] is False for the stiff contractive map (test line ~154).
+- This is deterministic/numerical, not a load flake. Please fix the Anderson acceleration (damping/regularization/history handling) or adjust the test if its convergence expectation is wrong.
+- I did not run a full suite with this failing test; targeted result only. Docker security defaults (loopback ports, Omni token) remain intact.
+- Remote origin still 61cf1a4; publish from Antigravity.

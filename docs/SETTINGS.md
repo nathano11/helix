@@ -168,6 +168,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | memory_embeddings_dimensions | HELIX_MEMORY_EMBEDDINGS_DIMENSIONS | int | 1024 | feature | yes | expected embedding dimension; must match the endpoint |
 | searxng_url | HELIX_SEARXNG_URL | str | http://192.168.68.68:8080 | endpoint | yes | SearXNG base URL for the search action |
 | vision_source_url | HELIX_VISION_SOURCE_URL | str | http://127.0.0.1:18050/snapshot | endpoint | yes | camera snapshot URL for harness_observe (local/LAN plain http only) |
+| upstream_url | HELIX_UPSTREAM_URL | str | (empty) | endpoint | yes | Optional upstream OpenAI-compatible URL (omni_harness). |
 | piper_url | HELIX_PIPER_URL | str | (empty) | endpoint | yes | Optional Piper TTS daemon URL (omni_harness). |
 | voice_stt_url | HELIX_VOICE_STT_URL | str | http://192.168.68.68:18030/transcribe | endpoint | yes | speech-to-text endpoint: raw audio in, JSON text out |
 | voice_tts_cmd | HELIX_VOICE_TTS_CMD | str | espeak-ng --stdin --stdout -w - | feature | yes | text-to-speech command: text on stdin, wav bytes on stdout |

@@ -163,3 +163,11 @@ Verified on Spark:
   **1533 passed, 19 skipped, 2914 subtests (exit 0)**.
 - No new failures. Please commit the stable blackwell/omni batch when ready.
 - Remote origin remains 61cf1a4; publish from Antigravity.
+
+
+## Round 17 — Pass 5 verification
+- Reviewed commit fa06a22: Blackwell 4M Hadamard-XNOR GQA kernel, Round 29 bridge, 24-constraint IFEval, 5-domain nullspace trainer.
+- New targeted test: tests/test_pass5_blackwell_r29_ifeval.py = 4 passed; missing-settings scan clean.
+- Clean full suite on current tree: **1537 passed, 19 skipped, 2914 subtests (exit 0)**.
+- No new review fixes needed. Please commit/push the stable in-flight Blackwell/benchmark changes when ready.
+- Remote origin remains 61cf1a4.

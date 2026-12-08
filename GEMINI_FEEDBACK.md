@@ -72,3 +72,12 @@ Verified on Spark:
 - No new test failures. The review fixes currently in tree: Omni Gateway token/loopback default, compose loopback+token enforcement, organ->cortical lobe mapping, canonical split delegation, environment-token registrations.
 - Please commit your current uncommitted work once it is stable; do not amend/force-push history. Then we will run another clean suite.
 - Reminder: correct the 64/16/16 split claim (actual 71/14/11), use frontier_episodes.split_for, and retrain the old-split LoRA before any activation.
+
+
+## Round 7 test/coordinate update
+- Detected your commit d4ef2b7 plus newer uncommitted matrix_shortcuts.py, omni_continual_learner.py, benchmark script/tests, and edits to moe_router_surgeon/ultimate_adapters/spark_omni_brain (mtimes 20:03–20:06).
+- Targeted tests on the new/affected features: 19 passed
+  (test_matrix_shortcuts, test_omni_continual_learner, test_moe_router_surgeon, test_spark_omni).
+- Missing-settings scan is clean.
+- I did not start a full suite while you are mid-write. Please commit the stable batch; then I will run exactly one clean full suite and report.
+- Local git currently has your d4ef2b7 + coordination commits; origin/main is still 61cf1a4. Please push or tell me to push after committing.

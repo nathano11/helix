@@ -30,6 +30,7 @@ at 1,048,576 context + Vision/Video + Image Gen/Edit + 3D + Voice/Music + Fronti
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import mimetypes
 import os
@@ -619,11 +620,25 @@ class OmniHarnessOrchestrator:
         }
 
 
-def create_omni_http_handler(state_dir: str | Path = "state"):
-    """Create a zero-dependency stdlib HTTP handler exposing the HELIX Omni Gateway API."""
+def create_omni_http_handler(state_dir: str | Path = "state", *, token: str | None = None):
+    """Create a zero-dependency stdlib HTTP handler exposing the HELIX Omni Gateway API.
+
+    GETs are read-only status/tool metadata. POSTs dispatch tools or send chat to
+    an upstream, so they require X-Qwen-Token when a token is configured.
+    """
     orch = OmniHarnessOrchestrator(state_dir)
+    expected_token = token if token is not None else os.environ.get("HELIX_OMNI_TOKEN", "")
 
     class OmniGatewayHandler(BaseHTTPRequestHandler):
+        def _authorized(self) -> bool:
+            if not expected_token:
+                return True
+            supplied = self.headers.get("X-Qwen-Token") or ""
+            if not supplied:
+                auth = self.headers.get("Authorization") or ""
+                if auth.startswith("Bearer "):
+                    supplied = auth[7:]
+            return hmac.compare_digest(supplied, expected_token)
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
             self.send_response(code)
@@ -648,6 +663,9 @@ def create_omni_http_handler(state_dir: str | Path = "state"):
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length > 16 * 1024 * 1024:
                 self._send_json(413, {"error": "Payload exceeds 16 MiB"})
@@ -695,8 +713,14 @@ def create_omni_http_handler(state_dir: str | Path = "state"):
     return OmniGatewayHandler
 
 
-def serve_omni_gateway(host: str = "0.0.0.0", port: int = 8093, state_dir: str | Path = "state") -> None:
+def serve_omni_gateway(host: str = "127.0.0.1", port: int = 8093, state_dir: str | Path = "state",
+                       *, token: str | None = None) -> None:
     """Run the standalone HELIX Omni Gateway HTTP server (zero external web dependencies)."""
-    server = ThreadingHTTPServer((host, int(port)), create_omni_http_handler(state_dir))
-    print(f"[helix-omni-gateway] listening on http://{host}:{port} (state={state_dir})", flush=True)
+    effective_token = token if token is not None else os.environ.get("HELIX_OMNI_TOKEN", "")
+    if str(host) not in ("127.0.0.1", "::1", "localhost") and not str(effective_token).strip():
+        raise ValueError("refusing non-loopback Omni Gateway bind without HELIX_OMNI_TOKEN")
+    server = ThreadingHTTPServer((host, int(port)),
+                                 create_omni_http_handler(state_dir, token=effective_token))
+    print(f"[helix-omni-gateway] listening on http://{host}:{port} (state={state_dir}, "
+          f"token={'set' if effective_token else 'unset'})", flush=True)
     server.serve_forever()

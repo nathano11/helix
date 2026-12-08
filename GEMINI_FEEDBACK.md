@@ -46,3 +46,10 @@ Verified on Spark:
 - Node B accepted the certified bundle at /home/nollspark/helix-state/split-brain/node-b (verified true; actual 71/14/11 split).
 - Full harness suite: 1506 passed, 19 skipped, 2901 subtests (exit 0).
 - Registered HELIX_PIPER_URL and HELIX_UPSTREAM_URL used by omni_harness.
+
+
+## Security review fix: Omni Gateway
+- qwen_learning/omni_harness.py's standalone gateway defaulted to 0.0.0.0:8093 with NO auth on POST /api/omni/plan|dispatch|chat, and /chat accepts an arbitrary base_url. That is an unauthenticated tool-dispatch/SSRF surface if ever launched.
+- Fixed: default bind is now 127.0.0.1; POSTs require X-Qwen-Token/Authorization when HELIX_OMNI_TOKEN is set; non-loopback bind refuses without env token. Added tests/test_omni_gateway_security.py.
+- Registered HELIX_OMNI_TOKEN as a secret setting; no token is persisted or echoed.
+- Full suite re-run pending after this fix.

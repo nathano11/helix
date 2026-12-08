@@ -180,6 +180,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tts_voice | HELIX_TTS_VOICE | str | amy | feature | yes | TTS voice name passed to the configured voice model. |
 | tts_rate | HELIX_TTS_RATE | int | 170 | feature | yes | TTS speaking rate 50..300. |
 | voice_dir | HELIX_VOICE_DIR | str | /home/nollspark/voices | endpoint | yes | Directory containing local TTS voice models. |
+| omni_token | HELIX_OMNI_TOKEN | str | (empty) | secret | no | Bearer token required by standalone Omni Gateway POSTs; never persisted or echoed. |
 | ui_token | HELIX_UI_TOKEN | str | (empty) | secret | no | Pre-shared UI/API session token; also accepted via --token. |
 | comfy_image | HELIX_COMFY_IMAGE | str | helix-comfy:local | endpoint | yes | ComfyUI container image. |
 | comfy_data_root | HELIX_COMFY_DATA_ROOT | str | /home/nollspark/comfyui-data | endpoint | yes | ComfyUI model/data root. |

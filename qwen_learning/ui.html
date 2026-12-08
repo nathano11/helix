@@ -139,32 +139,42 @@ kbd{display:inline-block;min-width:20px;padding:2px 5px;border:1px solid var(--l
 #paletteBtn kbd{margin-left:2px}
 #accountBtn{max-width:170px}
 #accountBtn .lbl{overflow:hidden;text-overflow:ellipsis}
-nav.menu{position:absolute;z-index:30;min-width:220px;max-height:min(70dvh,560px);overflow:auto;padding:4px;
+nav.menu{position:absolute;z-index:30;min-width:236px;max-height:min(74dvh,580px);overflow:auto;padding:4px;
   background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);animation:pop .16s var(--ease)}
-nav.menu button{display:flex;justify-content:flex-start;width:100%;border:0;min-height:36px;padding:0 10px;text-align:left}
+nav.menu button{display:flex;align-items:center;justify-content:flex-start;gap:9px;width:100%;border:0;min-height:36px;padding:0 10px;text-align:left}
+nav.menu button .ic{width:15px;height:15px;color:var(--muted);transition:color .14s var(--ease)}
 nav.menu button:hover:not(:disabled),nav.menu button:focus-visible,nav.menu button[aria-selected=true]{background:var(--accent);color:var(--on-accent);outline:0}
+nav.menu button:hover:not(:disabled) .ic,nav.menu button:focus-visible .ic,nav.menu button[aria-selected=true] .ic{color:var(--on-accent)}
 nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f-body);letter-spacing:0;text-transform:none;opacity:.72}
 #menu{right:12px;top:calc(100% + 6px)}
+#menu [data-mobile-only]{display:none}
 #body{display:flex;flex:1;min-height:0;position:relative}
 
-/* ---------- sidebar ---------- */
+/* ---------- sidebar (chat history only) ---------- */
 #sidebar{display:flex;flex-direction:column;flex:none;width:286px;min-height:0;border-right:1px solid var(--line);background:var(--bg-2);
   transition:margin-left .3s var(--ease),transform .3s var(--ease)}
 #workspace.nav-closed #sidebar{margin-left:-286px}
 #sideTop{display:grid;gap:8px;padding:12px}
 #newChatBtn{width:100%;min-height:38px;justify-content:space-between}
-#chatSearch{width:100%;font-size:13.5px}
-.side-scroll{flex:1;min-height:0;overflow:auto;padding:0 0 10px}
-.side-label{display:flex;align-items:center;gap:8px;padding:14px 14px 6px}
+.search-wrap{position:relative;display:flex;align-items:center}
+.search-wrap .ic{position:absolute;left:10px;width:14px;height:14px;color:var(--faint);pointer-events:none}
+#chatSearch{width:100%;padding-left:32px;font-size:13.5px}
+.side-scroll{flex:1;min-height:0;overflow:auto;padding:0 0 12px}
+.side-label{display:flex;align-items:center;gap:7px;padding:12px 14px 6px}
+.side-label .ic{width:13px;height:13px;color:var(--faint)}
 .side-label::after{content:"";flex:1;height:1px;background:var(--line)}
+#chatCount{font:400 10.5px/1 var(--f-mono);letter-spacing:.04em;color:var(--faint)}
 #chatList{display:flex;flex-direction:column}
 #chatList .hint{margin:0;padding:6px 14px 10px}
 .chat-item{position:relative;display:flex}
-.chat-item .chat-open{flex:1;min-width:0;display:block;min-height:36px;padding:8px 12px 8px 12px;border:0;border-left:2px solid transparent;
-  font:400 13.5px/1.35 var(--f-body);letter-spacing:0;text-transform:none;text-align:left;color:var(--muted);
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-item .chat-open{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:36px;padding:8px 12px;border:0;border-left:2px solid transparent;
+  font:400 13.5px/1.35 var(--f-body);letter-spacing:0;text-transform:none;text-align:left;color:var(--muted)}
+.chat-item .chat-open .ic{width:13px;height:13px;color:var(--faint);transition:color .14s var(--ease)}
+.chat-item .chat-open .chat-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chat-item .chat-open:hover:not(:disabled){background:var(--hover);color:var(--ink)}
+.chat-item .chat-open:hover:not(:disabled) .ic{color:var(--ink)}
 .chat-item .chat-open[aria-current=true]{background:var(--field);color:var(--ink);border-left-color:var(--dna-red)}
+.chat-item .chat-open[aria-current=true] .ic{color:var(--dna-red)}
 .chat-item .chat-del{position:absolute;right:0;top:0;bottom:0;min-height:0;padding:0 10px;border:0;background:var(--hover);opacity:0;font-size:11px}
 .chat-item:hover .chat-del,.chat-item .chat-del:focus-visible{opacity:1}
 .chat-item .chat-del .ic{width:13px;height:13px}
@@ -174,9 +184,6 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .day{margin:0;padding:10px 14px 4px;font:400 10.5px/1 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
 .menu-head{padding:8px 10px 3px;font:600 10px/1.2 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
 .menu-head:not(:first-child){margin-top:4px;padding-top:9px;border-top:1px solid var(--line)}
-#sideFoot{display:flex;align-items:center;gap:8px;flex:none;padding:10px 12px;border-top:1px solid var(--line)}
-#sideIdentity{flex:1;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11px/1.3 var(--f-mono);text-transform:uppercase;letter-spacing:.04em;color:var(--muted)}
-#exportChatBtn{min-height:30px;padding:0 10px}
 #scrim{position:absolute;inset:0;z-index:18;background:var(--scrim);border:0;min-height:0;padding:0;cursor:default}
 
 /* ---------- conversation ---------- */
@@ -307,8 +314,10 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #suggest{display:none;flex-wrap:wrap;justify-content:center;align-items:center;gap:0 2px;padding-top:8px;padding-bottom:4px}
 #panel-chat.empty #suggest{display:flex}
 #suggest .lead{margin-right:8px;font:400 10.5px/1 var(--f-mono);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
-#suggest button{min-height:28px;padding:0 9px;border:0;font:400 12px/1 var(--f-mono);letter-spacing:.01em;text-transform:none;color:var(--muted)}
+#suggest button{min-height:28px;padding:0 9px;gap:6px;border:0;font:400 12px/1 var(--f-mono);letter-spacing:.01em;text-transform:none;color:var(--muted)}
+#suggest button .ic{width:13px;height:13px;color:var(--faint);transition:color .14s var(--ease)}
 #suggest button:hover:not(:disabled){background:transparent;color:var(--ink);text-decoration:underline;text-decoration-color:var(--dna-blue);text-underline-offset:5px}
+#suggest button:hover:not(:disabled) .ic{color:var(--dna-blue)}
 #jump{position:absolute;left:50%;bottom:160px;z-index:4;transform:translateX(-50%);min-height:30px;background:var(--panel);box-shadow:var(--shadow)}
 #jump:active:not(:disabled){transform:translateX(-50%) translateY(1px)}
 #drop{position:absolute;inset:10px;z-index:8;display:grid;place-items:center;border:2px dashed var(--accent-ink);background:var(--scrim);
@@ -329,6 +338,7 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .actions button{min-height:32px;padding:0 10px;border-color:transparent;color:var(--muted)}
 .actions button:hover:not(:disabled){color:var(--ink)}
 .actions .toggle .pip{width:6px;height:6px;background:var(--faint);transition:background-color .16s}
+.actions .toggle .ic{width:14px;height:14px}
 .actions .toggle[aria-pressed=true]{color:var(--ink)}
 .actions .toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
 #mic.rec{color:#fff;background:var(--red)}
@@ -358,19 +368,25 @@ dialog::backdrop{background:rgba(6,6,16,.74)}
 #modal.wide{width:min(1180px,96vw);height:92dvh}
 #modal.small{width:min(500px,calc(100vw - 32px));height:min(740px,92dvh)}
 #modal header{display:flex;align-items:center;gap:10px;flex:none;height:50px;padding:0 8px 0 18px;border-bottom:1px solid var(--line)}
-#modal header::before{content:"";width:8px;height:8px;background:var(--dna-red);box-shadow:12px 0 0 var(--dna-blue);margin-right:12px}
-#mtitle{flex:1;margin:0;font:400 21px/1 var(--f-display);font-stretch:75%;letter-spacing:.1em;text-transform:uppercase}
+#modal header::before{content:"";width:8px;height:8px;background:var(--dna-red);box-shadow:12px 0 0 var(--dna-blue);margin-right:10px;flex:none}
+#micon{display:inline-flex;align-items:center;color:var(--accent-ink);flex:none}
+#micon:empty{display:none}
+#mtitle{flex:1;margin:0;font:400 21px/1 var(--f-display);font-stretch:75%;letter-spacing:.1em;text-transform:uppercase;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mpopout{display:inline-flex;align-items:center;justify-content:center;width:34px;min-width:34px;height:34px;color:var(--muted);border:1px solid transparent;text-decoration:none;transition:background-color .14s var(--ease),color .14s var(--ease)}
+#mpopout:hover{background:var(--hover);color:var(--ink)}
 #frame{flex:1;width:100%;min-height:0;border:0;background:var(--panel)}
 #palette{width:min(640px,calc(100vw - 24px));max-height:none;margin-top:13vh;border:2px solid var(--accent-ink);overflow:visible}
 #palette[open]{animation:pop .18s var(--ease)}
 #paletteInput{display:block;width:100%;min-height:48px;padding:0 16px;border:0;border-bottom:1px solid var(--line);background:transparent;font-size:16px}
 #paletteInput:focus-visible{outline:0}
 #paletteList{max-height:min(52dvh,430px);overflow:auto;padding:4px}
-#paletteList button{display:flex;justify-content:flex-start;gap:10px;width:100%;min-height:38px;padding:0 12px;border:0;
+#paletteList button{display:flex;align-items:center;justify-content:flex-start;gap:10px;width:100%;min-height:38px;padding:0 12px;border:0;
   font:400 14px/1.2 var(--f-body);letter-spacing:0;text-transform:none;text-align:left}
+#paletteList button .ic{width:15px;height:15px;color:var(--muted)}
 #paletteList button .nm{overflow:hidden;text-overflow:ellipsis}
 #paletteList button small{margin-left:auto;padding-left:14px;font:600 10px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;opacity:.7}
 #paletteList button[aria-selected=true]{background:var(--accent);color:var(--on-accent)}
+#paletteList button[aria-selected=true] .ic{color:var(--on-accent)}
 #paletteList .hint{margin:0;padding:14px 12px}
 #paletteFoot{display:flex;gap:16px;padding:8px 14px;border-top:1px solid var(--line);font:400 11px/1 var(--f-mono);text-transform:uppercase;letter-spacing:.04em;color:var(--faint)}
 
@@ -391,14 +407,21 @@ dialog::backdrop{background:rgba(6,6,16,.74)}
 .panel-body textarea{display:block;width:100%;margin-top:8px;font:14px/1.55 var(--f-body)}
 .panel-body textarea#mediaWorkflow{font:12px/1.5 var(--f-mono)}
 .panel-body details{border-bottom:1px solid var(--line)}
-.panel-body summary{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer;list-style:none;
+.panel-body summary{display:flex;align-items:center;gap:9px;min-height:44px;cursor:pointer;list-style:none;
   font:600 12.5px/1 var(--f-display);font-stretch:88%;letter-spacing:.14em;text-transform:uppercase}
+.panel-body summary .ic{width:14px;height:14px;color:var(--accent-ink)}
 .panel-body summary::-webkit-details-marker{display:none}
 .panel-body summary::before{content:"+";width:14px;font:400 16px/1 var(--f-mono);color:var(--accent-ink)}
 .panel-body details[open]>summary::before{content:"-"}
 .panel-body details>div,.panel-body details>p,.panel-body details>blockquote{margin-left:24px}
 .panel-body details>div{padding-bottom:14px}
 .panel-body blockquote{margin:.5rem 0 .2rem 24px;padding-left:12px;border-left:2px solid var(--accent-ink);color:var(--muted)}
+.omni-art{border:1px solid var(--line);background:var(--bg-2);padding:10px 12px;display:grid;gap:8px}
+.omni-art-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.omni-art img{max-width:256px;width:100%;border:1px solid var(--line-2);background:var(--bg-deep);display:block;image-rendering:auto}
+.omni-art audio{width:100%}
+.omni-dl{display:inline-flex;align-items:center;gap:5px;font:600 11px/1 var(--f-display);letter-spacing:.1em;text-transform:uppercase;text-decoration:none}
+.omni-dl .ic{width:13px;height:13px}
 #panelError{position:sticky;top:0;z-index:5}
 #panelError:empty{display:none}
 #panelError:not(:empty){margin:0 0 16px;padding:10px 12px;border:1px solid var(--line-2);border-left:3px solid var(--accent-ink);background:var(--bg-2)}
@@ -412,7 +435,9 @@ article.note h3{margin:0 0 .4rem;font:600 16px/1.3 var(--f-body);letter-spacing:
 .tabs{display:flex;flex-wrap:nowrap;gap:0;margin:0 0 22px;border-bottom:1px solid var(--line-2);overflow-x:auto;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tabs button{flex:none;min-height:38px;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;color:var(--muted)}
+.tabs button .ic{width:14px;height:14px;color:var(--faint)}
 .tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--dna-red)}
+.tabs button[aria-selected=true] .ic{color:var(--dna-red)}
 .swatches{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:.6rem 0 1rem}
 .swatch{display:grid;justify-items:start;gap:8px;height:auto;padding:10px}
 .swatch i{display:block;width:100%;height:34px;border:1px solid var(--line-2)}
@@ -497,6 +522,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   #brand{font-size:23px;gap:8px;margin-right:2px}
   #brand .dna{width:32px;height:32px}
   #paletteBtn{display:none}
+  #menu [data-mobile-only]{display:flex}
   #status{padding:0 8px}
   #accountBtn{max-width:104px;padding:0 10px}
   #menuBtn{padding:0 10px}
@@ -556,37 +582,50 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   <symbol id="i-layers" viewBox="0 0 16 16"><path d="M8 2.5l6 3-6 3-6-3zM2 8.5l6 3 6-3M2 11l6 3 6-3"/></symbol>
   <symbol id="i-db" viewBox="0 0 16 16"><path d="M3 4.2c0-1 2.2-1.7 5-1.7s5 .7 5 1.7-2.2 1.7-5 1.7-5-.7-5-1.7zM3 4.2v7.6c0 1 2.2 1.7 5 1.7s5-.7 5-1.7V4.2M3 8c0 1 2.2 1.7 5 1.7s5-.7 5-1.7"/></symbol>
   <symbol id="i-pulse" viewBox="0 0 16 16"><path d="M1.5 8h3l2-4.5 3 9 2-4.5h3"/></symbol>
-  <symbol id="i-chart" viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 13V8.5M8 13V3.5M11.5 13V6.5"/></symbol>
   <symbol id="i-tree" viewBox="0 0 16 16"><path d="M6.5 2h3v3h-3zM8 5v3M3.5 11V8h9v3M2 11h3v3H2zM6.5 11h3v3h-3zM11 11h3v3h-3z"/></symbol>
   <symbol id="i-image" viewBox="0 0 16 16"><path d="M2.5 3h11v10h-11zM2.5 10.5L6 7l3 3 2-2 2.5 2.5"/></symbol>
   <symbol id="i-grid" viewBox="0 0 16 16"><path d="M2.5 2.5H7V7H2.5zM9 2.5h4.5V7H9zM2.5 9H7v4.5H2.5zM9 9h4.5v4.5H9z"/></symbol>
   <symbol id="i-shape" viewBox="0 0 16 16"><path d="M8 2.5l5.8 10.5H2.2z"/></symbol>
   <symbol id="i-spark" viewBox="0 0 16 16"><path d="M8 2v3.2M8 10.8V14M2 8h3.2M10.8 8H14M3.8 3.8L6 6M10 10l2.2 2.2M12.2 3.8L10 6M6 10l-2.2 2.2"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM6 2.5v11"/></symbol>
+  <symbol id="i-history" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 0 0 0-11zM8 5v3l2.2 1.4"/></symbol>
+  <symbol id="i-users" viewBox="0 0 16 16"><path d="M6 3a2.2 2.2 0 1 0 0 4.4A2.2 2.2 0 0 0 6 3zM1.8 13.5c.4-2.2 2-3.4 4.2-3.4s3.8 1.2 4.2 3.4M11 4a1.8 1.8 0 1 1 0 3.6M11.4 10.3c1.5.2 2.5 1.1 2.8 3.2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v7.5M5 7.5L8 10.5l3-3M2.5 11.5v2h11v-2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 16 16"><path d="M5.2 5.2a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 0 0 0-5.6zM8 8h6M11.5 8v2.2M13.5 8v1.6"/></symbol>
+  <symbol id="i-external" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5L7.5 8.5M12 9v4.5H2.5V4H7"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 16 16"><path d="M6.5 2.5H3v11h3.5M10.5 5L13.5 8l-3 3M6.5 8h7"/></symbol>
+  <symbol id="i-text" viewBox="0 0 16 16"><path d="M2.5 3.5h11M2.5 7h11M2.5 10.5h7.5M2.5 13.5h5"/></symbol>
+  <symbol id="i-video" viewBox="0 0 16 16"><path d="M2 3.5h12v9H2zM6.8 6l3.4 2-3.4 2z"/></symbol>
+  <symbol id="i-music" viewBox="0 0 16 16"><path d="M6 11.5V4l7-1.2v7.2M6 11.5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0zM13 10a1.5 1.5 0 1 1-3 0a1.5 1.5 0 0 1 3 0z"/></symbol>
+  <symbol id="i-cube" viewBox="0 0 16 16"><path d="M8 2l5.2 3v6L8 14l-5.2-3V5zM2.8 5L8 8l5.2-3M8 8v6"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 16 16"><path d="M4.5 4.5h7v7h-7zM6.5 2v2.5M9.5 2v2.5M6.5 11.5V14M9.5 11.5V14M2 6.5h2.5M2 9.5h2.5M11.5 6.5H14M11.5 9.5H14"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 0 0 0-11zM8 2.5v11M8 5.2h3.8M8 8h4.5M8 10.8h3.5"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 0 0 0-11zM2.8 8h10.4M8 2.5c1.8 1.5 2.4 3.5 2.4 5.5s-.6 4-2.4 5.5M8 2.5C6.2 4 5.6 6 5.6 8s.6 4 2.4 5.5"/></symbol>
+  <symbol id="i-target" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 0 0 0-11zM8 5.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5zM8 1v2M8 13v2M1 8h2M13 8h2"/></symbol>
 </svg>
 <div id="workspace">
   <div id="strand" aria-hidden="true"></div>
   <header id="bar">
     <a id="skip" class="skip" href="#input">Skip to the message box</a>
-    <button type="button" id="navToggle" class="icon-btn quiet" aria-controls="sidebar" aria-expanded="true" aria-label="Chats and workspace" title="Chats and workspace"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg></button>
+    <button type="button" id="navToggle" class="icon-btn quiet" aria-controls="sidebar" aria-expanded="true" aria-label="Chat history" title="Toggle chat history"><svg class="ic" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
     <button type="button" id="brand" title="New chat" aria-label="HELIX, new chat"><svg class="dna" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><g transform="rotate(35 18 18) translate(6 -8)"><g class="dna-spin"><path class="dna-b dna-back" d="M4.4 -34.4L4.7 -33.4L5.6 -32.4L7 -31.4L8.8 -30.4L10.9 -29.4L13.1 -28.4L15.2 -27.4L17 -26.4L18.4 -25.4L19.3 -24.4L19.6 -23.4L19.6 -20.6L19.3 -21.6L18.4 -22.6L17 -23.6L15.2 -24.6L13.1 -25.6L10.9 -26.6L8.8 -27.6L7 -28.6L5.6 -29.6L4.7 -30.6L4.4 -31.6ZM4.4 -12.4L4.7 -11.4L5.6 -10.4L7 -9.4L8.8 -8.4L10.9 -7.4L13.1 -6.4L15.2 -5.4L17 -4.4L18.4 -3.4L19.3 -2.4L19.6 -1.4L19.6 1.4L19.3 0.4L18.4 -0.6L17 -1.6L15.2 -2.6L13.1 -3.6L10.9 -4.6L8.8 -5.6L7 -6.6L5.6 -7.6L4.7 -8.6L4.4 -9.6ZM4.4 9.6L4.7 10.6L5.6 11.6L7 12.6L8.8 13.6L10.9 14.6L13.1 15.6L15.2 16.6L17 17.6L18.4 18.6L19.3 19.6L19.6 20.6L19.6 23.4L19.3 22.4L18.4 21.4L17 20.4L15.2 19.4L13.1 18.4L10.9 17.4L8.8 16.4L7 15.4L5.6 14.4L4.7 13.4L4.4 12.4ZM4.4 31.6L4.7 32.6L5.6 33.6L7 34.6L8.8 35.6L10.9 36.6L13.1 37.6L15.2 38.6L17 39.6L18.4 40.6L19.3 41.6L19.6 42.6L19.6 45.4L19.3 44.4L18.4 43.4L17 42.4L15.2 41.4L13.1 40.4L10.9 39.4L8.8 38.4L7 37.4L5.6 36.4L4.7 35.4L4.4 34.4ZM4.4 53.6L4.7 54.6L5.6 55.6L7 56.6L8.8 57.6L10.9 58.6L13.1 59.6L15.2 60.6L17 61.6L18.4 62.6L19.3 63.6L19.6 64.6L19.6 67.4L19.3 66.4L18.4 65.4L17 64.4L15.2 63.4L13.1 62.4L10.9 61.4L8.8 60.4L7 59.4L5.6 58.4L4.7 57.4L4.4 56.4Z"/><path class="dna-a dna-back" d="M4.4 -23.4L4.7 -22.4L5.6 -21.4L7 -20.4L8.8 -19.4L10.9 -18.4L13.1 -17.4L15.2 -16.4L17 -15.4L18.4 -14.4L19.3 -13.4L19.6 -12.4L19.6 -9.6L19.3 -10.6L18.4 -11.6L17 -12.6L15.2 -13.6L13.1 -14.6L10.9 -15.6L8.8 -16.6L7 -17.6L5.6 -18.6L4.7 -19.6L4.4 -20.6ZM4.4 -1.4L4.7 -0.4L5.6 0.6L7 1.6L8.8 2.6L10.9 3.6L13.1 4.6L15.2 5.6L17 6.6L18.4 7.6L19.3 8.6L19.6 9.6L19.6 12.4L19.3 11.4L18.4 10.4L17 9.4L15.2 8.4L13.1 7.4L10.9 6.4L8.8 5.4L7 4.4L5.6 3.4L4.7 2.4L4.4 1.4ZM4.4 20.6L4.7 21.6L5.6 22.6L7 23.6L8.8 24.6L10.9 25.6L13.1 26.6L15.2 27.6L17 28.6L18.4 29.6L19.3 30.6L19.6 31.6L19.6 34.4L19.3 33.4L18.4 32.4L17 31.4L15.2 30.4L13.1 29.4L10.9 28.4L8.8 27.4L7 26.4L5.6 25.4L4.7 24.4L4.4 23.4ZM4.4 42.6L4.7 43.6L5.6 44.6L7 45.6L8.8 46.6L10.9 47.6L13.1 48.6L15.2 49.6L17 50.6L18.4 51.6L19.3 52.6L19.6 53.6L19.6 56.4L19.3 55.4L18.4 54.4L17 53.4L15.2 52.4L13.1 51.4L10.9 50.4L8.8 49.4L7 48.4L5.6 47.4L4.7 46.4L4.4 45.4ZM4.4 64.6L4.7 65.6L5.6 66.6L7 67.6L8.8 68.6L10.9 69.6L13.1 70.6L15.2 71.6L17 72.6L18.4 73.6L19.3 74.6L19.6 75.6L19.6 78.4L19.3 77.4L18.4 76.4L17 75.4L15.2 74.4L13.1 73.4L10.9 72.4L8.8 71.4L7 70.4L5.6 69.4L4.7 68.4L4.4 67.4Z"/><path class="dna-rung-a" d="M18.6 -34.8H12M18.6 -31.2H12M5.4 -23.8H12M5.4 -20.2H12M18.6 -12.8H12M18.6 -9.2H12M5.4 -1.8H12M5.4 1.8H12M18.6 9.2H12M18.6 12.8H12M5.4 20.2H12M5.4 23.8H12M18.6 31.2H12M18.6 34.8H12M5.4 42.2H12M5.4 45.8H12M18.6 53.2H12M18.6 56.8H12M5.4 64.2H12M5.4 67.8H12M18.6 75.2H12M18.6 78.8H12"/><path class="dna-rung-b" d="M12 -34.8H5.4M12 -31.2H5.4M12 -23.8H18.6M12 -20.2H18.6M12 -12.8H5.4M12 -9.2H5.4M12 -1.8H18.6M12 1.8H18.6M12 9.2H5.4M12 12.8H5.4M12 20.2H18.6M12 23.8H18.6M12 31.2H5.4M12 34.8H5.4M12 42.2H18.6M12 45.8H18.6M12 53.2H5.4M12 56.8H5.4M12 64.2H18.6M12 67.8H18.6M12 75.2H5.4M12 78.8H5.4"/><path class="dna-b" d="M19.6 -23.4L19.3 -22.4L18.4 -21.4L17 -20.4L15.2 -19.4L13.1 -18.4L10.9 -17.4L8.8 -16.4L7 -15.4L5.6 -14.4L4.7 -13.4L4.4 -12.4L4.4 -9.6L4.7 -10.6L5.6 -11.6L7 -12.6L8.8 -13.6L10.9 -14.6L13.1 -15.6L15.2 -16.6L17 -17.6L18.4 -18.6L19.3 -19.6L19.6 -20.6ZM19.6 -1.4L19.3 -0.4L18.4 0.6L17 1.6L15.2 2.6L13.1 3.6L10.9 4.6L8.8 5.6L7 6.6L5.6 7.6L4.7 8.6L4.4 9.6L4.4 12.4L4.7 11.4L5.6 10.4L7 9.4L8.8 8.4L10.9 7.4L13.1 6.4L15.2 5.4L17 4.4L18.4 3.4L19.3 2.4L19.6 1.4ZM19.6 20.6L19.3 21.6L18.4 22.6L17 23.6L15.2 24.6L13.1 25.6L10.9 26.6L8.8 27.6L7 28.6L5.6 29.6L4.7 30.6L4.4 31.6L4.4 34.4L4.7 33.4L5.6 32.4L7 31.4L8.8 30.4L10.9 29.4L13.1 28.4L15.2 27.4L17 26.4L18.4 25.4L19.3 24.4L19.6 23.4ZM19.6 42.6L19.3 43.6L18.4 44.6L17 45.6L15.2 46.6L13.1 47.6L10.9 48.6L8.8 49.6L7 50.6L5.6 51.6L4.7 52.6L4.4 53.6L4.4 56.4L4.7 55.4L5.6 54.4L7 53.4L8.8 52.4L10.9 51.4L13.1 50.4L15.2 49.4L17 48.4L18.4 47.4L19.3 46.4L19.6 45.4ZM19.6 64.6L19.3 65.6L18.4 66.6L17 67.6L15.2 68.6L13.1 69.6L10.9 70.6L8.8 71.6L7 72.6L5.6 73.6L4.7 74.6L4.4 75.6L4.4 78.4L4.7 77.4L5.6 76.4L7 75.4L8.8 74.4L10.9 73.4L13.1 72.4L15.2 71.4L17 70.4L18.4 69.4L19.3 68.4L19.6 67.4Z"/><path class="dna-a" d="M19.6 -34.4L19.3 -33.4L18.4 -32.4L17 -31.4L15.2 -30.4L13.1 -29.4L10.9 -28.4L8.8 -27.4L7 -26.4L5.6 -25.4L4.7 -24.4L4.4 -23.4L4.4 -20.6L4.7 -21.6L5.6 -22.6L7 -23.6L8.8 -24.6L10.9 -25.6L13.1 -26.6L15.2 -27.6L17 -28.6L18.4 -29.6L19.3 -30.6L19.6 -31.6ZM19.6 -12.4L19.3 -11.4L18.4 -10.4L17 -9.4L15.2 -8.4L13.1 -7.4L10.9 -6.4L8.8 -5.4L7 -4.4L5.6 -3.4L4.7 -2.4L4.4 -1.4L4.4 1.4L4.7 0.4L5.6 -0.6L7 -1.6L8.8 -2.6L10.9 -3.6L13.1 -4.6L15.2 -5.6L17 -6.6L18.4 -7.6L19.3 -8.6L19.6 -9.6ZM19.6 9.6L19.3 10.6L18.4 11.6L17 12.6L15.2 13.6L13.1 14.6L10.9 15.6L8.8 16.6L7 17.6L5.6 18.6L4.7 19.6L4.4 20.6L4.4 23.4L4.7 22.4L5.6 21.4L7 20.4L8.8 19.4L10.9 18.4L13.1 17.4L15.2 16.4L17 15.4L18.4 14.4L19.3 13.4L19.6 12.4ZM19.6 31.6L19.3 32.6L18.4 33.6L17 34.6L15.2 35.6L13.1 36.6L10.9 37.6L8.8 38.6L7 39.6L5.6 40.6L4.7 41.6L4.4 42.6L4.4 45.4L4.7 44.4L5.6 43.4L7 42.4L8.8 41.4L10.9 40.4L13.1 39.4L15.2 38.4L17 37.4L18.4 36.4L19.3 35.4L19.6 34.4ZM19.6 53.6L19.3 54.6L18.4 55.6L17 56.6L15.2 57.6L13.1 58.6L10.9 59.6L8.8 60.6L7 61.6L5.6 62.6L4.7 63.6L4.4 64.6L4.4 67.4L4.7 66.4L5.6 65.4L7 64.4L8.8 63.4L10.9 62.4L13.1 61.4L15.2 60.4L17 59.4L18.4 58.4L19.3 57.4L19.6 56.4Z"/></g></g></svg><span>HELIX</span></button>
     <div id="status" data-state="idle"><i class="led" aria-hidden="true"></i><span id="statusText">Ready</span><span id="statusModel"></span></div>
     <span class="grow"></span>
     <button type="button" id="paletteBtn" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span class="lbl">Search</span><kbd id="paletteKey">Ctrl K</kbd></button>
     <button type="button" id="accountBtn"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span class="lbl" id="accountLabel">Sign in</span></button>
-    <button type="button" id="menuBtn" aria-controls="menu" aria-expanded="false">Menu</button>
-    <nav class="menu" id="menu" aria-label="Workspace" hidden></nav>
+    <button type="button" id="menuBtn" aria-controls="menu" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg><span class="lbl">Menu</span></button>
+    <nav class="menu" id="menu" aria-label="Workspace" hidden><div id="menuItems"></div><div class="menu-head">Actions</div><button type="button" id="exportChatBtn" title="Download this conversation as Markdown"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span>Export chat</span></button><button type="button" id="mobilePaletteBtn" data-mobile-only="1" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search everything</span></button></nav>
   </header>
   <div id="body">
-    <aside id="sidebar" aria-label="Chats">
+    <aside id="sidebar" aria-label="Chat history">
       <div id="sideTop">
         <button type="button" id="newChatBtn" class="primary"><span>New chat</span><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
-        <input id="chatSearch" type="search" placeholder="Search chats" aria-label="Search chats" maxlength="80" autocomplete="off">
+        <div class="search-wrap"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input id="chatSearch" type="search" placeholder="Search chat history" aria-label="Search chats" maxlength="80" autocomplete="off"></div>
       </div>
       <div class="side-scroll">
-        <div class="side-label label">Chats</div>
+        <div class="side-label label"><svg class="ic" aria-hidden="true"><use href="#i-history"/></svg><span>Chat history</span><span id="chatCount"></span></div>
         <div id="chatList"></div>
       </div>
-      <div id="sideFoot"><p id="sideIdentity">Signed out</p><button type="button" id="exportChatBtn" title="Download this conversation as Markdown">Export</button></div>
     </aside>
     <button type="button" id="scrim" aria-label="Close the sidebar" tabindex="-1" hidden></button>
     <main id="panel-chat" class="empty">
@@ -608,8 +647,8 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <button type="button" id="attach" title="Attach images, text or code files" aria-label="Attach files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach</span></button>
             <button type="button" id="mic" title="Voice input" aria-label="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Mic</span></button>
             <button type="button" id="commandBtn" title="Commands" aria-label="Commands" aria-expanded="false" aria-controls="commands"><svg class="ic" aria-hidden="true"><use href="#i-slash"/></svg><span class="lbl">Commands</span></button>
-            <button type="button" id="thinkBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><span>Think</span></button>
-            <button type="button" id="toolsBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><span>Tools</span></button>
+            <button type="button" id="thinkBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
+            <button type="button" id="toolsBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
             <button id="send" type="submit" disabled><span>Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
             <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span>Stop</span></button>
           </div>
@@ -628,16 +667,16 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       </div>
       <div id="suggest" aria-label="Suggestions">
         <span class="lead" aria-hidden="true">Try</span>
-        <button type="button" data-send="What tools do you have, and what can you do with them? Give me a short tour.">What can you do?</button>
-        <button type="button" data-fill="Search the web for ">Search the web</button>
-        <button type="button" data-fill="Help me plan a goal: ">Plan a goal</button>
-        <button type="button" data-panel="Status">System status</button>
+        <button type="button" data-send="What tools do you have, and what can you do with them? Give me a short tour."><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>What can you do?</span></button>
+        <button type="button" data-fill="Search the web for "><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span>Search the web</span></button>
+        <button type="button" data-fill="Help me plan a goal: "><svg class="ic" aria-hidden="true"><use href="#i-target"/></svg><span>Plan a goal</span></button>
+        <button type="button" data-panel="Status"><svg class="ic" aria-hidden="true"><use href="#i-pulse"/></svg><span>System status</span></button>
       </div>
       <div id="drop" hidden>Drop files to attach</div>
     </main>
   </div>
 </div>
-<dialog id="modal" aria-labelledby="mtitle"><header><h2 id="mtitle"></h2><button id="mclose" type="button" class="quiet">Close</button></header><iframe id="frame" title="Workspace panel"></iframe></dialog>
+<dialog id="modal" aria-labelledby="mtitle"><header><span id="micon" aria-hidden="true"></span><h2 id="mtitle"></h2><a id="mpopout" title="Open full page" aria-label="Open full page" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg></a><button id="mclose" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg><span>Close</span></button></header><iframe id="frame" title="Workspace panel"></iframe></dialog>
 <dialog id="palette" aria-label="Command palette">
   <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search commands, panels and chats" autocomplete="off" spellcheck="false" maxlength="120">
   <div id="paletteList" role="listbox" aria-label="Results"></div>
@@ -646,16 +685,16 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 
 <template id="settingsView">
   <div class="tabs" role="tablist" aria-label="Settings sections">
-    <button type="button" role="tab" data-tab="chat" aria-selected="true">Model &amp; Omni</button>
-    <button type="button" role="tab" data-tab="voice" aria-selected="false">Voice I/O</button>
-    <button type="button" role="tab" data-tab="look" aria-selected="false">Appearance</button>
-    <button type="button" role="tab" data-tab="system" aria-selected="false">System</button>
+    <button type="button" role="tab" data-tab="chat" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Model &amp; Omni</span></button>
+    <button type="button" role="tab" data-tab="voice" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Voice I/O</span></button>
+    <button type="button" role="tab" data-tab="look" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-theme"/></svg><span>Appearance</span></button>
+    <button type="button" role="tab" data-tab="system" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>System</span></button>
   </div>
   <div class="pane" data-pane="chat" role="tabpanel">
     <h3>One Linked Omni Brain</h3>
     <p class="hint">Fine-tune every lobe of the unified Omni model from one place. Changes save automatically on this device.</p>
     <details class="set-group" open>
-      <summary>Text &amp; 4M Context</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-text"/></svg><span>Text &amp; 4M Context</span></summary>
       <div>
         <label class="field" for="temperature">Creativity<input id="temperature" type="number" min="0" max="2" step="any" placeholder="0.60 (server default)" inputmode="decimal"><small class="hint">0 is precise and repeatable, 1 is more varied. Leave empty to use the server default under System.</small></label>
         <div class="omni-grid">
@@ -670,7 +709,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       </div>
     </details>
     <details class="set-group">
-      <summary>Picture Generation</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-image"/></svg><span>Picture Generation</span></summary>
       <div class="omni-grid">
         <label class="field">Picture temperature<input id="omniImageTemp" type="number" min="0" max="2" step="0.05" inputmode="decimal"></label>
         <label class="field">Guidance (CFG)<input id="omniImageGuidance" type="number" min="0.5" max="15" step="0.5" inputmode="decimal"></label>
@@ -680,7 +719,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       </div>
     </details>
     <details class="set-group">
-      <summary>Video Generation</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-video"/></svg><span>Video Generation</span></summary>
       <div class="omni-grid">
         <label class="field">Video temperature<input id="omniVideoTemp" type="number" min="0" max="2" step="0.05" inputmode="decimal"></label>
         <label class="field">Guidance (CFG)<input id="omniVideoGuidance" type="number" min="0.5" max="15" step="0.5" inputmode="decimal"></label>
@@ -691,7 +730,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       </div>
     </details>
     <details class="set-group">
-      <summary>Music &amp; Voice Synthesis</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Music &amp; Voice Synthesis</span></summary>
       <div>
         <div class="omni-grid">
           <label class="field">Music temperature<input id="omniMusicTemp" type="number" min="0" max="2" step="0.05" inputmode="decimal"></label>
@@ -705,19 +744,19 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       </div>
     </details>
     <details class="set-group">
-      <summary>3D Spatial Generation</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-cube"/></svg><span>3D Spatial Generation</span></summary>
       <div class="omni-grid">
         <label class="field">3D temperature<input id="omniSpatial3dTemp" type="number" min="0" max="2" step="0.05" inputmode="decimal"></label>
         <label class="field">Point count<input id="omniSpatial3dPoints" type="number" min="16" max="4096" step="16" inputmode="numeric"></label>
       </div>
     </details>
     <details class="set-group">
-      <summary>Serving &amp; Planner</summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>Serving &amp; Planner</span></summary>
       <div>
         <label class="field">Serving profile<select id="omniSparkProfile"><option value="spark_balanced_1m">Balanced 1M (Q8 K / Q4 V)</option><option value="spark_1.5m_2slot_q4v">1.5M / 2-Slot Q4-V (768K x 2)</option><option value="spark_1.5m_2slot_q8">1.5M / 2-Slot Q8 (768K x 2)</option><option value="spark_full_omni_video_1m">Full Omni + Video (2 x 1M)</option><option value="spark_max_precision_q6k_1m">Max Precision Q6_K (1M Q8/Q8)</option><option value="spark_4m_hadamard_int2_omni">4M Context YaRN-4x (Hadamard K4/V2)</option></select></label>
         <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Bandit &amp; surgeon control injection<small>Feeds learned arm routing, KV cache knobs and fast memory into each turn.</small></span></label>
         <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native linked-brain media heads<small>Generates pictures, video and music directly from the unified Omni checkpoint when offline or fast-mode is selected.</small></span></label>
-        <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn">Reset Omni defaults</button></div>
+        <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Reset Omni defaults</span></button></div>
       </div>
     </details>
   </div>
@@ -727,7 +766,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <label class="field">Playback rate (50 to 300 WPM)<input id="voiceRate" type="number" min="50" max="300" step="1" placeholder="170"></label>
     <label class="check"><input type="checkbox" id="autoSpeak"><span>Speak replies automatically</span></label>
     <label class="check"><input type="checkbox" id="autoSendVoice"><span>Send voice messages straight away<small>When off, the transcript is placed in the message box so you can edit it first.</small></span></label>
-    <div class="row"><button id="voiceTest" type="button">Test voice</button></div>
+    <div class="row"><button id="voiceTest" type="button"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Test voice</span></button></div>
   </div>
   <div class="pane" data-pane="look" role="tabpanel" hidden>
     <h3>Theme</h3>
@@ -743,19 +782,19 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <div id="systemSettings"></div>
   </div>
 </template>
-<template id="chatsView"><div class="row"><button type="button" id="newChat" class="primary">New chat</button></div><div id="chatHistory"></div></template>
+<template id="chatsView"><div class="row"><button type="button" id="newChat" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>New chat</span></button></div><div id="chatHistory"></div></template>
 <template id="researchView">
   <p>HELIX picks a question, looks for sources and writes up what it found. Once started it keeps going on the server, even with this page closed, until someone stops it.</p>
   <section><h3>Research on its own</h3><p id="researchState" role="status">Loading…</p>
     <form id="researchForm"><label class="field">Starting topic (optional)<input id="researchTopic" maxlength="400" placeholder="Let the model choose"></label>
     <label class="field">Seconds between cycles<input required id="researchInterval" type="number" min="10" max="86400" step="1" value="300"></label>
-    <div class="row"><button type="submit" id="researchStart" class="primary" disabled>Start research</button><button type="button" id="researchOnce" disabled>Run one cycle</button><button type="button" id="researchStop" disabled>Stop research</button></div></form>
+    <div class="row"><button type="submit" id="researchStart" class="primary" disabled><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Start research</span></button><button type="button" id="researchOnce" disabled>Run one cycle</button><button type="button" id="researchStop" disabled><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span>Stop research</span></button></div></form>
   </section>
-  <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" class="grow" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button>Search</button></form><div id="researchFeed"></div></section>
+  <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" class="grow" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search</span></button></form><div id="researchFeed"></div></section>
 </template>
-<template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh">Refresh</button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
-<template id="mediaView"><p>Generate pictures, animated video, stereo music and voice natively from the ONE linked Omni brain (tuned in Settings → Model &amp; Omni), or run external ComfyUI / music workflows below.</p><section id="omniStudio"><h3>One Linked Omni Brain Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe a picture, animated scene, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Stereo Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary">Generate with Omni Brain</button><button id="omniStudioTune" type="button" class="quiet">Tune parameters</button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section class="facts" id="mediaEngines"><h3>External Engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden>Open ComfyUI</button><button id="mediaRefresh" type="button">Check again</button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Paste or edit a workflow</summary><div><p class="hint">For people who know ComfyUI: paste a workflow in API format, or a HELIX music preset.</p><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
-<template id="accountView"><p id="accountHint" class="hint"></p><div class="tabs" id="accountTabs" role="tablist" aria-label="Sign in or create an account"><button type="button" role="tab" data-way="in">Sign in</button><button type="button" role="tab" data-way="new">Create account</button></div><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><div class="row"><button class="primary" type="submit">Sign in</button></div></form><section id="accountCreate"><h3 id="accountCreateTitle">Add a person</h3><p id="registerNote" class="hint"></p><form id="registerForm"><label class="field">New username<input id="regName" required minlength="2" maxlength="32" pattern="[a-z][a-z0-9_\-]+" autocomplete="off" autocapitalize="none" spellcheck="false"><small class="hint">Lowercase letters, digits, dash or underscore, starting with a letter.</small></label><label class="field">New password (8+ characters)<input id="regPassword" required minlength="8" maxlength="200" type="password" autocomplete="new-password"></label><div class="row"><button class="primary" type="submit">Create account</button></div></form></section><section id="magicBox" hidden><h3 id="magicTitle">Or use your email</h3><p id="magicNote" class="hint"></p><form id="magicForm"><label class="field">Email address<input id="magicEmail" required type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false"></label><div class="row"><button type="submit" id="magicSend">Email me a link</button></div></form></section><div class="row" id="logoutRow"><button id="logoutBtn" type="button">Sign out</button></div></template>
+<template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Refresh</span></button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
+<template id="mediaView"><p>Generate pictures, animated video, stereo music and voice natively from the ONE linked Omni brain (tuned in Settings → Model &amp; Omni), or run external ComfyUI / music workflows below.</p><section id="omniStudio"><h3>One Linked Omni Brain Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe a picture, animated scene, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Stereo Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Generate with Omni Brain</span></button><button id="omniStudioTune" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Tune parameters</span></button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section class="facts" id="mediaEngines"><h3>External engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg><span>Open ComfyUI</span></button><button id="mediaRefresh" type="button"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Check again</span></button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Paste or edit a workflow</summary><div><p class="hint">For people who know ComfyUI: paste a workflow in API format, or a HELIX music preset.</p><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
+<template id="accountView"><p id="accountHint" class="hint"></p><div class="tabs" id="accountTabs" role="tablist" aria-label="Sign in or create an account"><button type="button" role="tab" data-way="in">Sign in</button><button type="button" role="tab" data-way="new">Create account</button></div><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><div class="row"><button class="primary" type="submit">Sign in</button></div></form><section id="accountCreate"><h3 id="accountCreateTitle">Add a person</h3><p id="registerNote" class="hint"></p><form id="registerForm"><label class="field">New username<input id="regName" required minlength="2" maxlength="32" pattern="[a-z][a-z0-9_\-]+" autocomplete="off" autocapitalize="none" spellcheck="false"><small class="hint">Lowercase letters, digits, dash or underscore, starting with a letter.</small></label><label class="field">New password (8+ characters)<input id="regPassword" required minlength="8" maxlength="200" type="password" autocomplete="new-password"></label><div class="row"><button class="primary" type="submit">Create account</button></div></form></section><section id="magicBox" hidden><h3 id="magicTitle">Or use your email</h3><p id="magicNote" class="hint"></p><form id="magicForm"><label class="field">Email address<input id="magicEmail" required type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false"></label><div class="row"><button type="submit" id="magicSend">Email me a link</button></div></form></section><div class="row" id="logoutRow"><button id="logoutBtn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-logout"/></svg><span>Sign out</span></button></div></template>
 <script>
 const TOKEN=__TOKEN__;
 const chatConfig = __CHAT_LIMITS__;
@@ -913,9 +952,11 @@ function copyButton(doc, read, label) {
   const button = action(doc,label || 'Copy','copy');
   button.onclick = async () => {
     const copied = await copyText(read());
+    const use = button.querySelector('use');
     const text = button.lastChild;
+    if (copied && use) use.setAttribute('href','#i-check');
     text.textContent = copied ? 'Copied' : 'Copy failed';
-    setTimeout(() => {text.textContent = label || 'Copy';},1400);
+    setTimeout(() => {if (use) use.setAttribute('href','#i-copy'); text.textContent = label || 'Copy';},1400);
   };
   return button;
 }
@@ -1028,8 +1069,7 @@ function syncIdentity() {
   const identity = state.identity;
   const name = identity ? identity.name : '';
   $('accountLabel').textContent = identity ? name : 'Sign in';
-  $('accountBtn').title = identity ? 'Signed in as ' + name : 'Sign in';
-  $('sideIdentity').textContent = identity ? name + (identity.role ? ' · ' + identity.role : '') : 'Signed out';
+  $('accountBtn').title = identity ? 'Signed in as ' + name + (identity.role ? ' (' + identity.role + ')' : '') : 'Sign in';
   if ($('exportChatBtn')) $('exportChatBtn').disabled = !state.turns.length;
   $('input').placeholder = identity ? 'Message HELIX, or type / for commands' : 'Sign in to message HELIX';
   $('heroSub').textContent = identity
@@ -2660,6 +2700,7 @@ function renderChats() {
   const box = $('chatList');
   const query = $('chatSearch').value.trim().toLowerCase();
   const rows = state.chats.filter(chat => !query || chatTitle(chat).toLowerCase().includes(query));
+  if ($('chatCount')) $('chatCount').textContent = state.chats.length ? String(state.chats.length) : '';
   box.replaceChildren();
   if (state.undoDelete) {
     const row = node(document,'p',null,'chat-undo');
@@ -2682,9 +2723,10 @@ function renderChats() {
     }
     const title = chatTitle(chat);
     const item = node(document,'div',null,'chat-item');
-    const open = node(document,'button',title,'chat-open');
+    const open = node(document,'button',null,'chat-open');
     open.type = 'button';
     open.title = title;
+    open.append(icon('chat'),node(document,'span',title,'chat-title'));
     if (chat.chat_id === state.chat) open.setAttribute('aria-current','true');
     open.onclick = () => openChat(chat.chat_id);
     // The delete control is out of the Tab order; Delete on the row deletes it.
@@ -2784,16 +2826,17 @@ function setPopup(id, trigger, show) {
   $(trigger).setAttribute('aria-expanded',String(show));
 }
 function wirePopup(id, trigger) {
+  const activeButtons = () => [...$(id).querySelectorAll('button')].filter(button => !button.disabled && button.offsetParent !== null);
   $(trigger).onclick = () => {
     const show = $(id).hidden;
     setPopup('menu','menuBtn',false);
     setPopup('commands','commandBtn',false);
     if (id === 'commands' && show) {fillCommands(''); placeCommands();}
     setPopup(id,trigger,show);
-    if (show) $(id).querySelector('button')?.focus();
+    if (show) activeButtons()[0]?.focus();
   };
   $(id).onkeydown = event => {
-    const buttons = [...$(id).querySelectorAll('button')];
+    const buttons = activeButtons();
     const index = buttons.indexOf(document.activeElement);
     if (['ArrowDown','ArrowUp','Home','End'].includes(event.key) && buttons.length) {
       event.preventDefault();
@@ -2831,6 +2874,7 @@ const COMMANDS = [
   ['/status','Which engines are loaded',false,true],['/bench','Time how fast this server answers',false,true],
   ['/learn','Research a topic, or run a numbers study',true],['/memory','How memories are scored',true],
   ['/act','Run one recorded action',true],['/mail','Messages between HELIX instances'],
+  ['/team','Manage multi-agent teams, sessions, channels & tasks',true],
   ['/brain','Show the learned policy',false,true],['/policy','Propose or undo a learned change',true],
   ['/prompt','Propose a prompt change',true],['/tune','Tune a parameter',true],['/grade','Mark a result good or bad',true],
   ['/dataset','Export the verified dataset',true,true],['/quantum','Quantum cost estimates']
@@ -2900,17 +2944,18 @@ function commandKey(event) {
 /* ---------- panels ---------- */
 const panels = {
   'Chats': {icon:'chat',view:'chatsView',load:loadChats,find:'history conversations'},
-  'Status': {icon:'pulse',load:loadStatus,find:'health model speed busy idle'},
+  'Status': {icon:'pulse',load:loadStatus,find:'health model speed busy idle omni'},
   'Research': {icon:'book',view:'researchView',load:loadResearch,find:'notebook topics study'},
   'Memory': {icon:'db',id:'panel-memory',load:loadMemory,find:'notes remember recall forget'},
   'Learning': {icon:'layers',id:'panel-organism',load:loadLearning,find:'policy adapters fine-tuning habits'},
   'Tools': {icon:'tool',load:loadTools,find:'search browse run capabilities'},
+  'Team studio': {icon:'users',url:'/team',find:'agents multi-agent teams flat hierarchy hybrid channels messages tasks studio'},
   'Hierarchy': {icon:'tree',load:loadTeam,find:'agents team workers boss autonomy background work assignments'},
-  'Image/Video lab': {icon:'image',view:'mediaView',load:loadMedia,find:'comfyui pictures music workflows media'},
+  'Image/Video lab': {icon:'image',view:'mediaView',load:loadMedia,find:'omni studio comfyui pictures video music voice workflows media'},
   'Extensions': {icon:'grid',view:'extensionsView',load:loadAgentExtensions,find:'dashboards cards'},
   'Geometry lab': {icon:'shape',url:'/geometry',find:'cube rings'},
-  'API access': {icon:'chart',load:loadAccess,find:'benchmarks openai endpoint connect apps key address'},
-  'Settings': {icon:'gear',view:'settingsView',load:loadSettings,find:'preferences options theme voice'},
+  'API access': {icon:'key',load:loadAccess,find:'benchmarks openai endpoint connect apps key address'},
+  'Settings': {icon:'gear',view:'settingsView',load:loadSettings,find:'preferences options theme voice omni'},
   'Account': {icon:'user',view:'accountView',load:loadAccount,find:'sign in password email register'}
 };
 const panelShell = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body class="panel-body"><p id="panelError" role="status"></p><main id="panelContent"></main></body></html>';
@@ -2941,6 +2986,8 @@ function closePanel() {
   const opener = state.panel?.opener;
   disposePanel();
   if ($('modal').open) $('modal').close();
+  if ($('micon')) $('micon').replaceChildren();
+  if ($('mpopout')) {$('mpopout').hidden = true; $('mpopout').removeAttribute('href');}
   const {old,frame} = freshFrame();
   frame.title = 'Workspace panel';
   old.replaceWith(frame);
@@ -2959,8 +3006,20 @@ function focusPanel(p) {
   const heading = [...p.main.querySelectorAll('h2,h3')].find(element => element.offsetParent !== null);
   if (heading) {heading.tabIndex = -1; heading.focus();}
 }
+function preferFullPageApp() {
+  return window.matchMedia('(max-width:760px) and (pointer:coarse)').matches;
+}
 function openPanel(name, tab) {
   const spec = panels[name];
+  if (!spec) return;
+  if (spec.url && preferFullPageApp()) {
+    setPopup('menu','menuBtn',false);
+    setPopup('commands','commandBtn',false);
+    if ($('palette').open) $('palette').close();
+    saveDraftForReload();
+    location.assign(spec.url);
+    return;
+  }
   const opener = state.panel?.opener || ($('modal').open ? null : document.activeElement);
   disposePanel();
   setPopup('menu','menuBtn',false);
@@ -2993,6 +3052,14 @@ function openPanel(name, tab) {
   };
   const {old,frame} = freshFrame();
   $('mtitle').textContent = frame.title = name;
+  if ($('micon')) {
+    $('micon').replaceChildren();
+    if (spec.icon) $('micon').append(icon(spec.icon));
+  }
+  if ($('mpopout')) {
+    if (spec.url) {$('mpopout').href = spec.url; $('mpopout').hidden = false;}
+    else {$('mpopout').hidden = true; $('mpopout').removeAttribute('href');}
+  }
   $('modal').classList.toggle('wide',Boolean(spec.url));
   $('modal').classList.toggle('small',name === 'Account');
   if (!$('modal').open) $('modal').showModal();
@@ -3009,6 +3076,7 @@ function openPanel(name, tab) {
       doc.addEventListener(kind,event => {if (carriesFiles(event)) event.preventDefault();},{signal:p.signal});
     }
     if (spec.url) {
+      doc.documentElement.dataset.theme = THEMES.some(([id]) => id === prefs.theme) ? prefs.theme : 'dark';
       for (const link of doc.querySelectorAll('a[href="/"]')) {
         link.addEventListener('click',event => {event.preventDefault(); closePanel();},{signal:p.signal});
       }
@@ -3208,21 +3276,28 @@ function ago(seconds) {
 }
 async function loadStatus(p) {
   const doc = p.doc, main = p.main;
-  const [status,autonomy,metrics,stats] = await Promise.all([
+  const [status,autonomy,metrics,stats,omni] = await Promise.all([
     p.api('/api/status'),p.api('/api/autonomy').catch(() => null),p.api('/api/metrics').catch(() => null),
-    p.api('/api/memory/stats').catch(() => null)]);
+    p.api('/api/memory/stats').catch(() => null),p.api('/api/omni/status').catch(() => null)]);
   const service = status.service || {}, memory = stats || status.memory || {}, learning = status.learning || {};
   const working = Boolean(status.activity && status.activity.active);
   const last = autonomy && autonomy.last;
+  const omniMaxCtx = Number(omni && (omni.infer_max_ctx || omni.max_context_tokens || omni.context_tokens)) || 0;
+  const omniNote = omni
+    ? [omni.checkpoint_kind ? humanKey(omni.checkpoint_kind) : '', omniMaxCtx ? compact(omniMaxCtx) + ' ctx' : '',
+        chatConfig.omni_chat ? 'chat routing on' : 'chat routing off'].filter(Boolean).join(' · ')
+    : '';
   main.append(factBox(doc,'Right now',[
     fact(doc,'Model',status.model),
     fact(doc,'HELIX is',state.busy ? 'Answering you' : working ? 'Working on a task' : 'Idle'),
+    omni && fact(doc,'Unified Omni',omni.ok !== false && (omni.infer_verified || omni.ready || omni.available || omni.checkpoint_kind) ? 'Ready' : 'Standby',omniNote),
     autonomy && fact(doc,'Background work',autonomy.enabled ? 'On' : 'Paused',
       autonomy.enabled ? 'HELIX picks its own goals between your messages. Chat always goes first.' : 'Manage under Settings → System.'),
     last && fact(doc,'Last background cycle',ago(last.at) || '—',last.status ? 'Result: ' + humanKey(last.status) : ''),
     fact(doc,'Context window',service.max_context_tokens ? compact(service.max_context_tokens) + ' tokens' : '—','How much conversation the model can hold at once.')
   ]));
-  const can = [['Live replies',service.streaming],['Reads images',service.vision],['Voice',service.voice],['Tools in chat',features.tools]];
+  const can = [['Live replies',service.streaming],['Reads images',service.vision],['Voice',service.voice],
+    ['Tools in chat',features.tools],['Omni chat',Boolean(chatConfig.omni_chat)],['Omni Studio',Boolean(features.omni_generate)]];
   const abilities = node(doc,'span');
   for (const [name,on] of can) abilities.append(pill(doc,name + (on ? '' : ' off'),on ? 'on' : ''),doc.createTextNode(' '));
   main.append(factBox(doc,'What it can do',[
@@ -3243,7 +3318,7 @@ async function loadStatus(p) {
       fact(doc,'Failures',(metrics.failures_total || 0).toLocaleString())
     ]));
   }
-  main.append(technical(p,[['Service status','/api/status'],['Request counters','/api/metrics']]));
+  main.append(technical(p,[['Service status','/api/status'],['Omni status','/api/omni/status'],['Request counters','/api/metrics']]));
 }
 // What each learned record is, in ordinary words. Unknown records fall back
 // to their own name and the server's description of the check they passed.
@@ -3443,6 +3518,15 @@ const TOOL_WORDS = {
   company_spawn:['Add a worker','Creates a new worker agent and adds it to the team.'],
   company_assign:['Assign a task','Gives a task to a team member through the mailbox.'],
   company_tick:['Advance the team','Moves the team forward one step and reports progress.'],
+  team_status:['Team workspace status','Reads the multi-agent team topology (flat, hierarchy or hybrid), sessions, channels, tasks and locks.'],
+  team_read:['Read team messages','Reads messages from a team channel, direct-message pair, thread or unread inbox.'],
+  team_configure:['Configure team topology','Switches between flat peers, hierarchy and hybrid modes or applies a team preset.'],
+  team_session:['Manage team sessions','Spawns, updates, pauses, resumes, stops or inspects individual agent sessions.'],
+  team_send:['Send team message','Sends a direct message, posts in a channel, replies in a thread or broadcasts to @all.'],
+  team_task:['Manage team tasks','Creates, delegates, claims, hands off, escalates, reviews or completes shared team tasks.'],
+  team_resource:['Manage file locks','Claims, releases or lists atomic file and resource locks between concurrent agents.'],
+  team_vote:['Team consensus vote','Proposes a decision, casts a vote or lists active proposals in flat coordination.'],
+  team_run:['Run team mission','Runs a collaborative multi-agent mission or single step across active sessions.'],
   tool_policy_summary:['Read tool habits','Shows which tool HELIX has learned to reach for, for which kind of request.'],
   frontier:['Heavy maths engines','Optional extra engines for very large factoring and prime proofs; says so plainly when they are not installed.'],
   comfyui:['Images, video and music','Builds and runs the picture, video and music workflows, when those services are set up.'],
@@ -3468,7 +3552,7 @@ const TOOL_GROUPS = [
   ['Images, video and music',/^comfyui$/],
   ['Learning and tuning',/^(tune_|grade$|learned$|adapters$|tool_policy_summary$|self_improve$|learner_artifacts$)/],
   ['Settings',/^setting_/],
-  ['Agents and team',/^(instance_|company_)/],
+  ['Agents and team',/^(instance_|company_|team_)/],
   ['Making its own tools and skills',/^(tool_|skill_|ui_panel_)/],
   ['Advanced maths',/^(quantum|frontier|mersenne)$/]
 ];
@@ -3480,7 +3564,7 @@ async function loadTools(p) {
   const extensions = Array.isArray(data.extensions) ? data.extensions : [];
   const usable = chat.tools_you_can_use || 0;
   main.append(node(doc,'p',chat.tools_in_chat === false
-    ? 'Tools in chat are switched off. An operator can turn them on under Settings, Chat.'
+    ? 'Tools in chat are switched off. An operator can turn them on under Settings → System.'
     : 'These are the things HELIX can do while it answers you. ' + (chat.your_role === 'operator'
         ? 'As an operator you get all ' + usable + ' of them.'
         : 'Your account can use ' + usable + ' of them. The rest change or run things on this machine, so they need an operator.')
@@ -3540,11 +3624,9 @@ async function loadTeam(p) {
   const [company,autonomy] = await Promise.all([p.api('/api/company'),p.api('/api/autonomy').catch(() => null)]);
   if (autonomy) {
     const last = autonomy.last;
-    const manageBtn = node(doc,'button','Autonomy settings');
-    manageBtn.type = 'button';
+    const manageBtn = action(doc,'Autonomy settings','gear',() => openPanel('Settings','system'));
     manageBtn.disabled = !operator;
     manageBtn.title = operator ? 'Configure autonomy under Settings → System' : 'Only an operator can change this';
-    manageBtn.onclick = () => openPanel('Settings','system');
     const box = factBox(doc,'Background work',[
       fact(doc,'Status',autonomy.enabled ? 'On' : 'Paused',autonomy.enabled ? 'It waits whenever someone is chatting.' : 'HELIX only works when you message it.'),
       fact(doc,'How it picks work',autonomy.mode === 'menu' ? 'A fixed checklist' : 'HELIX decides'),
@@ -3559,9 +3641,14 @@ async function loadTeam(p) {
   }
   const members = Array.isArray(company.members) ? company.members : [];
   const team = node(doc,'section');
+  const studioBtn = action(doc,'Open Team studio','users',() => openPanel('Team studio'));
+  studioBtn.classList.add('primary');
+  const studioRow = node(doc,'div',null,'row');
+  studioRow.style.marginBottom = '10px';
+  studioRow.append(studioBtn);
   team.append(node(doc,'h3','Team'),node(doc,'p',company.mode === 'company'
     ? 'HELIX can split work between agents with a boss and workers. ' + (members.length > 1 ? members.length + ' agents so far.' : 'So far it works alone.')
-    : 'Agents coordinate as equals, without a boss.','hint'));
+    : 'Agents coordinate as equals, without a boss.','hint'),studioRow);
   for (const member of members.slice(0,60)) {
     team.append(listItem(doc,String(member.instance),member.parent ? 'Reports to ' + member.parent + '.' : '',
       [pill(doc,humanKey(member.role || 'worker'),member.role === 'boss' ? 'on' : '')],
@@ -3577,7 +3664,7 @@ async function loadTeam(p) {
       [job.status ? pill(doc,humanKey(job.status),job.status === 'done' ? 'on' : '') : null],
       [job.to ? 'for ' + job.to : '',job.created_at ? ago(job.created_at) : ''].filter(Boolean).join(' · ')));
   }
-  main.append(work,technical(p,[['Hierarchy','/api/company'],['Autonomy','/api/autonomy']]));
+  main.append(work,technical(p,[['Team workspace','/api/team'],['Hierarchy','/api/company'],['Autonomy','/api/autonomy']]));
 }
 function openableAddress(url) {
   // The address to open from THIS device, or null when nothing here can reach
@@ -3592,10 +3679,17 @@ function openableAddress(url) {
 }
 async function loadMedia(p) {
   const doc = p.doc;
-  const operator = !state.identity || state.identity.role === 'operator';
+  const operator = state.identity?.role === 'operator';
   // Native ONE-linked-brain Picture / Video / Stereo Music / Voice generator (/api/omni/generate)
   const omniRun = p.get('omniStudioRun'), omniOut = p.get('omniStudioOut'), omniTune = p.get('omniStudioTune');
-  if (omniTune) omniTune.onclick = () => openPanel('Settings');
+  if (omniTune) omniTune.onclick = () => openPanel('Settings','chat');
+  const dlLink = (uri, filename) => {
+    const a = node(doc,'a',null,'omni-dl');
+    a.href = uri;
+    a.download = filename;
+    a.append(icon('download',doc),node(doc,'span','Save'));
+    return a;
+  };
   if (omniRun) {
     omniRun.onclick = async () => {
       const promptText = (p.get('omniStudioPrompt')?.value || '').trim();
@@ -3615,26 +3709,28 @@ async function loadMedia(p) {
         const arts = (res && res.artifacts) || {};
         const metaLine = [res.selected_lobe ? 'Lobe: ' + res.selected_lobe : '', res.elapsed_ms ? res.elapsed_ms + ' ms' : '', res.checkpoint_verified ? 'verified checkpoint' : (res.checkpoint_kind || '')].filter(Boolean).join(' · ');
         if (metaLine) omniOut.append(node(doc,'p',metaLine,'hint'));
-        for (const [kind,label] of [['picture','Picture (PNG)'],['video','Video (Animated GIF)']]) {
+        for (const [kind,label,ext] of [['picture','Picture (PNG)','png'],['video','Video (Animated GIF)','gif']]) {
           if (!arts[kind]?.data_uri) continue;
-          const wrap = node(doc,'div');
-          wrap.append(node(doc,'div',label + ' · ' + arts[kind].width + 'x' + arts[kind].height + (arts[kind].frames ? ' · ' + arts[kind].frames + 'f @ ' + arts[kind].fps + 'fps' : ''),'hint'));
+          const wrap = node(doc,'div',null,'omni-art');
+          const head = node(doc,'div',null,'omni-art-head');
+          head.append(node(doc,'span',label + ' · ' + arts[kind].width + 'x' + arts[kind].height + (arts[kind].frames ? ' · ' + arts[kind].frames + 'f @ ' + arts[kind].fps + 'fps' : ''),'hint'),
+            dlLink(arts[kind].data_uri,'helix-omni-' + kind + '.' + ext));
           const img = doc.createElement('img');
           img.src = arts[kind].data_uri;
           img.alt = label;
-          img.style.cssText = 'max-width:256px;width:100%;border-radius:8px;margin-top:4px;image-rendering:auto';
-          wrap.append(img);
+          wrap.append(head,img);
           omniOut.append(wrap);
         }
         for (const [kind,label] of [['music','Stereo Music (WAV)'],['voice','Voice (WAV)']]) {
           if (!arts[kind]?.data_uri) continue;
-          const wrap = node(doc,'div');
-          wrap.append(node(doc,'div',label + ' · ' + arts[kind].duration_s + 's' + (arts[kind].bpm ? ' · ' + arts[kind].bpm + ' BPM' : ''),'hint'));
+          const wrap = node(doc,'div',null,'omni-art');
+          const head = node(doc,'div',null,'omni-art-head');
+          head.append(node(doc,'span',label + ' · ' + arts[kind].duration_s + 's' + (arts[kind].bpm ? ' · ' + arts[kind].bpm + ' BPM' : ''),'hint'),
+            dlLink(arts[kind].data_uri,'helix-omni-' + kind + '.wav'));
           const aud = doc.createElement('audio');
           aud.controls = true;
           aud.src = arts[kind].data_uri;
-          aud.style.cssText = 'width:100%;margin-top:4px';
-          wrap.append(aud);
+          wrap.append(head,aud);
           omniOut.append(wrap);
         }
         p.notice('Generated ' + Object.keys(arts).join(', ') + ' from one linked Omni brain.');
@@ -3647,7 +3743,7 @@ async function loadMedia(p) {
     // A status the server produced always carries a music field; its absence
     // means the check could not reach HELIX at all, which is said differently.
     const reached = status.available || 'music' in status;
-    engines.replaceChildren(node(doc,'h3','Engines'));
+    engines.replaceChildren(node(doc,'h3','External engines'));
     if (!reached) {
       engines.append(fact(doc,'Images and video','Could not check',
         'Could not reach HELIX to check the engines' + (status.error ? ': ' + sentence(status.error) : '.')));
@@ -3669,7 +3765,7 @@ async function loadMedia(p) {
   // Probing two services that may be off can take a few seconds, so the saved
   // list loads beside it. Can be re-run on demand without reloading the panel.
   async function probeEngines() {
-    engines.replaceChildren(node(doc,'h3','Engines'),node(doc,'p','Checking whether the engines are running…','hint'));
+    engines.replaceChildren(node(doc,'h3','External engines'),node(doc,'p','Checking whether the engines are running…','hint'));
     const status = await p.api('/api/comfyui',{op:'status'}).catch(error => ({available:false,error:error.message}));
     if (!p.signal.aborted) showEngines(status);
   }
@@ -3724,7 +3820,12 @@ async function loadMedia(p) {
     try {return JSON.parse(p.get('mediaWorkflow').value);}
     catch {p.notice('That is not valid workflow JSON yet. Check for a missing bracket or comma.'); return null;}
   }
-  p.get('mediaSave').onclick = async () => {
+  const saveBtn = p.get('mediaSave'), runBtn = p.get('mediaRun');
+  if (!operator) {
+    saveBtn.disabled = runBtn.disabled = true;
+    saveBtn.title = runBtn.title = 'Only an operator can save or run external workflows';
+  }
+  saveBtn.onclick = async () => {
     const workflow = parsed();
     if (!workflow) return;
     try {
@@ -3733,9 +3834,9 @@ async function loadMedia(p) {
       refreshList();
     } catch (error) {p.notice('Could not save it: ' + error.message);}
   };
-  p.get('mediaRun').onclick = () => {
+  runBtn.onclick = () => {
     const workflow = parsed();
-    if (workflow) run({op:'run',workflow},p.get('mediaRun'));
+    if (workflow) run({op:'run',workflow},runBtn);
   };
   await Promise.all([refreshList(),probe]);
 }
@@ -4064,6 +4165,8 @@ function settingRow(p, setting, editable) {
       row.classList.add('saved');
       setTimeout(() => row.classList.remove('saved'),1800);
       if (setting.name === 'chat_tools') {features.tools = Boolean(setting.value); syncToggles();}
+      else if (setting.name === 'omni_chat') chatConfig.omni_chat = Boolean(setting.value);
+      else if (setting.name === 'model_max_context_tokens' && Number(setting.value) > 0) setContext(state.context.used,Number(setting.value),state.context.estimate);
     } catch (error) {
       // Report inside the row, with the friendly name in place of the code name.
       let msg = String(error.message || 'That change was not saved.');
@@ -4602,18 +4705,18 @@ function exportChat() {
 /* ---------- command palette ---------- */
 function paletteItems() {
   const items = [];
-  const add = (name,kind,run,extra) => items.push({name,kind,run,find:(name + ' ' + kind + ' ' + (extra || '')).toLowerCase()});
-  add('New chat','Action',newChat);
-  if (state.busy) add('Stop generating','Action',stopStream);
-  add('Export this chat','Action',exportChat,'save download markdown file copy conversation');
-  add(navOpen() ? 'Hide sidebar' : 'Show sidebar','Action',() => setNav(!navOpen()));
-  if (features.thinking) add(wantsThinking() ? 'Turn thinking off' : 'Turn thinking on','Action',() => $('thinkBtn').click(),'reasoning');
-  if (features.tools) add(wantsTools() ? 'Turn tools off' : 'Turn tools on','Action',() => $('toolsBtn').click());
-  for (const [name,spec] of Object.entries(panels)) add(name,'Panel',() => openPanel(state.identity ? name : 'Account'),'open ' + (spec.find || ''));
-  for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; savePrefs(); applyTheme();},'appearance colour color ' + id);
-  for (const [name,help] of myCommands()) add(name,'Command',() => setDraft(name + ' '),help);
-  for (const chat of state.chats) add(chatTitle(chat),'Chat',() => openChat(chat.chat_id));
-  if (state.identity) add('Sign out','Action',signOut);
+  const add = (name,kind,run,extra,ic) => items.push({name,kind,run,ic,find:(name + ' ' + kind + ' ' + (extra || '')).toLowerCase()});
+  add('New chat','Action',newChat,'','plus');
+  if (state.busy) add('Stop generating','Action',stopStream,'','stop');
+  add('Export this chat','Action',exportChat,'save download markdown file copy conversation','download');
+  add(navOpen() ? 'Hide chat history' : 'Show chat history','Action',() => setNav(!navOpen()),'sidebar','sidebar');
+  if (features.thinking) add(wantsThinking() ? 'Turn thinking off' : 'Turn thinking on','Action',() => $('thinkBtn').click(),'reasoning','spark');
+  if (features.tools) add(wantsTools() ? 'Turn tools off' : 'Turn tools on','Action',() => $('toolsBtn').click(),'','tool');
+  for (const [name,spec] of Object.entries(panels)) add(name,'Panel',() => openPanel(state.identity ? name : 'Account'),'open ' + (spec.find || ''),spec.icon);
+  for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; savePrefs(); applyTheme();},'appearance colour color ' + id,'theme');
+  for (const [name,help] of myCommands()) add(name,'Command',() => setDraft(name + ' '),help,'slash');
+  for (const chat of state.chats) add(chatTitle(chat),'Chat',() => openChat(chat.chat_id),'','chat');
+  if (state.identity) add('Sign out','Action',signOut,'','logout');
   return items;
 }
 function fillPalette() {
@@ -4629,6 +4732,7 @@ function fillPalette() {
     button.setAttribute('role','option');
     button.setAttribute('aria-selected',String(i === 0));
     button.tabIndex = -1;
+    if (item.ic) button.append(icon(item.ic));
     button.append(node(document,'span',item.name,'nm'),node(document,'small',item.kind));
     button.onclick = () => {$('palette').close(); item.run();};
     button.onpointermove = () => {
@@ -4914,22 +5018,26 @@ async function boot() {
   wirePopup('commands','commandBtn');
   const MENU_GROUPS = [
     ['System', ['Settings','Status','API access'], false],
-    ['Workspace', ['Memory','Research','Learning','Tools','Hierarchy','Extensions'], false],
+    ['Workspace', ['Team studio','Memory','Research','Learning','Tools','Hierarchy','Extensions'], false],
     ['Labs', ['Image/Video lab','Geometry lab'], false],
     ['History', ['Chats'], true]
   ];
+  const menuBox = $('menuItems') || $('menu');
   for (const [heading, names, sidebarOnly] of MENU_GROUPS) {
     const head = node(document,'div',heading,'menu-head');
     if (sidebarOnly) head.dataset.sidebarOnly = '1';
-    $('menu').append(head);
+    menuBox.append(head);
     for (const name of names) {
-      if (!panels[name]) continue;
+      const spec = panels[name];
+      if (!spec) continue;
       const open = () => openPanel(state.identity ? name : 'Account');
-      const item = node(document,'button',name);
+      const item = node(document,'button');
       item.type = 'button';
+      if (spec.icon) item.append(icon(spec.icon));
+      item.append(node(document,'span',name));
       if (sidebarOnly) item.dataset.sidebarOnly = '1';
       item.onclick = open;
-      $('menu').append(item);
+      menuBox.append(item);
     }
   }
   $('compose').onsubmit = send;
@@ -4992,12 +5100,14 @@ async function boot() {
   $('newChatBtn').onclick = newChat;
   $('chatSearch').oninput = renderChats;
   $('accountBtn').onclick = () => openPanel('Account');
-  if ($('exportChatBtn')) $('exportChatBtn').onclick = exportChat;
+  if ($('exportChatBtn')) $('exportChatBtn').onclick = () => {setPopup('menu','menuBtn',false); exportChat();};
+  if ($('mobilePaletteBtn')) $('mobilePaletteBtn').onclick = () => {setPopup('menu','menuBtn',false); openPalette();};
   $('paletteBtn').onclick = openPalette;
   $('paletteInput').oninput = fillPalette;
   $('paletteInput').onkeydown = paletteKey;
   $('palette').onclick = event => {if (event.target === $('palette')) $('palette').close();};
   $('mclose').onclick = closePanel;
+  if ($('mpopout')) $('mpopout').onclick = () => {saveDraftForReload();};
   $('modal').oncancel = event => {event.preventDefault(); closePanel();};
   $('modal').onclick = event => {
     if (event.target !== $('modal')) return;
@@ -5024,6 +5134,8 @@ async function boot() {
   });
   window.addEventListener('resize',() => {growInput(); if ($('panel-chat').classList.contains('empty')) drawHero();});
   try {state.session = JSON.parse(stored('helix.session') || 'null');} catch {}
+  const savedDraft = stored('helix.draft');
+  if (savedDraft) {stored('helix.draft',null); setDraft(savedDraft,false);}
   // An emailed sign-in link lands here as /?magic=<token>. The token leaves
   // the address bar at once and is traded for a session.
   const magic = new URLSearchParams(location.search).get('magic');

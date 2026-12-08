@@ -1,0 +1,136 @@
+"""UI Director contract & end-to-end wiring audit tests for qwen_learning/ui.html."""
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+UI_PATH = REPO_ROOT / "qwen_learning" / "ui.html"
+SERVICE_PATH = REPO_ROOT / "qwen_learning" / "service.py"
+COMMANDS_PATH = REPO_ROOT / "qwen_learning" / "commands.py"
+
+
+def test_sidebar_is_strictly_chat_history_only_and_menu_owns_everything_else() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # Hard CSP & security invariants
+    assert "innerHTML" not in txt
+    assert "<script src" not in txt and "<link " not in txt
+    assert txt.rstrip().endswith("</html>")
+
+    # Left sidebar must contain ONLY chat-history controls (no identity footer, no export, no workspace nav)
+    m_side = re.search(r'<aside id="sidebar"[^>]*>(.*?)</aside>', html_part, re.S)
+    assert m_side is not None
+    sidebar_html = m_side.group(1)
+    sidebar_ids = set(re.findall(r'\bid="([^"]+)"', sidebar_html))
+    assert sidebar_ids == {"sideTop", "newChatBtn", "chatSearch", "chatCount", "chatList"}
+    assert "sideFoot" not in txt
+    assert "sideIdentity" not in txt
+    assert 'id="workNav"' not in txt
+    assert 'id="sideAction"' not in txt
+
+    # Menu button holds Export chat + all workspace/system/labs/Team studio panels
+    m_menu = re.search(r'<nav class="menu" id="menu"[^>]*>(.*?)</nav>', html_part, re.S)
+    assert m_menu is not None
+    menu_html = m_menu.group(1)
+    assert 'id="menuItems"' in menu_html
+    assert 'id="exportChatBtn"' in menu_html
+    assert 'id="mobilePaletteBtn"' in menu_html
+
+    # Every defined panel (except Account, opened directly by #accountBtn) is reachable from MENU_GROUPS
+    panel_block = js_part.split("const panels = {", 1)[1].split("};", 1)[0]
+    panel_names = re.findall(r"^\s*'([^']+)':\s*\{", panel_block, re.M)
+    assert "Team studio" in panel_names
+    assert "url:'/team'" in panel_block
+    menu_block = js_part.split("const MENU_GROUPS = [", 1)[1].split("];", 1)[0]
+    menu_names = set(re.findall(r"'([^']+)'", menu_block))
+    unreachable = [name for name in panel_names if name != "Account" and name not in menu_names]
+    assert unreachable == [], f"Panels missing from MENU_GROUPS: {unreachable}"
+
+
+def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    symbols = set(re.findall(r'<symbol id="i-([^"]+)"', html_part))
+    assert len(symbols) >= 35
+
+    used_icons = set(re.findall(r'href="#i-([^"]+)"', html_part))
+    used_icons |= set(re.findall(r"icon\(['\"]([a-z0-9_-]+)['\"]", js_part))
+    used_icons |= set(re.findall(r"icon:['\"]([a-z0-9_-]+)['\"]", js_part))
+    used_icons |= set(re.findall(r"action\([^,]+,[^,]+,'([a-z0-9_-]+)'", js_part))
+    used_icons |= set(re.findall(r"add\([^)]+,'([a-z0-9_-]+)'\)", js_part))
+    used_icons |= set(re.findall(r"#i-([a-z0-9_-]+)", js_part))
+    if "copyButton(" in js_part:
+        used_icons.add("copy")
+
+    missing = sorted(used_icons - symbols)
+    unused = sorted(symbols - used_icons)
+    assert missing == [], f"Referenced SVG symbols not defined in #sprite: {missing}"
+    assert unused == [], f"Unused SVG symbols in #sprite: {unused}"
+
+    # Key navigation chrome carries crisp inline SVG icons
+    assert 'id="navToggle"' in html_part and '#i-sidebar' in html_part
+    assert 'id="menuBtn"' in html_part and '#i-menu' in html_part
+    assert 'id="micon"' in html_part and 'id="mpopout"' in html_part
+    assert "if (spec.icon) item.append(icon(spec.icon));" in js_part
+    assert "if (item.ic) button.append(icon(item.ic));" in js_part
+
+
+def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    svc = SERVICE_PATH.read_text(encoding="utf-8")
+    cmds = COMMANDS_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Zero dangling $('...') / p.get('...') DOM IDs
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html_part))
+    dyn_ids = set(re.findall(r"\.id\s*=\s*['\"]([^'\"]+)['\"]", js_part))
+    known_ids = html_ids | dyn_ids | {"panelError", "panelContent"}
+    called_ids = set(re.findall(r"(?:\$|p\.get)\(['\"]([^'\"]+)['\"]\)", js_part))
+    assert sorted(called_ids - known_ids) == []
+
+    # 2. Every /api/* path referenced by ui.html exists in service.py
+    ui_apis = sorted(set(re.findall(r"['\"](/api/[a-z0-9_/-]+)['\"]", js_part)))
+    missing_apis = [path for path in ui_apis if path not in svc]
+    assert missing_apis == [], f"UI calls unknown API paths: {missing_apis}"
+
+    # 3. Every slash command in commands.py is surfaced in ui.html COMMANDS
+    py_cmds = set(re.findall(r'"(/[a-z]+)"', cmds.split("def ", 1)[0]))
+    ui_cmds = set(re.findall(r"\['(/[a-z]+)'", js_part))
+    assert sorted(py_cmds - ui_cmds) == []
+
+    # 4. All 9 multi-agent team_* tools have plain-language TOOL_WORDS and group coverage
+    for tool in (
+        "team_status", "team_read", "team_configure", "team_session",
+        "team_send", "team_task", "team_resource", "team_vote", "team_run",
+    ):
+        assert f"{tool}:[" in js_part, f"Missing TOOL_WORDS entry for {tool}"
+    assert "/^(instance_|company_|team_)/" in js_part
+
+    # 5. Wiring fixes verified: live omni_chat sync, reload draft restore, visible-only popup focus, mobile full-page app launch
+    assert "setting.name === 'omni_chat'" in js_part and "chatConfig.omni_chat = Boolean(setting.value)" in js_part
+    assert "const savedDraft = stored('helix.draft');" in js_part
+    assert "!button.disabled && button.offsetParent !== null" in js_part
+    assert "function preferFullPageApp()" in js_part and "location.assign(spec.url)" in js_part
+    assert 'id="mpopout"' in html_part and 'target="_blank"' not in html_part.split('id="mpopout"', 1)[1].split(">", 1)[0]
+    assert "Settings, Chat" not in js_part
+
+    # 6. JavaScript syntax passes node --check
+    node = shutil.which("node")
+    if node:
+        js = js_part.rsplit("</script>", 1)[0].replace("__TOKEN__", '"tok"').replace("__CHAT_LIMITS__", "{}")
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
+            fh.write(js)
+            tmp = Path(fh.name)
+        try:
+            res = subprocess.run([node, "--check", str(tmp)], capture_output=True, text=True, timeout=15)
+            assert res.returncode == 0, res.stderr
+        finally:
+            tmp.unlink(missing_ok=True)

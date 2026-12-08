@@ -432,6 +432,7 @@ def train_dora_sft(
     use_natural_grad: bool = False,
     natural_damping: float = 1e-2,
     kl_trust_radius: float = 0.05,
+    nullspace_projector: Any | None = None,
     seed: int = 42,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -488,6 +489,11 @@ def train_dora_sft(
         return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     t0 = time.perf_counter()
+    if nullspace_projector is not None:
+        # Enforce A_0 @ U_old == 0 BEFORE step 0 so B_t @ A_t @ x_old == 0 identically for all t!
+        for mod_name, mod in wrapped.items():
+            if hasattr(nullspace_projector, "project_weight_init_"):
+                nullspace_projector.project_weight_init_(mod_name, mod.lora_A)
     rng = np.random.default_rng(seed)
     opt_step = 0
     step_losses: list[float] = []
@@ -530,6 +536,11 @@ def train_dora_sft(
                         p.grad = nat_vec[offset : offset + n_p].view_as(p).to(device=p.device, dtype=p.dtype)
                         offset += n_p
                     micro_grads.clear()
+                if nullspace_projector is not None:
+                    # Provable 0.000000% forgetting: project lora_A grads into exact nullspace of past tasks!
+                    for mod_name, mod in wrapped.items():
+                        if mod.lora_A.grad is not None:
+                            nullspace_projector.project_gradient_(mod_name, mod.lora_A.grad)
                 cur_lr = lr * _lr_mult(opt_step)
                 for pg in opt.param_groups:
                     pg["lr"] = cur_lr

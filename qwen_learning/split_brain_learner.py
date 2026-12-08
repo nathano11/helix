@@ -56,7 +56,7 @@ class LearnerState:
         self.root = Path(state_dir) / "split-brain" / "learner"
         self.path = self.root / CHECKPOINT
         self.lr = max(1e-4, min(float(lr), 1.0))
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.logits: dict[str, float] = {}
         self.step = 0
         self.checkpoint_sha256 = ""
@@ -80,6 +80,15 @@ class LearnerState:
             return {"version": VERSION, "step": self.step,
                     "logits": dict(self.logits),
                     "checkpoint_sha256": self.checkpoint_sha256}
+
+    def weights_bytes(self) -> bytes:
+        """Canonical policy weights for Node A checkpoint return (not the whole checkpoint)."""
+        with self.lock:
+            payload = {"version": VERSION, "step": self.step, "logits": dict(self.logits)}
+        return (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+    def weights_sha256(self) -> str:
+        return _sha256(self.weights_bytes())
 
     def update(self, payload: dict[str, Any], body_sha256: str) -> dict[str, Any]:
         if not isinstance(payload, dict) or payload.get("version") != VERSION:
@@ -116,7 +125,7 @@ class LearnerState:
             checkpoint["checkpoint_sha256"] = self.checkpoint_sha256
             _atomic_json(self.path, checkpoint)
             return {**result, "step": self.step, "checkpoint_sha256": self.checkpoint_sha256,
-                    "groups": len(groups)}
+                    "weights_sha256": self.weights_sha256(), "groups": len(groups)}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -151,6 +160,18 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(401, {"error": "unauthorized"})
                 return
             self._send(200, self.state.snapshot())
+            return
+        if self.path == "/api/split-brain/weights":
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
+            body = self.state.weights_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Helix-Checkpoint-Sha256", self.state.weights_sha256())
+            self.end_headers()
+            self.wfile.write(body)
             return
         self._send(404, {"error": "not found"})
 

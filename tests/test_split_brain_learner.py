@@ -1,5 +1,6 @@
 import json
 import sys
+import urllib.request
 import tempfile
 import threading
 import unittest
@@ -70,6 +71,27 @@ class LearnerEndpointTests(unittest.TestCase):
                                             token="test-token")
         with self.assertRaises(ValueError):
             bridge.push_rollout_batch([{"n": str(frozen), "rollouts": []}], step=3)
+
+
+    def test_checkpoint_return_and_node_a_delta_staging(self):
+        n = train_n()
+        bridge = trainer.SparkLearnerBridge(self.root.name,
+                                            spark_url=f"http://127.0.0.1:{self.port}",
+                                            token="test-token")
+        group = {"n": str(n), "rollouts": [{"action": {"engine": "siqs"}, "logprob": 0.0,
+                                             "advantage": 1.0}]}
+        pushed = bridge.push_rollout_batch([group], step=7)
+        self.assertTrue(pushed.get("pushed"), pushed)
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/split-brain/weights")
+        req.add_header("X-Qwen-Token", "test-token")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read()
+            digest = resp.headers.get("X-Helix-Checkpoint-Sha256")
+        self.assertEqual(digest, pushed["reply"]["weights_sha256"])
+        staged = bridge.receive_weight_delta(raw, step=7, expected_sha256=digest)
+        self.assertTrue(staged["staged"])
+        self.assertFalse(staged["activated"])
+        self.assertTrue((Path(self.root.name) / "split-brain" / "deltas").is_dir())
 
 
 if __name__ == "__main__":

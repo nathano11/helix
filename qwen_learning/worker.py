@@ -378,7 +378,7 @@ def _bounded_json(value, limit=MAX_TOOL_RESULT_CHARS):
     return encoded[:limit]
 
 
-def execute_tool_call(call, *, state_dir, memory=None):
+def execute_tool_call(call, *, state_dir, memory=None, instance=None):
     """Execute one model tool call through the gated harness handlers.
 
     Returns (name, arguments, result) for an accepted harness_*/ext_* call or
@@ -403,7 +403,8 @@ def execute_tool_call(call, *, state_dir, memory=None):
     try:
         from .harness_tools import execute_harness_tool
         result = execute_harness_tool(name, arguments, state_dir=str(state_dir),
-                                      memory=memory, workflow=None)
+                                      memory=memory, workflow=None,
+                                      actor_session=instance)
     except Exception as exc:  # noqa: BLE001 - one bad call never kills the loop
         result = {"error": _bounded_error(exc)}
     if not isinstance(result, dict):
@@ -412,7 +413,7 @@ def execute_tool_call(call, *, state_dir, memory=None):
 
 
 def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
-                   *, memory=None, stop_event=None) -> dict:
+                   *, memory=None, stop_event=None, instance=None) -> dict:
     """Run at most max_rounds tool rounds, then one final answer request.
 
     Returns {"status": "answered"|"unavailable"|"incomplete"|"interrupted",
@@ -486,7 +487,7 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
             executed_calls: list[dict] = []
             for call in accepted:
                 executed = execute_tool_call(call, state_dir=state_dir,
-                                             memory=memory)
+                                             memory=memory, instance=instance)
                 if executed is None:
                     continue
                 executed_calls.append(call)
@@ -761,7 +762,7 @@ def run_cycle(state_dir, instance, *, client, rounds, stop_event=None) -> dict:
             pending=pending_count(status, instance))
         prompt = build_assignment_prompt(assignment)
         work = run_model_work(tool_state_dir, client, system_prompt, prompt,
-                              rounds, stop_event=stop_event)
+                              rounds, stop_event=stop_event, instance=instance)
         result["rounds"] = work.get("rounds", 0)
         result["tools"] = work.get("tools", [])
         if work.get("status") != "answered":

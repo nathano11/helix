@@ -12,7 +12,7 @@ from pathlib import Path
 COMMANDS = ("/clear", "/compact", "/learn", "/policy", "/brain", "/status",
             "/bench", "/dataset", "/goals", "/act", "/search",
             "/tools", "/tool", "/memory", "/quantum", "/prompt", "/tune", "/grade",
-            "/mail", "/note", "/help")
+            "/mail", "/note", "/team", "/help")
 
 HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat context; "
         "/compact - archive the context into memory and trim old notes; "
@@ -28,8 +28,10 @@ HELP = ("Commands (usable by you or the model): /clear - drop the rolling chat c
         "improve the memory scoring (measured, gated); "
         "/quantum cost N | shor N [A] | lattice {...} - the honest quantum wing. "
         "/prompt propose DELTA | list | baseline W JOBS | promote ID [OUTCOMES] - propose a prompt delta through the measured gate; "
-         "/mail list | send TO_CHAT TEXT | read | mark ID - chat-to-chat messages; "
-         "/note leave TEXT | list - sticky notes.")
+        "/mail list | send [INSTANCE:]TO_CHAT TEXT | read | mark ID - chat-to-chat messages; "
+        "/note leave TEXT | list - sticky notes; "
+        "/team status | templates | mode flat|hierarchy|hybrid | template ID | spawn NAME [ROLE] [PARENT] | "
+        "send TARGET TEXT | feed [CHANNEL] | task TITLE | claim RESOURCE | release RESOURCE - multi-agent teams.")
 
 
 def _context_path(state_dir) -> Path:
@@ -226,14 +228,58 @@ def handle_command(text: str, state_dir, *, memory=None, allow_writes: bool = Fa
         from .mailbox import read_messages, send_message, mark_read
         state = Path(state_dir)
         if len(parts) >= 2 and parts[1] == "send" and len(parts) >= 4:
-            return {"command": name, **send_message(state, "local", parts[2],
+            target = parts[2]
+            if ":" in target:
+                to_inst, to_chat = target.split(":", 1)
+            else:
+                to_inst, to_chat = "local", target
+            return {"command": name, **send_message(state, to_inst, to_chat,
                                                     " ".join(parts[3:])[:4000])}
         if len(parts) >= 2 and parts[1] == "read":
-            return {"command": name, "messages": read_messages(state, to_instance="local")}
+            to_inst = parts[2] if len(parts) >= 3 else "local"
+            return {"command": name, "messages": read_messages(state, to_instance=to_inst)}
         if len(parts) >= 2 and parts[1] == "mark" and len(parts) >= 3:
             return {"command": name, "marked": mark_read(state, parts[2:])}
         return {"command": name, "messages": read_messages(state, to_instance="local"),
-                "usage": "/mail list | send TO_CHAT TEXT | read | mark ID"}
+                "usage": "/mail list | send [INSTANCE:]TO_CHAT TEXT | read [INSTANCE] | mark ID"}
+    if name == "/team":
+        from . import team
+        state = Path(state_dir)
+        sub = parts[1].lower() if len(parts) >= 2 else "status"
+        try:
+            if sub == "status":
+                return {"command": name, **team.status(state)}
+            if sub == "templates":
+                return {"command": name, "templates": team.list_templates()}
+            if sub == "mode" and len(parts) >= 3:
+                return {"command": name, **team.set_topology(state, parts[2].lower())}
+            if sub == "template" and len(parts) >= 3:
+                return {"command": name, **team.apply_template(state, parts[2])}
+            if sub == "spawn" and len(parts) >= 3:
+                role = parts[3].lower() if len(parts) >= 4 else None
+                parent = parts[4].lower() if len(parts) >= 5 else None
+                return {"command": name, **team.spawn_session(state, name=parts[2], role=role, parent=parent)}
+            if sub == "send" and len(parts) >= 4:
+                target = parts[2]
+                body = " ".join(parts[3:])[:4000]
+                if target.startswith("#"):
+                    return {"command": name, **team.post_message(state, from_session="operator",
+                                                                 channel=target[1:], text=body)}
+                return {"command": name, **team.post_message(state, from_session="operator",
+                                                             to_session=target.lstrip("@"), text=body)}
+            if sub == "feed":
+                chan = parts[2].lstrip("#") if len(parts) >= 3 else None
+                return {"command": name, "messages": team.read_feed(state, channel=chan, limit=30)}
+            if sub == "task" and len(parts) >= 3:
+                return {"command": name, **team.create_task(state, title=" ".join(parts[2:])[:180])}
+            if sub == "claim" and len(parts) >= 3:
+                return {"command": name, **team.claim_resource(state, session="operator", resource=parts[2])}
+            if sub == "release" and len(parts) >= 3:
+                return {"command": name, **team.release_resource(state, session="operator", resource=parts[2])}
+            return {"command": name,
+                    "usage": "/team status | templates | mode flat|hierarchy|hybrid | template ID | spawn NAME [ROLE] [PARENT] | send TARGET TEXT | feed [CHANNEL] | task TITLE | claim RESOURCE | release RESOURCE"}
+        except (ValueError, TypeError, KeyError, OSError) as exc:
+            return {"command": name, "error": str(exc)[:200]}
     if name == "/note":
         from .mailbox import leave_note, read_notes
         state = Path(state_dir)

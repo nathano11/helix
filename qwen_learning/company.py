@@ -47,7 +47,10 @@ MAX_REPLY_CHARS = 200
 MAX_WORK_SUMMARY = 1000
 MAX_CLAIM_BATCH = MAX_ASSIGNMENTS
 MODES = ("company", "flat")
-SCOPES = ("boss", "lead", "worker")
+SCOPES = ("boss", "lead", "worker", "peer")
+PRIORITIES = ("low", "normal", "high", "urgent")
+ASSIGNMENT_STATUSES = ("open", "assigned", "claimed", "in_review", "blocked", "completed", "cancelled")
+OPEN_ASSIGNEE = "__open__"
 # The deployment handle for one worker member; scripts/company_reconcile.py
 # turns desired_worker_units() into systemctl start/stop calls. The instance
 # placeholder is %i in deploy/helix-worker@.service.
@@ -55,11 +58,17 @@ WORKER_UNIT_TEMPLATE = "helix-worker@{instance}.service"
 
 EVENT_MODE_CHANGED = "company_mode_changed"
 EVENT_CONFIGURED = "company_configured"
+EVENT_FLAT_CONFIGURED = "company_flat_configured"
 EVENT_MEMBER_ADDED = "company_member_added"
+EVENT_MEMBER_UPDATED = "company_member_updated"
+EVENT_MEMBER_REMOVED = "company_member_removed"
 EVENT_TASK_ASSIGNED = "company_task_assigned"
 EVENT_ASSIGNMENT_CLAIMED = "company_assignment_claimed"
 EVENT_ASSIGNMENT_RELEASED = "company_assignment_released"
 EVENT_ASSIGNMENT_COMPLETED = "company_assignment_completed"
+EVENT_ASSIGNMENT_HANDED_OFF = "company_assignment_handed_off"
+EVENT_ASSIGNMENT_ESCALATED = "company_assignment_escalated"
+EVENT_ASSIGNMENT_CANCELLED = "company_assignment_cancelled"
 
 _TRUTHY = {"1", "true", "on", "yes", "enabled"}
 _FALSY = {"0", "false", "off", "no", "disabled", ""}
@@ -139,8 +148,15 @@ def _normalize_member(item) -> dict | None:
     created_at = item.get("created_at")
     if type(created_at) is not int:
         created_at = 0
-    return {"instance": name, "tier": tier, "parent": parent, "role": role,
-            "created_at": created_at, "raw": bool(item.get("raw"))}
+    normalized = {"instance": name, "tier": tier, "parent": parent, "role": role,
+                  "created_at": created_at, "raw": bool(item.get("raw"))}
+    if isinstance(item.get("specialty"), str) and item["specialty"].strip():
+        normalized["specialty"] = item["specialty"].strip()[:120]
+    if isinstance(item.get("persona"), str) and item["persona"].strip():
+        normalized["persona"] = item["persona"].strip()[:600]
+    if isinstance(item.get("model"), str) and item["model"].strip():
+        normalized["model"] = item["model"].strip()[:128]
+    return normalized
 
 
 def _normalize_assignment(item) -> dict | None:
@@ -153,11 +169,19 @@ def _normalize_assignment(item) -> dict | None:
     status = item.get("status")
     result = {"id": item["id"][:64], "from": item["from"][:64], "to": item["to"][:64],
               "task": item["task"][:MAX_TASK], "at": at if type(at) is int else 0,
-              "status": (status if status in ("assigned", "claimed", "completed")
-                         else "assigned")}
-    for key in ("message_id", "inbox", "reply", "created_by"):
+              "status": (status if status in ASSIGNMENT_STATUSES else "assigned")}
+    for key in ("message_id", "inbox", "reply", "created_by", "parent_task_id",
+                "escalation", "cancel_reason"):
         if isinstance(item.get(key), str):
-            result[key] = item[key][:MAX_REPLY_CHARS if key == "reply" else 512]
+            result[key] = item[key][:MAX_REPLY_CHARS if key in ("reply", "escalation", "cancel_reason") else 512]
+    priority = item.get("priority")
+    if isinstance(priority, str) and priority in PRIORITIES:
+        result["priority"] = priority
+    depends = item.get("depends_on")
+    if isinstance(depends, list):
+        clean_deps = [str(d)[:64] for d in depends[:16] if isinstance(d, str) and d.strip()]
+        if clean_deps:
+            result["depends_on"] = clean_deps
     for key in ("claimed_at", "completed_at"):
         if type(item.get(key)) is int:
             result[key] = item[key]
@@ -467,39 +491,232 @@ def configure(state_dir, *, boss="helix", tiers=2, fanout=2,
 # Spawn: add one named RAW worker instance to the hierarchy
 # ---------------------------------------------------------------------------
 def spawn_worker(state_dir, *, name=None, parent=None, tier=None,
+                 role=None, specialty=None, persona=None, model=None,
                  actor="agent") -> dict:
-    """Create a RAW named instance and append it to the company hierarchy."""
+    """Create a RAW named instance and append it to the company/flat team."""
     actor = _validate_actor(actor)
+    if role is not None and role not in ("worker", "lead", "peer"):
+        raise ValueError("role must be 'worker', 'lead', or 'peer'")
     from . import instances
     with _company_lock(state_dir):
         state = _require_state(state_dir)
         names = _member_names(state)
+        is_flat = state.get("mode") == "flat" or role == "peer"
         if parent is None:
-            parent = state["boss"]
-        if parent not in names:
+            parent = None if (is_flat and role == "peer") else state["boss"]
+        if parent is not None and parent not in names:
             raise ValueError(f"parent {parent!r} is not a company member")
-        parent_member = next(m for m in state["members"] if m["instance"] == parent)
-        parent_tier = parent_member.get("tier", 0)
+        if parent is not None:
+            parent_member = next(m for m in state["members"] if m["instance"] == parent)
+            parent_tier = parent_member.get("tier", 0)
+        else:
+            parent_tier = 0
         if tier is None:
             if parent_tier >= MAX_TIERS:
                 raise ValueError(f"no deeper tier available: the company is capped at {MAX_TIERS} tiers")
-            tier = parent_tier + 1
+            tier = 1 if parent is None else parent_tier + 1
         if type(tier) is not int or not 1 <= tier <= MAX_TIERS:
             raise ValueError(f"tier must be an integer from 1 through {MAX_TIERS}")
-        if tier <= parent_tier:
+        if parent is not None and tier <= parent_tier:
             raise ValueError(f"tier {tier} must be deeper than the parent tier {parent_tier}")
         if len(state["members"]) >= MAX_MEMBERS:
             raise ValueError(f"the company is full: at most {MAX_MEMBERS} members")
+        chosen_role = role or ("peer" if state.get("mode") == "flat" else "worker")
         entry = instances.create_instance(name, parent=parent, tier=tier, raw=True,
                                           created_by=actor)
         member = {"instance": entry["name"], "tier": tier, "parent": parent,
-                  "role": "worker", "created_at": entry["created_at"], "raw": True}
+                  "role": chosen_role, "created_at": entry["created_at"], "raw": True}
+        if isinstance(specialty, str) and specialty.strip():
+            member["specialty"] = specialty.strip()[:120]
+        if isinstance(persona, str) and persona.strip():
+            member["persona"] = persona.strip()[:600]
+        if isinstance(model, str) and model.strip():
+            member["model"] = model.strip()[:128]
         state["members"].append(member)
         _save_state(state_dir, state)
     _audit(state_dir, EVENT_MEMBER_ADDED,
            {"instance": entry["name"], "parent": parent, "tier": tier,
-            "role": "worker", "actor": actor, "members": len(state["members"])})
+            "role": chosen_role, "actor": actor, "members": len(state["members"])})
     return {"instance": entry, "member": member}
+
+
+def configure_flat(state_dir, *, members=None, count=3, actor="operator") -> dict:
+    """Configure a flat peer coordination team (equal peers, no boss mandate).
+
+    `members` may be an optional list of peer spec dicts ({name, specialty,
+    persona, model}) or strings; otherwise `count` (1..MAX_MEMBERS-1) raw peers
+    are auto-named alongside the builtin `helix` peer."""
+    actor = _validate_actor(actor)
+    from . import instances
+    now = round(time.time())
+    if members is not None:
+        if not isinstance(members, (list, tuple)) or not 1 <= len(members) <= MAX_MEMBERS - 1:
+            raise ValueError(f"members must be a list of 1..{MAX_MEMBERS - 1} peer specs")
+        specs = list(members)
+    else:
+        if type(count) is not int or not 1 <= count <= MAX_MEMBERS - 1:
+            raise ValueError(f"count must be an integer from 1 through {MAX_MEMBERS - 1}")
+        specs = [{} for _ in range(count)]
+    prior_state, prior_corrupt = _load_state(state_dir)
+    cleared = len(prior_state["assignments"]) if (not prior_corrupt and prior_state) else 0
+    roster = [{"instance": instances.BUILTIN, "tier": 0, "parent": None,
+               "role": "peer", "created_at": now, "raw": False}]
+    created = []
+    for spec in specs:
+        if isinstance(spec, str):
+            spec = {"name": spec}
+        if not isinstance(spec, dict):
+            raise ValueError("each peer spec must be a name string or object")
+        req_name = spec.get("name")
+        try:
+            entry = instances.create_instance(req_name, parent=None, tier=1,
+                                              raw=True, created_by=actor)
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"flat configure could not create peer instance: {exc}") from exc
+        member = {"instance": entry["name"], "tier": 1, "parent": None,
+                  "role": "peer", "created_at": entry["created_at"], "raw": True}
+        if isinstance(spec.get("specialty"), str) and spec["specialty"].strip():
+            member["specialty"] = spec["specialty"].strip()[:120]
+        if isinstance(spec.get("persona"), str) and spec["persona"].strip():
+            member["persona"] = spec["persona"].strip()[:600]
+        if isinstance(spec.get("model"), str) and spec["model"].strip():
+            member["model"] = spec["model"].strip()[:128]
+        roster.append(member)
+        created.append(entry["name"])
+    state = {"version": VERSION, "mode": "flat", "boss": instances.BUILTIN,
+             "members": roster, "assignments": []}
+    with _company_lock(state_dir):
+        _save_state(state_dir, state)
+    effective = _mode_now(state_dir)
+    _audit(state_dir, EVENT_FLAT_CONFIGURED,
+           {"members": len(roster), "created": created, "actor": actor,
+            "assignments_cleared": cleared, "effective_mode": effective})
+    return {"version": VERSION, "mode": "flat", "effective_mode": effective,
+            "members": roster, "created": created, "member_count": len(roster),
+            "assignments_cleared": cleared}
+
+
+def _would_create_cycle(members: list[dict], node: str, new_parent: str | None) -> bool:
+    if new_parent is None:
+        return False
+    if new_parent == node:
+        return True
+    parent_map = {m["instance"]: m.get("parent") for m in members}
+    cursor = new_parent
+    seen: set[str] = {node}
+    while cursor is not None:
+        if cursor in seen:
+            return True
+        seen.add(cursor)
+        cursor = parent_map.get(cursor)
+    return False
+
+
+def update_member(state_dir, instance, *, role=None, parent=None,
+                  tier=None, specialty=None, persona=None, model=None,
+                  reparent=False, actor="operator") -> dict:
+    """Update a roster member's role, reporting line, specialty, persona, or model."""
+    actor = _validate_actor(actor)
+    name = _validate_instance_name(instance, "instance")
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        member = next((m for m in state["members"] if m["instance"] == name), None)
+        if member is None:
+            raise ValueError(f"{name!r} is not a company member")
+        if role is not None:
+            if role not in SCOPES:
+                raise ValueError(f"role must be one of {SCOPES}")
+            if member["instance"] == state["boss"] and role != "boss" and state.get("mode") == "company":
+                raise ValueError("cannot demote the active company boss while in company mode")
+            member["role"] = role
+        if reparent or parent is not None:
+            new_parent = None if parent in (None, "") else _validate_instance_name(parent, "parent")
+            if new_parent is not None and new_parent not in _member_names(state):
+                raise ValueError(f"parent {new_parent!r} is not a company member")
+            if _would_create_cycle(state["members"], name, new_parent):
+                raise ValueError(f"reparenting {name!r} under {new_parent!r} would create a cycle")
+            member["parent"] = new_parent
+            if new_parent is not None and tier is None:
+                p_member = next(m for m in state["members"] if m["instance"] == new_parent)
+                new_tier = int(p_member.get("tier", 0)) + 1
+                if new_tier > MAX_TIERS:
+                    raise ValueError(f"tier {new_tier} exceeds maximum hierarchy depth {MAX_TIERS}")
+                member["tier"] = new_tier
+        if tier is not None:
+            if type(tier) is not int or not 0 <= tier <= MAX_TIERS:
+                raise ValueError(f"tier must be an integer from 0 through {MAX_TIERS}")
+            member["tier"] = tier
+        if specialty is not None:
+            if str(specialty).strip():
+                member["specialty"] = str(specialty).strip()[:120]
+            else:
+                member.pop("specialty", None)
+        if persona is not None:
+            if str(persona).strip():
+                member["persona"] = str(persona).strip()[:600]
+            else:
+                member.pop("persona", None)
+        if model is not None:
+            if str(model).strip():
+                member["model"] = str(model).strip()[:128]
+            else:
+                member.pop("model", None)
+        _save_state(state_dir, state)
+        updated = dict(member)
+    _audit(state_dir, EVENT_MEMBER_UPDATED,
+           {"instance": name, "role": updated.get("role"),
+            "parent": updated.get("parent"), "tier": updated.get("tier"),
+            "actor": actor})
+    return updated
+
+
+def remove_member(state_dir, instance, *, reassign_children=True, actor="operator") -> dict:
+    """Remove a non-boss member from the roster (never deletes instance state files)."""
+    actor = _validate_actor(actor)
+    name = _validate_instance_name(instance, "instance")
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        member = next((m for m in state["members"] if m["instance"] == name), None)
+        if member is None:
+            raise ValueError(f"{name!r} is not a company member")
+        if name == state["boss"]:
+            raise ValueError("cannot remove the boss member; reconfigure instead")
+        fallback_parent = member.get("parent") or state["boss"]
+        reassigned = []
+        for other in state["members"]:
+            if other["instance"] == name:
+                continue
+            if other.get("parent") == name:
+                if reassign_children:
+                    other["parent"] = fallback_parent
+                    other["tier"] = max(1, int(other.get("tier", 1)) - 1)
+                    reassigned.append(other["instance"])
+                else:
+                    other["parent"] = None
+        state["members"] = [m for m in state["members"] if m["instance"] != name]
+        _save_state(state_dir, state)
+    _audit(state_dir, EVENT_MEMBER_REMOVED,
+           {"instance": name, "reassigned_children": reassigned, "actor": actor})
+    return {"removed": name, "reassigned_children": reassigned,
+            "state_files_untouched": True}
+
+
+def org_tree(state_dir) -> dict:
+    """Read-only hierarchy tree (company mode) or peer mesh (flat mode)."""
+    snap = status(state_dir)
+    members = snap.get("members") or []
+    by_name = {m["instance"]: {**m, "children": []} for m in members}
+    roots = []
+    for node in by_name.values():
+        parent = node.get("parent")
+        if parent and parent in by_name and parent != node["instance"]:
+            by_name[parent]["children"].append(node)
+        else:
+            roots.append(node)
+    return {"ok": snap.get("ok", True), "mode": snap.get("mode", "company"),
+            "boss": snap.get("boss", "helix"), "member_count": len(members),
+            "roots": roots,
+            "peers": [m["instance"] for m in members]}
 
 
 # ---------------------------------------------------------------------------
@@ -858,6 +1075,183 @@ def release_claim(state_dir, assignment_id, instance, *, actor="worker") -> dict
     _audit(state_dir, EVENT_ASSIGNMENT_RELEASED,
            {"id": assignment_id, "instance": instance, "actor": actor})
     return dict(assignment)
+
+
+def _dependencies_met(state, assignment) -> bool:
+    deps = assignment.get("depends_on")
+    if not isinstance(deps, list) or not deps:
+        return True
+    done_ids = {item.get("id") for item in state["assignments"]
+                if item.get("status") == "completed"}
+    return all(dep in done_ids for dep in deps)
+
+
+def post_open_task(state_dir, *, task, from_instance=None, priority="normal",
+                   parent_task_id=None, depends_on=None, actor="agent") -> dict:
+    """Post an unassigned open task to the shared board (for flat peers or any eligible worker to claim)."""
+    actor = _validate_actor(actor)
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be a non-empty string")
+    task = task.strip()
+    if len(task) > MAX_TASK:
+        raise ValueError(f"task must be at most {MAX_TASK} characters")
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {PRIORITIES}")
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        members = _member_names(state)
+        if from_instance is None:
+            from_name = state["boss"]
+        else:
+            from_name = _validate_instance_name(from_instance, "from_instance")
+        if from_name not in members and from_name != state["boss"]:
+            raise ValueError(f"{from_name!r} is not a company member")
+        assignment = {
+            "id": uuid.uuid4().hex[:16], "from": from_name, "to": OPEN_ASSIGNEE,
+            "task": task, "at": round(time.time()), "status": "open",
+            "priority": priority, "created_by": actor,
+        }
+        if isinstance(parent_task_id, str) and parent_task_id.strip():
+            assignment["parent_task_id"] = parent_task_id.strip()[:64]
+        if isinstance(depends_on, (list, tuple)):
+            clean_deps = [str(d).strip()[:64] for d in depends_on[:16] if isinstance(d, str) and d.strip()]
+            if clean_deps:
+                assignment["depends_on"] = clean_deps
+        state["assignments"] = (state["assignments"] + [assignment])[-MAX_ASSIGNMENTS:]
+        _save_state(state_dir, state)
+    _audit(state_dir, EVENT_TASK_ASSIGNED,
+           {"id": assignment["id"], "from": from_name, "to": OPEN_ASSIGNEE,
+            "task": task[:MAX_REPLY_CHARS], "priority": priority, "actor": actor})
+    return dict(assignment)
+
+
+def claim_open_task(state_dir, instance, *, assignment_id=None) -> dict | None:
+    """Atomically claim one open task (respecting depends_on) from the shared board."""
+    instance = _validate_instance_name(instance, "instance")
+    aid = _validate_assignment_id(assignment_id) if assignment_id is not None else None
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        if instance not in _member_names(state):
+            raise ValueError(f"{instance!r} is not a company member")
+        priority_rank = {"urgent": 0, "high": 1, "normal": 2, "low": 3}
+        candidates = [
+            item for item in state["assignments"]
+            if item.get("status") == "open"
+            and (aid is None or item.get("id") == aid)
+            and _dependencies_met(state, item)
+        ]
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (priority_rank.get(item.get("priority", "normal"), 2),
+                                          item.get("at", 0)))
+        chosen = candidates[0]
+        chosen["to"] = instance
+        chosen["status"] = "claimed"
+        chosen["claimed_at"] = round(time.time())
+        chosen["inbox"] = str(_inbox_dir(state_dir, instance))
+        _save_state(state_dir, state)
+        claimed = dict(chosen)
+    _audit(state_dir, EVENT_ASSIGNMENT_CLAIMED,
+           {"instance": instance, "count": 1, "ids": [claimed["id"]], "open_board": True})
+    return claimed
+
+
+def handoff_assignment(state_dir, assignment_id, from_instance, to_instance, *,
+                       note="", actor="worker") -> dict:
+    """Transfer an assigned/claimed/blocked task to another team member and notify via mailbox."""
+    assignment_id = _validate_assignment_id(assignment_id)
+    from_name = _validate_instance_name(from_instance, "from_instance")
+    to_name = _validate_instance_name(to_instance, "to_instance")
+    actor = _validate_actor(actor)
+    clean_note = str(note or "").strip()[:MAX_REPLY_CHARS]
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        members = _member_names(state)
+        if to_name not in members:
+            raise ValueError(f"{to_name!r} is not a company member")
+        assignment = _find_assignment(state, assignment_id)
+        if assignment is None:
+            raise ValueError(f"no assignment {assignment_id!r}")
+        if assignment.get("to") != from_name and actor != "operator":
+            raise ValueError(f"assignment {assignment_id!r} belongs to {assignment.get('to')!r}, not {from_name!r}")
+        if assignment.get("status") in ("completed", "cancelled"):
+            raise ValueError(f"assignment {assignment_id!r} is already {assignment.get('status')!r}")
+        inbox = _inbox_dir(state_dir, to_name)
+        from . import mailbox
+        msg_text = f"[{assignment_id}] handoff from {from_name}: {assignment['task']}"
+        if clean_note:
+            msg_text += f" | note: {clean_note}"
+        sent = mailbox.send_message(inbox, to_name, "main", msg_text[:mailbox.MAX_TEXT],
+                                    from_instance=from_name, from_chat="main", kind="handoff")
+        envelope = sent.get("envelope") if isinstance(sent, dict) else None
+        assignment["to"] = to_name
+        assignment["status"] = "assigned"
+        assignment.pop("claimed_at", None)
+        assignment["inbox"] = str(inbox)
+        if envelope and envelope.get("id"):
+            assignment["message_id"] = envelope["id"]
+        _save_state(state_dir, state)
+        updated = dict(assignment)
+    _audit(state_dir, EVENT_ASSIGNMENT_HANDED_OFF,
+           {"id": assignment_id, "from": from_name, "to": to_name, "note": clean_note, "actor": actor})
+    return updated
+
+
+def escalate_assignment(state_dir, assignment_id, instance, *, reason, actor="worker") -> dict:
+    """Escalate a blocked task to the member's parent (hierarchy) or assigner/boss (flat)."""
+    assignment_id = _validate_assignment_id(assignment_id)
+    name = _validate_instance_name(instance, "instance")
+    actor = _validate_actor(actor)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("escalation reason must be a non-empty string")
+    clean_reason = reason.strip()[:MAX_REPLY_CHARS]
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        assignment = _find_assignment(state, assignment_id)
+        if assignment is None:
+            raise ValueError(f"no assignment {assignment_id!r}")
+        if assignment.get("to") != name:
+            raise ValueError(f"assignment {assignment_id!r} belongs to {assignment.get('to')!r}, not {name!r}")
+        if assignment.get("status") in ("completed", "cancelled"):
+            raise ValueError(f"assignment {assignment_id!r} is already {assignment.get('status')!r}")
+        member = next((m for m in state["members"] if m["instance"] == name), None)
+        target = (member.get("parent") if member else None) or assignment.get("from") or state["boss"]
+        inbox = _inbox_dir(state_dir, target)
+        from . import mailbox
+        msg_text = f"[{assignment_id}] escalation from {name}: {clean_reason}"
+        mailbox.send_message(inbox, target, "main", msg_text[:mailbox.MAX_TEXT],
+                             from_instance=name, from_chat="main", kind="escalation")
+        assignment["status"] = "blocked"
+        assignment["escalation"] = clean_reason
+        _save_state(state_dir, state)
+        updated = dict(assignment)
+    _audit(state_dir, EVENT_ASSIGNMENT_ESCALATED,
+           {"id": assignment_id, "from": name, "escalated_to": target,
+            "reason": clean_reason, "actor": actor})
+    updated["escalated_to"] = target
+    return updated
+
+
+def cancel_assignment(state_dir, assignment_id, *, reason="", actor="operator") -> dict:
+    """Cancel an unfinished assignment and audit the cancellation."""
+    assignment_id = _validate_assignment_id(assignment_id)
+    actor = _validate_actor(actor)
+    clean_reason = str(reason or "").strip()[:MAX_REPLY_CHARS]
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        assignment = _find_assignment(state, assignment_id)
+        if assignment is None:
+            raise ValueError(f"no assignment {assignment_id!r}")
+        if assignment.get("status") in ("completed", "cancelled"):
+            raise ValueError(f"assignment {assignment_id!r} is already {assignment.get('status')!r}")
+        assignment["status"] = "cancelled"
+        if clean_reason:
+            assignment["cancel_reason"] = clean_reason
+        _save_state(state_dir, state)
+        updated = dict(assignment)
+    _audit(state_dir, EVENT_ASSIGNMENT_CANCELLED,
+           {"id": assignment_id, "reason": clean_reason, "actor": actor})
+    return updated
 
 
 def worker_unit(instance) -> str:

@@ -1,0 +1,990 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HELIX Team Studio</title>
+<style>
+:root{
+  --bg:#0e1116;--panel:#151a22;--panel-2:#1b222d;--line:#273142;--line-2:#354257;
+  --ink:#e7edf6;--muted:#97a5ba;--faint:#6d7b91;
+  --accent:#4ea1ff;--accent-bg:rgba(78,161,255,.14);
+  --green:#3dd68c;--green-bg:rgba(61,214,140,.14);
+  --amber:#f5b942;--amber-bg:rgba(245,185,66,.15);
+  --red:#f26b6b;--red-bg:rgba(242,107,107,.15);
+  --purple:#b388ff;--purple-bg:rgba(179,136,255,.15);
+  --r:10px;--f-ui:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  --f-mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;
+}
+@media (prefers-color-scheme:light){
+  :root{
+    --bg:#f5f7fa;--panel:#ffffff;--panel-2:#f0f3f8;--line:#dce3ee;--line-2:#c4d0e0;
+    --ink:#162030;--muted:#4e5d73;--faint:#7a889d;
+    --accent:#1a6de0;--accent-bg:rgba(26,109,224,.10);
+    --green:#138a52;--green-bg:rgba(19,138,82,.11);
+    --amber:#a86c00;--amber-bg:rgba(168,108,0,.11);
+    --red:#c93535;--red-bg:rgba(201,53,53,.11);
+    --purple:#6d3bd6;--purple-bg:rgba(109,59,214,.11);
+  }
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.45 var(--f-ui)}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--panel-2);border:1px solid var(--line);border-radius:7px;padding:6px 10px}
+button{cursor:pointer;transition:border-color .15s,background .15s}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
+button.primary:hover{filter:brightness(1.08)}
+button.ghost{background:transparent;border-color:transparent;color:var(--muted);padding:4px 8px}
+button.ghost:hover{background:var(--panel-2);color:var(--ink)}
+button.sm{padding:3px 8px;font-size:12px}
+button.danger{color:var(--red);border-color:var(--line)}
+button.danger:hover{border-color:var(--red);background:var(--red-bg)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+.app{display:flex;flex-direction:column;height:100vh;overflow:hidden}
+header.topbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;letter-spacing:.01em;margin-right:8px}
+.live-pill{display:inline-flex;align-items:center;gap:6px;font:500 11px/1 var(--f-mono);padding:4px 8px;border-radius:999px;background:var(--green-bg);color:var(--green)}
+.live-pill.off{background:var(--amber-bg);color:var(--amber)}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
+.seg{display:inline-flex;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:2px;gap:2px}
+.seg button{border:none;background:transparent;padding:5px 10px;font-size:12px;border-radius:6px;color:var(--muted)}
+.seg button.active{background:var(--accent);color:#fff;font-weight:600}
+.bar-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.spacer{flex:1}
+.toast{position:fixed;bottom:16px;right:16px;background:var(--panel);border:1px solid var(--line-2);border-left:3px solid var(--accent);padding:10px 14px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.35);font-size:13px;max-width:380px;z-index:50;display:none}
+.toast.err{border-left-color:var(--red);color:var(--red)}
+.toast.show{display:block}
+.workspace{display:grid;grid-template-columns:300px minmax(380px,1fr) 340px;flex:1;min-height:0;overflow:hidden}
+@media (max-width:1120px){.workspace{grid-template-columns:260px 1fr;grid-template-rows:1fr 320px}.col-board{grid-column:1 / -1;border-top:1px solid var(--line);border-left:none}}
+@media (max-width:760px){.workspace{grid-template-columns:1fr;grid-template-rows:auto 1fr auto;overflow:auto}.app{height:auto;min-height:100vh}}
+.col{display:flex;flex-direction:column;min-height:0;overflow:hidden;background:var(--panel)}
+.col-sessions{border-right:1px solid var(--line)}
+.col-comms{background:var(--bg)}
+.col-board{border-left:1px solid var(--line)}
+.col-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);background:var(--panel)}
+.col-head h2{margin:0;font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.scroll{flex:1;overflow-y:auto;padding:12px}
+.card{background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;margin-bottom:8px}
+.card.tree-node{position:relative}
+.sess-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.sess-name{font:600 13px/1.2 var(--f-mono)}
+.pill{display:inline-flex;align-items:center;gap:4px;font:600 10px/1 var(--f-mono);text-transform:uppercase;padding:3px 6px;border-radius:999px;background:var(--panel);border:1px solid var(--line);color:var(--muted)}
+.pill.boss{background:var(--purple-bg);color:var(--purple);border-color:transparent}
+.pill.lead{background:var(--accent-bg);color:var(--accent);border-color:transparent}
+.pill.peer,.pill.worker{background:var(--panel);color:var(--muted)}
+.pill.working{background:var(--green-bg);color:var(--green);border-color:transparent}
+.pill.paused,.pill.waiting,.pill.blocked{background:var(--amber-bg);color:var(--amber);border-color:transparent}
+.pill.stopped,.pill.cancelled{background:var(--red-bg);color:var(--red);border-color:transparent}
+.pill.completed,.pill.decided{background:var(--green-bg);color:var(--green);border-color:transparent}
+.pill.unread{background:var(--accent);color:#fff;border-color:transparent}
+.meta{font-size:12px;color:var(--muted);margin-top:4px}
+.actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:7px}
+.mission-box{padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mission-box input{flex:1;min-width:220px}
+.chan-bar{display:flex;align-items:center;gap:6px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto}
+.chan-pill{padding:4px 10px;border-radius:999px;font:500 12px/1 var(--f-mono);background:var(--panel-2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+.chan-pill.active{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
+.msg{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:10px 12px;margin-bottom:8px}
+.msg.kind-escalation{border-left:3px solid var(--red)}
+.msg.kind-handoff{border-left:3px solid var(--amber)}
+.msg.kind-task{border-left:3px solid var(--accent)}
+.msg.kind-decision,.msg.kind-proposal{border-left:3px solid var(--purple)}
+.msg-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;font-size:12px}
+.msg-from{font:600 12px/1 var(--f-mono);color:var(--accent)}
+.msg-to{font:500 12px/1 var(--f-mono);color:var(--muted)}
+.msg-time{margin-left:auto;font:400 11px/1 var(--f-mono);color:var(--faint)}
+.msg-body{white-space:pre-wrap;word-break:break-word;font-size:13.5px}
+.mention{color:var(--accent);background:var(--accent-bg);padding:1px 4px;border-radius:4px;font:600 12px/1 var(--f-mono)}
+.composer{padding:10px 14px;background:var(--panel);border-top:1px solid var(--line);display:flex;flex-direction:column;gap:7px}
+.composer-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.composer-row input{flex:1;min-width:180px}
+.tabs{display:flex;gap:4px;padding:8px 12px 0;border-bottom:1px solid var(--line);background:var(--panel)}
+.tabs button{border:none;border-bottom:2px solid transparent;border-radius:0;background:transparent;padding:6px 10px;font-size:12px;font-weight:600;color:var(--muted)}
+.tabs button.active{color:var(--accent);border-bottom-color:var(--accent)}
+.form-stack{display:flex;flex-direction:column;gap:6px;padding:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--r);margin-bottom:10px}
+.form-stack .row{display:flex;gap:6px;flex-wrap:wrap}
+.form-stack .row>*{flex:1;min-width:100px}
+.empty{color:var(--faint);font-size:13px;padding:14px 4px;text-align:center}
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;padding:20px;z-index:60}
+.modal-backdrop.open{display:flex}
+.modal{background:var(--panel);border:1px solid var(--line-2);border-radius:12px;width:min(680px,96vw);max-height:82vh;display:flex;flex-direction:column;overflow:hidden}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+.modal-body{padding:14px 16px;overflow-y:auto;flex:1}
+.vote-bar{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px}
+.vote-track{flex:1;height:6px;background:var(--panel);border-radius:999px;overflow:hidden}
+.vote-fill{height:100%;background:var(--purple);border-radius:999px}
+label.chk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span>HELIX Team Studio</span>
+      <span id="liveBadge" class="live-pill off"><span class="dot"></span><span id="liveText">Connecting</span></span>
+    </div>
+    <div class="seg" id="topoSeg" role="group" aria-label="Coordination topology">
+      <button type="button" data-topo="flat">Flat Peers</button>
+      <button type="button" data-topo="hierarchy">Hierarchy</button>
+      <button type="button" data-topo="hybrid">Hybrid</button>
+    </div>
+    <label class="chk" id="strictWrap" hidden><input type="checkbox" id="strictChk"><span>Strict chain</span></label>
+    <div class="bar-group">
+      <select id="tplSelect" aria-label="Team template"></select>
+      <button type="button" id="tplApplyBtn" class="sm">Apply Preset</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="bar-group">
+      <button type="button" id="runnerBtn" class="sm">Start Auto-Runner</button>
+      <button type="button" id="stepBtn" class="sm">Step Once</button>
+      <button type="button" id="refreshBtn" class="sm ghost">Refresh</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="col col-sessions">
+      <div class="col-head">
+        <h2 id="rosterTitle">Sessions</h2>
+        <button type="button" id="toggleSpawnBtn" class="sm primary">+ Spawn</button>
+      </div>
+      <div class="scroll">
+        <form id="spawnForm" class="form-stack" hidden>
+          <input id="spName" placeholder="Session name (blank = auto-name)">
+          <div class="row">
+            <select id="spRole">
+              <option value="">Auto role</option>
+              <option value="peer">peer</option>
+              <option value="worker">worker</option>
+              <option value="lead">lead</option>
+              <option value="boss">boss</option>
+            </select>
+            <select id="spParent"><option value="">Auto parent</option></select>
+          </div>
+          <input id="spSpec" placeholder="Specialty (e.g. Backend, QA, Research)">
+          <input id="spModel" placeholder="Model override (optional)">
+          <textarea id="spPersona" rows="2" placeholder="Persona / instructions (optional)"></textarea>
+          <div class="row">
+            <button type="submit" class="primary sm">Create Session</button>
+            <button type="button" id="cancelSpawnBtn" class="sm">Cancel</button>
+          </div>
+        </form>
+        <div id="rosterList"></div>
+      </div>
+    </section>
+
+    <section class="col col-comms">
+      <form id="missionForm" class="mission-box">
+        <input id="missionGoal" placeholder="Launch a multi-agent team mission (flat peer collaboration or boss delegation)...">
+        <button type="submit" id="missionBtn" class="primary">Run Mission</button>
+      </form>
+      <div class="chan-bar" id="chanBar"></div>
+      <div class="scroll" id="feedList"></div>
+      <form id="composerForm" class="composer">
+        <div class="composer-row">
+          <select id="msgFrom" aria-label="Send as"></select>
+          <select id="msgTo" aria-label="Recipient"></select>
+          <select id="msgKind" aria-label="Message kind">
+            <option value="message">message</option>
+            <option value="broadcast">broadcast</option>
+            <option value="handoff">handoff</option>
+            <option value="escalation">escalation</option>
+            <option value="decision">decision</option>
+            <option value="status">status</option>
+          </select>
+          <span id="replyBanner" class="pill" hidden></span>
+        </div>
+        <div class="composer-row">
+          <input id="msgText" placeholder="Write a message (use @name or @all to mention teammates)...">
+          <button type="submit" class="primary">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="col col-board">
+      <div class="tabs" id="boardTabs">
+        <button type="button" data-tab="tasks" class="active">Tasks</button>
+        <button type="button" data-tab="locks">Locks</button>
+        <button type="button" data-tab="votes">Votes</button>
+      </div>
+      <div class="scroll" id="boardBody"></div>
+    </section>
+  </main>
+</div>
+
+<div id="modalBackdrop" class="modal-backdrop">
+  <div class="modal">
+    <div class="modal-head">
+      <strong id="modalTitle">Session Transcript</strong>
+      <button type="button" id="modalCloseBtn" class="sm">Close</button>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+  const STATIC_TOKEN = __TOKEN__;
+  const state = {
+    snap: null,
+    activeChannel: 'all',
+    dmFilter: null,
+    boardTab: 'tasks',
+    replyTo: null,
+    busyMission: false,
+    sse: null,
+  };
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function authHeaders() {
+    const headers = {'Content-Type': 'application/json'};
+    if (STATIC_TOKEN) headers['X-Qwen-Token'] = STATIC_TOKEN;
+    try {
+      const raw = sessionStorage.getItem('helix.session') || localStorage.getItem('helix.session');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.user && parsed.token) {
+          headers['X-Qwen-User'] = parsed.user;
+          headers['X-Qwen-Session'] = parsed.token;
+        }
+      }
+    } catch (_e) {}
+    return headers;
+  }
+
+  let toastTimer = null;
+  function notify(message, isError) {
+    const box = document.getElementById('toast');
+    box.textContent = String(message || '');
+    box.className = 'toast show' + (isError ? ' err' : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { box.className = 'toast'; }, 4200);
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, {headers: authHeaders()});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  async function apiPost(payload) {
+    const res = await fetch('/api/team', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function relTime(ts) {
+    if (!ts) return '';
+    const diff = Math.max(0, Math.round(Date.now() / 1000) - Number(ts));
+    if (diff < 5) return 'just now';
+    if (diff < 60) return diff + 's ago';
+    if (diff < 3600) return Math.floor(diff / 60) + 'm ago';
+    return Math.floor(diff / 3600) + 'h ago';
+  }
+
+  function appendMentionText(container, text) {
+    const str = String(text || '');
+    const re = /(@[a-z][a-z0-9_-]{0,31})/gi;
+    let last = 0;
+    let match;
+    while ((match = re.exec(str)) !== null) {
+      if (match.index > last) container.append(document.createTextNode(str.slice(last, match.index)));
+      container.append(el('span', match[1], 'mention'));
+      last = match.index + match[1].length;
+    }
+    if (last < str.length) container.append(document.createTextNode(str.slice(last)));
+  }
+
+  function renderTopbar(snap) {
+    const topo = snap.topology || 'flat';
+    for (const btn of document.querySelectorAll('#topoSeg button')) {
+      btn.classList.toggle('active', btn.dataset.topo === topo);
+    }
+    const strictWrap = document.getElementById('strictWrap');
+    const strictChk = document.getElementById('strictChk');
+    strictWrap.hidden = topo !== 'hierarchy';
+    strictChk.checked = !snap.allow_peer_chat;
+
+    const tplSelect = document.getElementById('tplSelect');
+    const templates = Array.isArray(snap.templates) ? snap.templates : [];
+    if (tplSelect.options.length !== templates.length) {
+      tplSelect.replaceChildren();
+      for (const tpl of templates) {
+        const opt = document.createElement('option');
+        opt.value = tpl.id;
+        opt.textContent = tpl.label + ' (' + tpl.topology + ')';
+        tplSelect.append(opt);
+      }
+    }
+    const runner = snap.runner || {};
+    const rbtn = document.getElementById('runnerBtn');
+    rbtn.textContent = runner.running ? 'Stop Auto-Runner' : 'Start Auto-Runner';
+    rbtn.classList.toggle('primary', Boolean(runner.running));
+  }
+
+  function buildSessionCard(s, depth) {
+    const card = el('div', null, 'card tree-node');
+    if (depth > 0) card.style.marginLeft = Math.min(depth * 14, 42) + 'px';
+    const top = el('div', null, 'sess-top');
+    top.append(el('span', '@' + s.name, 'sess-name'));
+    top.append(el('span', s.role || 'peer', 'pill ' + (s.role || 'peer')));
+    top.append(el('span', s.status || 'idle', 'pill ' + (s.status || 'idle')));
+    if (s.unread > 0) top.append(el('span', s.unread + ' unread', 'pill unread'));
+    card.append(top);
+
+    const bits = [];
+    if (s.specialty) bits.push(s.specialty);
+    if (s.parent) bits.push('reports to @' + s.parent);
+    if (s.model) bits.push('model: ' + s.model);
+    if (s.client_kind === 'external_ide') bits.push('IDE/MCP');
+    bits.push((s.turns_completed || 0) + ' turns');
+    card.append(el('div', bits.join(' · '), 'meta'));
+
+    const acts = el('div', null, 'actions');
+    const dmBtn = el('button', 'DM', 'sm');
+    dmBtn.type = 'button';
+    dmBtn.onclick = () => {
+      state.dmFilter = s.name;
+      state.activeChannel = 'dm';
+      document.getElementById('msgTo').value = '@' + s.name;
+      renderComms(state.snap);
+    };
+    const prBtn = el('button', s.status === 'paused' ? 'Resume' : 'Pause', 'sm');
+    prBtn.type = 'button';
+    prBtn.onclick = async () => {
+      try {
+        await apiPost({op: s.status === 'paused' ? 'resume_session' : 'pause_session', name: s.name});
+        await refresh();
+      } catch (err) { notify(err.message, true); }
+    };
+    const logBtn = el('button', 'Log', 'sm');
+    logBtn.type = 'button';
+    logBtn.onclick = () => openTranscript(s.name);
+    acts.append(dmBtn, prBtn, logBtn);
+    if (!s.builtin) {
+      const rmBtn = el('button', 'Remove', 'sm danger');
+      rmBtn.type = 'button';
+      rmBtn.onclick = async () => {
+        try {
+          await apiPost({op: 'remove_session', name: s.name});
+          notify('Removed @' + s.name);
+          await refresh();
+        } catch (err) { notify(err.message, true); }
+      };
+      acts.append(rmBtn);
+    }
+    card.append(acts);
+    return card;
+  }
+
+  function renderRoster(snap) {
+    const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+    document.getElementById('rosterTitle').textContent =
+      (snap.topology === 'flat' ? 'Peer Mesh' : 'Org Tree') + ' (' + sessions.length + ')';
+    const list = document.getElementById('rosterList');
+    list.replaceChildren();
+    if (snap.topology === 'flat') {
+      for (const s of sessions) list.append(buildSessionCard(s, 0));
+    } else {
+      const byName = new Map(sessions.map(s => [s.name, s]));
+      const children = new Map();
+      const roots = [];
+      for (const s of sessions) {
+        if (s.parent && byName.has(s.parent) && s.parent !== s.name) {
+          if (!children.has(s.parent)) children.set(s.parent, []);
+          children.get(s.parent).push(s);
+        } else {
+          roots.push(s);
+        }
+      }
+      const walk = (node, depth) => {
+        list.append(buildSessionCard(node, depth));
+        for (const child of (children.get(node.name) || [])) walk(child, depth + 1);
+      };
+      for (const r of roots) walk(r, 0);
+    }
+
+    // Update parent & composer dropdowns cleanly
+    const spParent = document.getElementById('spParent');
+    const prevParent = spParent.value;
+    spParent.replaceChildren(el('option', 'Auto parent'));
+    spParent.firstChild.value = '';
+    for (const s of sessions) {
+      const o = el('option', '@' + s.name + ' (' + s.role + ')');
+      o.value = s.name;
+      spParent.append(o);
+    }
+    spParent.value = prevParent;
+
+    const msgFrom = document.getElementById('msgFrom');
+    const prevFrom = msgFrom.value || 'operator';
+    msgFrom.replaceChildren();
+    const opOpt = el('option', 'as: operator');
+    opOpt.value = 'operator';
+    msgFrom.append(opOpt);
+    for (const s of sessions) {
+      const o = el('option', 'as: @' + s.name);
+      o.value = s.name;
+      msgFrom.append(o);
+    }
+    if ([...msgFrom.options].some(o => o.value === prevFrom)) msgFrom.value = prevFrom;
+
+    const msgTo = document.getElementById('msgTo');
+    const prevTo = msgTo.value || '#general';
+    msgTo.replaceChildren();
+    for (const ch of (snap.channels || [])) {
+      const o = el('option', 'to: #' + ch.name);
+      o.value = '#' + ch.name;
+      msgTo.append(o);
+    }
+    const allOpt = el('option', 'to: @all (broadcast)');
+    allOpt.value = '@all';
+    msgTo.append(allOpt);
+    for (const s of sessions) {
+      const o = el('option', 'DM: @' + s.name);
+      o.value = '@' + s.name;
+      msgTo.append(o);
+    }
+    if ([...msgTo.options].some(o => o.value === prevTo)) msgTo.value = prevTo;
+  }
+
+  function renderComms(snap) {
+    const chanBar = document.getElementById('chanBar');
+    chanBar.replaceChildren();
+    const allBtn = el('button', 'All Activity', 'chan-pill' + (state.activeChannel === 'all' ? ' active' : ''));
+    allBtn.type = 'button';
+    allBtn.onclick = () => { state.activeChannel = 'all'; state.dmFilter = null; renderComms(snap); };
+    chanBar.append(allBtn);
+
+    for (const ch of (snap.channels || [])) {
+      const b = el('button', '#' + ch.name, 'chan-pill' + (state.activeChannel === ch.name ? ' active' : ''));
+      b.type = 'button';
+      b.title = ch.topic || '';
+      b.onclick = () => {
+        state.activeChannel = ch.name;
+        state.dmFilter = null;
+        document.getElementById('msgTo').value = '#' + ch.name;
+        renderComms(snap);
+      };
+      chanBar.append(b);
+    }
+    if (state.dmFilter) {
+      const dmPill = el('button', 'DM @' + state.dmFilter + ' ×', 'chan-pill active');
+      dmPill.type = 'button';
+      dmPill.onclick = () => { state.dmFilter = null; state.activeChannel = 'all'; renderComms(snap); };
+      chanBar.append(dmPill);
+    }
+    const addChan = el('button', '+ Channel', 'chan-pill');
+    addChan.type = 'button';
+    addChan.onclick = async () => {
+      const name = window.prompt('New channel name (lowercase letters, digits, dashes):');
+      if (!name) return;
+      try {
+        await apiPost({op: 'create_channel', channel: name.trim()});
+        await refresh();
+      } catch (err) { notify(err.message, true); }
+    };
+    chanBar.append(addChan);
+
+    const feed = document.getElementById('feedList');
+    feed.replaceChildren();
+    let msgs = Array.isArray(snap.messages) ? snap.messages : [];
+    if (state.activeChannel === 'dm' && state.dmFilter) {
+      msgs = msgs.filter(m => m.from === state.dmFilter || m.to === state.dmFilter || (m.notify || []).includes(state.dmFilter));
+    } else if (state.activeChannel !== 'all') {
+      msgs = msgs.filter(m => m.channel === state.activeChannel);
+    }
+    if (!msgs.length) {
+      feed.append(el('div', 'No messages yet. Launch a team mission above or send a message below!', 'empty'));
+      return;
+    }
+    for (const m of msgs) {
+      const card = el('article', null, 'msg kind-' + (m.kind || 'message'));
+      const head = el('div', null, 'msg-head');
+      head.append(el('span', '@' + m.from, 'msg-from'));
+      const dest = m.to === 'all' ? '-> @all' : (m.to ? '-> @' + m.to : '-> #' + (m.channel || 'general'));
+      head.append(el('span', dest, 'msg-to'));
+      if (m.kind && m.kind !== 'message') head.append(el('span', m.kind, 'pill'));
+      if (m.reply_to) head.append(el('span', 'reply:' + m.reply_to.slice(0, 6), 'pill'));
+      if (m.task_id) head.append(el('span', 'task:' + m.task_id.slice(0, 6), 'pill'));
+      const repBtn = el('button', 'Reply', 'ghost sm');
+      repBtn.type = 'button';
+      repBtn.onclick = () => {
+        state.replyTo = m.id;
+        const rb = document.getElementById('replyBanner');
+        rb.textContent = 'Replying to @' + m.from + ' ×';
+        rb.hidden = false;
+        rb.onclick = () => { state.replyTo = null; rb.hidden = true; };
+        document.getElementById('msgText').focus();
+      };
+      head.append(el('span', relTime(m.at), 'msg-time'), repBtn);
+      const body = el('div', null, 'msg-body');
+      appendMentionText(body, m.text);
+      card.append(head, body);
+      feed.append(card);
+    }
+    feed.scrollTop = feed.scrollHeight;
+  }
+
+  function renderBoard(snap) {
+    for (const btn of document.querySelectorAll('#boardTabs button')) {
+      btn.classList.toggle('active', btn.dataset.tab === state.boardTab);
+    }
+    const body = document.getElementById('boardBody');
+    body.replaceChildren();
+    const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+
+    if (state.boardTab === 'tasks') {
+      const form = el('form', null, 'form-stack');
+      const titleIn = el('input');
+      titleIn.placeholder = 'New task title...';
+      const row = el('div', null, 'row');
+      const toSel = el('select');
+      const openOpt = el('option', 'Open board (any peer)');
+      openOpt.value = '';
+      toSel.append(openOpt);
+      for (const s of sessions) {
+        const o = el('option', 'Assign: @' + s.name);
+        o.value = s.name;
+        toSel.append(o);
+      }
+      const prioSel = el('select');
+      for (const p of ['normal', 'high', 'urgent', 'low']) {
+        const o = el('option', p);
+        o.value = p;
+        prioSel.append(o);
+      }
+      const addBtn = el('button', 'Add Task', 'primary sm');
+      addBtn.type = 'submit';
+      row.append(toSel, prioSel, addBtn);
+      form.append(titleIn, row);
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        if (!titleIn.value.trim()) return;
+        try {
+          await apiPost({op: 'create_task', title: titleIn.value.trim(), to: toSel.value || null, priority: prioSel.value});
+          titleIn.value = '';
+          await refresh();
+        } catch (err) { notify(err.message, true); }
+      };
+      body.append(form);
+
+      const tasks = Array.isArray(snap.tasks) ? [...snap.tasks].reverse() : [];
+      if (!tasks.length) {
+        body.append(el('div', 'No board tasks yet.', 'empty'));
+        return;
+      }
+      for (const t of tasks) {
+        const card = el('div', null, 'card');
+        const top = el('div', null, 'sess-top');
+        top.append(el('span', t.status, 'pill ' + t.status));
+        top.append(el('span', t.priority || 'normal', 'pill'));
+        top.append(el('span', t.assignee ? '@' + t.assignee : 'OPEN', 'sess-name'));
+        card.append(top);
+        card.append(el('div', t.title, 'msg-body'));
+        if (t.summary) card.append(el('div', 'Result: ' + t.summary, 'meta'));
+        if (t.escalation) card.append(el('div', 'Blocked: ' + t.escalation, 'meta'));
+        const acts = el('div', null, 'actions');
+        if (t.status === 'open' || t.status === 'assigned') {
+          const cBtn = el('button', 'Claim', 'sm');
+          cBtn.type = 'button';
+          cBtn.onclick = async () => {
+            const who = document.getElementById('msgFrom').value;
+            const claimer = who === 'operator' ? (sessions[0]?.name || 'helix') : who;
+            try {
+              await apiPost({op: 'claim_task', task_id: t.id, session: claimer});
+              await refresh();
+            } catch (err) { notify(err.message, true); }
+          };
+          acts.append(cBtn);
+        }
+        if (!['completed', 'cancelled'].includes(t.status)) {
+          const doneBtn = el('button', 'Complete', 'sm');
+          doneBtn.type = 'button';
+          doneBtn.onclick = async () => {
+            const sum = window.prompt('Completion summary:');
+            if (!sum) return;
+            try {
+              await apiPost({op: 'complete_task', task_id: t.id, from_session: t.assignee || 'operator', summary: sum});
+              await refresh();
+            } catch (err) { notify(err.message, true); }
+          };
+          const canBtn = el('button', 'Cancel', 'sm danger');
+          canBtn.type = 'button';
+          canBtn.onclick = async () => {
+            try {
+              await apiPost({op: 'cancel_task', task_id: t.id});
+              await refresh();
+            } catch (err) { notify(err.message, true); }
+          };
+          acts.append(doneBtn, canBtn);
+        }
+        if (acts.childNodes.length) card.append(acts);
+        body.append(card);
+      }
+      return;
+    }
+
+    if (state.boardTab === 'locks') {
+      const form = el('form', null, 'form-stack');
+      const resIn = el('input');
+      resIn.placeholder = 'File or resource path (e.g. src/app.py)';
+      const noteIn = el('input');
+      noteIn.placeholder = 'Note (optional)';
+      const row = el('div', null, 'row');
+      const ownerSel = el('select');
+      for (const s of sessions) {
+        const o = el('option', '@' + s.name);
+        o.value = s.name;
+        ownerSel.append(o);
+      }
+      const btn = el('button', 'Claim Lock', 'primary sm');
+      btn.type = 'submit';
+      row.append(ownerSel, btn);
+      form.append(resIn, noteIn, row);
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        if (!resIn.value.trim()) return;
+        try {
+          await apiPost({op: 'claim_resource', session: ownerSel.value || 'operator', resource: resIn.value.trim(), note: noteIn.value.trim()});
+          resIn.value = '';
+          noteIn.value = '';
+          await refresh();
+        } catch (err) { notify(err.message, true); }
+      };
+      body.append(form);
+
+      const locks = Array.isArray(snap.resources) ? snap.resources : [];
+      if (!locks.length) {
+        body.append(el('div', 'No active file/resource locks.', 'empty'));
+        return;
+      }
+      for (const lk of locks) {
+        const card = el('div', null, 'card');
+        const top = el('div', null, 'sess-top');
+        top.append(el('span', lk.resource, 'sess-name'));
+        top.append(el('span', '@' + lk.owner, 'pill lead'));
+        card.append(top);
+        card.append(el('div', (lk.note ? lk.note + ' · ' : '') + Math.ceil((lk.remaining_seconds || 0) / 60) + 'm left', 'meta'));
+        const acts = el('div', null, 'actions');
+        const rel = el('button', 'Release', 'sm danger');
+        rel.type = 'button';
+        rel.onclick = async () => {
+          try {
+            await apiPost({op: 'release_resource', session: lk.owner, resource: lk.resource, force: true});
+            await refresh();
+          } catch (err) { notify(err.message, true); }
+        };
+        acts.append(rel);
+        card.append(acts);
+        body.append(card);
+      }
+      return;
+    }
+
+    // Votes tab
+    const form = el('form', null, 'form-stack');
+    const pTitle = el('input');
+    pTitle.placeholder = 'Proposal title for peer vote...';
+    const pOpts = el('input');
+    pOpts.placeholder = 'Options comma-separated (default: approve, reject)';
+    const pBtn = el('button', 'Create Proposal', 'primary sm');
+    pBtn.type = 'submit';
+    form.append(pTitle, pOpts, pBtn);
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      if (!pTitle.value.trim()) return;
+      const opts = pOpts.value.split(',').map(x => x.trim()).filter(Boolean);
+      try {
+        await apiPost({
+          op: 'create_proposal',
+          from_session: document.getElementById('msgFrom').value || 'operator',
+          title: pTitle.value.trim(),
+          options: opts.length >= 2 ? opts : undefined,
+        });
+        pTitle.value = '';
+        pOpts.value = '';
+        await refresh();
+      } catch (err) { notify(err.message, true); }
+    };
+    body.append(form);
+
+    const props = Array.isArray(snap.proposals) ? [...snap.proposals].reverse() : [];
+    if (!props.length) {
+      body.append(el('div', 'No proposals yet. Create one for flat peer voting!', 'empty'));
+      return;
+    }
+    for (const prop of props) {
+      const card = el('div', null, 'card');
+      const top = el('div', null, 'sess-top');
+      top.append(el('span', prop.status, 'pill ' + prop.status));
+      if (prop.winner) top.append(el('span', 'Winner: ' + prop.winner, 'pill completed'));
+      card.append(top, el('div', prop.title, 'msg-body'));
+      const votes = prop.votes || {};
+      const total = Object.keys(votes).length;
+      for (const opt of (prop.options || [])) {
+        const count = Object.values(votes).filter(v => v.choice === opt).length;
+        const pct = total ? Math.round((count / total) * 100) : 0;
+        const bar = el('div', null, 'vote-bar');
+        bar.append(el('span', opt + ' (' + count + ')'));
+        const track = el('div', null, 'vote-track');
+        const fill = el('div', null, 'vote-fill');
+        fill.style.width = pct + '%';
+        track.append(fill);
+        bar.append(track);
+        if (prop.status === 'open') {
+          const vBtn = el('button', 'Vote', 'sm');
+          vBtn.type = 'button';
+          vBtn.onclick = async () => {
+            const fromVal = document.getElementById('msgFrom').value;
+            const voter = fromVal === 'operator' ? (sessions[0]?.name || 'helix') : fromVal;
+            try {
+              await apiPost({op: 'vote_proposal', proposal_id: prop.id, session: voter, choice: opt});
+              await refresh();
+            } catch (err) { notify(err.message, true); }
+          };
+          bar.append(vBtn);
+        }
+        card.append(bar);
+      }
+      body.append(card);
+    }
+  }
+
+  function renderAll(snap) {
+    state.snap = snap;
+    renderTopbar(snap);
+    renderRoster(snap);
+    renderComms(snap);
+    renderBoard(snap);
+  }
+
+  async function refresh() {
+    try {
+      const snap = await apiGet('/api/team');
+      renderAll(snap);
+    } catch (err) {
+      notify('Could not refresh team state: ' + err.message, true);
+    }
+  }
+
+  async function openTranscript(sessionName) {
+    document.getElementById('modalTitle').textContent = '@' + sessionName + ' — Transcript';
+    const body = document.getElementById('modalBody');
+    body.replaceChildren(el('div', 'Loading...', 'empty'));
+    document.getElementById('modalBackdrop').classList.add('open');
+    try {
+      const data = await apiGet('/api/team/transcript?session=' + encodeURIComponent(sessionName) + '&limit=40');
+      body.replaceChildren();
+      const rows = Array.isArray(data.transcript) ? data.transcript : [];
+      if (!rows.length) {
+        body.append(el('div', 'No turns recorded yet for @' + sessionName + '.', 'empty'));
+        return;
+      }
+      for (const row of rows) {
+        const box = el('div', null, 'card');
+        box.append(el('div', relTime(row.at) + (row.tools && row.tools.length ? ' · tools: ' + row.tools.join(', ') : ''), 'meta'));
+        box.append(el('div', 'Prompt: ' + (row.prompt || ''), 'meta'));
+        box.append(el('div', row.reply || '(no text reply)', 'msg-body'));
+        body.append(box);
+      }
+    } catch (err) {
+      body.replaceChildren(el('div', 'Error: ' + err.message, 'empty'));
+    }
+  }
+
+  async function connectStream() {
+    if (state.sse) { try { state.sse.abort(); } catch (_e) {} }
+    const badge = document.getElementById('liveBadge');
+    const liveText = document.getElementById('liveText');
+    const ctrl = new AbortController();
+    state.sse = ctrl;
+    try {
+      const hdrs = authHeaders();
+      delete hdrs['Content-Type'];
+      hdrs['Accept'] = 'text/event-stream';
+      const res = await fetch('/api/team/stream', {headers: hdrs, signal: ctrl.signal});
+      if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
+      badge.className = 'live-pill';
+      liveText.textContent = 'Live';
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let evName = '';
+      let evData = '';
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, {stream: true});
+        const lines = buf.split('\n');
+        buf = lines.pop() || '';
+        for (const raw of lines) {
+          const line = raw.replace(/\r$/, '');
+          if (!line) {
+            if (evName === 'snapshot' && evData) {
+              try { renderAll(JSON.parse(evData)); } catch (_e) {}
+            } else if (evName === 'team') {
+              refresh();
+            }
+            evName = '';
+            evData = '';
+          } else if (line.startsWith('event:')) {
+            evName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            evData += (evData ? '\n' : '') + line.slice(5).trim();
+          }
+        }
+      }
+      throw new Error('stream ended');
+    } catch (_err) {
+      if (ctrl.signal.aborted) return;
+      badge.className = 'live-pill off';
+      liveText.textContent = 'Reconnecting';
+      setTimeout(() => { if (state.sse === ctrl) connectStream(); }, 2500);
+    }
+  }
+
+  // Event wiring
+  for (const btn of document.querySelectorAll('#topoSeg button')) {
+    btn.onclick = async () => {
+      try {
+        const snap = await apiPost({op: 'set_mode', topology: btn.dataset.topo});
+        renderAll(snap);
+        notify('Switched topology to ' + btn.dataset.topo);
+      } catch (err) { notify(err.message, true); }
+    };
+  }
+  document.getElementById('strictChk').onchange = async (ev) => {
+    try {
+      const snap = await apiPost({op: 'set_mode', topology: 'hierarchy', allow_peer_chat: !ev.target.checked});
+      renderAll(snap);
+    } catch (err) { notify(err.message, true); }
+  };
+  document.getElementById('tplApplyBtn').onclick = async () => {
+    const id = document.getElementById('tplSelect').value;
+    if (!id) return;
+    try {
+      const snap = await apiPost({op: 'apply_template', template_id: id});
+      renderAll(snap);
+      notify('Applied preset: ' + id);
+    } catch (err) { notify(err.message, true); }
+  };
+  document.getElementById('runnerBtn').onclick = async () => {
+    const running = Boolean(state.snap?.runner?.running);
+    try {
+      await apiPost({op: running ? 'stop_runner' : 'start_runner'});
+      await refresh();
+      notify(running ? 'Auto-runner stopped' : 'Auto-runner started');
+    } catch (err) { notify(err.message, true); }
+  };
+  document.getElementById('stepBtn').onclick = async () => {
+    try {
+      const res = await apiPost({op: 'step'});
+      await refresh();
+      notify('Stepped ' + (res.acted || 0) + ' session(s)');
+    } catch (err) { notify(err.message, true); }
+  };
+  document.getElementById('refreshBtn').onclick = refresh;
+
+  const spawnForm = document.getElementById('spawnForm');
+  document.getElementById('toggleSpawnBtn').onclick = () => { spawnForm.hidden = !spawnForm.hidden; };
+  document.getElementById('cancelSpawnBtn').onclick = () => { spawnForm.hidden = true; };
+  spawnForm.onsubmit = async (ev) => {
+    ev.preventDefault();
+    try {
+      const res = await apiPost({
+        op: 'spawn_session',
+        name: document.getElementById('spName').value.trim() || null,
+        role: document.getElementById('spRole').value || null,
+        parent: document.getElementById('spParent').value || null,
+        specialty: document.getElementById('spSpec').value.trim(),
+        model: document.getElementById('spModel').value.trim() || null,
+        persona: document.getElementById('spPersona').value.trim(),
+      });
+      spawnForm.reset();
+      spawnForm.hidden = true;
+      notify('Spawned @' + res.session.name);
+      await refresh();
+    } catch (err) { notify(err.message, true); }
+  };
+
+  document.getElementById('missionForm').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById('missionGoal');
+    const goal = input.value.trim();
+    if (!goal || state.busyMission) return;
+    state.busyMission = true;
+    const btn = document.getElementById('missionBtn');
+    btn.disabled = true;
+    btn.textContent = 'Running...';
+    try {
+      const res = await apiPost({op: 'run_mission', goal, max_rounds: 4, max_total_turns: 16});
+      input.value = '';
+      await refresh();
+      notify('Mission finished (' + res.stopped_reason + ', ' + res.total_turns + ' turns)');
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      state.busyMission = false;
+      btn.disabled = false;
+      btn.textContent = 'Run Mission';
+    }
+  };
+
+  document.getElementById('composerForm').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const textEl = document.getElementById('msgText');
+    const text = textEl.value.trim();
+    if (!text) return;
+    const rawTo = document.getElementById('msgTo').value;
+    const payload = {
+      op: 'send',
+      from_session: document.getElementById('msgFrom').value || 'operator',
+      kind: document.getElementById('msgKind').value || 'message',
+      text,
+    };
+    if (rawTo.startsWith('#')) payload.channel = rawTo.slice(1);
+    else if (rawTo.startsWith('@')) payload.to = rawTo.slice(1);
+    if (state.replyTo) payload.reply_to = state.replyTo;
+    try {
+      await apiPost(payload);
+      textEl.value = '';
+      state.replyTo = null;
+      document.getElementById('replyBanner').hidden = true;
+      await refresh();
+    } catch (err) { notify(err.message, true); }
+  };
+
+  for (const btn of document.querySelectorAll('#boardTabs button')) {
+    btn.onclick = () => {
+      state.boardTab = btn.dataset.tab;
+      if (state.snap) renderBoard(state.snap);
+    };
+  }
+  document.getElementById('modalCloseBtn').onclick = () => {
+    document.getElementById('modalBackdrop').classList.remove('open');
+  };
+  document.getElementById('modalBackdrop').onclick = (ev) => {
+    if (ev.target.id === 'modalBackdrop') ev.target.classList.remove('open');
+  };
+
+  refresh();
+  connectStream();
+})();
+</script>
+</body>
+</html>

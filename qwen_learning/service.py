@@ -50,7 +50,7 @@ def _script_json(value):
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
                              "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
                              "/api/omni/generate", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
-                             "/api/chat-stop", "/api/autonomy",
+                             "/api/chat-stop", "/api/autonomy", "/api/team",
                              "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
 
 # The page token is printed into the page, so everyone who can open the page
@@ -63,11 +63,12 @@ OPEN_PATHS = frozenset({"/api/user/me", "/api/user/login", "/api/user/register",
                         "/api/user/magic"})
 MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tools", "/api/learned",
                          "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
-                         "/api/company", "/api/autonomy", "/api/tool-policy", "/api/research",
+                         "/api/company", "/api/team", "/api/team/feed", "/api/team/transcript",
+                         "/api/team/stream", "/api/autonomy", "/api/tool-policy", "/api/research",
                          "/api/memory/stats", "/api/omni/status", "/api/omni/controls"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
-                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/geometry",
+                          "/api/company", "/api/team", "/api/autonomy", "/api/tool-policy", "/api/geometry",
                           "/api/omni/chat", "/api/omni/generate"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
@@ -87,7 +88,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
               "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate",
-              "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
+              "/api/settings", "/api/company", "/api/team", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -222,6 +223,9 @@ class ServiceApp:
         if method == "GET" and path == "/geometry":
             page = GEOMETRY_UI_PATH.read_text(encoding="utf-8").replace("__TOKEN__", _script_json(self.token))
             return 200, "text/html; charset=utf-8", page.encode()
+        if method == "GET" and path == "/team":
+            from . import team_api
+            return 200, "text/html; charset=utf-8", team_api.render_team_ui(self.token).encode()
         if method == "GET" and path == "/health":
             return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
         if not hmac.compare_digest(
@@ -392,6 +396,14 @@ class ServiceApp:
                 return self._json(200, company.status(Path(self.workflow.state_dir)))
             except (ImportError, OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Company coordination unavailable."})
+        if method == "GET" and clean_route == "/api/team/stream":
+            from . import team_api
+            gen = (chunk.decode("utf-8") for chunk in team_api.stream_team_sse(Path(self.workflow.state_dir)))
+            return 200, "text/event-stream; charset=utf-8", gen
+        if method == "GET" and clean_route in ("/api/team", "/api/team/feed", "/api/team/transcript"):
+            from . import team_api
+            code, body = team_api.handle_team_get(Path(self.workflow.state_dir), path)
+            return self._json(code, body)
         if method == "GET" and path.partition("?")[0] == "/api/research":
             try:
                 self._require_identity(headers)
@@ -530,6 +542,19 @@ class ServiceApp:
                 self.lock.release()
 
     def _execute(self, path, payload, headers=None, remote=None):
+        if path == "/api/team":
+            from . import team_api
+            identity = self._identity(headers) or {"name": "operator", "role": "operator"}
+            code, body = team_api.handle_team_post(
+                Path(self.workflow.state_dir), payload,
+                actor=str(identity.get("name") or "operator"),
+                is_operator=(identity.get("role", "operator") == "operator"),
+            )
+            if code == 403:
+                raise _Forbidden(body.get("error", "This account is not an operator."))
+            if code != 200:
+                raise ValueError(body.get("error", "Team request failed"))
+            return body
         allowed = {"/api/job": {"job", "learn", "explore", "meta"},
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
@@ -3566,13 +3591,13 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            embeddable = self.path == "/geometry" and status == 200
+            embeddable = self.path in ("/geometry", "/team") and status == 200
             ancestors = "'self'" if embeddable else "'none'"
             self.send_header("X-Frame-Options", "SAMEORIGIN" if embeddable else "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                             "connect-src 'self'; frame-src 'self'; media-src 'self' blob:; "
+                             "connect-src 'self'; frame-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; "
                              f"frame-ancestors {ancestors}; base-uri 'none'; form-action 'none'")
             self.end_headers()
             self.wfile.write(body)

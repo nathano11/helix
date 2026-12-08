@@ -59,8 +59,11 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "ui_panel_list", "setting_list", "setting_set", "setting_toggle",
               "instance_create", "instance_list", "instance_select",
               "company_status", "company_spawn", "company_assign",
-              "company_tick", "tool_policy_summary", "frontier", "learner_artifacts",
-              "mersenne", "self_improve", "coding_bench", "comfyui")
+              "company_tick", "team_status", "team_read", "team_configure",
+              "team_session", "team_send", "team_task", "team_resource",
+              "team_vote", "team_run", "tool_policy_summary", "frontier",
+              "learner_artifacts", "mersenne", "self_improve", "coding_bench",
+              "comfyui")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -134,9 +137,79 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"name": {"type": "string"}, "parent": {"type": "string"},
               "tier": {"type": "integer", "minimum": 1, "maximum": 3}}, []),
         tool("harness_company_assign", "Assign a bounded task to a company member (delivered through the mailbox).",
-             {"to": {"type": "string"}, "task": {"type": "string"}}, ["to", "task"]),
+             {"to": {"type": "string"}, "task": {"type": "string"},
+              "from_instance": {"type": "string", "description": "Optional assigning member name (defaults to boss or current session)."}}, ["to", "task"]),
         tool("harness_company_tick", "Advance the company coordination one step and report progress.",
              {}, []),
+        tool("harness_team_status", "Read the multi-agent team workspace: topology (flat/hierarchy/hybrid), live sessions, org graph, channels, tasks, resource claims, and proposals.",
+             {}, []),
+        tool("harness_team_read", "Read inter-agent team messages from a channel, DM pair, thread, or unread inbox.",
+             {"channel": {"type": "string"}, "session": {"type": "string"},
+              "peer": {"type": "string"}, "unread_for": {"type": "string"},
+              "since_seq": {"type": "integer", "minimum": 0},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, []),
+        tool("harness_team_configure", "Configure team topology (flat, hierarchy, hybrid) or apply a preset template (flat_trio, flat_research, boss_workers, two_tier_org, hybrid_squad).",
+             {"op": {"type": "string", "enum": ["set_mode", "apply_template", "create_channel", "templates", "reset"]},
+              "topology": {"type": "string", "enum": ["flat", "hierarchy", "hybrid"]},
+              "allow_peer_chat": {"type": "boolean"},
+              "boss": {"type": "string"},
+              "template_id": {"type": "string"},
+              "channel": {"type": "string"},
+              "topic": {"type": "string"}}, ["op"]),
+        tool("harness_team_session", "Manage multiple agent sessions: spawn, join, update role/parent/specialty/model, pause, resume, stop, remove, or read transcript.",
+             {"op": {"type": "string", "enum": ["spawn", "join", "update", "pause", "resume", "stop", "remove", "transcript"]},
+              "name": {"type": "string"},
+              "role": {"type": "string", "enum": ["boss", "lead", "worker", "peer"]},
+              "parent": {"type": "string"},
+              "specialty": {"type": "string"},
+              "persona": {"type": "string"},
+              "model": {"type": "string"},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, ["op"]),
+        tool("harness_team_send", "Send a direct message to another agent session, post to a #channel, reply in a thread, or broadcast to @all.",
+             {"text": {"type": "string"},
+              "to": {"type": "string", "description": "Recipient session name or 'all' for broadcast (omit for channel post)."},
+              "channel": {"type": "string", "description": "Channel name (default: general when 'to' is omitted)."},
+              "from_session": {"type": "string"},
+              "reply_to": {"type": "string"},
+              "kind": {"type": "string", "enum": ["message", "task", "handoff", "escalation", "decision", "status", "broadcast", "review", "proposal"]},
+              "task_id": {"type": "string"}}, ["text"]),
+        tool("harness_team_task", "Operate the shared team task board: create open/assigned tasks, delegate, self-claim, handoff, escalate, submit for review, complete, cancel, or list.",
+             {"op": {"type": "string", "enum": ["create", "delegate", "claim", "handoff", "escalate", "review", "complete", "cancel", "list"]},
+              "task_id": {"type": "string"},
+              "title": {"type": "string"},
+              "description": {"type": "string"},
+              "to": {"type": "string"},
+              "from_session": {"type": "string"},
+              "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"]},
+              "parent_task_id": {"type": "string"},
+              "depends_on": {"type": "array", "items": {"type": "string"}},
+              "note": {"type": "string"},
+              "reason": {"type": "string"},
+              "summary": {"type": "string"},
+              "reviewer": {"type": "string"},
+              "verified": {"type": "boolean"},
+              "status": {"type": "string"}}, ["op"]),
+        tool("harness_team_resource", "Claim, release, or list atomic file/resource locks so concurrent agent sessions never overwrite each other.",
+             {"op": {"type": "string", "enum": ["claim", "release", "list"]},
+              "resource": {"type": "string"},
+              "session": {"type": "string"},
+              "note": {"type": "string"},
+              "ttl_seconds": {"type": "integer", "minimum": 30, "maximum": 86400}}, ["op"]),
+        tool("harness_team_vote", "Flat-coordination consensus voting: propose a decision, cast a vote, or list proposals.",
+             {"op": {"type": "string", "enum": ["propose", "vote", "list"]},
+              "proposal_id": {"type": "string"},
+              "title": {"type": "string"},
+              "description": {"type": "string"},
+              "options": {"type": "array", "items": {"type": "string"}},
+              "choice": {"type": "string"},
+              "rationale": {"type": "string"},
+              "session": {"type": "string"}}, ["op"]),
+        tool("harness_team_run", "Run a bounded multi-agent team mission or single collaborative step across active agent sessions.",
+             {"op": {"type": "string", "enum": ["mission", "step", "start", "stop", "status"]},
+              "goal": {"type": "string"},
+              "mode": {"type": "string", "enum": ["flat", "hierarchy", "hybrid"]},
+              "max_rounds": {"type": "integer", "minimum": 1, "maximum": 8},
+              "max_total_turns": {"type": "integer", "minimum": 1, "maximum": 32}}, ["op"]),
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
         tool("harness_frontier", "Optional external frontier math engines (Round 30 28t Rust 1,152b CIOS Wheel-2310 ECM, Kleinjung delta-shift deg-3/5 Non-Monic GNFS up to 233b/71d, 4,096b Rust CIOS + Gauss Principal-Genus Fast-ECPP, M13.47M RTX GPU IBDWT Lucas-Lehmer, RSA-118 RTX GPU+26t AVX2 SIQS, Sparse Block Lanczos, 64KB int2 Sieve Surgeon, batch GCD). Reports honest unavailability when the research checkout is absent.",
@@ -234,7 +307,8 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
     return schemas
 
 
-def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -> dict:
+def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
+                         actor_session=None) -> dict:
     """Dispatch one harness tool call through the same gated functions the
     commands use. Returns a JSON-safe result dict; honest errors on
     unknown names or bad arguments (never a crash).
@@ -517,8 +591,207 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return company.assign(state_dir,
                                       to=str(arguments.get("to", "")),
                                       task=str(arguments.get("task", "")),
-                                      actor="agent")
+                                      from_instance=arguments.get("from_instance") or actor_session,
+                                      actor=actor_session or "agent")
             return company.tick(state_dir)
+        if short == "team_status":
+            from . import team
+            return team.status(state_dir)
+        if short == "team_read":
+            from . import team
+            return {"messages": team.read_feed(
+                state_dir,
+                channel=arguments.get("channel"),
+                session=arguments.get("session"),
+                peer=arguments.get("peer"),
+                unread_for=arguments.get("unread_for"),
+                since_seq=int(arguments.get("since_seq", 0)),
+                limit=int(arguments.get("limit", 40)),
+            )}
+        if short == "team_configure":
+            from . import team
+            op = str(arguments.get("op", "templates"))
+            who = actor_session or "agent"
+            if op == "templates":
+                return {"templates": team.list_templates()}
+            if op == "set_mode":
+                return team.set_topology(
+                    state_dir, str(arguments.get("topology", "flat")),
+                    allow_peer_chat=arguments.get("allow_peer_chat"),
+                    boss=arguments.get("boss"), actor=who,
+                )
+            if op == "apply_template":
+                return team.apply_template(state_dir, str(arguments.get("template_id", "")), actor=who)
+            if op == "create_channel":
+                return team.create_channel(state_dir, str(arguments.get("channel", "")),
+                                           topic=str(arguments.get("topic", "")), actor=who)
+            if op == "reset":
+                return team.reset_team(state_dir, actor=who)
+            return {"error": f"unknown team_configure op {op!r}"}
+        if short == "team_session":
+            from . import team
+            op = str(arguments.get("op", "spawn"))
+            who = actor_session or "agent"
+            if op == "spawn":
+                return team.spawn_session(
+                    state_dir, name=arguments.get("name"), role=arguments.get("role"),
+                    parent=arguments.get("parent"), specialty=str(arguments.get("specialty", "")),
+                    persona=str(arguments.get("persona", "")), model=arguments.get("model"),
+                    actor=who,
+                )
+            if op == "join":
+                return team.join_session(
+                    state_dir, name=str(arguments.get("name") or who),
+                    role=arguments.get("role"), parent=arguments.get("parent"),
+                    specialty=str(arguments.get("specialty", "")),
+                    persona=str(arguments.get("persona", "")),
+                )
+            if op == "update":
+                return team.update_session(
+                    state_dir, str(arguments.get("name", "")),
+                    role=arguments.get("role"), parent=arguments.get("parent"),
+                    reparent=("parent" in arguments),
+                    specialty=arguments.get("specialty"), persona=arguments.get("persona"),
+                    model=arguments.get("model"), actor=who,
+                )
+            if op == "pause":
+                return team.pause_session(state_dir, str(arguments.get("name", "")), actor=who)
+            if op == "resume":
+                return team.resume_session(state_dir, str(arguments.get("name", "")), actor=who)
+            if op == "stop":
+                return team.stop_session(state_dir, str(arguments.get("name", "")), actor=who)
+            if op == "remove":
+                return team.remove_session(state_dir, str(arguments.get("name", "")), actor=who)
+            if op == "transcript":
+                return {"transcript": team.read_session_transcript(
+                    state_dir, str(arguments.get("name", "")), limit=int(arguments.get("limit", 20))
+                )}
+            return {"error": f"unknown team_session op {op!r}"}
+        if short == "team_send":
+            from . import team
+            sender = arguments.get("from_session") or actor_session or "operator"
+            return team.post_message(
+                state_dir, from_session=str(sender), text=str(arguments.get("text", "")),
+                to_session=arguments.get("to"), channel=arguments.get("channel"),
+                reply_to=arguments.get("reply_to"), kind=str(arguments.get("kind", "message")),
+                task_id=arguments.get("task_id"),
+            )
+        if short == "team_task":
+            from . import team
+            op = str(arguments.get("op", "list"))
+            who = str(arguments.get("from_session") or actor_session or "operator")
+            if op == "list":
+                return {"tasks": team.list_tasks(
+                    state_dir, status_filter=arguments.get("status"),
+                    assignee=arguments.get("to"),
+                    parent_task_id=arguments.get("parent_task_id"),
+                )}
+            if op == "create":
+                return team.create_task(
+                    state_dir, title=str(arguments.get("title", "")),
+                    description=str(arguments.get("description", "")),
+                    created_by=who, assignee=arguments.get("to"),
+                    priority=str(arguments.get("priority", "normal")),
+                    parent_task_id=arguments.get("parent_task_id"),
+                    depends_on=arguments.get("depends_on"),
+                )
+            if op == "delegate":
+                return team.delegate_task(
+                    state_dir, from_session=who, to_session=str(arguments.get("to", "")),
+                    title=str(arguments.get("title", "")),
+                    description=str(arguments.get("description", "")),
+                    parent_task_id=arguments.get("parent_task_id"),
+                    priority=str(arguments.get("priority", "normal")),
+                    depends_on=arguments.get("depends_on"),
+                )
+            if op == "claim":
+                claimed = team.claim_task(state_dir, who, task_id=arguments.get("task_id"))
+                return claimed if claimed is not None else {"claimed": False, "reason": "no eligible open or assigned task"}
+            if op == "handoff":
+                return team.handoff_task(
+                    state_dir, str(arguments.get("task_id", "")),
+                    from_session=who, to_session=str(arguments.get("to", "")),
+                    note=str(arguments.get("note", "")),
+                )
+            if op == "escalate":
+                return team.escalate_task(
+                    state_dir, str(arguments.get("task_id", "")),
+                    from_session=who, reason=str(arguments.get("reason", "")),
+                )
+            if op == "review":
+                return team.submit_review(
+                    state_dir, str(arguments.get("task_id", "")),
+                    from_session=who, summary=str(arguments.get("summary", "")),
+                    reviewer=arguments.get("reviewer"),
+                )
+            if op == "complete":
+                return team.complete_task(
+                    state_dir, str(arguments.get("task_id", "")),
+                    from_session=who, summary=str(arguments.get("summary", "")),
+                    verified=bool(arguments.get("verified", False)),
+                )
+            if op == "cancel":
+                return team.cancel_task(
+                    state_dir, str(arguments.get("task_id", "")),
+                    actor=who, reason=str(arguments.get("reason", "")),
+                )
+            return {"error": f"unknown team_task op {op!r}"}
+        if short == "team_resource":
+            from . import team
+            op = str(arguments.get("op", "list"))
+            who = str(arguments.get("session") or actor_session or "operator")
+            if op == "list":
+                return {"resources": team.list_resources(state_dir)}
+            if op == "claim":
+                return team.claim_resource(
+                    state_dir, session=who, resource=str(arguments.get("resource", "")),
+                    note=str(arguments.get("note", "")),
+                    ttl_seconds=int(arguments.get("ttl_seconds", team.DEFAULT_RESOURCE_TTL)),
+                )
+            if op == "release":
+                return team.release_resource(
+                    state_dir, session=who, resource=str(arguments.get("resource", "")),
+                )
+            return {"error": f"unknown team_resource op {op!r}"}
+        if short == "team_vote":
+            from . import team
+            op = str(arguments.get("op", "list"))
+            who = str(arguments.get("session") or actor_session or "operator")
+            if op == "list":
+                return {"proposals": team.status(state_dir).get("proposals", [])}
+            if op == "propose":
+                return team.create_proposal(
+                    state_dir, from_session=who, title=str(arguments.get("title", "")),
+                    description=str(arguments.get("description", "")),
+                    options=arguments.get("options"),
+                )
+            if op == "vote":
+                return team.vote_proposal(
+                    state_dir, str(arguments.get("proposal_id", "")),
+                    session=who, choice=str(arguments.get("choice", "")),
+                    rationale=str(arguments.get("rationale", "")),
+                )
+            return {"error": f"unknown team_vote op {op!r}"}
+        if short == "team_run":
+            from . import team_runner
+            orch = team_runner.get_orchestrator(state_dir)
+            op = str(arguments.get("op", "status"))
+            if op == "status":
+                return orch.runner_status()
+            if op == "start":
+                return orch.start()
+            if op == "stop":
+                return orch.stop()
+            if op == "step":
+                return orch.step_once()
+            if op == "mission":
+                return orch.run_mission(
+                    str(arguments.get("goal", "")),
+                    mode=arguments.get("mode"),
+                    max_rounds=int(arguments.get("max_rounds", 4)),
+                    max_total_turns=int(arguments.get("max_total_turns", 16)),
+                )
+            return {"error": f"unknown team_run op {op!r}"}
         if short == "frontier":
             from .frontier_engines import (
                 FrontierUnavailable,

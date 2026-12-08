@@ -36,6 +36,7 @@ OPERATOR_MATH_TIMEOUT_MS = 120_000
 MEMBER_KINDS = frozenset({
     "search", "memory_search", "quantum", "goals_list", "doc", "learned",
     "adapters", "setting_list", "instance_list", "company_status",
+    "team_status", "team_read",
     "tool_policy_summary", "tool_list", "skill_list", "skill_get",
     "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts"})
 

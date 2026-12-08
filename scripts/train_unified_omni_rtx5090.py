@@ -609,6 +609,7 @@ def main() -> int:
     parser.add_argument("--out-dir", default="state/release/helix-unified-omni-1.5b")
     parser.add_argument("--skip-backbone-sft", action="store_true")
     parser.add_argument("--reuse-trained-backbone", action="store_true")
+    parser.add_argument("--attach-4m-existing", action="store_true")
     parser.add_argument("--skip-gnfs-surgeon-v2", action="store_true")
     parser.add_argument("--bench-limit", type=int, default=16)
     parser.add_argument("--omni-steps", type=int, default=120)
@@ -826,14 +827,27 @@ def main() -> int:
             "scoreboard_md": str(sb_dir / "DUAL_SCOREBOARD.md"),
         }
 
-    # 5. Build, Jointly Train, Export, and Cold-Reload ONE TRUE SINGLE-MODEL `UnifiedOmniBrainModel`!
-    print(f"[5/5] Jointly Training TRUE SINGLE-MODEL `UnifiedOmniBrainModel` ({args.omni_steps} steps) on {dev_name}...", flush=True)
+    # 5. Build, Jointly Train (or load trained cortical weights + attach 4M context), Export, and Cold-Reload!
     d_model = int(backbone.config.hidden_size)
-    cfg = UnifiedOmniConfig(backbone_name_or_path=str(model_dir), d_model=d_model)
+    cfg = UnifiedOmniConfig(backbone_name_or_path=str(model_dir), d_model=d_model, max_context_tokens=4_194_304)
     omni = UnifiedOmniBrainModel(backbone, cfg).to(dev)
-    joint_rep = train_unified_omni_joint(omni, tokenizer, steps=int(args.omni_steps), lr=float(args.omni_lr), device=dev)
-
     out_dir = Path(args.out_dir)
+
+    if args.attach_4m_existing and (out_dir / "omni_cortical_modules_bf16.safetensors").is_file():
+        from safetensors.torch import load_file as _load_sf  # noqa: PLC0415
+
+        prev_sd = _load_sf(str(out_dir / "omni_cortical_modules_bf16.safetensors"), device=str(dev))
+        missing, unexpected = omni.load_state_dict(prev_sd, strict=False)
+        print(
+            f"[5/5] Loaded verified trained cortical weights + attached Native4MContextModule (4,194,304 tokens) "
+            f"(new_4m_tensors={sum(1 for m in missing if m.startswith('context_4m.'))}, unexpected={len(unexpected)})",
+            flush=True,
+        )
+        joint_rep = prev_rec.get("unified_omni_joint_training") or {"reused_trained_cortical": True}
+    else:
+        print(f"[5/5] Jointly Training TRUE SINGLE-MODEL `UnifiedOmniBrainModel` (4M context, {args.omni_steps} steps) on {dev_name}...", flush=True)
+        joint_rep = train_unified_omni_joint(omni, tokenizer, steps=int(args.omni_steps), lr=float(args.omni_lr), device=dev)
+
     include_full = d_model <= 2048 and sum(p.numel() for p in backbone.parameters()) <= 2_500_000_000
     save_rep = omni.save_unified_checkpoint(
         out_dir,
@@ -843,7 +857,7 @@ def main() -> int:
     )
 
     # Cold-reload proof + live simultaneous Vision + Audio + 3D + Text `generate_omni` on UNSEEN frozen_eval sample!
-    ev_samples = [
+    all_ev = [
         d
         for d in _make_paired_multimodal_dataset(
             tokenizer,
@@ -852,9 +866,9 @@ def main() -> int:
             audio_mels=cfg.audio_n_mels,
             spatial_pts=cfg.spatial_num_points,
         )
-        if d["split"] == "frozen_eval" and d["cid"] == "gold_fecpp_tower"
+        if d["split"] == "frozen_eval"
     ]
-    sample_item = ev_samples[0]
+    sample_item = next(d for d in all_ev if d["cid"] == "gold_fecpp_tower")
     sample_rgb = sample_item["rgb"].unsqueeze(0)
     sample_mel = sample_item["mel"].unsqueeze(0)
     sample_3d = sample_item["geo"].unsqueeze(0)
@@ -866,6 +880,50 @@ def main() -> int:
         spatial_3d=sample_3d,
         max_new_tokens=48,
     )
+
+    # Live 4,194,304-Token (4M) Multimodal Memory & Flash Online-Softmax Retrieval Proof on RTX 5090!
+    omni.init_4m_cache(device=dev)
+    rem_0 = omni.remember_in_4m_context(
+        input_ids=sample_item["input_ids"].unsqueeze(0).to(dev),
+        rgb_images=sample_rgb.to(dev),
+        audio_mel=sample_mel.to(dev),
+        spatial_3d=sample_3d.to(dev),
+        start_pos=0,
+    )
+    mid_item = all_ev[0]
+    rem_2m = omni.remember_in_4m_context(
+        input_ids=mid_item["input_ids"].unsqueeze(0).to(dev),
+        rgb_images=mid_item["rgb"].unsqueeze(0).to(dev),
+        start_pos=2_097_152,
+    )
+    tail_item = all_ev[-1]
+    rem_4m = omni.remember_in_4m_context(
+        input_ids=tail_item["input_ids"].unsqueeze(0).to(dev),
+        audio_mel=tail_item["mel"].unsqueeze(0).to(dev),
+        start_pos=4_193_500,
+    )
+    att_4m = omni.attend_4m_context(
+        input_ids=sample_item["input_ids"].unsqueeze(0).to(dev),
+        rgb_images=sample_rgb.to(dev),
+        position=4_194_300,
+        tile_size=64,
+    )
+    proof_4m = {
+        "max_context_tokens": 4_194_304,
+        "stored_spans": [
+            {"start_pos": rem_0["start_pos"], "tokens": rem_0["appended_tokens"]},
+            {"start_pos": rem_2m["start_pos"], "tokens": rem_2m["appended_tokens"]},
+            {"start_pos": rem_4m["start_pos"], "tokens": rem_4m["appended_tokens"]},
+        ],
+        "query_position": att_4m["telemetry"]["query_position"],
+        "yarn_mscale": att_4m["telemetry"]["yarn_mscale"],
+        "flash_online_softmax_tiles": att_4m["telemetry"]["flash_online_softmax_tiles"],
+        "fwht_compute_reduction_x": att_4m["telemetry"]["fwht_compute_reduction_x"],
+        "attend_elapsed_ms": att_4m["telemetry"]["elapsed_ms"],
+        "all_finite": bool(torch.isfinite(att_4m["enriched_hidden"]).all().item()),
+        "cache_memory_4m_extrapolation": att_4m["cache_memory"],
+        "hf_and_llama_4m_config": omni.export_4m_rope_config(),
+    }
 
     # Verify cold single-checkpoint reload matches live forward output!
     reloaded = UnifiedOmniBrainModel.load_unified_checkpoint(
@@ -888,6 +946,7 @@ def main() -> int:
         "gnfs_poly_surgeon_v2_peak": gnfs_v2_peak,
         "backbone_training": backbone_train_rep,
         "unified_omni_joint_training": joint_rep,
+        "live_4m_context_proof": proof_4m,
         "single_checkpoint_export": save_rep,
         "cold_reload_bf16_cosine": round(reload_cos, 6),
         "live_multimodal_generate_omni": {

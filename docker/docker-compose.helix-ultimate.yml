@@ -40,7 +40,7 @@ services:
         if [ -n "${QWEN4_LORA:-}" ] && [ -f "/models/${QWEN4_LORA}" ]; then
           EXTRA="$$EXTRA --lora /models/${QWEN4_LORA}"
         fi
-        if [ "${QWEN4_CTX:-1048576}" -gt 1048576 ]; then
+        if [ "${QWEN4_CTX:-4194304}" -gt 1048576 ]; then
           EXTRA="$$EXTRA --rope-scaling yarn --rope-freq-scale 0.25 --yarn-orig-ctx 1048576 --yarn-attn-factor 1.138629"
         fi
         if [ -n "${OPENAI_API_KEY:-}" ]; then
@@ -51,10 +51,10 @@ services:
           --alias "${MODEL_NAME:-helix-spark-omni}" \
           --host 0.0.0.0 \
           --port 8094 \
-          --ctx-size "${QWEN4_CTX:-1048576}" \
+          --ctx-size "${QWEN4_CTX:-4194304}" \
           --n-gpu-layers 999 \
           --flash-attn on \
-          --cache-type-k "${KV_TYPE_K:-q8_0}" \
+          --cache-type-k "${KV_TYPE_K:-q4_0}" \
           --cache-type-v "${KV_TYPE_V:-q4_0}" \
           --cache-reuse 256 \
           --slot-save-path /cache/kv-slots \
@@ -111,7 +111,7 @@ services:
       - HELIX_TOKEN=${HELIX_TOKEN:-}
       - HELIX_PEER_ORACLE_URL=${NODE_A_ORACLE_URL:-}
       - HELIX_STATE_DIR=/workspace/helix/state
-      - HELIX_MODEL_MAX_CONTEXT_TOKENS=${QWEN4_CTX:-1048576}
+      - HELIX_MODEL_MAX_CONTEXT_TOKENS=${QWEN4_CTX:-4194304}
     volumes:
       - ../state:/workspace/helix/state
       - ${MODELS_HOST_DIR:-./models}:/models:ro

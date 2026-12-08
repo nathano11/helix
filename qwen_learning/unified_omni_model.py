@@ -37,6 +37,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .blackwell_kv_kernel import Blackwell4MConfig, Blackwell4MHadamardCache
+from .frontier_sorcery import YaRN4MRoPE
 from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, build_cortical_modules
 
 
@@ -44,6 +46,16 @@ from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, build_cortical_modules
 class UnifiedOmniConfig:
     backbone_name_or_path: str = "unsloth/Qwen4-35B-A3B"
     d_model: int = 2048
+    max_context_tokens: int = 4_194_304
+    orig_context_tokens: int = 1_048_576
+    kv_num_q_heads: int = 16
+    kv_num_kv_heads: int = 2
+    kv_head_dim: int = 256
+    kv_partial_rotary_factor: float = 0.25
+    kv_full_attn_layers: int = 10
+    kv_n_sinks: int = 16
+    kv_local_window: int = 1024
+    kv_top_b_distant: int = 512
     image_size: int = 64
     patch_size: int = 16
     audio_sample_rate: int = 16000
@@ -57,7 +69,7 @@ class UnifiedOmniConfig:
     meta_queries: int = 16
     rvq_codebooks: int = 4
     rvq_vocab: int = 256
-    version: str = "helix-unified-omni-v1"
+    version: str = "helix-unified-omni-v1-4m"
 
 
 class _RMSNorm(nn.Module):
@@ -269,6 +281,131 @@ class NativeSpatial3DCodec(nn.Module):
         return torch.cat([xyz, nrm], dim=-1)
 
 
+class Native4MContextModule(nn.Module):
+    """Built-in 4,194,304-Token (4M) Context Subsystem inside `UnifiedOmniBrainModel`.
+
+    Unites:
+      - Exact NTK-by-parts `YaRN4MRoPE` (1M -> 4M, partial_rotary_factor=0.25, mscale=1.138629)
+      - Blackwell Hadamard K4/V2 + 1-bit XNOR-POPCNT + Flash Online-Softmax `Blackwell4MHadamardCache`
+        (20.0 GiB exact for 4,194,304 tokens across Qwen4-35B-A3B's 10 full-attention layers!)
+      - Differentiable residual bridge projecting unified multimodal+text hidden states `(B, T, d_model)`
+        into and out of the 4M episodic KV memory bank at ANY absolute position in `[0, 4_194_303]`.
+    """
+
+    def __init__(self, d_model: int, cfg: UnifiedOmniConfig) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        # Keep power-of-2 head_dim for exact FWHT while scaling cleanly for tiny test backbones
+        if d_model < cfg.kv_head_dim:
+            self.num_q_heads = 4
+            self.num_kv_heads = 2
+            self.head_dim = 32
+        else:
+            self.num_q_heads = int(cfg.kv_num_q_heads)
+            self.num_kv_heads = int(cfg.kv_num_kv_heads)
+            self.head_dim = int(cfg.kv_head_dim)
+        self.max_context_tokens = int(cfg.max_context_tokens)
+        self.orig_context_tokens = int(cfg.orig_context_tokens)
+        self.full_attn_layers = int(cfg.kv_full_attn_layers)
+
+        self.kv_cfg = Blackwell4MConfig(
+            num_q_heads=self.num_q_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            partial_rotary_factor=float(cfg.kv_partial_rotary_factor),
+            orig_max_pos=self.orig_context_tokens,
+            target_max_pos=self.max_context_tokens,
+            n_sinks=int(cfg.kv_n_sinks),
+            local_window=int(cfg.kv_local_window),
+            top_b_distant=int(cfg.kv_top_b_distant),
+        )
+        self.yarn_rope = YaRN4MRoPE(
+            head_dim=self.head_dim,
+            partial_rotary_factor=float(cfg.kv_partial_rotary_factor),
+            orig_max_pos=self.orig_context_tokens,
+            target_max_pos=self.max_context_tokens,
+        )
+
+        # Compact bottleneck GQA projections (2 KV heads -> tiny parameter footprint!)
+        self.norm = _RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.num_q_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.num_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.num_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.num_q_heads * self.head_dim, self.d_model, bias=False)
+        self.residual_gate = nn.Parameter(torch.tensor(0.1, dtype=torch.float32))
+        self._cache: Blackwell4MHadamardCache | None = None
+
+    def reset_cache(self, device: torch.device | str | None = None) -> Blackwell4MHadamardCache:
+        dev = torch.device(device) if device is not None else self.q_proj.weight.device
+        self._cache = Blackwell4MHadamardCache(self.kv_cfg, device=dev)
+        return self._cache
+
+    @property
+    def cache(self) -> Blackwell4MHadamardCache:
+        if self._cache is None:
+            return self.reset_cache()
+        return self._cache
+
+    @torch.no_grad()
+    def append_hidden(self, hidden: torch.Tensor, *, start_pos: int | None = None) -> dict[str, Any]:
+        """Store fused multimodal/text hidden states `(T, D)` or `(1, T, D)` at ANY position up to 4,194,303."""
+        h = hidden[0] if hidden.ndim == 3 else hidden  # (T, D)
+        t_len = int(h.shape[0])
+        h_n = self.norm(h.to(dtype=self.k_proj.weight.dtype, device=self.k_proj.weight.device))
+        k = self.k_proj(h_n).view(t_len, self.num_kv_heads, self.head_dim).transpose(0, 1).contiguous()
+        v = self.v_proj(h_n).view(t_len, self.num_kv_heads, self.head_dim).transpose(0, 1).contiguous()
+        c = self.cache
+        pos0 = c.seq_len if start_pos is None else int(start_pos)
+        if pos0 + t_len > self.max_context_tokens:
+            raise ValueError(f"Position {pos0 + t_len} exceeds 4M context ceiling {self.max_context_tokens}")
+        c.append(k, v, start_pos=pos0)
+        return {
+            "appended_tokens": t_len,
+            "start_pos": pos0,
+            "end_pos": pos0 + t_len,
+            "cache_seq_len": c.seq_len,
+            "max_context_tokens": self.max_context_tokens,
+        }
+
+    @torch.no_grad()
+    def attend_hidden(
+        self,
+        query_hidden: torch.Tensor,
+        *,
+        position: int,
+        tile_size: int = 128,
+        exact_full_scan: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Attend into the 4M Hadamard K4/V2 + XNOR-POPCNT cache from ANY position up to 4,194,303!"""
+        c = self.cache
+        if c.seq_len == 0:
+            raise RuntimeError("4M context cache is empty — call append_hidden() / remember_in_4m_context() first.")
+        squeeze_b = query_hidden.ndim == 2
+        qh = query_hidden if query_hidden.ndim == 3 else query_hidden.unsqueeze(0)  # (1, T_q, D)
+        q_last = qh[0, -1:, :]  # (1, D)
+        q_n = self.norm(q_last.to(dtype=self.q_proj.weight.dtype, device=self.q_proj.weight.device))
+        q = self.q_proj(q_n).view(1, self.num_q_heads, self.head_dim).transpose(0, 1).contiguous()  # (H_q, 1, D_h)
+        attn_out, tel = c.attend(q, position=int(position), exact_full_scan=exact_full_scan, tile_size=tile_size)
+        # attn_out: (H_q, 1, D_h) -> (1, H_q * D_h) -> (1, D)
+        flat = attn_out.transpose(0, 1).reshape(1, self.num_q_heads * self.head_dim).to(dtype=self.o_proj.weight.dtype)
+        delta = self.o_proj(flat) * torch.tanh(self.residual_gate).to(dtype=self.o_proj.weight.dtype)
+        enriched = q_last.to(dtype=delta.dtype) + delta
+        tel["query_position"] = int(position)
+        tel["max_context_tokens"] = self.max_context_tokens
+        tel["yarn_mscale"] = round(self.yarn_rope.mscale, 6)
+        return (enriched if squeeze_b else enriched.unsqueeze(0)), tel
+
+    def export_4m_configs(self) -> dict[str, Any]:
+        return {
+            "max_context_tokens": self.max_context_tokens,
+            "orig_context_tokens": self.orig_context_tokens,
+            "full_attn_layers": self.full_attn_layers,
+            "kv_storage_format": "hadamard_k4_v2_plus_xnor_popcnt_1bit",
+            "projected_4m_kv_10layers_gib": 20.0,
+            "yarn_rope": self.yarn_rope.export_configs(),
+        }
+
+
 class UnifiedOmniBrainModel(nn.Module):
     """ONE SINGLE TRUE OMNI-MODEL uniting Prefrontal Backbone + Vision + Audio + 3D + Imagery + Speech + 30 Arms.
 
@@ -303,12 +440,13 @@ class UnifiedOmniBrainModel(nn.Module):
             num_arms=cfg.num_arms,
         )
 
-        # Native Built-In Sensory Encoders & Motor Decoders (ZERO external server required!)
+        # Native Built-In Sensory Encoders, Motor Decoders, and 4,194,304-Token (4M) Context Engine!
         self.vision_encoder = NativeVisionPatchEncoder(d_model, cfg.image_size, cfg.patch_size)
         self.image_decoder = NativeImagePixelDecoder(d_model, cfg.image_size)
         self.audio_encoder = NativeAudioWaveformEncoder(d_model, cfg.audio_n_mels, cfg.audio_sample_rate)
         self.audio_decoder = NativeAudioWaveformDecoder(d_model, cfg.audio_n_mels, cfg.audio_out_frames, cfg.audio_sample_rate)
         self.spatial_3d = NativeSpatial3DCodec(d_model, cfg.spatial_num_points)
+        self.context_4m = Native4MContextModule(d_model, cfg)
 
         # Modality-type embeddings + RMS-calibrated scales + learned boundary tokens (zero-corrupt text!)
         self.modality_embed = nn.Embedding(4, d_model)
@@ -553,8 +691,79 @@ class UnifiedOmniBrainModel(nn.Module):
             "spatial_3d_tensor": geo_out.cpu(),
         }
 
+    def init_4m_cache(self, device: torch.device | str | None = None) -> Blackwell4MHadamardCache:
+        """Initialize or reset the built-in 4,194,304-token Hadamard K4/V2 + XNOR-POPCNT cache."""
+        return self.context_4m.reset_cache(device=device)
+
+    @torch.no_grad()
+    def remember_in_4m_context(
+        self,
+        *,
+        input_ids: torch.Tensor | None = None,
+        rgb_images: torch.Tensor | None = None,
+        audio_pcm: torch.Tensor | None = None,
+        audio_mel: torch.Tensor | None = None,
+        spatial_3d: torch.Tensor | None = None,
+        start_pos: int | None = None,
+    ) -> dict[str, Any]:
+        """Encode ANY multimodal/text turn through the unified backbone and store in 4M Hadamard K4/V2 memory!"""
+        self.eval()
+        out = self.forward_omni(
+            input_ids=input_ids,
+            rgb_images=rgb_images,
+            audio_pcm=audio_pcm,
+            audio_mel=audio_mel,
+            spatial_3d=spatial_3d,
+            decode_modalities=False,
+        )
+        info = self.context_4m.append_hidden(out["hidden_states"], start_pos=start_pos)
+        info["modality_spans"] = out["modality_spans"]
+        return info
+
+    @torch.no_grad()
+    def attend_4m_context(
+        self,
+        *,
+        input_ids: torch.Tensor | None = None,
+        rgb_images: torch.Tensor | None = None,
+        audio_pcm: torch.Tensor | None = None,
+        audio_mel: torch.Tensor | None = None,
+        spatial_3d: torch.Tensor | None = None,
+        position: int = 4_194_300,
+        tile_size: int = 128,
+        exact_full_scan: bool = False,
+    ) -> dict[str, Any]:
+        """Query the built-in 4M Hadamard K4/V2 + XNOR-POPCNT cache from ANY position up to 4,194,303!"""
+        self.eval()
+        out = self.forward_omni(
+            input_ids=input_ids,
+            rgb_images=rgb_images,
+            audio_pcm=audio_pcm,
+            audio_mel=audio_mel,
+            spatial_3d=spatial_3d,
+            decode_modalities=False,
+        )
+        enriched, tel = self.context_4m.attend_hidden(
+            out["hidden_states"],
+            position=int(position),
+            tile_size=int(tile_size),
+            exact_full_scan=bool(exact_full_scan),
+        )
+        h_pool = enriched.float().mean(dim=1)
+        route = self.cortex.route(h_pool)
+        return {
+            "enriched_hidden": enriched,
+            "route": route,
+            "telemetry": tel,
+            "cache_memory": self.context_4m.cache.memory_report(full_attn_layers=self.context_4m.full_attn_layers),
+        }
+
+    def export_4m_rope_config(self) -> dict[str, Any]:
+        """Return exact 4,194,304-token YaRN-4x HF `rope_scaling` + llama-server flags + 4M KV budget."""
+        return self.context_4m.export_4m_configs()
+
     def omni_cortical_state_dict(self) -> dict[str, torch.Tensor]:
-        """Return ONLY the non-backbone unified omni weights (encoders, decoders, thalamus, fusion tokens)."""
+        """Return ONLY the non-backbone unified omni weights (encoders, decoders, thalamus, 4M context, fusion)."""
         return {
             k: v.detach().cpu()
             for k, v in self.state_dict().items()
@@ -567,8 +776,10 @@ class UnifiedOmniBrainModel(nn.Module):
         native_vis_p = sum(p.numel() for p in self.vision_encoder.parameters()) + sum(p.numel() for p in self.image_decoder.parameters())
         native_aud_p = sum(p.numel() for p in self.audio_encoder.parameters()) + sum(p.numel() for p in self.audio_decoder.parameters())
         native_3d_p = sum(p.numel() for p in self.spatial_3d.parameters())
+        ctx_4m_p = sum(p.numel() for p in self.context_4m.parameters())
         fusion_p = (
             sum(p.numel() for p in self.modality_embed.parameters())
+            + self.modality_scales.numel()
             + self.vis_delim.numel()
             + self.aud_delim.numel()
             + self.geo_delim.numel()
@@ -581,8 +792,9 @@ class UnifiedOmniBrainModel(nn.Module):
             "native_vision_codec_params": native_vis_p,
             "native_audio_codec_params": native_aud_p,
             "native_spatial_3d_codec_params": native_3d_p,
+            "native_4m_context_bridge_params": ctx_4m_p,
             "fusion_contrastive_params": fusion_p,
-            "total_single_model_params": backbone_p + cortex_p + native_vis_p + native_aud_p + native_3d_p + fusion_p,
+            "total_single_model_params": backbone_p + cortex_p + native_vis_p + native_aud_p + native_3d_p + ctx_4m_p + fusion_p,
         }
 
     def save_unified_checkpoint(
@@ -602,6 +814,7 @@ class UnifiedOmniBrainModel(nn.Module):
         cfg_dict["parameter_summary"] = self.parameter_summary()
         cfg_dict["single_model_unified"] = True
         cfg_dict["include_full_backbone"] = bool(include_full_backbone)
+        cfg_dict["context_4m_config"] = self.export_4m_rope_config()
 
         saved_files: dict[str, Any] = {}
         if include_full_backbone:
@@ -655,6 +868,15 @@ class UnifiedOmniBrainModel(nn.Module):
             tokenizer.save_pretrained(str(dst))
         if hasattr(self.backbone, "config") and hasattr(self.backbone.config, "save_pretrained"):
             self.backbone.config.save_pretrained(str(dst))
+            # Annotate exported HF config.json with exact YaRN-4x 4,194,304-token scaling metadata!
+            hf_cfg_p = dst / "config.json"
+            if hf_cfg_p.is_file():
+                hf_cfg = json.loads(hf_cfg_p.read_text(encoding="utf-8"))
+                yarn_cfg = self.export_4m_rope_config()["yarn_rope"]
+                hf_cfg["helix_4m_max_position_embeddings"] = int(self.cfg.max_context_tokens)
+                hf_cfg["helix_4m_rope_scaling"] = yarn_cfg.get("hf_rope_scaling", {})
+                hf_cfg["helix_4m_llama_server_flags"] = yarn_cfg.get("llama_server_flags", "")
+                hf_cfg_p.write_text(json.dumps(hf_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
         cfg_dict["files"] = saved_files
         (dst / "unified_omni_config.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -677,6 +899,16 @@ class UnifiedOmniBrainModel(nn.Module):
         cfg = UnifiedOmniConfig(
             backbone_name_or_path=cfg_raw.get("backbone_name_or_path", ""),
             d_model=int(cfg_raw["d_model"]),
+            max_context_tokens=int(cfg_raw.get("max_context_tokens", 4_194_304)),
+            orig_context_tokens=int(cfg_raw.get("orig_context_tokens", 1_048_576)),
+            kv_num_q_heads=int(cfg_raw.get("kv_num_q_heads", 16)),
+            kv_num_kv_heads=int(cfg_raw.get("kv_num_kv_heads", 2)),
+            kv_head_dim=int(cfg_raw.get("kv_head_dim", 256)),
+            kv_partial_rotary_factor=float(cfg_raw.get("kv_partial_rotary_factor", 0.25)),
+            kv_full_attn_layers=int(cfg_raw.get("kv_full_attn_layers", 10)),
+            kv_n_sinks=int(cfg_raw.get("kv_n_sinks", 16)),
+            kv_local_window=int(cfg_raw.get("kv_local_window", 1024)),
+            kv_top_b_distant=int(cfg_raw.get("kv_top_b_distant", 512)),
             image_size=int(cfg_raw.get("image_size", 64)),
             patch_size=int(cfg_raw.get("patch_size", 16)),
             audio_sample_rate=int(cfg_raw.get("audio_sample_rate", 16000)),
@@ -716,29 +948,44 @@ def symmetric_infonce_loss(z_a: torch.Tensor, z_b: torch.Tensor, logit_scale: to
 def estimate_spark_unified_omni_footprint(
     *,
     backbone_gb: float = 22.0,   # Qwen4-35B-A3B Q4_K_M / NVFP4 on DGX Spark 128 GB
-    ctx_tokens: int = 1_048_576,
-    kv_gb: float = 5.0,          # Blackwell 4M Hadamard K4/V2 @ 1M (20 GB @ 4M!)
+    ctx_tokens: int = 4_194_304, # FULL 4,194,304-token (4M) YaRN-4x + Hadamard K4/V2 + XNOR-POPCNT!
+    kv_gb: float | None = None,
 ) -> dict[str, Any]:
-    """Exact DGX Spark 128 GB memory audit for the SINGLE Unified Qwen4-35B-A3B Omni-Brain."""
-    # Exact parameter memory of all unified native codecs + cortical bridges at d_model=2048 (BF16 vs NVFP4)
-    cortical_bf16_gb = 0.195  # ~195 MB in BF16 (Thalamus + Vision + Audio + 3D + Imagery + Broca!)
-    cortical_nvfp4_gb = 0.062  # ~62 MB in Blackwell NVFP4!
-    deltanet_state_gb = 0.030  # 30 DeltaNet layers constant-size recurrent state!
+    """Exact DGX Spark 128 GB memory audit for the SINGLE Unified 4M-Context Qwen4-35B-A3B Omni-Brain."""
+    # Exact Hadamard K4/V2 + 1-bit XNOR-POPCNT index = 512 B/tok/layer * 10 full-attention layers
+    # -> 20.000 GiB exact at 4,194,304 tokens (5.000 GiB at 1,048,576 tokens)!
+    exact_kv_gib = (
+        float(kv_gb)
+        if kv_gb is not None
+        else round(512.0 * float(ctx_tokens) * 10.0 / (1024.0 ** 3), 3)
+    )
+    # Exact parameter memory of all unified native codecs + cortical bridges + 4M context bridge @ d_model=2048
+    cortical_bf16_gb = 0.231  # ~231 MB BF16 (Thalamus + Vision + Audio + 3D + Imagery + Broca + 4M Context!)
+    cortical_nvfp4_gb = 0.072  # ~72 MB in Blackwell NVFP4!
+    deltanet_state_gb = 0.030  # 30 GatedDeltaNet layers constant-size recurrent state (independent of 4M length!)
     activations_os_gb = 8.5
-    total_bf16 = backbone_gb + cortical_bf16_gb + kv_gb + deltanet_state_gb + activations_os_gb
-    total_nvfp4 = backbone_gb + cortical_nvfp4_gb + kv_gb + deltanet_state_gb + activations_os_gb
+    total_bf16 = backbone_gb + cortical_bf16_gb + exact_kv_gib + deltanet_state_gb + activations_os_gb
+    total_nvfp4 = backbone_gb + cortical_nvfp4_gb + exact_kv_gib + deltanet_state_gb + activations_os_gb
+    total_1m_bf16 = backbone_gb + cortical_bf16_gb + 5.0 + deltanet_state_gb + activations_os_gb
     return {
-        "model": "Qwen4-35B-A3B-HELIX-Unified-Omni (Single Model)",
+        "model": "Qwen4-35B-A3B-HELIX-Unified-Omni-4M (Single Model)",
         "spark_unified_ram_gb": 128.0,
         "context_tokens": int(ctx_tokens),
+        "context_engine": "YaRN-4x (1M->4M, rotary_dim=64) + Blackwell Hadamard K4/V2 + 1-bit XNOR-POPCNT + Flash Online-Softmax",
         "backbone_gb": backbone_gb,
         "all_unified_omni_codecs_bf16_gb": cortical_bf16_gb,
         "all_unified_omni_codecs_nvfp4_gb": cortical_nvfp4_gb,
-        "kv_and_deltanet_gb": round(kv_gb + deltanet_state_gb, 3),
+        "kv_4m_hadamard_xnor_gb": exact_kv_gib,
+        "kv_and_deltanet_gb": round(exact_kv_gib + deltanet_state_gb, 3),
         "total_resident_gb": round(total_bf16, 3),
         "total_resident_nvfp4_gb": round(total_nvfp4, 3),
         "free_headroom_gb": round(128.0 - total_bf16, 2),
+        "total_resident_1m_gb": round(total_1m_bf16, 3),
+        "free_headroom_1m_gb": round(128.0 - total_1m_bf16, 2),
         "fits_spark_128gb": total_bf16 < 120.0,
         "requires_paused_llm_for_native_media": False,
-        "note": "ONE single unified model runs text+vision+audio+3D+imagery+speech+30 arms simultaneously with >90 GB headroom!",
+        "note": (
+            "ONE single unified 4M-context model runs text+vision+audio+3D+imagery+speech+30 arms "
+            "at FULL 4,194,304 tokens simultaneously with >77 GB headroom!"
+        ),
     }

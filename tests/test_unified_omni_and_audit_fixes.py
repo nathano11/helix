@@ -119,11 +119,27 @@ def test_unified_single_model_omni_forward_codecs_and_checkpoint(tmp_path: Path)
     nce = symmetric_infonce_loss(out["joint_embed"], out["joint_embed"].detach(), omni.logit_scale)
     assert torch.isfinite(nce)
 
-    # Single-checkpoint save & cold reload exact parity
+    # Built-in 4,194,304-token (4M) YaRN-4x + Hadamard K4/V2 + XNOR-POPCNT + Flash Online-Softmax memory!
+    omni.init_4m_cache()
+    rem1 = omni.remember_in_4m_context(input_ids=ids[:1], rgb_images=rgb[:1], audio_pcm=pcm[:1], spatial_3d=geo[:1], start_pos=0)
+    rem2 = omni.remember_in_4m_context(input_ids=ids[1:2], rgb_images=rgb[1:2], start_pos=2_097_152)
+    assert rem1["max_context_tokens"] == 4_194_304 and rem2["start_pos"] == 2_097_152
+    att_4m = omni.attend_4m_context(input_ids=ids[:1], position=4_194_300, tile_size=16)
+    assert torch.isfinite(att_4m["enriched_hidden"]).all()
+    assert att_4m["telemetry"]["query_position"] == 4_194_300
+    assert att_4m["telemetry"]["max_context_tokens"] == 4_194_304
+    assert abs(att_4m["telemetry"]["yarn_mscale"] - 1.138629) < 1e-4
+    rope_4m = omni.export_4m_rope_config()
+    assert rope_4m["max_context_tokens"] == 4_194_304 and rope_4m["projected_4m_kv_10layers_gib"] == 20.0
+
+    # Single-checkpoint save & cold reload exact parity (including 4M context module & config!)
     save_rep = omni.save_unified_checkpoint(tmp_path / "ckpt", include_full_backbone=True, export_nvfp4_cortical=True)
     assert (tmp_path / "ckpt" / "unified_omni_model_bf16.safetensors").is_file()
     assert (tmp_path / "ckpt" / "omni_cortical_modules_nvfp4.safetensors").is_file()
     assert save_rep["cortical_nvfp4_mean_cosine"] > 0.98
+    saved_cfg = json.loads((tmp_path / "ckpt" / "unified_omni_config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["max_context_tokens"] == 4_194_304
+    assert saved_cfg["context_4m_config"]["max_context_tokens"] == 4_194_304
 
     bb2 = _TinyBackbone(vocab=64, d_model=64)
     reloaded = UnifiedOmniBrainModel.load_unified_checkpoint(tmp_path / "ckpt", bb2, load_full_weights=True)
@@ -136,7 +152,10 @@ def test_unified_single_model_omni_forward_codecs_and_checkpoint(tmp_path: Path)
         assert cos > 0.999
 
     fp = estimate_spark_unified_omni_footprint()
-    assert fp["fits_spark_128gb"] is True and fp["requires_paused_llm_for_native_media"] is False
+    assert fp["context_tokens"] == 4_194_304
+    assert fp["kv_4m_hadamard_xnor_gb"] == 20.0
+    assert fp["fits_spark_128gb"] is True and fp["free_headroom_gb"] > 70.0
+    assert fp["requires_paused_llm_for_native_media"] is False
 
 
 def test_audit_p0_p1_fixes_arms_game_nullspace_sleep_and_graders(tmp_path: Path) -> None:

@@ -82,14 +82,14 @@ echo "=== [5/7] Sign-Resolved TIES-Merge -> Standalone Qwen4-35B-A3B-HELIX-Ultim
   --ties-density 0.45 \
   --ties-scale 1.0
 
-echo "=== [6/7] Attach & Jointly Train Single-Model UnifiedOmniBrainModel (Text+Vision+Audio+3D+30 Arms) ==="
+echo "=== [6/7] Attach & Jointly Train Single-Model UnifiedOmniBrainModel (4M Context + Text+Vision+Audio+3D+30 Arms) ==="
 "$PYTHON_BIN" scripts/train_unified_omni_rtx5090.py \
   --backbone-dir "state/release/${RUN_NAME}-merged" \
   --out-dir "state/release/${RUN_NAME}-unified-omni" \
   --skip-backbone-sft \
   --omni-steps 120 || echo "[warn] Unified Omni attachment skipped (verify backbone path)"
 
-echo "=== [7/7] Optional imatrix GGUF + Vision mmproj Export for llama.cpp / 1M Docker Serving ==="
+echo "=== [7/7] Optional imatrix GGUF + Vision mmproj Export for llama.cpp / 4M YaRN Docker Serving ==="
 MERGED_DIR="state/release/${RUN_NAME}-merged"
 if [[ -d "${LLAMA_CPP_DIR:-$HOME/llama.cpp}" ]]; then
   LLAMA="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"

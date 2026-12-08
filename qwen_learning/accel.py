@@ -93,6 +93,7 @@ from .matrix_shortcuts import (
 )
 from .ultimate_adapters import DoRArsLoRALinear
 from .unified_omni_model import (
+    Native4MContextModule,
     UnifiedOmniBrainModel,
     UnifiedOmniConfig,
     estimate_spark_unified_omni_footprint,
@@ -244,6 +245,7 @@ __all__ = [
     "JacobiParallelDecoder",
     "KroneckerFactorizedLinear",
     "MuonNewtonSchulzOptimizer",
+    "Native4MContextModule",
     "OrthogonalNullspaceProjector",
     "ReversibleCouplingDoRAStack",
     "SuperpositionSparseMemory",

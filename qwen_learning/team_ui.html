@@ -16,16 +16,14 @@
   --r:10px;--f-ui:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
   --f-mono:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;
 }
-@media (prefers-color-scheme:light){
-  :root{
-    --bg:#f5f7fa;--panel:#ffffff;--panel-2:#f0f3f8;--line:#dce3ee;--line-2:#c4d0e0;
-    --ink:#162030;--muted:#4e5d73;--faint:#7a889d;
-    --accent:#1a6de0;--accent-bg:rgba(26,109,224,.10);
-    --green:#138a52;--green-bg:rgba(19,138,82,.11);
-    --amber:#a86c00;--amber-bg:rgba(168,108,0,.11);
-    --red:#c93535;--red-bg:rgba(201,53,53,.11);
-    --purple:#6d3bd6;--purple-bg:rgba(109,59,214,.11);
-  }
+:root[data-theme="light"]{
+  --bg:#f5f7fa;--panel:#ffffff;--panel-2:#f0f3f8;--line:#dce3ee;--line-2:#c4d0e0;
+  --ink:#162030;--muted:#4e5d73;--faint:#7a889d;
+  --accent:#1a6de0;--accent-bg:rgba(26,109,224,.10);
+  --green:#138a52;--green-bg:rgba(19,138,82,.11);
+  --amber:#a86c00;--amber-bg:rgba(168,108,0,.11);
+  --red:#c93535;--red-bg:rgba(201,53,53,.11);
+  --purple:#6d3bd6;--purple-bg:rgba(109,59,214,.11);
 }
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;height:100%;background:var(--bg);color:var(--ink);font:14px/1.45 var(--f-ui)}
@@ -236,6 +234,26 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
   } catch (_e) {
     document.body.classList.add('embedded');
   }
+  function syncTheme() {
+    let theme = document.documentElement.dataset.theme;
+    if (!theme) {
+      try {
+        if (window.self !== window.top && window.parent?.document?.documentElement?.dataset?.theme) {
+          theme = window.parent.document.documentElement.dataset.theme;
+        }
+      } catch (_e) {}
+    }
+    if (!theme) {
+      try { theme = localStorage.getItem('helix.theme') || ''; } catch (_e) {}
+    }
+    document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+  }
+  syncTheme();
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === 'helix.theme') {
+      document.documentElement.dataset.theme = ev.newValue === 'light' ? 'light' : 'dark';
+    }
+  });
   const state = {
     snap: null,
     activeChannel: 'all',

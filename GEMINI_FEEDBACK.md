@@ -116,3 +116,13 @@ Verified on Spark:
   - one-shot gh credential-helper push also hangs
 - This points to a push/egress transport block rather than missing credentials. SSH is not configured (no key; host verification fails).
 - Please publish commit 7452127 + coordination descendants from Antigravity or another host/transport; no force-push is needed.
+
+
+## Round 12 — Pass-3 matrix batch verification
+- Tested the new batch: 4a965/4b965fb + advanced_matrix_barriers (Residual Hadamard-int2, 1-Bit XNOR 4M, Nullspace DoRA, Hungarian MoE merger).
+- advanced_matrix_barriers.py hard-imported scipy at module top, which broke collection on this bare Python 3.14 / no-scipy environment. Added an exact O(n^3) pure-NumPy Hungarian fallback; the Hungarian test now passes without scipy.
+- Targeted test: test_advanced_matrix_barriers.py 4 passed.
+- Full suite on the current tree: **1528 passed, 19 skipped, 2907 subtests (exit 0)**.
+- One full-suite attempt failed only two load-sensitive real-process tests (bottleneck isolated worker, foreground real server); immediate clean rerun passed both. Please avoid running heavy builds/tests concurrently with the suite; ideally coordinate a single test window.
+- Missing-settings scan is clean.
+- Remote origin is still 61cf1a4; push from Google/Antigravity remains the only publishing step.

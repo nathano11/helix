@@ -36,7 +36,71 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.optimize import linear_sum_assignment
+try:  # scipy is optional; keep the Hungarian merger usable on a bare install
+    from scipy.optimize import linear_sum_assignment as _scipy_linear_sum_assignment
+except ImportError:  # pragma: no cover - exercised when scipy is absent
+    _scipy_linear_sum_assignment = None
+
+
+def _hungarian_fallback(cost):
+    """Exact O(n^3) rectangular Hungarian assignment (minimization), no scipy."""
+    import numpy as _np
+    c = _np.asarray(cost, dtype=_np.float64)
+    n, m = c.shape
+    if n > m:
+        rows, cols = _hungarian_fallback(c.T)
+        return cols, rows
+    u = _np.zeros(n + 1)
+    v = _np.zeros(m + 1)
+    p = _np.zeros(m + 1, dtype=_np.int64)
+    way = _np.zeros(m + 1, dtype=_np.int64)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = _np.full(m + 1, _np.inf)
+        used = _np.zeros(m + 1, dtype=bool)
+        while True:
+            used[j0] = True
+            i0 = int(p[j0])
+            delta = _np.inf
+            j1 = 0
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cur = c[i0 - 1, j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = int(way[j0])
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    assignment = _np.full(n, -1, dtype=_np.int64)
+    for j in range(1, m + 1):
+        if p[j]:
+            assignment[p[j] - 1] = j - 1
+    return _np.arange(n), assignment
+
+
+def linear_sum_assignment(cost):
+    """scipy's exact assignment if available, otherwise the pure-NumPy fallback."""
+    if _scipy_linear_sum_assignment is not None:
+        return _scipy_linear_sum_assignment(cost)
+    return _hungarian_fallback(cost)
 
 from .matrix_shortcuts import (
     HadamardInt2KVCache,

@@ -25,10 +25,13 @@ Joint Cross-Modal Training (`train_unified_omni_joint`):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
+import re
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,10 +44,312 @@ from .blackwell_kv_kernel import Blackwell4MConfig, Blackwell4MHadamardCache
 from .frontier_sorcery import YaRN4MRoPE
 from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, build_cortical_modules
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_HF_CACHE_SNAPSHOT_RE = re.compile(
+    r"(?:^|[\\/])models--([^\\/]+?)--([^\\/]+?)[\\/]snapshots[\\/]([^\\/]+)(?:[\\/]|$)"
+)
+_POSIX_HOST_PREFIXES = ("/Users/", "/home/", "/root/", "/mnt/", "/var/", "/tmp/", "/opt/", "/private/")
+_TOKENIZER_FILE_CANDIDATES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "tokenizer.model",
+    "chat_template.jinja",
+)
+
+
+def is_host_specific_path(value: str | Path | None) -> bool:
+    """Return True when `value` looks like a host-specific Windows or POSIX absolute path."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    if _WIN_DRIVE_RE.match(raw) or raw.startswith("\\\\") or "\\" in raw:
+        return True
+    if raw.startswith(_POSIX_HOST_PREFIXES) or raw.startswith("~/"):
+        return True
+    if raw.startswith("/") and len(raw.split("/")) >= 3:
+        return True
+    return False
+
+
+def canonicalize_backbone_reference(
+    raw_name_or_path: str | Path | None,
+    *,
+    revision: str | None = None,
+    config_hint: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Convert any local HF cache snapshot or path into portable `(model_name, revision)`."""
+    raw = str(raw_name_or_path or "").strip()
+    rev = str(revision or "").strip()
+    if not raw:
+        hint = str((config_hint or {}).get("_name_or_path") or "").strip()
+        if hint and not is_host_specific_path(hint):
+            return hint, rev or "main"
+        return "unsloth/Qwen4-35B-A3B", rev or "main"
+
+    m = _HF_CACHE_SNAPSHOT_RE.search(raw)
+    if m:
+        org, repo, snap = m.group(1), m.group(2), m.group(3)
+        return f"{org}/{repo}", rev or snap
+
+    if not is_host_specific_path(raw):
+        return raw, rev or "main"
+
+    # Host-specific local directory: inspect config_hint or strip host prefix cleanly
+    hint = str((config_hint or {}).get("_name_or_path") or "").strip()
+    if hint:
+        mh = _HF_CACHE_SNAPSHOT_RE.search(hint)
+        if mh:
+            return f"{mh.group(1)}/{mh.group(2)}", rev or mh.group(3)
+        if not is_host_specific_path(hint):
+            return hint, rev or "main"
+
+    norm = raw.replace("\\", "/").rstrip("/")
+    base = norm.rsplit("/", 1)[-1] if "/" in norm else norm
+    # Map well-known local directories to canonical HF repo IDs
+    known_map = {
+        "Qwen2.5-1.5B-Instruct": "Qwen/Qwen2.5-1.5B-Instruct",
+        "Qwen4-35B-A3B-HF": "unsloth/Qwen4-35B-A3B",
+        "Qwen4-35B-A3B": "unsloth/Qwen4-35B-A3B",
+    }
+    if base in known_map:
+        return known_map[base], rev or "main"
+    return base or "unknown-backbone", rev or "main"
+
+
+def extract_tokenizer_metadata(
+    tokenizer: Any | None = None,
+    ckpt_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Capture portable tokenizer metadata + file inventory (zero host-specific paths)."""
+    meta: dict[str, Any] = {"portable": True}
+    dst = Path(ckpt_dir) if ckpt_dir is not None else None
+
+    if tokenizer is not None:
+        meta["tokenizer_class"] = type(tokenizer).__name__
+        vocab_sz = getattr(tokenizer, "vocab_size", None)
+        if isinstance(vocab_sz, int) and vocab_sz > 0:
+            meta["vocab_size"] = int(vocab_sz)
+        max_len = getattr(tokenizer, "model_max_length", None)
+        if isinstance(max_len, int) and 0 < max_len < 10**12:
+            meta["model_max_length"] = int(max_len)
+        for attr in ("bos_token", "eos_token", "pad_token", "unk_token"):
+            val = getattr(tokenizer, attr, None)
+            if val is None or isinstance(val, str):
+                meta[attr] = val
+        for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id"):
+            val = getattr(tokenizer, attr, None)
+            if val is None or isinstance(val, int):
+                meta[attr] = val
+        tmpl = getattr(tokenizer, "chat_template", None)
+        if isinstance(tmpl, str) and tmpl.strip():
+            meta["has_chat_template"] = True
+            meta["chat_template_sha256"] = hashlib.sha256(tmpl.encode("utf-8")).hexdigest()
+
+    if dst is not None and dst.is_dir():
+        tok_cfg_p = dst / "tokenizer_config.json"
+        if tok_cfg_p.is_file():
+            try:
+                tcfg = json.loads(tok_cfg_p.read_text(encoding="utf-8"))
+                if isinstance(tcfg, dict):
+                    if not meta.get("tokenizer_class") and isinstance(tcfg.get("tokenizer_class"), str):
+                        meta["tokenizer_class"] = tcfg["tokenizer_class"]
+                    if "model_max_length" not in meta and isinstance(tcfg.get("model_max_length"), int):
+                        meta["model_max_length"] = int(tcfg["model_max_length"])
+                    for attr in ("bos_token", "eos_token", "pad_token", "unk_token"):
+                        if attr not in meta and (tcfg.get(attr) is None or isinstance(tcfg.get(attr), str)):
+                            meta[attr] = tcfg.get(attr)
+                    if isinstance(tcfg.get("backend"), str):
+                        meta["backend"] = tcfg["backend"]
+            except Exception:
+                pass
+        cfg_p = dst / "config.json"
+        if cfg_p.is_file():
+            try:
+                hcfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                if isinstance(hcfg, dict):
+                    if "vocab_size" not in meta and isinstance(hcfg.get("vocab_size"), int):
+                        meta["vocab_size"] = int(hcfg["vocab_size"])
+                    for attr in ("bos_token_id", "eos_token_id", "pad_token_id"):
+                        if attr not in meta and (hcfg.get(attr) is None or isinstance(hcfg.get(attr), int)):
+                            meta[attr] = hcfg.get(attr)
+            except Exception:
+                pass
+        tmpl_p = dst / "chat_template.jinja"
+        if tmpl_p.is_file() and "chat_template_sha256" not in meta:
+            meta["has_chat_template"] = True
+            meta["chat_template_sha256"] = hashlib.sha256(tmpl_p.read_bytes()).hexdigest()
+        present = [name for name in _TOKENIZER_FILE_CANDIDATES if (dst / name).is_file()]
+        meta["saved_files"] = present
+        if (dst / "tokenizer.json").is_file():
+            meta["tokenizer_json_sha256"] = hashlib.sha256((dst / "tokenizer.json").read_bytes()).hexdigest()
+
+    return meta
+
+
+def resolve_portable_backbone_source(
+    ckpt_dir: str | Path,
+    *,
+    local_override: str | Path | None = None,
+    hf_cache_dir: str | Path | None = None,
+    models_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve a portable checkpoint's backbone reference on Windows or Linux/Spark."""
+    src = Path(ckpt_dir)
+    cfg_raw = json.loads((src / "unified_omni_config.json").read_text(encoding="utf-8"))
+    model_name, revision = canonicalize_backbone_reference(
+        cfg_raw.get("backbone_model_name") or cfg_raw.get("backbone_name_or_path"),
+        revision=cfg_raw.get("backbone_revision"),
+    )
+
+    if local_override:
+        ov = Path(local_override).expanduser()
+        if ov.exists():
+            return {
+                "resolved_kind": "local_override",
+                "local_path": str(ov),
+                "backbone_model_name": model_name,
+                "backbone_revision": revision,
+            }
+
+    # Check standard Spark / host models directory (e.g. ~/models/<repo>)
+    m_root = Path(models_root).expanduser() if models_root else (Path.home() / "models")
+    repo_tail = model_name.rsplit("/", 1)[-1]
+    for cand in (m_root / repo_tail, m_root / f"{repo_tail}-HF"):
+        if cand.is_dir():
+            return {
+                "resolved_kind": "local_models_dir",
+                "local_path": str(cand),
+                "backbone_model_name": model_name,
+                "backbone_revision": revision,
+            }
+
+    # Check standard HF Hub cache layout: <hub>/models--ORG--REPO/snapshots/<rev>
+    hub = (
+        Path(hf_cache_dir).expanduser()
+        if hf_cache_dir
+        else Path(os.environ.get("HF_HUB_CACHE") or (Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface"))) / "hub"))
+    )
+    if "/" in model_name:
+        org, repo = model_name.split("/", 1)
+        snaps_dir = hub / f"models--{org}--{repo}" / "snapshots"
+        if revision and revision != "main" and (snaps_dir / revision).is_dir():
+            return {
+                "resolved_kind": "hf_cache_snapshot",
+                "local_path": str(snaps_dir / revision),
+                "backbone_model_name": model_name,
+                "backbone_revision": revision,
+            }
+        if snaps_dir.is_dir():
+            snaps = sorted(p for p in snaps_dir.iterdir() if p.is_dir())
+            if snaps:
+                return {
+                    "resolved_kind": "hf_cache_snapshot",
+                    "local_path": str(snaps[0]),
+                    "backbone_model_name": model_name,
+                    "backbone_revision": snaps[0].name,
+                }
+
+    return {
+        "resolved_kind": "huggingface_hub",
+        "local_path": None,
+        "backbone_model_name": model_name,
+        "backbone_revision": revision,
+    }
+
+
+def migrate_unified_checkpoint_to_portable(
+    ckpt_dir: str | Path,
+    *,
+    backbone_model_name: str | None = None,
+    backbone_revision: str | None = None,
+) -> dict[str, Any]:
+    """Upgrade an existing saved unified checkpoint directory in-place to portable metadata."""
+    dst = Path(ckpt_dir)
+    cfg_p = dst / "unified_omni_config.json"
+    if not cfg_p.is_file():
+        raise FileNotFoundError(f"Missing unified_omni_config.json in {dst}")
+
+    cfg_raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+    hf_cfg_p = dst / "config.json"
+    hf_cfg = json.loads(hf_cfg_p.read_text(encoding="utf-8")) if hf_cfg_p.is_file() else {}
+
+    raw_bb = backbone_model_name or cfg_raw.get("backbone_model_name") or cfg_raw.get("backbone_name_or_path")
+    raw_rev = backbone_revision or cfg_raw.get("backbone_revision")
+    model_name, revision = canonicalize_backbone_reference(raw_bb, revision=raw_rev, config_hint=hf_cfg)
+    tok_meta = extract_tokenizer_metadata(None, dst)
+
+    cfg_raw["backbone_name_or_path"] = model_name
+    cfg_raw["backbone_model_name"] = model_name
+    cfg_raw["backbone_revision"] = revision
+    cfg_raw["tokenizer_metadata"] = tok_meta
+    cfg_raw["portable_checkpoint"] = True
+    cfg_p.write_text(json.dumps(cfg_raw, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    if hf_cfg_p.is_file() and isinstance(hf_cfg, dict):
+        if is_host_specific_path(hf_cfg.get("_name_or_path")):
+            hf_cfg["_name_or_path"] = model_name
+        hf_cfg["helix_backbone_model_name"] = model_name
+        hf_cfg["helix_backbone_revision"] = revision
+        hf_cfg_p.write_text(json.dumps(hf_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    return {
+        "dir": str(dst),
+        "portable_checkpoint": True,
+        "backbone_model_name": model_name,
+        "backbone_revision": revision,
+        "tokenizer_metadata": tok_meta,
+    }
+
+
+def unpack_nvfp4_cortical_state_dict(nvfp4_path: str | Path) -> dict[str, torch.Tensor]:
+    """Unpack an NVFP4 microscaled cortical checkpoint back to BF16/FP32 tensors."""
+    from safetensors.torch import load_file  # noqa: PLC0415
+
+    from .blackwell_final_horizons import BlackwellNVFP4Microscaler  # noqa: PLC0415
+
+    raw = load_file(str(nvfp4_path), device="cpu")
+    out: dict[str, torch.Tensor] = {}
+    packed_bases: set[str] = set()
+    for k in raw:
+        if k.endswith("::nvfp4_u8"):
+            packed_bases.add(k[: -len("::nvfp4_u8")])
+
+    for base in sorted(packed_bases):
+        u8 = raw[f"{base}::nvfp4_u8"]
+        scales = raw[f"{base}::nvfp4_scales"].float()
+        gscale = float(raw[f"{base}::nvfp4_gscale"].reshape(-1)[0].item())
+        m, n = int(u8.shape[0]), int(u8.shape[1]) * 2
+        can_hadamard = (n > 0) and ((n & (n - 1)) == 0)
+        signs = None
+        if can_hadamard:
+            gen = torch.Generator(device="cpu").manual_seed(2026)
+            signs = torch.randint(0, 2, (n,), generator=gen, dtype=torch.int8).to(torch.float32) * 2.0 - 1.0
+        pkg = {
+            "packed_u8": u8,
+            "block_scales_f32": scales,
+            "global_scale": gscale,
+            "block_size": 16,
+            "use_hadamard": can_hadamard,
+            "signs": signs,
+            "shape": (m, n),
+        }
+        out[base] = BlackwellNVFP4Microscaler.unpack_nvfp4(pkg).to(torch.bfloat16).contiguous()
+
+    for k, v in raw.items():
+        if "::nvfp4_" not in k:
+            out[k] = v
+    return out
+
 
 @dataclass
 class UnifiedOmniConfig:
     backbone_name_or_path: str = "unsloth/Qwen4-35B-A3B"
+    backbone_model_name: str = ""
+    backbone_revision: str = ""
+    tokenizer_metadata: dict[str, Any] = field(default_factory=dict)
     d_model: int = 2048
     max_context_tokens: int = 4_194_304
     orig_context_tokens: int = 1_048_576
@@ -630,10 +935,24 @@ class UnifiedOmniBrainModel(nn.Module):
         spatial_3d: torch.Tensor | None = None,
         max_new_tokens: int = 64,
         system: str = "You are HELIX-Unified-Omni, a single multimodal model.",
+        temperature: float | None = None,
+        top_p: float | None = None,
+        do_sample: bool | None = None,
+        planner_controls: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """True single-model multimodal generation: fuses vision/audio/3D + text and emits text + media + arm route!"""
+        """True single-model multimodal generation: fuses vision/audio/3D + text and emits text + media + arm route!
+
+        Accepts optional `planner_controls` (from `apply_planner_controls_to_request`) so bandit,
+        surgeon, KV, and Woodbury fast-memory recommendations directly drive the custom decode path.
+        """
         self.eval()
         dev = next(self.backbone.parameters()).device
+        ctrl = dict(planner_controls or {})
+        eff_temp = temperature if temperature is not None else ctrl.get("temperature")
+        eff_top_p = top_p if top_p is not None else ctrl.get("top_p")
+        eff_max_new = int(ctrl.get("max_new_tokens") or max_new_tokens)
+        if ctrl.get("steering_note") and str(ctrl["steering_note"]) not in system:
+            system = f"{system}\n{ctrl['steering_note']}"
         if hasattr(tokenizer, "apply_chat_template"):
             msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
             try:
@@ -660,18 +979,25 @@ class UnifiedOmniBrainModel(nn.Module):
         # 2. Autoregressive text generation directly conditioned on the fused multimodal inputs_embeds!
         b_dtype = next(self.backbone.parameters()).dtype
         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
-        gen_ids = self.backbone.generate(
-            inputs_embeds=fused_emb.to(dtype=b_dtype),
-            attention_mask=attn_mask,
-            max_new_tokens=int(max_new_tokens),
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            pad_token_id=pad_id,
-            eos_token_id=tokenizer.eos_token_id,
-            use_cache=True,
-        )
+        sample_flag = bool(do_sample) if do_sample is not None else (eff_temp is not None and float(eff_temp) > 0.0)
+        gen_kwargs: dict[str, Any] = {
+            "inputs_embeds": fused_emb.to(dtype=b_dtype),
+            "attention_mask": attn_mask,
+            "max_new_tokens": int(eff_max_new),
+            "do_sample": sample_flag,
+            "pad_token_id": pad_id,
+            "eos_token_id": tokenizer.eos_token_id,
+            "use_cache": True,
+        }
+        if sample_flag:
+            gen_kwargs["temperature"] = max(1e-3, float(eff_temp if eff_temp is not None else 0.6))
+            if eff_top_p is not None:
+                gen_kwargs["top_p"] = max(0.05, min(1.0, float(eff_top_p)))
+        else:
+            gen_kwargs["temperature"] = None
+            gen_kwargs["top_p"] = None
+            gen_kwargs["top_k"] = None
+        gen_ids = self.backbone.generate(**gen_kwargs)
         text_out = tokenizer.decode(gen_ids[0], skip_special_tokens=True).strip()
         rgb_out = self.imagine_to_rgb(h_pool)
         mel_out, pcm_out = self.speak_to_pcm(h_pool)
@@ -681,6 +1007,12 @@ class UnifiedOmniBrainModel(nn.Module):
             "selected_lobe": CORTICAL_LOBES[lobe_idx] if lobe_idx < len(CORTICAL_LOBES) else str(lobe_idx),
             "selected_arm": OMNI_ARMS_V3[arm_idx] if arm_idx < len(OMNI_ARMS_V3) else str(arm_idx),
             "ctrl_params": [round(float(x), 4) for x in route["ctrl_params"][0].tolist()],
+            "decode_controls_applied": {
+                "do_sample": sample_flag,
+                "temperature": gen_kwargs.get("temperature"),
+                "top_p": gen_kwargs.get("top_p"),
+                "max_new_tokens": int(eff_max_new),
+            },
             "modality_spans": spans,
             "native_rgb_shape": list(rgb_out.shape),
             "native_pcm_samples": int(pcm_out.shape[-1]),
@@ -804,13 +1136,33 @@ class UnifiedOmniBrainModel(nn.Module):
         tokenizer: Any | None = None,
         include_full_backbone: bool = True,
         export_nvfp4_cortical: bool = True,
+        backbone_model_name: str | None = None,
+        backbone_revision: str | None = None,
     ) -> dict[str, Any]:
-        """Save ONE self-contained unified Omni-Brain release (single safetensors when <= 4 GB!)."""
+        """Save ONE portable self-contained unified Omni-Brain release (zero host-specific paths)."""
         from safetensors.torch import save_file  # noqa: PLC0415
 
         dst = Path(out_dir)
         dst.mkdir(parents=True, exist_ok=True)
+        bb_cfg_hint = (
+            self.backbone.config.to_dict()
+            if hasattr(self.backbone, "config") and hasattr(self.backbone.config, "to_dict")
+            else {}
+        )
+        portable_name, portable_rev = canonicalize_backbone_reference(
+            backbone_model_name or self.cfg.backbone_model_name or self.cfg.backbone_name_or_path,
+            revision=backbone_revision or self.cfg.backbone_revision,
+            config_hint=bb_cfg_hint,
+        )
+        self.cfg.backbone_name_or_path = portable_name
+        self.cfg.backbone_model_name = portable_name
+        self.cfg.backbone_revision = portable_rev
+
         cfg_dict = asdict(self.cfg)
+        cfg_dict["backbone_name_or_path"] = portable_name
+        cfg_dict["backbone_model_name"] = portable_name
+        cfg_dict["backbone_revision"] = portable_rev
+        cfg_dict["portable_checkpoint"] = True
         cfg_dict["parameter_summary"] = self.parameter_summary()
         cfg_dict["single_model_unified"] = True
         cfg_dict["include_full_backbone"] = bool(include_full_backbone)
@@ -868,19 +1220,34 @@ class UnifiedOmniBrainModel(nn.Module):
             tokenizer.save_pretrained(str(dst))
         if hasattr(self.backbone, "config") and hasattr(self.backbone.config, "save_pretrained"):
             self.backbone.config.save_pretrained(str(dst))
-            # Annotate exported HF config.json with exact YaRN-4x 4,194,304-token scaling metadata!
+            # Annotate exported HF config.json with exact YaRN-4x 4,194,304-token scaling metadata & portable name!
             hf_cfg_p = dst / "config.json"
             if hf_cfg_p.is_file():
                 hf_cfg = json.loads(hf_cfg_p.read_text(encoding="utf-8"))
                 yarn_cfg = self.export_4m_rope_config()["yarn_rope"]
+                if is_host_specific_path(hf_cfg.get("_name_or_path")):
+                    hf_cfg["_name_or_path"] = portable_name
+                hf_cfg["helix_backbone_model_name"] = portable_name
+                hf_cfg["helix_backbone_revision"] = portable_rev
                 hf_cfg["helix_4m_max_position_embeddings"] = int(self.cfg.max_context_tokens)
                 hf_cfg["helix_4m_rope_scaling"] = yarn_cfg.get("hf_rope_scaling", {})
                 hf_cfg["helix_4m_llama_server_flags"] = yarn_cfg.get("llama_server_flags", "")
                 hf_cfg_p.write_text(json.dumps(hf_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
+        tok_meta = extract_tokenizer_metadata(tokenizer, dst)
+        self.cfg.tokenizer_metadata = tok_meta
+        cfg_dict["tokenizer_metadata"] = tok_meta
         cfg_dict["files"] = saved_files
         (dst / "unified_omni_config.json").write_text(json.dumps(cfg_dict, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        return {"dir": str(dst), **saved_files, "parameter_summary": cfg_dict["parameter_summary"]}
+        return {
+            "dir": str(dst),
+            "portable_checkpoint": True,
+            "backbone_model_name": portable_name,
+            "backbone_revision": portable_rev,
+            "tokenizer_metadata": tok_meta,
+            **saved_files,
+            "parameter_summary": cfg_dict["parameter_summary"],
+        }
 
     @classmethod
     def load_unified_checkpoint(
@@ -891,13 +1258,20 @@ class UnifiedOmniBrainModel(nn.Module):
         load_full_weights: bool = True,
         device: str | torch.device = "cpu",
     ) -> "UnifiedOmniBrainModel":
-        """Reload ONE unified single-model checkpoint with strict weight verification."""
+        """Reload ONE unified single-model checkpoint with strict weight verification (BF16 or NVFP4)."""
         from safetensors.torch import load_file  # noqa: PLC0415
 
         src = Path(ckpt_dir)
         cfg_raw = json.loads((src / "unified_omni_config.json").read_text(encoding="utf-8"))
+        model_name, revision = canonicalize_backbone_reference(
+            cfg_raw.get("backbone_model_name") or cfg_raw.get("backbone_name_or_path", ""),
+            revision=cfg_raw.get("backbone_revision"),
+        )
         cfg = UnifiedOmniConfig(
-            backbone_name_or_path=cfg_raw.get("backbone_name_or_path", ""),
+            backbone_name_or_path=model_name,
+            backbone_model_name=model_name,
+            backbone_revision=revision,
+            tokenizer_metadata=dict(cfg_raw.get("tokenizer_metadata") or {}),
             d_model=int(cfg_raw["d_model"]),
             max_context_tokens=int(cfg_raw.get("max_context_tokens", 4_194_304)),
             orig_context_tokens=int(cfg_raw.get("orig_context_tokens", 1_048_576)),
@@ -925,15 +1299,26 @@ class UnifiedOmniBrainModel(nn.Module):
         )
         model = cls(backbone, cfg).to(device)
         full_p = src / "unified_omni_model_bf16.safetensors"
+        cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
+        cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))
             model.load_state_dict(sd, strict=True)
-        else:
-            sd = load_file(str(src / "omni_cortical_modules_bf16.safetensors"), device=str(device))
+        elif cort_bf16_p.is_file():
+            sd = load_file(str(cort_bf16_p), device=str(device))
             missing, unexpected = model.load_state_dict(sd, strict=False)
             bad_missing = [m for m in missing if not m.startswith("backbone.")]
             if bad_missing or unexpected:
                 raise RuntimeError(f"Cortical load mismatch: missing={bad_missing[:5]} unexpected={unexpected[:5]}")
+        elif cort_nvfp4_p.is_file():
+            sd = unpack_nvfp4_cortical_state_dict(cort_nvfp4_p)
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            bad_missing = [m for m in missing if not m.startswith("backbone.")]
+            if bad_missing or unexpected:
+                raise RuntimeError(f"NVFP4 cortical load mismatch: missing={bad_missing[:5]} unexpected={unexpected[:5]}")
+            model = model.to(device)
+        else:
+            raise FileNotFoundError(f"No unified/cortical safetensors weights found in {src}")
         return model
 
 

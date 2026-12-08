@@ -36,10 +36,180 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from urllib.error import URLError
+from urllib.request import urlopen
+
 from . import adapters as _adapters_mod
 from . import delta_gate as _delta_gate_mod
+from . import foreground as _foreground_mod
 from .omni_continual_learner import OmniContinualLearner
 from .ultimate_corpus import build_decontamination_index, is_contaminated, verify_ultimate_task
+
+
+def is_llama_live(llama_url: str = "http://127.0.0.1:8091", *, timeout: float = 1.5) -> bool:
+    """Return True when a live llama-server answers HTTP 200 on `/health`."""
+    url = f"{str(llama_url).rstrip('/')}/health"
+    try:
+        with urlopen(url, timeout=float(timeout)) as resp:
+            return int(getattr(resp, "status", 0)) == 200
+    except (URLError, OSError, ValueError):
+        return False
+
+
+def read_mem_available_gib(proc_meminfo: str | Path = "/proc/meminfo") -> float | None:
+    """Read Linux `/proc/meminfo` MemAvailable in GiB, or None on non-Linux hosts."""
+    p = Path(proc_meminfo)
+    if not p.is_file():
+        return None
+    try:
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(float(int(parts[1])) / (1024.0 * 1024.0), 3)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+class SleepMaintenanceGate:
+    """Exclusive maintenance window for memory-heavy sleep or Node B training.
+
+    Enforces the exact operational sequence so training NEVER fights the live
+    llama-server for unified RAM:
+      1. Acquire `qwen_learning.foreground` lease (`source`, unique `token`).
+      2. Stop `helix-autonomy.service` and `llama.service` via NOPASSWD
+         `sudo -n systemctl stop <unit>` (recording only units that were active).
+      3. Verify live llama is no longer serving and `MemAvailable >= min_avail_gib`.
+      4. On ANY exit path, restart stopped services in reverse order (`llama` first,
+         then `helix-autonomy`), and release our exact foreground lease token.
+    """
+
+    def __init__(
+        self,
+        state_dir: str | Path,
+        *,
+        source: str = "helix-sleep-maintenance",
+        lease_ttl: float = 4200.0,
+        units: tuple[str, ...] = ("helix-autonomy.service", "llama.service"),
+        min_avail_gib: float = 0.0,
+        llama_url: str = "http://127.0.0.1:8091",
+        manage_systemd: bool | None = None,
+        wait_mem_seconds: float = 120.0,
+        cmd_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+        mem_avail_fn: Callable[[], float | None] | None = None,
+        llama_live_fn: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.state_dir = Path(state_dir)
+        self.source = str(source)
+        self.lease_ttl = float(lease_ttl)
+        self.units = tuple(units)
+        self.min_avail_gib = float(min_avail_gib)
+        self.llama_url = str(llama_url).rstrip("/")
+        self.manage_systemd = (
+            bool(manage_systemd)
+            if manage_systemd is not None
+            else (os.name == "posix" and shutil.which("systemctl") is not None)
+        )
+        self.wait_mem_seconds = float(wait_mem_seconds)
+        self._run = cmd_runner or self._default_run
+        self._mem_avail_fn = mem_avail_fn or read_mem_available_gib
+        self._llama_live_fn = llama_live_fn or (lambda url: is_llama_live(url))
+
+        self.lease_payload: dict[str, Any] | None = None
+        self.stopped_units: list[str] = []
+        self.restored_units: list[str] = []
+        self.mem_avail_gib: float | None = None
+        self.released: bool = False
+        self.entered_at: float | None = None
+        self.exited_at: float | None = None
+
+    @staticmethod
+    def _default_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+
+    def _unit_active(self, unit: str) -> bool:
+        # Exact argument form matching deploy/helix-sudoers (NO --quiet!)
+        proc = self._run(["sudo", "-n", "systemctl", "is-active", unit])
+        return proc.returncode == 0 and (proc.stdout or "").strip() == "active"
+
+    def _stop_unit(self, unit: str) -> bool:
+        proc = self._run(["sudo", "-n", "systemctl", "stop", unit])
+        return proc.returncode == 0
+
+    def _start_unit(self, unit: str) -> bool:
+        proc = self._run(["sudo", "-n", "systemctl", "start", unit])
+        return proc.returncode == 0
+
+    def __enter__(self) -> "SleepMaintenanceGate":
+        self.entered_at = time.time()
+        self.lease_payload = _foreground_mod.activate(
+            self.state_dir,
+            source=self.source,
+            ttl=self.lease_ttl,
+        )
+        try:
+            if self.manage_systemd:
+                for unit in self.units:
+                    if self._unit_active(unit):
+                        if not self._stop_unit(unit):
+                            raise RuntimeError(f"Maintenance gate could not stop active unit {unit!r}")
+                        self.stopped_units.append(unit)
+
+            # Confirm live llama is down and sufficient RAM is free before allowing training!
+            deadline = time.monotonic() + max(0.0, self.wait_mem_seconds)
+            while True:
+                llama_up = bool(self._llama_live_fn(self.llama_url))
+                mem_gb = self._mem_avail_fn()
+                self.mem_avail_gib = mem_gb
+                mem_ok = (self.min_avail_gib <= 0.0) or (mem_gb is None) or (mem_gb >= self.min_avail_gib)
+                if (not llama_up) and mem_ok:
+                    break
+                if time.monotonic() >= deadline:
+                    if llama_up:
+                        raise RuntimeError(
+                            f"Maintenance gate refused training: live llama still responding at {self.llama_url}"
+                        )
+                    raise RuntimeError(
+                        f"Maintenance gate refused training: MemAvailable={mem_gb} GiB < required {self.min_avail_gib} GiB"
+                    )
+                time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        try:
+            if self.manage_systemd:
+                # Start llama.service BEFORE helix-autonomy.service (reverse of stop order)
+                for unit in reversed(self.stopped_units):
+                    if not self._unit_active(unit):
+                        if self._start_unit(unit):
+                            self.restored_units.append(unit)
+                    else:
+                        self.restored_units.append(unit)
+        finally:
+            if self.lease_payload is not None and not self.released:
+                self.released = bool(
+                    _foreground_mod.release(
+                        self.state_dir,
+                        token=self.lease_payload.get("token"),
+                    )
+                )
+            self.exited_at = time.time()
+
+    def receipt(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "lease_acquired": self.lease_payload is not None,
+            "lease_released": self.released,
+            "manage_systemd": self.manage_systemd,
+            "stopped_units": list(self.stopped_units),
+            "restored_units": list(self.restored_units),
+            "min_avail_gib": self.min_avail_gib,
+            "mem_avail_gib": self.mem_avail_gib,
+        }
 
 
 class SleepLedger:

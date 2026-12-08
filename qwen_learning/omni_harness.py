@@ -444,10 +444,21 @@ class OmniCheckpointRuntime:
     the trained cortical thalamus/lobe/arm heads and 4M-context YaRN-4x Hadamard module.
     """
 
-    def __init__(self, state_dir: str | Path, *, checkpoint_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        state_dir: str | Path,
+        *,
+        checkpoint_dir: str | Path | None = None,
+        load_full_backbone: bool | None = None,
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.explicit_dir = Path(checkpoint_dir) if checkpoint_dir else (
             Path(os.environ["OMNI_CHECKPOINT_DIR"]) if os.environ.get("OMNI_CHECKPOINT_DIR") else None
+        )
+        self.load_full_backbone = (
+            bool(load_full_backbone)
+            if load_full_backbone is not None
+            else (os.environ.get("OMNI_LOAD_FULL_BACKBONE", "").strip().lower() in ("1", "true", "on", "yes"))
         )
         self._lock = threading.Lock()
         self._loaded = False
@@ -457,6 +468,12 @@ class OmniCheckpointRuntime:
         self._sha256: str | None = None
         self._max_context_tokens: int = 1_048_576
         self._d_model: int = 1536
+        self._backbone_model_name: str | None = None
+        self._backbone_revision: str | None = None
+        self._portable_checkpoint: bool = False
+        self._tokenizer_metadata: dict[str, Any] = {}
+        self._tokenizer: Any | None = None
+        self._full_backbone_loaded: bool = False
         self._model: Any | None = None
         self._cortex: Any | None = None
         self._discovered = self._discover()
@@ -471,6 +488,7 @@ class OmniCheckpointRuntime:
         rel_dir = self.state_dir / "release" / "helix-unified-omni-1.5b"
         if (rel_dir / "unified_omni_config.json").is_file() and (
             (rel_dir / "omni_cortical_modules_bf16.safetensors").is_file()
+            or (rel_dir / "omni_cortical_modules_nvfp4.safetensors").is_file()
             or (rel_dir / "unified_omni_model_bf16.safetensors").is_file()
         ):
             candidates.append(("unified_omni", rel_dir))
@@ -503,29 +521,61 @@ class OmniCheckpointRuntime:
             path = Path(self._discovered["path"])
             try:
                 if kind == "unified_omni":
-                    from .unified_omni_model import UnifiedOmniBrainModel  # noqa: PLC0415
+                    from .unified_omni_model import (  # noqa: PLC0415
+                        UnifiedOmniBrainModel,
+                        canonicalize_backbone_reference,
+                        is_host_specific_path,
+                    )
 
                     cfg_raw = json.loads((path / "unified_omni_config.json").read_text(encoding="utf-8"))
                     d_model = int(cfg_raw.get("d_model", 1536))
-                    weights_file = path / "omni_cortical_modules_bf16.safetensors"
-                    if not weights_file.is_file():
-                        weights_file = path / "unified_omni_model_bf16.safetensors"
+                    model_name, revision = canonicalize_backbone_reference(
+                        cfg_raw.get("backbone_model_name") or cfg_raw.get("backbone_name_or_path"),
+                        revision=cfg_raw.get("backbone_revision"),
+                    )
+                    raw_bb_str = str(cfg_raw.get("backbone_name_or_path") or "")
+                    portable = bool(cfg_raw.get("portable_checkpoint")) and not is_host_specific_path(raw_bb_str)
+
+                    full_file = path / "unified_omni_model_bf16.safetensors"
+                    cort_bf16 = path / "omni_cortical_modules_bf16.safetensors"
+                    cort_nvfp4 = path / "omni_cortical_modules_nvfp4.safetensors"
+                    weights_file = cort_bf16 if cort_bf16.is_file() else (cort_nvfp4 if cort_nvfp4.is_file() else full_file)
+
+                    backbone_mod: Any = _CorticalServingBackbone(d_model=d_model)
+                    full_loaded = False
+                    if self.load_full_backbone and full_file.is_file() and (path / "config.json").is_file():
+                        try:
+                            from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
+
+                            hf_cfg = AutoConfig.from_pretrained(str(path), local_files_only=True)
+                            backbone_mod = AutoModelForCausalLM.from_config(hf_cfg)
+                            self._tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
+                            weights_file = full_file
+                            full_loaded = True
+                        except Exception:
+                            backbone_mod = _CorticalServingBackbone(d_model=d_model)
+                            full_loaded = False
+
                     sha = _file_sha256_prefix(weights_file)
-                    stub_bb = _CorticalServingBackbone(d_model=d_model)
                     omni = UnifiedOmniBrainModel.load_unified_checkpoint(
                         path,
-                        stub_bb,
-                        load_full_weights=False,
+                        backbone_mod,
+                        load_full_weights=full_loaded,
                         device="cpu",
                     )
                     omni.eval()
                     omni.init_4m_cache()
                     self._model = omni
                     self._cortex = omni.cortex
-                    self._kind = "unified_omni"
+                    self._kind = "unified_omni_full" if full_loaded else "unified_omni"
+                    self._full_backbone_loaded = full_loaded
                     self._ckpt_path = weights_file
                     self._sha256 = sha
                     self._d_model = d_model
+                    self._backbone_model_name = model_name
+                    self._backbone_revision = revision
+                    self._portable_checkpoint = portable
+                    self._tokenizer_metadata = dict(cfg_raw.get("tokenizer_metadata") or {})
                     self._max_context_tokens = int(cfg_raw.get("max_context_tokens", 4_194_304))
                     self._loaded = True
                     self._load_error = None
@@ -547,6 +597,7 @@ class OmniCheckpointRuntime:
                     self._model = None
                     self._cortex = cortex
                     self._kind = "cortical_shell"
+                    self._full_backbone_loaded = False
                     self._ckpt_path = path
                     self._sha256 = sha
                     self._d_model = d_model
@@ -559,6 +610,34 @@ class OmniCheckpointRuntime:
                 return False
         return False
 
+    def can_generate_local(self) -> bool:
+        return bool(
+            self._ensure_loaded()
+            and self._full_backbone_loaded
+            and self._model is not None
+            and self._tokenizer is not None
+            and hasattr(self._model.backbone, "generate")
+        )
+
+    @torch.no_grad()
+    def generate_local(
+        self,
+        prompt: str,
+        *,
+        max_new_tokens: int = 128,
+        planner_controls: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run local single-model generation through `UnifiedOmniBrainModel.generate_omni` with planner controls."""
+        if not self.can_generate_local():
+            raise RuntimeError("Full unified Omni backbone/tokenizer is not loaded for local text generation")
+        with self._lock:
+            return self._model.generate_omni(
+                self._tokenizer,
+                prompt,
+                max_new_tokens=max(16, min(2048, int(max_new_tokens))),
+                planner_controls=planner_controls,
+            )
+
     def status(self) -> dict[str, Any]:
         if not self._discovered.get("found"):
             self._discovered = self._discover()
@@ -566,6 +645,11 @@ class OmniCheckpointRuntime:
             "available": bool(self._discovered.get("found")),
             "loaded": bool(self._loaded),
             "verified": bool(self._loaded and self._sha256),
+            "full_backbone_loaded": bool(self._full_backbone_loaded),
+            "portable_checkpoint": bool(self._portable_checkpoint) if self._loaded else None,
+            "backbone_model_name": self._backbone_model_name,
+            "backbone_revision": self._backbone_revision,
+            "tokenizer_metadata": self._tokenizer_metadata if self._loaded else None,
             "kind": self._kind or self._discovered.get("kind"),
             "path": str(self._ckpt_path) if self._ckpt_path else self._discovered.get("path"),
             "sha256": self._sha256,
@@ -652,7 +736,7 @@ _DOMAIN_DECODE_DEFAULTS: dict[str, tuple[float, float]] = {
     "prefrontal_serving": (0.60, 0.95),
 }
 
-_LLAMA_NATIVE_EXTRA_KEYS = frozenset({"cache_prompt", "n_keep", "id_slot", "min_p"})
+_LLAMA_NATIVE_EXTRA_KEYS = frozenset({"cache_prompt", "n_keep", "id_slot", "min_p", "repeat_penalty"})
 
 
 def apply_planner_controls_to_request(
@@ -661,37 +745,58 @@ def apply_planner_controls_to_request(
     *,
     user_temperature: float | None = None,
     llama_native: bool = True,
+    interactive: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inject real bandit, surgeon, KV-cache, fast-memory & cortical decisions into the live inference payload."""
+    """Inject ALL planner outputs (bandit, surgeons, KV-cache, MoE router, fast-memory & cortical
+    checkpoint) into the live upstream inference payload and custom decode control dictionary."""
     payload = dict(base_payload)
     messages = [dict(m) for m in (base_payload.get("messages") or [])]
 
     bandit_rec = plan.get("bandit_recommendation") or {}
     domain = str(bandit_rec.get("domain") or "prefrontal_serving")
     selected_arm = str(bandit_rec.get("selected_arm") or "")
-    moe_dom = str((plan.get("moe_routing") or {}).get("primary_domain") or "omni_cortex")
+    moe_info = plan.get("moe_routing") or {}
+    moe_dom = str(moe_info.get("primary_domain") or "omni_cortex")
     ckpt_inf = plan.get("omni_checkpoint_inference") or {}
     fast_hits = list(plan.get("fast_memory_hits") or [])
-    kv_pred = ((plan.get("surgeon_controls") or {}).get("kv_cache") or {}).get("prediction") or {}
+    surgeon_controls = plan.get("surgeon_controls") or {}
+    kv_pred = (surgeon_controls.get("kv_cache") or {}).get("prediction") or {}
     budget = plan.get("spark_1m_budget") or {}
+    ctx_used = int(plan.get("context_tokens_used") or 0)
+    slot_ctx = int(
+        budget.get("context_tokens")
+        or (budget.get("context_1m") or {}).get("context_tokens")
+        or 1_048_576
+    )
 
-    # 1. Domain & surgeon-calibrated decoding controls (respect explicit user temperature!)
+    # 1. Domain, bandit & surgeon-calibrated decoding controls (respect explicit user temperature!)
     base_temp, base_top_p = _DOMAIN_DECODE_DEFAULTS.get(domain, (0.60, 0.95))
-    if user_temperature is not None:
-        temp = float(user_temperature)
-    else:
-        temp = float(base_temp)
+    temp = float(user_temperature) if user_temperature is not None else float(base_temp)
     payload["temperature"] = round(max(0.0, min(2.0, temp)), 3)
     payload["top_p"] = round(base_top_p, 3)
 
-    # 2. Clamp max_tokens safely when KV surgeon predicts tight headroom
+    # 2. Clamp max_tokens safely when RAM headroom OR KV surgeon eviction pressure is tight
     req_max_toks = int(payload.get("max_tokens") or 2048)
     free_gb = float(budget.get("free_headroom_gb") or 64.0)
-    if free_gb < 12.0:
+    evict_thresh = float(kv_pred.get("evict_threshold") or 0.85)
+    fill_ratio = float(ctx_used) / float(max(1, slot_ctx))
+    if free_gb < 12.0 or fill_ratio >= evict_thresh:
         req_max_toks = min(req_max_toks, 1024)
     payload["max_tokens"] = max(64, req_max_toks)
 
-    # 3. Inject concise planner steering + recalled Woodbury facts into the system message
+    # 3. Summarize active surgeon recommendations (beyond KV cache) so none are silently ignored!
+    surgeon_recs: dict[str, dict[str, Any]] = {}
+    for s_name, s_val in surgeon_controls.items():
+        if not isinstance(s_val, dict):
+            continue
+        pred = s_val.get("prediction")
+        if isinstance(pred, dict) and pred:
+            surgeon_recs[str(s_name)] = {
+                str(k): (round(float(v), 4) if isinstance(v, (int, float)) else v)
+                for k, v in list(pred.items())[:6]
+            }
+
+    # 4. Inject concise planner steering + surgeon hints + recalled Woodbury facts into system message
     directive_parts: list[str] = []
     if selected_arm:
         directive_parts.append(f"bandit_domain={domain} selected_arm={selected_arm} moe_domain={moe_dom}")
@@ -699,33 +804,54 @@ def apply_planner_controls_to_request(
         directive_parts.append(
             f"omni_lobe={ckpt_inf['predicted_lobe']}({ckpt_inf.get('lobe_confidence', 0.0):.2f})"
         )
+    if surgeon_recs:
+        s_summary = "; ".join(
+            f"{sn}:{','.join(f'{k}={v}' for k, v in list(sv.items())[:3])}"
+            for sn, sv in list(surgeon_recs.items())[:3]
+        )
+        directive_parts.append(f"surgeons=[{s_summary}]")
     if fast_hits:
         facts_str = "; ".join(
             f"{str(h.get('key', ''))[:40]}={str(h.get('fact', ''))[:120]}"
             for h in fast_hits[:3]
         )
         directive_parts.append(f"recalled_facts=[{facts_str}]")
+    steering_note = ""
     if directive_parts:
-        steering_note = "\n[HELIX-PLANNER] " + " | ".join(directive_parts)
+        steering_note = "[HELIX-PLANNER] " + " | ".join(directive_parts)
         if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
             if "[HELIX-PLANNER]" not in messages[0]["content"]:
-                messages[0] = {**messages[0], "content": messages[0]["content"] + steering_note}
+                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + steering_note}
         else:
-            messages.insert(0, {"role": "system", "content": steering_note.strip()})
+            messages.insert(0, {"role": "system", "content": steering_note})
     payload["messages"] = messages
 
-    # 4. Native llama-server KV / slot controls (stripped gracefully if non-llama upstream rejects them)
-    keep_ratio = float(kv_pred.get("keep_ratio") or 0.25)
-    keep_ratio = max(0.05, min(0.95, keep_ratio))
-    n_keep = max(64, min(2048, int(round(512 * keep_ratio))))
+    # 5. Native llama-server KV / slot / sampler controls (stripped gracefully on strict OpenAI upstreams)
+    keep_ratio = max(0.05, min(0.95, float(kv_pred.get("keep_ratio") or 0.25)))
+    sink_tokens = max(0, min(512, int(kv_pred.get("sink_tokens") or 16)))
+    n_keep = max(64, min(2048, int(round(sink_tokens + 512 * keep_ratio))))
     slots_avail = int(budget.get("concurrent_slots") or 1)
-    # Isolate heavy math/code prefixes onto slot 1 when 2+ slots are active so chat/bg slot 0 stays warm!
-    id_slot = 1 if (slots_avail >= 2 and domain in ("frontier_math", "code_swe")) else 0
+    # worker.py / research_scheduler.py / workflow.py reserve id_slot=0 for background jobs.
+    # When 2+ slots are active, route interactive turns to slot 1 (or slot 2 for heavy math/code on 3+ slots)
+    # so interactive chat & Omni turns never collide with background loops on slot 0!
+    if slots_avail >= 2:
+        if not interactive:
+            id_slot = 0
+        elif slots_avail >= 3 and domain in ("frontier_math", "code_swe"):
+            id_slot = 2
+        else:
+            id_slot = 1
+    else:
+        id_slot = 0
+
+    min_p = 0.05 if domain in ("frontier_math", "code_swe") else 0.03
+    repeat_penalty = 1.05 if domain in ("frontier_math", "code_swe") else 1.02
 
     if llama_native:
         payload["cache_prompt"] = True
         payload["n_keep"] = n_keep
-        payload["min_p"] = 0.05
+        payload["min_p"] = min_p
+        payload["repeat_penalty"] = repeat_penalty
         if slots_avail >= 2:
             payload["id_slot"] = id_slot
 
@@ -733,17 +859,23 @@ def apply_planner_controls_to_request(
         "temperature": payload["temperature"],
         "top_p": payload["top_p"],
         "max_tokens": payload["max_tokens"],
+        "max_new_tokens": payload["max_tokens"],
         "llama_native": bool(llama_native),
         "cache_prompt": bool(payload.get("cache_prompt", False)),
         "n_keep": payload.get("n_keep"),
+        "kv_keep_ratio": round(keep_ratio, 4),
+        "kv_evict_threshold": round(evict_thresh, 4),
         "id_slot": payload.get("id_slot"),
         "min_p": payload.get("min_p"),
+        "repeat_penalty": payload.get("repeat_penalty"),
         "bandit_domain": domain,
         "bandit_arm": selected_arm,
         "moe_domain": moe_dom,
+        "surgeon_recommendations": surgeon_recs,
         "fast_memory_injected": len(fast_hits[:3]),
         "omni_checkpoint_lobe": ckpt_inf.get("predicted_lobe") if ckpt_inf.get("verified") else None,
         "serving_profile": budget.get("profile"),
+        "steering_note": steering_note,
     }
     return payload, controls_applied
 
@@ -751,7 +883,13 @@ def apply_planner_controls_to_request(
 class OmniHarnessOrchestrator:
     """Unified HELIX Omni-Model Harness Spine for DGX Spark (Qwen4-35B-A3B 1M) & Node A Oracle."""
 
-    def __init__(self, state_dir: str | Path = "state", *, checkpoint_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        state_dir: str | Path = "state",
+        *,
+        checkpoint_dir: str | Path | None = None,
+        load_full_backbone: bool | None = None,
+    ) -> None:
         self.state_dir = Path(state_dir)
         self.bank = CerebellarSurgeonBank(self.state_dir)
         self.hippocampus = HippocampalReplayBuffer(self.state_dir)
@@ -760,7 +898,11 @@ class OmniHarnessOrchestrator:
         # Share the SAME OmniContinualLearner so sleep consolidation never clobbers live bandit updates!
         self.sleep = ModelSleepConsolidator(self.state_dir, omni_learner=self.learner)
         # Verified UnifiedOmniBrainModel / CorticalOmniShell checkpoint runtime for `/api/omni/chat`
-        self.checkpoint = OmniCheckpointRuntime(self.state_dir, checkpoint_dir=checkpoint_dir)
+        self.checkpoint = OmniCheckpointRuntime(
+            self.state_dir,
+            checkpoint_dir=checkpoint_dir,
+            load_full_backbone=load_full_backbone,
+        )
         router_domains = ["math_frontier", "code_swe", "helix_arms", "omni_cortex", "long_context_yarn"]
         biases_npz = self.state_dir / "qwen4-router-surgeon" / "domain_steering_biases.npz"
         if biases_npz.is_file():
@@ -894,6 +1036,7 @@ class OmniHarnessOrchestrator:
 
         plan_obj = {
             "active_modalities": active_mods,
+            "context_tokens_used": int(turn.context_tokens_used),
             "moe_routing": moe_routing,
             "bandit_recommendation": {
                 "domain": bandit_domain,
@@ -905,6 +1048,7 @@ class OmniHarnessOrchestrator:
             "omni_checkpoint_inference": ckpt_inf,
             "spark_1m_budget": {
                 "profile": budget["profile"],
+                "context_tokens": int(budget["context_1m"]["context_tokens"]),
                 "concurrent_slots": budget["context_1m"]["concurrent_slots"],
                 "kv_k_type": budget["context_1m"]["kv_k_type"],
                 "kv_v_type": budget["context_1m"]["kv_v_type"],
@@ -1260,27 +1404,24 @@ class OmniHarnessOrchestrator:
         timeout_s: float = 120.0,
         temperature: float | None = None,
         llama_native: bool = True,
+        prefer_local_omni: bool = False,
+        history_messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Closed-loop agentic Omni turn against upstream Qwen4-35B-A3B OpenAI endpoint + verified checkpoint & tools."""
+        """Closed-loop agentic Omni turn via local unified checkpoint OR upstream Qwen4-35B-A3B endpoint."""
         plan = self.plan_turn(turn)
         ckpt_inf = plan.get("omni_checkpoint_inference") or {}
         url = (base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("HELIX_UPSTREAM_URL") or "").rstrip("/")
-        if not url:
-            return {
-                "ok": False,
-                "available": False,
-                "reason": "OPENAI_BASE_URL / HELIX_UPSTREAM_URL not configured",
-                "omni_checkpoint": ckpt_inf,
-                "controls_applied": plan.get("controls_applied"),
-                "plan": {k: v for k, v in plan.items() if k != "openai_request"},
-            }
-        key = api_key if api_key is not None else (os.environ.get("OPENAI_API_KEY") or os.environ.get("HELIX_INFERENCE_API_KEY") or "")
+
+        base_msgs = list(plan["openai_request"]["messages"])
+        if history_messages and len(history_messages) > 1:
+            base_msgs = [base_msgs[0], *history_messages[:-1], base_msgs[-1]]
+
         mdl = model or os.environ.get("MODEL_NAME") or "helix"
         controlled_base, controls_applied = apply_planner_controls_to_request(
             plan,
             {
                 "model": mdl,
-                "messages": list(plan["openai_request"]["messages"]),
+                "messages": base_msgs,
                 "tools": plan["openai_request"]["tools"],
                 "tool_choice": "auto",
                 "max_tokens": int(turn.max_output_tokens),
@@ -1288,6 +1429,35 @@ class OmniHarnessOrchestrator:
             user_temperature=temperature,
             llama_native=llama_native,
         )
+
+        # Dedicated local UnifiedOmniBrainModel custom decode path (when full unified backbone is loaded)
+        if self.checkpoint.can_generate_local() and (prefer_local_omni or not url):
+            local_out = self.checkpoint.generate_local(
+                turn.prompt,
+                max_new_tokens=int(controlled_base["max_tokens"]),
+                planner_controls=controls_applied,
+            )
+            return {
+                "ok": True,
+                "model": self.checkpoint._backbone_model_name or "helix-unified-omni",
+                "inference_mode": "local_unified_omni_checkpoint",
+                "content": str(local_out.get("text") or ""),
+                "tool_trace": [],
+                "omni_checkpoint": {**ckpt_inf, "decode_controls_applied": local_out.get("decode_controls_applied")},
+                "controls_applied": controls_applied,
+                "plan": {k: v for k, v in plan.items() if k != "openai_request"},
+            }
+
+        if not url:
+            return {
+                "ok": False,
+                "available": False,
+                "reason": "OPENAI_BASE_URL / HELIX_UPSTREAM_URL not configured",
+                "omni_checkpoint": ckpt_inf,
+                "controls_applied": controls_applied,
+                "plan": {k: v for k, v in plan.items() if k != "openai_request"},
+            }
+        key = api_key if api_key is not None else (os.environ.get("OPENAI_API_KEY") or os.environ.get("HELIX_INFERENCE_API_KEY") or "")
         messages = list(controlled_base["messages"])
         tools = controlled_base["tools"]
         tool_trace: list[dict[str, Any]] = []
@@ -1399,6 +1569,7 @@ def create_omni_http_handler(
     *,
     token: str | None = None,
     checkpoint_dir: str | Path | None = None,
+    load_full_backbone: bool | None = None,
 ):
     """Create a zero-dependency stdlib HTTP handler exposing the HELIX Omni Gateway API.
 
@@ -1406,7 +1577,11 @@ def create_omni_http_handler(
     `/health` stays readable for systemd probes; sensitive GETs and ALL POSTs require
     `X-Qwen-Token` or `Authorization: Bearer <token>` when `HELIX_OMNI_TOKEN` is configured.
     """
-    orch = OmniHarnessOrchestrator(state_dir, checkpoint_dir=checkpoint_dir)
+    orch = OmniHarnessOrchestrator(
+        state_dir,
+        checkpoint_dir=checkpoint_dir,
+        load_full_backbone=load_full_backbone,
+    )
     expected_token = token if token is not None else os.environ.get("HELIX_OMNI_TOKEN", "")
     expected_bytes = str(expected_token).encode("utf-8") if expected_token else b""
     limiter = RateLimiter(rate_per_min=120, burst=40)
@@ -1434,6 +1609,39 @@ def create_omni_http_handler(
             raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_sse_chat(self, resp: dict[str, Any]) -> None:
+            from .sse import format_sse  # noqa: PLC0415
+
+            frames = [
+                format_sse(event="start", data=json.dumps({"stream": f"omni-{int(time.time() * 1000)}", "omni": True})),
+            ]
+            if resp.get("ok"):
+                content = str(resp.get("content") or "")
+                if content:
+                    frames.append(format_sse(event="delta", data=content))
+                frames.append(
+                    format_sse(
+                        event="stats",
+                        data=json.dumps({
+                            "ok": True,
+                            "omni": True,
+                            "model": resp.get("model"),
+                            "omni_checkpoint": resp.get("omni_checkpoint"),
+                            "controls_applied": resp.get("controls_applied"),
+                            "tool_trace": resp.get("tool_trace") or [],
+                        }),
+                    )
+                )
+            else:
+                frames.append(format_sse(event="error", data=json.dumps({"error": resp.get("error") or resp.get("reason") or "Omni chat failed"})))
+            raw = "".join(frames).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1513,8 +1721,15 @@ def create_omni_http_handler(
                     self._send_json(200, orch.dispatch_tool(name, args))
                 elif path == "/api/omni/chat":
                     atts = [OmniAttachment(**a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
+                    raw_msgs = body.get("messages") if isinstance(body.get("messages"), list) else None
+                    prompt_str = str(body.get("prompt") or "")
+                    if not prompt_str and raw_msgs:
+                        for m in reversed(raw_msgs):
+                            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str):
+                                prompt_str = m["content"]
+                                break
                     turn = OmniTurnRequest(
-                        prompt=str(body.get("prompt") or ""),
+                        prompt=prompt_str,
                         attachments=atts,
                         context_tokens_used=int(body.get("context_tokens_used", 4096)),
                         spark_profile=str(body.get("spark_profile") or "spark_balanced_1m"),
@@ -1523,22 +1738,41 @@ def create_omni_http_handler(
                     )
                     raw_temp = body.get("temperature")
                     temp_val = float(raw_temp) if isinstance(raw_temp, (int, float)) else None
-                    self._send_json(200, orch.execute_chat(
+                    chat_res = orch.execute_chat(
                         turn,
                         base_url=body.get("base_url"),
                         model=body.get("model"),
                         max_tool_rounds=int(body.get("max_tool_rounds", 4)),
                         temperature=temp_val,
-                    ))
+                        prefer_local_omni=bool(body.get("prefer_local_omni", False)),
+                        history_messages=raw_msgs,
+                    )
+                    if body.get("stream") is True:
+                        self._send_sse_chat(chat_res)
+                    else:
+                        self._send_json(200, chat_res)
                 elif path == "/api/omni/consolidate":
                     rep = orch.learner.consolidate_hippocampus()
                     if rep.get("router_40x256_gate", {}).get("promoted"):
                         orch._router_loaded = orch.prompt_router.load()
                     self._send_json(200, rep)
                 elif path == "/api/omni/sleep":
+                    from .sleep_consolidator import is_llama_live  # noqa: PLC0415
+
                     base_mdl = body.get("base_model_dir") or os.environ.get("FINETUNE_BASE_MODEL")
+                    stage_only = bool(body.get("stage_only"))
                     train_fn = None
-                    if base_mdl and Path(str(base_mdl)).exists() and not body.get("stage_only"):
+                    if base_mdl and Path(str(base_mdl)).exists() and not stage_only:
+                        if not body.get("maintenance_gate_confirmed") or is_llama_live():
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "status": "refused_unguarded_sleep_training",
+                                    "reason": "Sleep weight training requires maintenance_gate_confirmed=true with llama-server paused (use scripts/spark_sleep_maintenance.sh).",
+                                },
+                            )
+                            return
                         train_fn = build_qwen4_sleep_train_fn(
                             base_model_dir=str(base_mdl),
                             sft_epochs=int(body.get("epochs", 1)),
@@ -1580,6 +1814,7 @@ def serve_omni_gateway(
     *,
     token: str | None = None,
     checkpoint_dir: str | Path | None = None,
+    load_full_backbone: bool | None = None,
 ) -> None:
     """Run the standalone HELIX Omni Gateway HTTP server (zero external web dependencies)."""
     effective_token = token if token is not None else os.environ.get("HELIX_OMNI_TOKEN", "")
@@ -1587,11 +1822,17 @@ def serve_omni_gateway(
         raise ValueError("refusing non-loopback Omni Gateway bind without HELIX_OMNI_TOKEN")
     server = ThreadingHTTPServer(
         (host, int(port)),
-        create_omni_http_handler(state_dir, token=effective_token, checkpoint_dir=checkpoint_dir),
+        create_omni_http_handler(
+            state_dir,
+            token=effective_token,
+            checkpoint_dir=checkpoint_dir,
+            load_full_backbone=load_full_backbone,
+        ),
     )
     print(
         f"[helix-omni-gateway] listening on http://{host}:{port} (state={state_dir}, "
-        f"token={'set' if effective_token else 'unset'})",
+        f"token={'set' if effective_token else 'unset'}, "
+        f"full_backbone={'on' if load_full_backbone else 'auto'})",
         flush=True,
     )
     server.serve_forever()
@@ -1605,10 +1846,12 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=int(os.environ.get("OMNI_PORT", "8093")))
     ap.add_argument("--state-dir", default=os.environ.get("HELIX_STATE_DIR") or os.environ.get("HELIX_STATE") or "state")
     ap.add_argument("--checkpoint-dir", default=os.environ.get("OMNI_CHECKPOINT_DIR") or None)
+    ap.add_argument("--load-full-backbone", action="store_true", help="Load full unified safetensors backbone + tokenizer for local generate_omni")
     args = ap.parse_args()
     serve_omni_gateway(
         host=args.host,
         port=args.port,
         state_dir=args.state_dir,
         checkpoint_dir=args.checkpoint_dir,
+        load_full_backbone=True if args.load_full_backbone else None,
     )

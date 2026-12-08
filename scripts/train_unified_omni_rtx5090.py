@@ -69,6 +69,7 @@ from qwen_learning.ultimate_corpus import verify_ultimate_task
 from qwen_learning.unified_omni_model import (
     UnifiedOmniBrainModel,
     UnifiedOmniConfig,
+    canonicalize_backbone_reference,
     estimate_spark_unified_omni_footprint,
     symmetric_infonce_loss,
 )
@@ -1002,7 +1003,14 @@ def main() -> int:
 
     # 5. Build, Jointly Train (or load trained cortical weights + attach 4M context), Export, and Cold-Reload!
     d_model = int(backbone.config.hidden_size)
-    cfg = UnifiedOmniConfig(backbone_name_or_path=str(model_dir), d_model=d_model, max_context_tokens=4_194_304)
+    portable_name, portable_rev = canonicalize_backbone_reference(model_dir)
+    cfg = UnifiedOmniConfig(
+        backbone_name_or_path=portable_name,
+        backbone_model_name=portable_name,
+        backbone_revision=portable_rev,
+        d_model=d_model,
+        max_context_tokens=4_194_304,
+    )
     omni = UnifiedOmniBrainModel(backbone, cfg).to(dev)
     out_dir = Path(args.out_dir)
 

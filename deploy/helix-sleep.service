@@ -1,5 +1,5 @@
 [Unit]
-Description=HELIX nightly zero-forgetting sleep consolidation (Qwen4 DoRA/GRPO + delta/adapter gates)
+Description=HELIX nightly maintenance-gated sleep consolidation (pauses llama/autonomy, acquires lease, trains, stages via --stage-adapter)
 After=network-online.target helix.service
 
 [Service]
@@ -10,6 +10,7 @@ Environment=HOME=/home/nollspark
 Environment=PYTHONUNBUFFERED=1
 Environment=FINETUNE_BASE_MODEL=/home/nollspark/models/Qwen4-35B-A3B-HF
 Environment=LLAMA_CPP_DIR=/home/nollspark/qwen4-spark/llama.cpp-b12994
-ExecStart=/home/nollspark/ft-venv/bin/python -B /home/nollspark/helix/scripts/run_sleep_cycle.py --state-dir /home/nollspark/helix-state --max-items 256
-TimeoutStartSec=3600
+Environment=SLEEP_MIN_AVAIL_GIB=90
+ExecStart=/usr/bin/env bash /home/nollspark/helix/scripts/spark_sleep_maintenance.sh
+TimeoutStartSec=3900
 Nice=10

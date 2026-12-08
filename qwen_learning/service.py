@@ -210,11 +210,13 @@ class ServiceApp:
             # the page itself, not this handler, trades that token in)
             count, chars = _chat_limits()
             model = getattr(self._inference_client, "model", "")
+            feats = self._chat_features()
             limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_BODY_BYTES,
                       "default_model": model if isinstance(model, str) else "",
                       "model_routing": self._router is not None,
+                      "omni_chat": bool(feats.get("omni_chat")),
                       "context_tokens": _env_context_tokens(),
-                      "features": self._chat_features()}
+                      "features": feats}
             page = UI_PATH.read_text(encoding="utf-8").replace("__CHAT_LIMITS__", _script_json(limits))
             return 200, "text/html; charset=utf-8", page.replace("__TOKEN__", _script_json(self.token)).encode()
         if method == "GET" and path == "/geometry":
@@ -410,8 +412,19 @@ class ServiceApp:
             return self._json(200, self._autonomy_status())
         if method == "GET" and path == "/api/omni/status":
             try:
+                state_dir = self._state_path()
+                gw_url = self._omni_gateway_url(state_dir)
+                if gw_url:
+                    st = self._proxy_omni_gateway("GET", "/api/omni/status", state_dir=state_dir, timeout=10.0)
+                    st["routed_via"] = "dedicated_omni_gateway"
+                    st["omni_gateway_url"] = gw_url
+                    st["omni_chat_enabled"] = self._omni_chat_enabled(state_dir)
+                    return self._json(200, st)
                 orch = self._get_omni_orchestrator()
-                return self._json(200, orch.status())
+                st = orch.status()
+                st["routed_via"] = "in_process"
+                st["omni_chat_enabled"] = self._omni_chat_enabled(state_dir)
+                return self._json(200, st)
             except Exception as exc:  # noqa: BLE001
                 return self._json(503, {"error": f"Omni runtime unavailable: {str(exc)[:200]}"})
         if method == "GET" and path == "/api/tool-policy":
@@ -432,6 +445,8 @@ class ServiceApp:
                                        "capabilities": list(registered_kinds()),
                                        "service": {"streaming": True, "vision": True,
                                                    "voice": True, "mcp": True,
+                                                   "omni_chat": self._omni_chat_enabled(self._state_path()),
+                                                   "omni_gateway_configured": bool(self._omni_gateway_url(self._state_path())),
                                                    "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
                                                    "max_context_tokens": _env_context_tokens(),
                                                    "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
@@ -520,7 +535,8 @@ class ServiceApp:
                    "/api/chat-stop": {"stream"},
                    "/api/omni/chat": {"prompt", "messages", "attachments", "model", "chat_id", "temperature",
                                       "spark_profile", "context_tokens_used", "max_output_tokens",
-                                      "max_tool_rounds", "llama_native"},
+                                      "max_tool_rounds", "llama_native", "stream", "images",
+                                      "thinking", "tools", "use_research", "prefer_local_omni"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -830,6 +846,18 @@ class ServiceApp:
         if payload.get("use_research"):
             from .inference import with_research_context
             messages = with_research_context(messages, self._state_path())
+        state_dir = self._state_path()
+        # Feature flag: when `omni_chat` (HELIX_OMNI_CHAT) is enabled, route UI/gateway chat turns
+        # through the dedicated Omni inference service (/api/omni/chat)!
+        if self._omni_chat_enabled(state_dir) and "images" not in payload:
+            omni_payload = {
+                "messages": messages,
+                "chat_id": chat_id,
+                **({"temperature": options["temperature"]} if "temperature" in options else {}),
+                **({"model": payload["model"]} if payload.get("model") else {}),
+                "stream": path == "/api/chat-stream",
+            }
+            return self._omni_chat_request(omni_payload, headers, remote, force_stream=(path == "/api/chat-stream"))
         client = self._client_for(path, payload)
         if path == "/api/chat-stream":
             plan = self._chat_plan(identity, messages, payload.get("thinking"), payload.get("tools"))
@@ -839,13 +867,13 @@ class ServiceApp:
                                      chat_saved=self._chat_exists(identity, chat_id))
         started = time.perf_counter()
         planner_applied = None
-        state_dir = self._state_path()
         if (
             state_dir is not None
             and state_dir.is_dir()
             and submitted
             and (
                 (state_dir / "spark-omni" / "fast_memory.json").is_file()
+                or (state_dir / "spark-omni" / "continual_state.json").is_file()
                 or (state_dir / "surgeons").is_dir()
                 or (state_dir / "qwen4-router-surgeon").is_dir()
             )
@@ -861,7 +889,7 @@ class ServiceApp:
                     llama_native=True,
                 )
                 messages = ctrl_req["messages"]
-                extra_knobs = {k: ctrl_req[k] for k in ("top_p", "n_keep", "min_p", "id_slot") if k in ctrl_req}
+                extra_knobs = {k: ctrl_req[k] for k in ("top_p", "n_keep", "min_p", "id_slot", "repeat_penalty") if k in ctrl_req}
                 if extra_knobs:
                     options["extra"] = extra_knobs
                 if "temperature" not in options:
@@ -903,6 +931,50 @@ class ServiceApp:
             response["chat_id"] = chat_id
         return response
 
+    def _omni_chat_enabled(self, state_dir=None) -> bool:
+        try:
+            sd = state_dir if state_dir is not None else self._state_path()
+            if sd is not None and Path(sd).is_dir():
+                return self._setting_on("omni_chat", sd)
+            from .settings import enabled as setting_enabled
+            return bool(setting_enabled("omni_chat", None))
+        except Exception:  # noqa: BLE001
+            return os.environ.get("HELIX_OMNI_CHAT", "").strip().lower() in ("1", "true", "on")
+
+    def _omni_gateway_url(self, state_dir=None) -> str:
+        """Return validated loopback-only HTTP URL of the dedicated Omni inference service, or ''."""
+        raw = ""
+        try:
+            sd = state_dir if state_dir is not None else self._state_path()
+            from .settings import get as setting_get
+            raw = str(setting_get("omni_gateway_url", sd if (sd is not None and Path(sd).is_dir()) else None) or "").strip()
+        except Exception:  # noqa: BLE001
+            raw = str(os.environ.get("HELIX_OMNI_GATEWAY_URL", "") or "").strip()
+        if not raw:
+            return ""
+        parsed = urlsplit(raw)
+        if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}:
+            raise ValueError("omni_gateway_url must be a loopback http:// URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("omni_gateway_url must not contain credentials, query, or fragment")
+        return raw.rstrip("/")
+
+    def _proxy_omni_gateway(self, method: str, path: str, *, payload: dict | None = None,
+                            state_dir=None, timeout: float = 120.0) -> dict:
+        gw_url = self._omni_gateway_url(state_dir)
+        if not gw_url:
+            raise RuntimeError("omni_gateway_url is not configured")
+        from urllib.request import ProxyHandler, Request, build_opener
+        token = os.environ.get("HELIX_OMNI_TOKEN") or self.token or ""
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["X-Qwen-Token"] = token
+        body = None if payload is None else json.dumps(payload).encode("utf-8")
+        req = Request(f"{gw_url}{path}", data=body, headers=hdrs, method=method)
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(req, timeout=float(timeout)) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+
     def _get_omni_orchestrator(self):
         with self._omni_lock:
             if self._omni_orchestrator is None:
@@ -911,20 +983,51 @@ class ServiceApp:
                 self._omni_orchestrator = OmniHarnessOrchestrator(state_dir)
             return self._omni_orchestrator
 
-    def _omni_chat_request(self, payload, headers, remote):
+    @staticmethod
+    def _omni_result_to_sse(result: dict):
+        from .sse import format_sse
+        stream_id = f"omni-{secrets.token_hex(6)}"
+        yield format_sse(event="start", data=json.dumps({"stream": stream_id, "omni": True}))
+        if not result.get("ok"):
+            yield format_sse(event="error", data=json.dumps({
+                "error": result.get("error") or result.get("reason") or "Omni inference failed",
+                "chat_id": result.get("chat_id"),
+            }))
+            return
+        reply = str(result.get("content") or "")
+        if reply:
+            yield format_sse(event="delta", data=reply)
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        tokens = usage.get("completion_tokens") if isinstance(usage.get("completion_tokens"), int) else max(1, len(reply) // 4)
+        elapsed = float(result.get("elapsed_seconds") or 0.001)
+        stats = {
+            "tokens": tokens,
+            "chars": len(reply),
+            "elapsed_seconds": round(elapsed, 3),
+            "tokens_per_second": round(tokens / max(elapsed, 1e-6), 2),
+            "stream_used": False,
+            "finish_reason": "stop",
+            "chat_id": result.get("chat_id"),
+            "user": result.get("user"),
+            "omni": True,
+            "routed_via": result.get("routed_via"),
+            "omni_checkpoint": result.get("omni_checkpoint"),
+            "controls_applied": result.get("controls_applied"),
+            "tool_calls": len(result.get("tool_trace") or []),
+            "tool_errors": 0,
+        }
+        if usage:
+            stats["usage"] = usage
+        yield format_sse(event="stats", data=json.dumps(stats))
+
+    def _omni_chat_request(self, payload, headers, remote, *, force_stream: bool = False):
         """Dedicated `/api/omni/chat` endpoint under the same token, session & rate-limit discipline as `/api/chat`.
 
-        Runs verified UnifiedOmniBrainModel / CorticalOmniShell checkpoint inference + Cerebellar
-        Surgeon Bank + LinUCB Bandit + Woodbury Fast Memory, injects real planner controls into the
-        live upstream completion call, and executes verified Omni tool calls cleanly.
+        Proxies to the dedicated Omni inference service when `omni_gateway_url` is configured,
+        or executes in-process `OmniHarnessOrchestrator` (verified UnifiedOmniBrainModel /
+        CorticalOmniShell + Cerebellar Surgeon Bank + LinUCB Bandit + Woodbury Fast Memory) with
+        full planner control injection. Supports both JSON and SSE (`stream: true`).
         """
-        from .omni_harness import (
-            OmniAttachment,
-            OmniTurnRequest,
-            apply_planner_controls_to_request,
-            _LLAMA_NATIVE_EXTRA_KEYS,
-        )
-
         identity = self._require_identity(headers)
         self._enforce_chat_rate(identity, remote)
 
@@ -940,6 +1043,7 @@ class ServiceApp:
             user_temp = float(t_val)
 
         prompt_text = ""
+        validated_msgs = None
         raw_messages = payload.get("messages")
         if raw_messages is not None:
             validated_msgs = self._validate_messages(raw_messages)
@@ -951,6 +1055,54 @@ class ServiceApp:
             prompt_text = payload["prompt"].strip()
         if not prompt_text:
             raise ValueError("prompt or user message is required")
+
+        wants_stream = bool(force_stream or payload.get("stream") is True)
+        state_dir = self._state_path()
+        gw_url = self._omni_gateway_url(state_dir)
+        started = time.perf_counter()
+
+        # Route through dedicated Omni inference service (e.g. ~/ft-venv helix-omni-gateway.service on :8093)
+        if gw_url:
+            fwd = {
+                "prompt": prompt_text,
+                "context_tokens_used": int(payload.get("context_tokens_used", 4096)),
+                "max_output_tokens": max(64, min(32768, int(payload.get("max_output_tokens", 2048)))),
+                "max_tool_rounds": max(1, min(8, int(payload.get("max_tool_rounds", 4)))),
+                "spark_profile": str(payload.get("spark_profile") or "spark_balanced_1m"),
+                "prefer_local_omni": bool(payload.get("prefer_local_omni", False)),
+            }
+            if validated_msgs is not None:
+                fwd["messages"] = validated_msgs
+            if user_temp is not None:
+                fwd["temperature"] = user_temp
+            if payload.get("model"):
+                fwd["model"] = payload["model"]
+            if payload.get("attachments"):
+                fwd["attachments"] = payload["attachments"]
+            gw_resp = self._proxy_omni_gateway("POST", "/api/omni/chat", payload=fwd, state_dir=state_dir)
+            elapsed = max(time.perf_counter() - started, 1e-9)
+            reply = str(gw_resp.get("content") or "")
+            chat_id = self._persist_chat(identity, chat_id, "user", prompt_text)
+            if reply:
+                chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
+            self._record_chat_context(identity, prompt_text, reply)
+            out = {
+                **gw_resp,
+                "elapsed_seconds": round(elapsed, 3),
+                "user": identity["name"],
+                "routed_via": "dedicated_omni_gateway",
+                "omni_gateway_url": gw_url,
+            }
+            if chat_id:
+                out["chat_id"] = chat_id
+            return self._omni_result_to_sse(out) if wants_stream else out
+
+        from .omni_harness import (
+            OmniAttachment,
+            OmniTurnRequest,
+            apply_planner_controls_to_request,
+            _LLAMA_NATIVE_EXTRA_KEYS,
+        )
 
         raw_atts = payload.get("attachments") or []
         if not isinstance(raw_atts, list):
@@ -984,8 +1136,7 @@ class ServiceApp:
         ckpt_inf = plan.get("omni_checkpoint_inference") or {}
 
         base_messages = list(plan["openai_request"]["messages"])
-        if raw_messages is not None and len(validated_msgs) > 1:
-            # Preserve prior multi-turn history ahead of the normalized multimodal user turn
+        if validated_msgs is not None and len(validated_msgs) > 1:
             base_messages = [base_messages[0], *validated_msgs[:-1], base_messages[-1]]
 
         controlled_payload, controls_applied = apply_planner_controls_to_request(
@@ -1005,11 +1156,10 @@ class ServiceApp:
         tools = controlled_payload["tools"]
         extra_knobs = {
             k: controlled_payload[k]
-            for k in ("top_p", "n_keep", "id_slot", "min_p")
+            for k in ("top_p", "n_keep", "id_slot", "min_p", "repeat_penalty")
             if k in controlled_payload
         }
 
-        started = time.perf_counter()
         tool_trace = []
         reply = ""
         response = {}
@@ -1025,11 +1175,9 @@ class ServiceApp:
             try:
                 response = client.chat(messages, **chat_kwargs)
             except TypeError:
-                # Minimal test doubles that do not accept tools/extra fall back cleanly
                 response = client.chat(messages, max_tokens=controlled_payload["max_tokens"],
                                        temperature=controlled_payload["temperature"])
-            except Exception as exc:
-                # Retry once without llama-native extra keys if upstream returned 400/422
+            except Exception:
                 if extra_knobs and any(k in extra_knobs for k in _LLAMA_NATIVE_EXTRA_KEYS):
                     extra_knobs = {k: v for k, v in extra_knobs.items() if k not in _LLAMA_NATIVE_EXTRA_KEYS}
                     controls_applied["llama_native"] = False
@@ -1075,6 +1223,7 @@ class ServiceApp:
             "usage": response.get("usage") if isinstance(response, dict) else None,
             "elapsed_seconds": round(elapsed, 3),
             "user": identity["name"],
+            "routed_via": "in_process",
             "omni_checkpoint": ckpt_inf,
             "controls_applied": controls_applied,
             "tool_trace": tool_trace,
@@ -1082,7 +1231,7 @@ class ServiceApp:
         }
         if chat_id:
             out["chat_id"] = chat_id
-        return out
+        return self._omni_result_to_sse(out) if wants_stream else out
 
     def _chat_stop(self, headers, payload):
         """Stop one reply that is being streamed. `stream` is the id from
@@ -1222,9 +1371,19 @@ class ServiceApp:
             state_dir = self._state_path()
             tools = bool(state_dir is not None and state_dir.is_dir()
                          and self._setting_on("chat_tools", state_dir))
+            omni_chat = self._omni_chat_enabled(state_dir)
+            omni_gw = bool(self._omni_gateway_url(state_dir))
         except Exception:  # noqa: BLE001 - the page must render whatever the state looks like
             tools = False
-        return {"thinking": True, "stop": True, "tools": tools}
+            omni_chat = False
+            omni_gw = False
+        return {
+            "thinking": True,
+            "stop": True,
+            "tools": tools,
+            "omni_chat": omni_chat,
+            "omni_gateway_configured": omni_gw,
+        }
 
     def _chat_tool_catalog(self, headers):
         """Harness and extension tools for the Tools panel, with what this
@@ -1286,6 +1445,7 @@ class ServiceApp:
             # whenever planner artifacts are present in state_dir (leaves bare test state dirs untouched).
             has_planner_state = (
                 (state_dir / "spark-omni" / "fast_memory.json").is_file()
+                or (state_dir / "spark-omni" / "continual_state.json").is_file()
                 or (state_dir / "surgeons").is_dir()
                 or (state_dir / "qwen4-router-surgeon").is_dir()
             )
@@ -1307,7 +1467,7 @@ class ServiceApp:
                     )
                     plan["messages"] = ctrl_req["messages"]
                     extra_merged = dict(plan.get("extra") or {})
-                    for k in ("top_p", "n_keep", "min_p", "id_slot"):
+                    for k in ("top_p", "n_keep", "min_p", "id_slot", "repeat_penalty"):
                         if k in ctrl_req:
                             extra_merged[k] = ctrl_req[k]
                     if extra_merged:
@@ -1756,6 +1916,8 @@ class ServiceApp:
                                 ("prompt_n", "cache_n", "prompt_ms", "predicted_n", "predicted_ms",
                                  "prompt_per_second", "predicted_per_second")
                                 if type(timings.get(key)) in (int, float)}
+        if isinstance(plan.get("omni_controls"), dict):
+            stats["controls_applied"] = plan["omni_controls"]
         yield format_sse(event="stats", data=json.dumps(stats))
 
     @staticmethod

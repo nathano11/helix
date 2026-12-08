@@ -33,14 +33,14 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        # Selectable serving profile: 1.5m_2slot_q4v, 1.5m_2slot_q8, 2m_2slot_q4v, 1m_1slot_q8, 4m_1slot_q4
-        PROFILE="${QWEN4_SERVE_PROFILE:-4m_1slot_q4}"
+        # Selectable serving profile (defaults to verified 1m_1slot_q8; benchmark 2-slot & 4M before enabling)
+        PROFILE="${QWEN4_SERVE_PROFILE:-1m_1slot_q8}"
         case "$$PROFILE" in
-          1m_1slot_q8)    P_CTX=1048576; P_NP=1; P_K=q8_0; P_V=q8_0 ;;
           1.5m_2slot_q8)  P_CTX=1572864; P_NP=2; P_K=q8_0; P_V=q8_0 ;;
           1.5m_2slot_q4v) P_CTX=1572864; P_NP=2; P_K=q8_0; P_V=q4_0 ;;
           2m_2slot_q4v)   P_CTX=2097152; P_NP=2; P_K=q8_0; P_V=q4_0 ;;
-          4m_1slot_q4|*)  P_CTX=4194304; P_NP=1; P_K=q4_0; P_V=q4_0 ;;
+          4m_1slot_q4)    P_CTX=4194304; P_NP=1; P_K=q4_0; P_V=q4_0 ;;
+          1m_1slot_q8|*)  P_CTX=1048576; P_NP=1; P_K=q8_0; P_V=q8_0 ;;
         esac
         CTX_FINAL="${QWEN4_CTX:-$$P_CTX}"
         NP_FINAL="${QWEN4_PARALLEL:-$$P_NP}"

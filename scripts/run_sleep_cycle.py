@@ -20,7 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from qwen_learning.sleep_consolidator import (
     ModelSleepConsolidator,
+    SleepMaintenanceGate,
     build_qwen4_sleep_train_fn,
+    is_llama_live,
 )
 
 
@@ -52,6 +54,11 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--no-grpo", action="store_true", help="Run DoRA SFT only (skip online GRPO rollout phase)")
     ap.add_argument("--stage-only", action="store_true", help="Harvest & consolidate harness reflexes only (train_fn=None)")
+    ap.add_argument("--maintenance-gate", action="store_true", help="Acquire foreground lease, stop autonomy & llama, verify memory, train, then restore services")
+    ap.add_argument("--allow-unguarded-train", action="store_true", help="Explicit opt-in for offline/local tests without systemd maintenance gate")
+    ap.add_argument("--min-avail-gib", type=float, default=0.0, help="Minimum Linux MemAvailable GiB required under --maintenance-gate")
+    ap.add_argument("--lease-ttl", type=float, default=4200.0, help="Foreground lease TTL in seconds during maintenance-gated sleep")
+    ap.add_argument("--llama-url", default="http://127.0.0.1:8091", help="Loopback llama-server URL checked by the maintenance gate")
     ap.add_argument("--stage-adapter", action="store_true", help="If a promoted GGUF adapter was registered, stage it via scripts/adapter_lifecycle.sh stage")
     ap.add_argument("--rollback", action="store_true", help="Roll back to previous active adapter in sleep ledger")
     ap.add_argument("--status", action="store_true", help="Show current sleep consolidator ledger status")
@@ -66,6 +73,21 @@ def main() -> int:
         return 0
 
     base_model = None if args.stage_only else _discover_base_model(args.base_model)
+    outer_gate_active = os.environ.get("SLEEP_MAINTENANCE_GATE_ACTIVE", "").strip() == "1"
+    if base_model is not None and not args.maintenance_gate and not outer_gate_active and not args.allow_unguarded_train:
+        if is_llama_live(args.llama_url) or sys.platform.startswith("linux"):
+            print(json.dumps({
+                "ok": False,
+                "status": "refused_unguarded_sleep_training",
+                "reason": (
+                    "Real model sleep training must run behind a maintenance gate "
+                    "(use scripts/spark_sleep_maintenance.sh or pass --maintenance-gate) "
+                    "so it never fights the live llama-server for memory."
+                ),
+                "llama_live": is_llama_live(args.llama_url),
+            }, indent=2, sort_keys=True))
+            return 2
+
     train_fn = None
     if base_model is not None:
         train_fn = build_qwen4_sleep_train_fn(
@@ -78,12 +100,35 @@ def main() -> int:
             enable_grpo=not args.no_grpo,
         )
 
-    rep = cons.run_sleep_cycle(
-        train_fn=train_fn,
-        min_episodes=args.min_episodes,
-        max_items=args.max_items,
-        base_model_dir=base_model,
-    )
+    gate_receipt = None
+    if args.maintenance_gate and not outer_gate_active:
+        gate = SleepMaintenanceGate(
+            args.state_dir,
+            source="helix-sleep-maintenance",
+            lease_ttl=args.lease_ttl,
+            min_avail_gib=args.min_avail_gib,
+            llama_url=args.llama_url,
+        )
+        with gate:
+            rep = cons.run_sleep_cycle(
+                train_fn=train_fn,
+                min_episodes=args.min_episodes,
+                max_items=args.max_items,
+                base_model_dir=base_model,
+            )
+        gate_receipt = gate.receipt()
+    else:
+        rep = cons.run_sleep_cycle(
+            train_fn=train_fn,
+            min_episodes=args.min_episodes,
+            max_items=args.max_items,
+            base_model_dir=base_model,
+        )
+        if outer_gate_active:
+            gate_receipt = {"managed_by": "spark_sleep_maintenance.sh", "active": True}
+
+    if gate_receipt is not None:
+        rep["maintenance_gate"] = gate_receipt
 
     if args.stage_adapter and rep.get("promoted"):
         art_id = (rep.get("registered_adapter") or {}).get("id")

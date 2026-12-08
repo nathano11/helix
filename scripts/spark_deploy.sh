@@ -3,9 +3,11 @@
 # company tick timer, restart the services, and verify. The model server
 # restart is opt-in (--model) because it costs ~60 s of load time.
 #
-#   bash scripts/spark_deploy.sh             # pull + HELIX + autonomy + verify
-#   bash scripts/spark_deploy.sh --model     # ... and install/restart the model server
-#   bash scripts/spark_deploy.sh --no-pull   # deploy the current checkout
+#   bash scripts/spark_deploy.sh                  # pull + HELIX + autonomy + verify
+#   bash scripts/spark_deploy.sh --model          # ... and install/restart the model server
+#   bash scripts/spark_deploy.sh --no-pull        # deploy the current checkout
+#   bash scripts/spark_deploy.sh --enable-sleep   # opt-in: enable maintenance-gated sleep timer
+#   bash scripts/spark_deploy.sh --enable-node-b-train # opt-in: enable maintenance-gated Node B timer
 #
 # sudo password: set HELIX_SUDO_PASS (never stored in the repo) or let sudo
 # prompt once. Units are installed from the repo only when they changed.
@@ -14,11 +16,15 @@ cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd)
 PULL=1
 MODEL=0
+ENABLE_SLEEP=0
+ENABLE_NODE_B_TRAIN=0
 for arg in "$@"; do
   case "$arg" in
     --no-pull) PULL=0 ;;
     --model) MODEL=1 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    --enable-sleep) ENABLE_SLEEP=1 ;;
+    --enable-node-b-train) ENABLE_NODE_B_TRAIN=1 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown argument: $arg"; exit 2 ;;
   esac
 done
@@ -28,7 +34,7 @@ if [ "$PULL" = 1 ]; then
   git fetch --quiet origin || { echo "FATAL: git fetch failed"; exit 1; }
   git pull --ff-only || { echo "FATAL: not a clean fast-forward"; exit 1; }
 fi
-chmod +x scripts/tts_piper.sh 2>/dev/null || true
+chmod +x scripts/tts_piper.sh scripts/spark_sleep_maintenance.sh scripts/spark_node_b_maintenance.sh 2>/dev/null || true
 echo "HEAD: $(git log --oneline -1)"
 
 PW=${HELIX_SUDO_PASS:-}
@@ -58,6 +64,27 @@ with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii") as
     tmp.write("HELIX_INFERENCE_API_KEY=" + secrets.token_urlsafe(32) + "\n")
     tmp.flush()
     os.fsync(tmp.fileno())
+    try:
+        os.link(tmp.name, path)
+    except FileExistsError:
+        pass
+PY
+fi
+
+# The dedicated Omni Gateway token lives outside the checkout too (mode 0600).
+omni_env="$HOME/.config/helix/omni.env"
+if [ ! -f "$omni_env" ]; then
+  python3 - "$omni_env" <<'PY' || exit 1
+import os, secrets, sys, tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii") as tmp:
+    tmp.write("HELIX_OMNI_TOKEN=" + secrets.token_urlsafe(32) + "\n")
+    tmp.flush()
+    os.fsync(tmp.fileno())
+    os.chmod(tmp.name, 0o600)
     try:
         os.link(tmp.name, path)
     except FileExistsError:
@@ -101,19 +128,29 @@ install_unit "$ROOT/deploy/helix-improve.service" helix-improve.service
 install_unit "$ROOT/deploy/helix-improve.timer" helix-improve.timer
 # Unified Omni Gateway (verified Unified/Cortical checkpoint + /api/omni/chat).
 install_unit "$ROOT/deploy/helix-omni-gateway.service" helix-omni-gateway.service
-# Nightly sleep consolidation (Qwen4 DoRA/GRPO + delta/adapter promotion gates).
-install_unit "$ROOT/deploy/helix-sleep.service" helix-sleep.service
-install_unit "$ROOT/deploy/helix-sleep.timer" helix-sleep.timer
-# Weekly Node A -> Node B scheduled QLoRA/NVFP4 training + delta/adapter gates.
-install_unit "$ROOT/deploy/helix-node-b-train.service" helix-node-b-train.service
-install_unit "$ROOT/deploy/helix-node-b-train.timer" helix-node-b-train.timer
+# Nightly sleep consolidation & Node B training units: installed ONLY behind
+# their maintenance-gate wrappers (scripts/spark_sleep_maintenance.sh and
+# scripts/spark_node_b_maintenance.sh) and NEVER enabled without explicit opt-in.
+if [ "$ENABLE_SLEEP" = 1 ]; then
+  install_unit "$ROOT/deploy/helix-sleep.service" helix-sleep.service
+  install_unit "$ROOT/deploy/helix-sleep.timer" helix-sleep.timer
+fi
+if [ "$ENABLE_NODE_B_TRAIN" = 1 ]; then
+  install_unit "$ROOT/deploy/helix-node-b-train.service" helix-node-b-train.service
+  install_unit "$ROOT/deploy/helix-node-b-train.timer" helix-node-b-train.timer
+fi
 # Fast-forward-only repo & artifact sync timer (never force-pushes or resets).
 install_unit "$ROOT/deploy/helix-sync.service" helix-sync.service
 install_unit "$ROOT/deploy/helix-sync.timer" helix-sync.timer
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
-for unit in helix.service llama.service helix-autonomy.service helix-omni-gateway.service; do
+for unit in helix.service llama.service helix-autonomy.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
 done
+if [ -x "$HOME/ft-venv/bin/python" ]; then
+  sudo_run systemctl enable helix-omni-gateway.service >/dev/null 2>&1
+else
+  echo "helix-omni-gateway.service NOT enabled (missing ~/ft-venv/bin/python with torch)"
+fi
 # Enable + (re)start only the timer; restarting is harmless and makes the
 # schedule pick up a changed unit after deploy. Never enable the oneshot
 # service itself, and never auto-start every company worker.
@@ -129,20 +166,17 @@ if docker image inspect helix-gpu:local >/dev/null 2>&1; then
 else
   echo "helix-gpu-tune.timer NOT enabled (build helix-gpu:local first)"
 fi
-# Self-improvement cycle: always safe (no external dependency, bounded writes).
-sudo_run systemctl enable helix-improve.timer >/dev/null 2>&1
-sudo_run systemctl restart helix-improve.timer 2>/dev/null \
-  || sudo_run systemctl start helix-improve.timer 2>/dev/null || true
-# Nightly sleep consolidation, weekly Node B gated training, and fast-forward sync timers.
-for tunit in helix-sleep.timer helix-node-b-train.timer helix-sync.timer; do
+# Self-improvement cycle & fast-forward sync timer: safe (no memory contention with llama).
+for tunit in helix-improve.timer helix-sync.timer; do
   sudo_run systemctl enable "$tunit" >/dev/null 2>&1
   sudo_run systemctl restart "$tunit" 2>/dev/null \
     || sudo_run systemctl start "$tunit" 2>/dev/null || true
 done
 
 # --- passwordless pause/resume for the model + service units ------------
-# The fine-tune runner pauses llama.service for memory and resumes it on any
-# exit; that must work unattended. Unit installation still needs the password.
+# The maintenance-gated sleep/finetune runners pause llama.service and
+# helix-autonomy.service for memory and resume them on any exit; that must
+# work unattended. Unit installation still needs the password.
 if ! sudo_run cmp -s "$ROOT/deploy/helix-sudoers" /etc/sudoers.d/helix-services; then
   echo "installing the sudoers drop-in (service stop/start without a password)"
   tmp=$(mktemp)
@@ -156,6 +190,34 @@ if ! sudo_run cmp -s "$ROOT/deploy/helix-sudoers" /etc/sudoers.d/helix-services;
     echo "WARN: deploy/helix-sudoers failed visudo validation; not installed"
   fi
   sudo_run rm -f "$tmp"
+fi
+
+# Enable sleep / Node B timers ONLY when explicitly requested AND maintenance
+# gate prerequisites (wrapper + validated sudoers drop-in + ft-venv) are present.
+if [ "$ENABLE_SLEEP" = 1 ]; then
+  if [ -x "$ROOT/scripts/spark_sleep_maintenance.sh" ] && [ -f /etc/sudoers.d/helix-services ] && [ -x "$HOME/ft-venv/bin/python" ]; then
+    sudo_run systemctl enable helix-sleep.timer >/dev/null 2>&1
+    sudo_run systemctl restart helix-sleep.timer 2>/dev/null \
+      || sudo_run systemctl start helix-sleep.timer 2>/dev/null || true
+    echo "helix-sleep.timer enabled (maintenance gate verified)"
+  else
+    echo "WARN: refusing to enable helix-sleep.timer (missing maintenance gate wrapper, sudoers drop-in, or ft-venv)"
+  fi
+else
+  echo "helix-sleep.timer NOT enabled (pass --enable-sleep to install behind maintenance gate)"
+fi
+
+if [ "$ENABLE_NODE_B_TRAIN" = 1 ]; then
+  if [ -x "$ROOT/scripts/spark_node_b_maintenance.sh" ] && [ -f /etc/sudoers.d/helix-services ] && [ -x "$HOME/ft-venv/bin/python" ]; then
+    sudo_run systemctl enable helix-node-b-train.timer >/dev/null 2>&1
+    sudo_run systemctl restart helix-node-b-train.timer 2>/dev/null \
+      || sudo_run systemctl start helix-node-b-train.timer 2>/dev/null || true
+    echo "helix-node-b-train.timer enabled (maintenance gate verified)"
+  else
+    echo "WARN: refusing to enable helix-node-b-train.timer (missing maintenance gate wrapper, sudoers drop-in, or ft-venv)"
+  fi
+else
+  echo "helix-node-b-train.timer NOT enabled (pass --enable-node-b-train to install behind maintenance gate)"
 fi
 
 # --- model server (systemd-owned) ---------------------------------------
@@ -196,8 +258,10 @@ fi
 # unit is a no-op that would keep OLD code running.
 sudo_run systemctl restart helix-autonomy.service 2>/dev/null \
   || sudo_run systemctl start helix-autonomy.service 2>/dev/null || true
-sudo_run systemctl restart helix-omni-gateway.service 2>/dev/null \
-  || sudo_run systemctl start helix-omni-gateway.service 2>/dev/null || true
+if [ -x "$HOME/ft-venv/bin/python" ]; then
+  sudo_run systemctl restart helix-omni-gateway.service 2>/dev/null \
+    || sudo_run systemctl start helix-omni-gateway.service 2>/dev/null || true
+fi
 
 # --- verify -------------------------------------------------------------
 hok=0

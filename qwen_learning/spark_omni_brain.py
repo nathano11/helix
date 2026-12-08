@@ -257,7 +257,7 @@ SPARK_OMNI_PROFILES: dict[str, dict[str, Any]] = {
         "os_and_activation_gb": 16.0,
     },
     "spark_1.5m_2slot_q8": {
-        "description": "Measured 1.5M / 2-Slot Shared Context Pool (768K/slot x 2 slots, Q8_0 K + Q8_0 V, MTP n-max 2)",
+        "description": "Candidate 1.5M / 2-Slot Shared Context Pool (768K/slot x 2 slots, Q8_0 K + Q8_0 V; benchmark on Spark before adopting)",
         "backbone_quant": "nvfp4",
         "context_tokens": 786_432,
         "concurrent_slots": 2,
@@ -267,7 +267,7 @@ SPARK_OMNI_PROFILES: dict[str, dict[str, Any]] = {
         "os_and_activation_gb": 14.0,
     },
     "spark_1.5m_2slot_q4v": {
-        "description": "Measured 1.5M / 2-Slot Q4-V Variant (768K/slot x 2 slots, Q8_0 K + Q4_0 V, extra RAM headroom & 0% NIAH loss)",
+        "description": "Candidate 1.5M / 2-Slot Q4-V Variant (768K/slot x 2 slots, Q8_0 K + Q4_0 V; benchmark on Spark before adopting)",
         "backbone_quant": "nvfp4",
         "context_tokens": 786_432,
         "concurrent_slots": 2,
@@ -278,7 +278,9 @@ SPARK_OMNI_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-# Operator-selectable live llama-server profiles mirrored by deploy/serve-1m-vision.sh & docker-compose.helix-ultimate.yml
+# Operator-selectable live llama-server profiles mirrored by deploy/serve-1m-vision.sh & docker-compose.helix-ultimate.yml.
+# ONLY `1m_1slot_q8` is live-measured & adopted by default; 2-slot and 4M profiles require a fresh Spark
+# memory/throughput/exact-greedy benchmark receipt (`scripts/spark_benchmark_profiles.py`) before adoption!
 LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
     "1m_1slot_q8": {
         "ctx_total": 1_048_576,
@@ -286,7 +288,9 @@ LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
         "ctk": "q8_0",
         "ctv": "q8_0",
         "yarn": False,
-        "description": "Legacy single-slot 1M context (Q8_0 K/V)",
+        "measured_on_spark": True,
+        "requires_live_benchmark": False,
+        "description": "Verified live default: single-slot 1M context (Q8_0 K/V, MTP n-max 2)",
     },
     "1.5m_2slot_q8": {
         "ctx_total": 1_572_864,
@@ -294,7 +298,9 @@ LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
         "ctk": "q8_0",
         "ctv": "q8_0",
         "yarn": False,
-        "description": "Measured 1.5M two-slot shared pool (768K/slot x 2, Q8_0 K/V, MTP n-max 2)",
+        "measured_on_spark": False,
+        "requires_live_benchmark": True,
+        "description": "Candidate 1.5M two-slot pool (768K/slot x 2, Q8_0 K/V; adopt only after fresh Spark benchmark)",
     },
     "1.5m_2slot_q4v": {
         "ctx_total": 1_572_864,
@@ -302,7 +308,9 @@ LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
         "ctk": "q8_0",
         "ctv": "q4_0",
         "yarn": False,
-        "description": "Measured 1.5M two-slot Q4-V variant (768K/slot x 2, Q8_0 K + Q4_0 V, MTP n-max 2)",
+        "measured_on_spark": False,
+        "requires_live_benchmark": True,
+        "description": "Candidate 1.5M two-slot Q4-V pool (768K/slot x 2, Q8_0 K + Q4_0 V; adopt only after fresh Spark benchmark)",
     },
     "2m_2slot_q4v": {
         "ctx_total": 2_097_152,
@@ -310,7 +318,9 @@ LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
         "ctk": "q8_0",
         "ctv": "q4_0",
         "yarn": False,
-        "description": "Two full 1M slots (2M total pool, Q8_0 K + Q4_0 V, MTP n-max 2)",
+        "measured_on_spark": False,
+        "requires_live_benchmark": True,
+        "description": "Candidate two-slot 2M pool (1M/slot x 2, Q8_0 K + Q4_0 V; adopt only after fresh Spark benchmark)",
     },
     "4m_1slot_q4": {
         "ctx_total": 4_194_304,
@@ -318,20 +328,99 @@ LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
         "ctk": "q4_0",
         "ctv": "q4_0",
         "yarn": True,
-        "description": "4,194,304-token YaRN-4x single-slot context (Q4_0 K/V)",
+        "measured_on_spark": False,
+        "requires_live_benchmark": True,
+        "description": "Candidate 4,194,304-token YaRN-4x single-slot profile (Q4_0 K/V; benchmark live on Spark before enabling)",
     },
 }
 
 
-def resolve_serve_profile(name: str = "1.5m_2slot_q4v") -> dict[str, Any]:
+def resolve_serve_profile(name: str = "1m_1slot_q8") -> dict[str, Any]:
     """Resolve an operator serving profile into validated llama-server parameters."""
-    key = str(name or "1.5m_2slot_q4v").strip()
+    key = str(name or "1m_1slot_q8").strip()
     if key not in LLAMA_SERVE_PROFILES:
         raise ValueError(f"Unknown serve profile {key!r}; choose from {sorted(LLAMA_SERVE_PROFILES)}")
     p = dict(LLAMA_SERVE_PROFILES[key])
     p["name"] = key
     p["ctx_per_slot"] = int(p["ctx_total"]) // max(1, int(p["parallel"]))
     return p
+
+
+def verify_profile_adoption_receipt(
+    profile_name: str,
+    receipt: dict[str, Any] | str | Path | None,
+    *,
+    min_mem_avail_gib: float = 12.0,
+    min_decode_tps: float = 10.0,
+) -> dict[str, Any]:
+    """Gate adopting any 2-slot or 4M serving profile on a real live Spark benchmark receipt."""
+    prof = resolve_serve_profile(profile_name)
+    if not prof.get("requires_live_benchmark"):
+        return {"eligible": True, "profile": prof["name"], "reasons": [], "baseline_default": True}
+
+    data: dict[str, Any] | None = None
+    if isinstance(receipt, dict):
+        data = receipt
+    elif receipt is not None:
+        rp = Path(receipt)
+        if rp.is_file():
+            try:
+                data = json.loads(rp.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                return {"eligible": False, "profile": prof["name"], "reasons": [f"unreadable_receipt:{exc}"]}
+
+    if not isinstance(data, dict):
+        return {
+            "eligible": False,
+            "profile": prof["name"],
+            "reasons": ["missing_live_spark_benchmark_receipt"],
+        }
+
+    profiles_map = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
+    rec = profiles_map.get(prof["name"])
+    if not isinstance(rec, dict):
+        return {
+            "eligible": False,
+            "profile": prof["name"],
+            "reasons": [f"profile_not_measured_in_receipt:{prof['name']}"],
+        }
+
+    reasons: list[str] = []
+    if not rec.get("health_ok"):
+        reasons.append("server_did_not_reach_healthy_200")
+    actual_ctx = int(rec.get("advertised_n_ctx") or 0)
+    if actual_ctx < int(prof["ctx_per_slot"]):
+        reasons.append(f"advertised_n_ctx_{actual_ctx}_below_expected_{prof['ctx_per_slot']}")
+    actual_slots = int(rec.get("advertised_total_slots") or 0)
+    if actual_slots < int(prof["parallel"]):
+        reasons.append(f"advertised_slots_{actual_slots}_below_expected_{prof['parallel']}")
+    mem_avail = rec.get("mem_available_gib")
+    if not isinstance(mem_avail, (int, float)) or float(mem_avail) < float(min_mem_avail_gib):
+        reasons.append(f"mem_available_gib_{mem_avail}_below_{min_mem_avail_gib}")
+    decode_tps = rec.get("decode_tps")
+    if not isinstance(decode_tps, (int, float)) or float(decode_tps) < float(min_decode_tps):
+        reasons.append(f"decode_tps_{decode_tps}_below_{min_decode_tps}")
+    if rec.get("greedy_exact_match") is not True:
+        reasons.append("greedy_exact_match_not_verified")
+    if int(prof["parallel"]) >= 2 and rec.get("parallel_probe_ok") is not True:
+        reasons.append("parallel_2slot_probe_not_verified")
+    if prof.get("yarn") and rec.get("long_ctx_probe_ok") is not True:
+        reasons.append("yarn_4m_probe_not_verified")
+
+    return {
+        "eligible": len(reasons) == 0,
+        "profile": prof["name"],
+        "reasons": reasons,
+        "measured": {
+            "advertised_n_ctx": actual_ctx,
+            "advertised_total_slots": actual_slots,
+            "mem_available_gib": mem_avail,
+            "decode_tps": decode_tps,
+            "greedy_exact_match": rec.get("greedy_exact_match"),
+            "parallel_probe_ok": rec.get("parallel_probe_ok"),
+            "long_ctx_probe_ok": rec.get("long_ctx_probe_ok"),
+        },
+    }
 
 
 def compute_qwen4_kv_and_state_gb(

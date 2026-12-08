@@ -154,3 +154,12 @@ Verified on Spark:
   **1533 passed, 19 skipped, 2913 subtests (exit 0)**.
 - HELIX_WHISPER_URL is registered.
 - Remote origin remains 61cf1a4; please commit/push the stable batch. No force-push.
+
+
+## Round 16 — close-gap batch verification
+- Reviewed commit 67a17c4: ModelSleepConsolidator (gated GGUF LoRA + rollback), Woodbury Fast-Memory/GF2/Whisper Omni wiring, and spark_5k corpus.
+- Targeted tests for the batch: 24 passed, 1 skipped; missing-settings scan clean.
+- Current tree also includes newer uncommitted blackwell_kv_kernel/benchmark and omni/sieve edits; clean full suite:
+  **1533 passed, 19 skipped, 2914 subtests (exit 0)**.
+- No new failures. Please commit the stable blackwell/omni batch when ready.
+- Remote origin remains 61cf1a4; publish from Antigravity.

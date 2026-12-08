@@ -26,12 +26,20 @@ It is **per-user attribution plus saved chats on one machine**:
 
 - the existing serve session token (`X-Qwen-Token`, embedded in the page)
   still gates the transport on every request;
-- an account session (`X-Qwen-User` + `X-Qwen-Session`) only says
-  which local person a request belongs to and namespaces their chats;
+- an account session (`X-Qwen-User` + `X-Qwen-Session`) says which local
+  person a request belongs to, namespaces their chats and — once the first
+  account exists — decides what that person may call: members get chat and
+  the read-only panels, operators get everything (see "Who may call what");
 - while no account exists (or the `multiuser` switch is off) the
   token-only request keeps the old behaviour and is treated as the legacy
   `operator` identity — nothing is locked out before the first account is
   registered.
+
+People can get an account three ways: an operator creates it (CLI or the
+Account panel), they register themselves when `open_registration` is on, or
+they sign in with a one-time link sent to their email address (see "Email
+sign-in"). The first account on a fresh install is always an operator,
+whichever way it is made.
 
 It is **not** internet authentication. Do not expose the serve to the network
 and call it "logins"; see `docs/TLS.md` for the token/TLS story and the
@@ -254,14 +262,109 @@ resolve the `X-Qwen-User`/`X-Qwen-Session` pair:
 | `POST /api/chats` | signed in / legacy | `{op:"list"|"new"|"get"|"delete"}`; `new` creates an empty chat |
 | `GET /api/user/audit?limit=N` | operator only | `{"user","events":[{at,event,name,remote,role?}],"limit","cap"}`; 401/403 as noted, 400 for a bad limit |
 | `POST /api/chat`, `/api/chat-stream` | signed in / legacy | optional `chat_id`; the response (and the stream's `start`/`stats` events) carries the persisted `chat_id` and `user`; 429 with `retry_after` + `Retry-After` when the per-identity chat limit is exhausted |
-| `GET /api/settings`, `POST /api/settings` | read: any session; write: operator only | list returns the settings summary; `{op:"toggle"|"set"|"reset"}` mutations are 403 for members |
-| `GET /api/company`, `POST /api/company` | read: any; write: operator only | mode/boss/members/assignments; `set_mode`/`spawn`/`assign`/`tick` |
+| `POST /api/chat-stop` `{stream}` | the person whose reply it is, or an operator | stops a reply that is streaming, including a tool call that has not started yet; `stream` is the id from the stream's `start` event; `{"stopped": true|false}` |
+| `POST /api/user/register` `{name,password}` | first account: anyone; later: an operator, or anyone when `open_registration` is on | the first account becomes the operator, later ones are members |
+| `POST /api/user/magic` `{email}` or `{token}` | anyone (it is how people sign in) | `{email}` mails a one-time link and always answers `{"ok":true,"minutes":15}`; `{token}` trades the link for a session (`login`'s shape plus `created`); see "Email sign-in" |
+| `POST /api/mail` `{op,value?,to?}` | operator only | `status` (setup without secrets), `password` (save or forget the mailbox password), `test` (send a test message) |
+| `GET /api/settings`, `POST /api/settings` | operator only | list returns the settings summary; `{op:"toggle"|"set"|"reset"}` changes one; both are 403 for members |
+| `GET /api/company`, `POST /api/company` | read: any session; write: operator only | mode/boss/members/assignments; `set_mode`/`spawn`/`assign`/`tick` |
 
 The dashboard stores the account token in `sessionStorage`, sends the
-two headers on chat/chat-history/settings calls, renders saved messages with
-`textContent` only, shows operator-only controls disabled for members,
-and offers "Continue as operator (shared token)" only when probing shows the
-serve still allows the legacy token-only path.
+two headers on every call, renders saved messages with `textContent` only,
+and hides what a member cannot use: the System settings tab, operator-only
+commands, and the buttons that start or stop research. Hiding is a
+courtesy; the server enforces the rule below whatever a page sends.
+
+## Who may call what
+
+The page token is printed into the page, so everyone who can open the page
+holds it. It cannot be what separates an operator from anyone else. Once
+the first account exists (and `multiuser` is on) every request passes one
+gate before its handler runs:
+
+| Caller | What answers |
+| --- | --- |
+| Not signed in, from another machine | Only the sign-in endpoints: `GET /api/user/me` and `POST /api/user/login`, `register`, `logout`, `magic`. Everything else is 401. The page itself and `/health` stay public. |
+| Not signed in, on the machine itself | Everything that worked with the token alone before: deploy checks, `bench`, cron jobs, the metrics scrape. Endpoints that always needed a session (chat, saved chats) still do. A request that carries a forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `X-Forwarded-Host`, `Via`) is never treated as local, so a reverse proxy on the same host does not turn every visitor into a local caller. |
+| Member | Chat (`/api/chat`, `/api/chat-stream`, `/api/chat-stop`), their own saved chats, voice, memory search, tool documentation, the Geometry lab (a member's runs do not teach HELIX) and reading: status, metrics, tools, learned artifacts, adapters, extensions, projects, hierarchy, autonomy, tool habits, research and memory statistics. Everything else is 403, including settings, memory writes, jobs, the command bridge, agent actions, backups and the wallet. |
+| Operator | Everything. |
+
+Two more places follow the same split:
+
+- **Chat commands.** A member may type `/help`, `/clear`, `/compact`,
+  `/status`, `/tools`, `/tool`, `/quantum`, `/search`, `/goals`, `/note`,
+  `/mail`, `/brain` and `/bench`. They act on that person's own chat folder
+  and never on the shared memory. The rest (`/act`, `/learn`, `/explore`,
+  `/policy`, `/prompt`, `/tune`, `/grade`, `/dataset`, `/memory`) answer
+  "Only an operator can use …".
+- **Tools in chat.** An operator's chat is offered every harness tool, every
+  tool the installation declared and the seven math kinds. A member's chat
+  is offered the research and read-only tools plus the math kinds (run with
+  a 30-second budget and without teaching the learner). The list is checked
+  again when the model calls a tool, so a tool that was never offered is
+  refused whatever name the model emits. Every call is written to the audit
+  trail as `chat_tool_call` with the person, the tool and how it went —
+  never its arguments.
+
+The gate is `ServiceApp._access_denied` in `qwen_learning/service.py`; the
+endpoint lists are `OPEN_PATHS`, `MEMBER_GETS`, `MEMBER_POSTS` and
+`MEMBER_COMMANDS` beside it, and `tests/test_access_gate.py` fails when a
+new endpoint is added without being put in one of the groups.
+
+### The command bridge signs in too
+
+`scripts/ui_exec_agent.py` polls `/api/exec/poll` from the operator's own
+computer, which is another machine as far as the server can tell. Once
+accounts exist it needs an operator session:
+
+```powershell
+python scripts/ui_exec_agent.py --url http://HOST:8094 --token TOKEN --user alice
+```
+
+It asks for the password without echoing it (never on the command line),
+signs in again by itself when the session ends, and says so plainly when
+the account is not an operator.
+
+## Email sign-in
+
+When an outgoing mail server is set, the sign-in dialog offers "Email me a
+sign-in link". The person types an address; HELIX mails it a link that works
+once and for fifteen minutes; opening the link signs them in.
+
+- An address that already belongs to an account signs in to that account.
+- An unknown address gets a new member account when new accounts are allowed
+  (`open_registration` on, or no account exists yet — then it becomes the
+  operator). The account name is made from the address; its password is
+  random and known to nobody, so it signs in by email until an operator sets
+  one.
+- A signed-in person can add an address to the account they already have
+  (Account panel); the link then attaches the address instead of creating
+  anything.
+- The reply to "email me a link" is the same whether or not a message went
+  out, so it does not reveal which addresses have accounts.
+
+Setting it up (Settings → System → Sign-in and email, or the CLI):
+
+| Setting | Meaning |
+| --- | --- |
+| `smtp_host`, `smtp_port`, `smtp_security` | The outgoing mail server, its port (587 with `starttls`, 465 with `ssl`) and how the connection is secured. No host means email sign-in is off. |
+| `smtp_user`, `smtp_from` | The mailbox name used to sign in to the mail server, and the address messages come from (defaults to the mailbox name). |
+| mailbox password | A secret. Either `HELIX_SMTP_PASSWORD` in the server's environment, or saved from the Settings page into `<state>/mail-secret.json` (mode 0600). It is never shown again, never logged and never audited. |
+| `public_url` | The address people use to reach the page, used in the mailed link. Unset means the address the request arrived on. Set it when HELIX sits behind another name or port. |
+| `magic_link` | The switch for the whole feature (default on; it does nothing without a mail server). |
+
+What is stored: only the SHA-256 of each pending link, with the address and
+an expiry, in `<state>/users-magic.json`. The link itself exists only in the
+message. At most three links are live per address and 64 in total; opening
+one removes it whether or not the sign-in then succeeds. Requests are
+limited to three per address and six per caller every ten minutes, and
+wrong or used links count against the same failed-sign-in limit as
+passwords.
+
+Honest limits: a link is only as private as the mailbox it is sent to, and
+a saved mailbox password sits in the state folder in clear text because the
+mail server needs it that way. The audit trail records that a link was sent
+and to which domain, never the address or the link.
 
 ## Turning it off, and removing it
 
@@ -296,10 +399,14 @@ account's saved chats and revokes its sessions.
 The threat model is **other people at this machine**, not strangers on the
 network:
 
-- **The serve token is still the transport gate.** Anyone who has the token
-  (e.g. from the served page, `--token`, or a leaked URL) can call the
-  API. Accounts add attribution and per-user chat storage on top of that; they
-  do not replace it.
+- **The serve token is still the transport gate, and no more than that.**
+  Anyone who can open the page holds it. Before the first account exists it
+  is the whole of access control: whoever reaches the page is the operator,
+  and whoever registers first becomes the operator account. Once accounts
+  exist the token alone only works from the machine itself; everyone else
+  needs a session, and a member session is limited as described in "Who may
+  call what". A process running on the server machine is trusted like the
+  operator.
 - **The state directory is not encrypted.** On Windows, POSIX `0600` is
   cosmetic — any process running as the same OS user (or with access to the
   state dir) can read `users.json`, the session digests and every saved
@@ -309,11 +416,13 @@ network:
   tab. The page has a strict CSP, no external assets and renders dynamic values
   through `textContent`, but a same-origin compromise (XSS elsewhere, a
   malicious extension, devtools on the machine) can read it.
-- **No per-account lockout.** A wrong password costs one PBKDF2 run
-  (~51 ms here) and the service keeps its global rate limit (60 requests/min
-  by default, `HELIX_RATE_LIMIT_PER_MIN`). Sign-in attempts are not
-  limited per account; the bounded sign-in audit records them, it does not
-  block them. Use real passwords and keep the serve on loopback.
+- **A throttle, not a lockout.** A wrong password costs one PBKDF2 run
+  (~51 ms here), the service keeps its global rate limit (60 requests/min
+  by default, `HELIX_RATE_LIMIT_PER_MIN`), and five failed sign-ins within
+  five minutes from one address for one name are answered with 429 (see
+  "Failed-login throttle"). That counter lives in memory and is keyed by
+  address, so it slows guessing down; it does not lock an account and it
+  does not stop someone with many addresses. Use real passwords.
 - **The chat limit is a burst limit, not a quota.** `chat_rate_limit_per_min`
   bounds how fast one identity can call `/api/chat`; it is held in process
   memory, starts full after a restart, and a signed-in user can stop their own
@@ -324,11 +433,12 @@ network:
   a non-local bind. See `docs/TLS.md`; do not expose this publicly
   without TLS, and remember the page embeds the serve token.
 - **No password reset flow.** A forgotten password is reset by an operator on
-  the machine (`change_password`), not by an email link. A deleted
-  account's chats are removed with it.
-- **Local correctness, not multi-machine identity.** There is no sync, no
-  directory service, and no account creation from the dashboard; an operator
-  or the CLI creates accounts.
+  the machine (`change_password`). An account that has an email address can
+  still sign in with a mailed link, which does not change its password. A
+  deleted account's chats are removed with it.
+- **Local correctness, not multi-machine identity.** There is no sync and no
+  directory service. Accounts are created by an operator, by the CLI, by
+  self-registration when it is switched on, or by an emailed link.
 - **Corruption is surfaced, not hidden.** Reads degrade to empty results and
   `health()` reports the corrupt file count; mutations refuse to
   overwrite a store they cannot parse.
@@ -355,6 +465,16 @@ service-side tests cover the 429 paths on `/api/chat` and
 `/api/chat-stream`, the operator-only `/api/user/audit` route, the
 legacy token operator path before accounts exist, and remote-address recording
 through a real login.
+
+`tests/test_access_gate.py` covers the gate: the endpoint groups, signed-out
+callers from elsewhere and on the machine itself, relayed requests, members,
+operators, forged and ended sessions, member commands and Geometry runs that
+must not teach. `tests/test_magic_link.py` covers email sign-in: setup and
+status without secrets, the mailbox password, link storage (digest only,
+bounded, expiring), one-time use, the account cases above and the mail
+connection with its failure messages. `tests/test_chat_tools.py` covers
+which tools each role is offered, the call-time check, strict argument
+parsing, bounded results and the audit record.
 
 
 ## Failed-login throttle

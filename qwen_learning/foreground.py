@@ -56,11 +56,39 @@ def release(state_dir, *, token: str | None = None,
         return False
     if source is not None and payload.get("source") != source:
         return False
+    return _remove_lease(_path(state_dir), payload)
+
+
+def _remove_lease(path, payload) -> bool:
+    """Delete the lease file, tolerating a reader that briefly holds it open.
+
+    On Windows a concurrent active() read (the yielding watcher polls it) keeps
+    a handle on the file for a moment, and unlink then raises PermissionError
+    (WinError 32). The reader closes within microseconds, so a short retry
+    almost always wins; if it somehow does not, overwrite the lease with an
+    already-expired copy so active() stops reporting it and a later call
+    removes the husk. Either way the lease is effectively released.
+    """
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
     try:
-        _path(state_dir).unlink()
-    except FileNotFoundError:
-        return False
-    return True
+        expired = {"source": payload.get("source"), "expires": round(time.time() - 1, 3),
+                   "pid": os.getpid(), "token": payload.get("token")}
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(expired, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(path)  # atomic; active() now sees it expired even if the husk lingers
+        return True
+    except OSError:
+        return False  # the stale lease will expire on its own TTL
 
 
 def active(state_dir, *, now: float | None = None) -> dict | None:

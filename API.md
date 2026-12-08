@@ -26,7 +26,8 @@ no dedicated key is configured, subject to the active user-session policy.
 | POST | /api/solve | {prompt, learn, explore, meta} | Model-proposed pattern fit with held-out verification. |
 | POST | /api/auto | {prompt, ...} | Solve with memory-guided routing. |
 | POST | /api/chat | {messages, model?, chat_id?, temperature?, images?, use_research?} | Send conversation history and the latest turn. Temperature ranges from 0 to 2. Supply up to four base64 PNG, JPEG or WebP attachments totaling 4 MiB for the latest turn. History stores text. Optional public notebook grounding adds relevant excerpts for this request. |
-| POST | /api/chat-stream | Same as /api/chat | SSE events carry the chat ID, text deltas, timing and token counts. A submitted slash command returns a command event. |
+| POST | /api/chat-stream | Same as /api/chat plus optional `thinking` and `tools` booleans | SSE events carry the chat ID, the model's thinking, text deltas, any tool calls, timing and token counts (see "The chat stream"). A submitted slash command returns a single command event. |
+| POST | /api/chat-stop | {stream} | Stop a reply that is streaming, including a tool call that has not started running yet. `stream` is the id from that stream's `start` event. Only the person whose reply it is, or an operator, may stop it; `{"stopped": true|false}`. Lock-free, so it answers while the reply is still streaming. |
 | GET | /api/research?q=… | – | Current run state, latest cited finding and optional notebook matches. |
 | POST | /api/research | {op, topic?, interval_seconds?} | Operator actions are `once`, `start` and `stop`. A seed topic is optional. Continuous runs accept a 10–86,400 second interval, default 300, and resume across process restarts. |
 | POST | /api/vision | {prompt, images, source} | Multimodal chat: 1-4 base64 png/jpg/webp images + prompt as OpenAI-style content parts. The optional source URL fetches one live camera frame through the observe action (http, local/LAN hosts, 8 MiB cap) and chains it into the call automatically - observe -> vision in one command; the response carries vision_source. |
@@ -37,7 +38,7 @@ no dedicated key is configured, subject to the active user-session policy.
 | POST | /api/exec/request | {command, target, mode} | Queue one command for the operator bridge (1-2000 chars; target ui or local; mode ask or auto, default ask). The harness never executes it. |
 | POST | /api/exec/result | {id, result} | The bridge posts {exit_code, stdout, stderr}; recorded in exec-results.jsonl (32k per stream). |
 | GET | /api/metrics | — | Service counters (requests per endpoint, streams, failures, receipts verified, jobs by kind). |
-| GET | /api/tools | — | One-line catalog of all seven tool kinds (the context-free default). |
+| GET | /api/tools | — | One-line catalog of the math tool kinds, plus (under `harness`/`extensions`/`chat`) the harness and declared tools and whether the calling account's chat may use each one. |
 | GET | /api/learned | — | The learned-artifact ledger: every policy/evidence/dataset/adapter artifact in the state directory with status, gate, bounded summary and counts. Read-only and tolerant (absent/corrupt files are reported, never raised). |
 | GET | /api/adapters | — | Read-only LoRA adapter registry for the state directory: bounded artifacts (id, label, absolute gguf_path, gguf_sha256, size_bytes, report_count, latest_report with status, deployed:false, gate.promote, at, selected_scale, scale_policy) plus activation (active_artifact, scale, at, report_id) and counts. Same token gate and 503 contract as /api/learned. There are deliberately no adapter POST routes: evaluation needs a live server with the GGUF preloaded, and activation/rollback are operator-run llama.cpp restarts recorded by the operator CLI (python -m qwen_learning adapter mark-activated / mark-rolledback); see docs/ADAPTERS.md. |
 | GET | /api/ui-extensions | — | Agent-declared dashboard panels from the bounded, audited extension registry: sanitized id/title/refresh_seconds plus items {label, endpoint, path}. Read-only and token-gated; each endpoint is one of the fixed read-only allowlist (/api/status, /api/learned, /api/projects, /api/audit, /api/memory/stats, /api/metrics), path is a dotted field extractor (e.g. counts.total; empty means the whole response), and the dashboard renders every value as text. Missing/corrupt declarations are honestly absent; a missing registry module or unexpected failure is a 503 JSON error. |
@@ -63,12 +64,15 @@ no dedicated key is configured, subject to the active user-session policy.
 | POST | /api/game-study | {} | Replay the game learner strategies with exact verified scores. |
 | GET | /api/wallet | — | Operator wallet status: enabled/network/address; no network call and never the WIF. Honest {"enabled": false, ...} unless HELIX_WALLET_ENABLED=on. |
 | POST | /api/wallet | {op, to, satoshis, memo, request_id} | Operator-only wallet: op in status, pending, balance, request, approve. Token-gated, OFF by default, testnet by default; request is bounded by dust (546 sat) and the cap (HELIX_WALLET_MAX_SATOSHIS, default 10000); approve signs in ask mode and returns signed_hex (no broadcast unless HELIX_WALLET_AUTO_SPEND=on). No harness tool or chat command reaches it. |
-| GET | /api/user/me | — | Local identity: {logged_in, name, role, legacy}; login_required when accounts exist, multiuser is on and no valid session was sent. Token-only requests are the legacy "operator" while no accounts exist. |
-| POST | /api/user/login | {name, password} | Local username/password login: PBKDF2-HMAC-SHA256 verified, returns {ok, user, role, token, expires_at}. The token is sent back as X-Qwen-Session with X-Qwen-User; 401 on bad credentials. Accounts are state-scoped and created by the operator CLI (python -m qwen_learning users add NAME). |
+| GET | /api/user/me | — | Local identity: {logged_in, name, role, legacy, email?} plus {registration_open, open_registration, magic_link, can_register} so the sign-in dialog knows what to offer. login_required when accounts exist, multiuser is on and no valid session was sent. Token-only requests are the legacy "operator" while no accounts exist. |
+| POST | /api/user/login | {name, password} | Local username/password login: PBKDF2-HMAC-SHA256 verified, returns {ok, user, role, token, expires_at}. The token is sent back as X-Qwen-Session with X-Qwen-User; 401 on bad credentials. Five failed attempts for one name from one address in five minutes return 429 with retry_after. |
+| POST | /api/user/register | {name, password} | Create an account (password 8–200 chars). The first account on a fresh store is the operator; later ones are members. Open to anyone when no account exists yet or `open_registration` is on, otherwise operator-only. |
+| POST | /api/user/magic | {email} \| {token} | Email sign-in. {email} mails a one-time link (that adds the address to the signed-in account, when there is one) and always answers {ok, minutes} so it never reveals who has an account; {token} trades the link for a session (login's shape plus `created`). Needs an outgoing mail server; see docs/USERS.md. |
+| POST | /api/mail | {op, value?, to?} | Operator-only outgoing-mail tools: `status` (setup without secrets), `password` (save or forget the mailbox password; never echoed or audited), `test` (send a test message). |
 | POST | /api/user/logout | {} | Revoke the current X-Qwen-Session token. |
 | GET | /api/chats?limit=N | — | The logged-in user's saved chats (newest first, 1-100, default 20); 401 when a login is required. |
 | POST | /api/chats | {op, chat_id?, limit?} | op list | new | get | delete on the calling user's own chats. New chats are empty; a chat is created automatically by the first chat turn when none is supplied. |
-| GET | /api/settings | — | Every runtime feature switch with effective value, source (override/env/default), kind, scope and description. Read-only for members; secrets only ever show "set"/"unset". |
+| GET | /api/settings | — | Every runtime feature switch with effective value, source (override/env/default), kind, scope and description. Operator-only; secrets only ever show "set"/"unset". |
 | POST | /api/settings | {op, name, value?} | Operator-only: op set | toggle | reset on a registered switch (validated kind/bounds, atomic <state>/settings.json, audited, applied to the running process). |
 | GET | /api/company | — | Company coordination state: effective/stored mode, boss, hierarchy members (instance/role/tier/parent/raw), assignments and counts. |
 | POST | /api/company | {op, ...} | Operator-only: set_mode {mode}, spawn {name?, parent?, tier?} (raw named worker instance), assign {to, task} (delivered via the mailbox), tick (advance progress). |
@@ -105,8 +109,63 @@ The chat accepts commands that either the user or the model can emit
 (intercepted before any upstream call): /clear, /compact, /learn,
 /policy LAYER DELTA, /brain, /status, /bench, /dataset, /goals, /act,
 /search, /tools, /tool KIND, /memory policy|pick ID|propose {...}, /quantum cost N | shor N [A] | lattice {...}, /prompt propose DELTA | list | baseline W JOBS | promote ID, /help. /tune NAME KIND BAND | apply NAME KIND BAND VALUE | grades /grade ID 0|1
+A message is treated as a command only when, after leading spaces, it matches
+`^/[a-z]+(\s|$)` — so a file path or a fraction like `/3` goes to the model as
+an ordinary message. A member may use the read-only and own-folder commands
+(/help, /clear, /compact, /status, /tools, /tool, /quantum, /search, /goals,
+/note, /mail, /brain, /bench); the rest answer "Only an operator can use …".
 The rolling chat context lives in chat-context.json;
 /clear drops it and /compact archives it into memory.
+
+## The chat stream
+
+`POST /api/chat-stream` returns Server-Sent Events. Every frame is additive;
+a client that only reads `delta` still gets the whole answer.
+
+| Event | Data | When |
+|---|---|---|
+| start | {status, chat_id, user, stream, tools, role} | First. `stream` is the id to pass to /api/chat-stop. |
+| budget | {prompt_tokens, limit, …} | Once, after the prompt is measured, before generation. |
+| reasoning | {text} | The model's thinking, as it is produced (shown above the answer). |
+| delta | {text} \| raw text | A piece of the answer. Between two model rounds a `"\n\n"` delta separates them so saved text, page and the next request agree. |
+| tool_call | {id, name, arguments} | The model asked to run a tool. |
+| tool_result | {id, name, ok, preview, elapsed_ms} | That tool's outcome (the full result goes back to the model, a readable preview to the page). |
+| status | {phase, elapsed, tokens} | About once a second when nothing else is flowing (reading the prompt, a tool still running), so the page knows the turn is alive. |
+| stats | {tokens_per_second, elapsed_seconds, tokens, …} | Last, on success: honest totals over generation time, tool-call generation included. |
+| error | {error} | The turn failed (upstream error text is surfaced, not hidden). |
+| command | {command_result, status, user, chat_id} | A slash command was run instead of a completion; the only frame in that case. |
+
+## Who may call what
+
+The page token (`X-Qwen-Token`, embedded in the page) gates transport but is
+held by everyone who can open the page, so it is not the operator boundary.
+Once the first account exists and `multiuser` is on, every request passes one
+gate before its handler runs:
+
+- **Open to anyone:** GET /, /health, /geometry, GET /api/user/me and POST
+  /api/user/login, /api/user/register, /api/user/logout, /api/user/magic.
+- **Signed in (member or operator):** chat, /api/chat-stop, saved chats, voice,
+  memory search, tool docs, the geometry lab (a member's run never teaches),
+  and the read GETs status/metrics/tools/learned/adapters/ui-extensions/
+  extensions/projects/company/autonomy/tool-policy/research/memory-stats.
+- **Operator only:** everything else — settings, mail, memory writes, jobs,
+  solve/auto, organism, the exec bridge, agent actions, policy, backup/restore,
+  schedule, projects writes, the wallet, and GET /api/settings, /api/audit,
+  /api/user/audit, /api/wallet, /metrics.
+- **The machine itself** (loopback, no forwarding header) keeps working with
+  the token alone for deploy checks, the bench and cron, except endpoints that
+  always required a session (chat, saved chats).
+
+The gate is `ServiceApp._access_denied`; the groups are `OPEN_PATHS`,
+`MEMBER_GETS`, `MEMBER_POSTS`, `MEMBER_COMMANDS`. A refused request is 401
+(sign in) or 403 (not an operator) and never reaches the handler or the busy
+lock. docs/USERS.md has the full table and the email-sign-in setup.
+
+Endpoints that keep their own state under their own lock (sign-in, saved
+chats, settings, research, voice, media, tool docs, email, mail) answer while
+a reply is streaming; the model/solver endpoints are single-flight and return
+`409 {"error": "HELIX is busy with another request. Try again in a moment."}`
+when one is already running.
 
 ## Context budget (the 1M window)
 
@@ -200,6 +259,12 @@ dashboard shows them live.
 - Loopback bind accepts only local Host headers.
 - 0.0.0.0 bind requires the pre-shared token on every request.
 - CSRF-style Origin/Sec-Fetch-Site checks stay on in both modes.
+- The page token gates transport but is not the operator boundary once
+  accounts exist: a signed-in member reaches only chat and the read-only
+  panels, and only a caller on the machine itself keeps the token-only path
+  (see "Who may call what"). A forwarding header (X-Forwarded-For and the
+  like) means the request is not local, so a same-host proxy cannot turn
+  visitors into local callers.
 - Chunked bodies are disabled; bodies are bounded; JSON forbids NaN,
   infinity, and duplicate keys.
 - Receipts are sealed with HMAC and verified independently of the solver.

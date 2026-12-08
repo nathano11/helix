@@ -21,19 +21,23 @@ def serve_browser():
         create_user("reader", "browser-fixture-only", "operator", state_dir=directory)
         model = Mock(model="test-model", base_url="http://127.0.0.1:8091")
 
-        def reply(messages, *, temperature, **_kwargs):
+        def reply(messages, *, temperature=0, **_kwargs):
             if temperature != 0.37:
                 raise ValueError("Saved temperature did not reach the model.")
-            if len(messages) == 1:
-                parts = messages[-1]["content"]
-                assert any(p["type"] == "text" and "Browser attachment content" in p["text"] for p in parts)
-                assert any(p["type"] == "image_url" and p["image_url"]["url"].startswith("data:image/") for p in parts)
-                text = "Browser smoke reply"
-            elif any(msg.get("content") == "Browser smoke reply" for msg in messages):
+            # Tools-on chat prepends a system prompt (and passes a tools kwarg),
+            # so the turns are found by role, not by position/length.
+            said = [m.get("content") for m in messages if m.get("role") == "assistant"]
+            if "Browser smoke reply" in said:
                 text = "Conversation retained."
             else:
-                raise ValueError("Model received unexpected conversation contents.")
-            return [{"delta": text, "stream_used": True, "finish_reason": "stop"}]
+                parts = [m for m in messages if m.get("role") == "user"][-1]["content"]
+                assert isinstance(parts, list), "the attachment turn should carry content parts"
+                assert any(p.get("type") == "text" and "Browser attachment content" in p.get("text", "")
+                           for p in parts), "attachment text missing from the model transcript"
+                assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/")
+                           for p in parts), "attachment image missing from the model transcript"
+                text = "Browser smoke reply"
+            return [{"delta": text, "finish_reason": "stop", "usage": None, "stream_used": True}]
 
         model.chat_stream.side_effect = reply
         app = ServiceApp(Workflow(directory, client=model), token="test-token")

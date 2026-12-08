@@ -54,6 +54,41 @@ class ForegroundTests(unittest.TestCase):
             self.assertIsNone(foreground.active(state))
             self.assertFalse(foreground.release(state, source="gpu-tune"))
 
+    def test_release_retries_a_locked_file_then_succeeds(self) -> None:
+        # On Windows a concurrent active() read holds the lease open for a
+        # moment and unlink raises PermissionError; release must retry, not fail.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            foreground.activate(state, "inference", ttl=60)
+            real_unlink = Path.unlink
+            calls = {"n": 0}
+
+            def flaky_unlink(self, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise PermissionError(32, "in use by another process")
+                return real_unlink(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", flaky_unlink):
+                self.assertTrue(foreground.release(state))
+            self.assertGreaterEqual(calls["n"], 3)
+            self.assertIsNone(foreground.active(state))
+
+    def test_release_expires_the_lease_in_place_when_it_can_never_unlink(self) -> None:
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            foreground.activate(state, "inference", ttl=60)
+
+            def always_locked(self, *args, **kwargs):
+                raise PermissionError(32, "in use by another process")
+
+            with mock.patch.object(Path, "unlink", always_locked):
+                self.assertTrue(foreground.release(state))
+            # The husk may linger, but it now reads as expired, so no lease is active.
+            self.assertIsNone(foreground.active(state))
+
 
 class _Generating:
     """A model client double: generates until released, or until hung up on."""
@@ -285,7 +320,11 @@ class CancellableCompletionTests(unittest.TestCase):
         foreground.release(state, token=lease["token"])
         worker.join(30)
         self.assertEqual(outcome["choices"][0]["message"]["content"], "done")
-        self.assertEqual(wrapped.interruptions, 1)
+        # The background call was cut off at least once while a chat held the
+        # lease, then recovered. The exact count is timing-dependent (a lease
+        # read can still see the lease on the first retry poll), so it is not
+        # pinned to 1: the contract is "yields to a chat, then finishes".
+        self.assertGreaterEqual(wrapped.interruptions, 1)
 
 
 if __name__ == "__main__":

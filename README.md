@@ -1,6 +1,6 @@
 # HELIX — organism workspace
 
-HELIX wraps a local Qwen server with chat, a public-source research notebook, numerical solvers and an OpenAI-compatible inference API. The chat workspace keeps conversation, attachments, commands and the menu on screen. Open the menu for temperature, history, research, benchmarks and other tools.
+HELIX wraps a local Qwen server with chat, a public-source research notebook, numerical solvers and an OpenAI-compatible inference API. The chat workspace keeps conversation, attachments, commands and the menu on screen. Replies stream as they are written — the model's thinking first, then the answer — and a small meter shows tokens per second and how much of the context window the conversation is using. When tools are switched on the model can search the web, read a page, recall stored memory, run the exact solvers and inspect or operate HELIX itself; each tool call and its result show inline. Open the menu for settings, saved chats, research and the other panels.
 
 Choose **Menu → Research** to run one question or start continuous exploration. Leave the topic blank to let Qwen choose. Each cycle plans two searches, compares the retrieved excerpts and saves a cited finding and follow-up question. Continuous mode resumes after HELIX restarts and can be stopped from the same panel. Configure SearXNG with `HELIX_SEARXNG_URL`. The notebook and learned search-arm choices persist on disk. Qwen weights follow the separate adapter lifecycle.
 
@@ -180,6 +180,20 @@ for the threat model (this is local attribution, not internet auth - the serve
 session token still gates transport). `HELIX_MULTIUSER` (settings key
 `multiuser`) turns the account requirement off; while no accounts exist the
 legacy shared-token "operator" path keeps working.
+
+Once accounts exist the page token alone no longer makes a caller an operator:
+it is printed into the page, so everyone who opens the page holds it. The
+server sorts each request into **operator** (everything), **member** (chat and
+the read-only panels) or **signed out** (only the sign-in endpoints, except on
+the machine itself, where local scripts and deploy checks keep working with the
+token). People can **register** themselves when `open_registration` is on, and
+**sign in by email** when an outgoing mail server is set (Settings → System →
+Sign-in and email): HELIX mails a one-time link that signs them in and, for a
+new address, makes an account. The first account made any way is the operator.
+The split and the email flow are documented in [docs/USERS.md](docs/USERS.md),
+enforced by `ServiceApp._access_denied`, and covered by
+`tests/test_access_gate.py`, `tests/test_magic_link.py` and
+`tests/test_chat_tools.py`.
 
 **Named raw instances, company structure, full autonomy.** A newly created
 instance is a named **raw (unlearned)** organism: POST /api/projects accepts no

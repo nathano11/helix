@@ -272,10 +272,11 @@ def export_gguf_lora_if_available(
 class ModelSleepConsolidator:
     """Orchestrates Full 2-Stage Sleep Consolidation (Harness Reflexes -> Gated Model Weights)."""
 
-    def __init__(self, state_dir: str | Path = "state") -> None:
+    def __init__(self, state_dir: str | Path = "state", *, omni_learner: OmniContinualLearner | None = None) -> None:
         self.state_dir = Path(state_dir)
         self.ledger = SleepLedger(self.state_dir)
-        self.omni_learner = OmniContinualLearner(self.state_dir)
+        # Share the live OmniContinualLearner instance when provided so sleep NEVER clobbers live bandit updates!
+        self.omni_learner = omni_learner if omni_learner is not None else OmniContinualLearner(self.state_dir)
 
     def run_sleep_cycle(
         self,

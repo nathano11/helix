@@ -24,6 +24,7 @@ from qwen_learning.accel import detect_accel_hardware
 from qwen_learning.qwen_benchmarks import inventory_local_benchmarks
 from qwen_learning.sieve_surgeon_bridge import surgeon_status
 from qwen_learning.spark_omni_brain import SPARK_OMNI_PROFILES, compute_spark_1m_budget
+from qwen_learning.unified_omni_model import estimate_spark_unified_omni_footprint
 
 
 def _probe_rustc() -> dict[str, Any]:
@@ -128,6 +129,7 @@ def main() -> int:
             }
             for k, v in budgets.items()
         },
+        "spark_single_model_unified_omni": estimate_spark_unified_omni_footprint(),
         "docker_files_ok": docker_files_ok,
         "spark_launch_commands": {
             "1_build_blackwell_image": "docker compose -f docker/docker-compose.helix-ultimate.yml build",

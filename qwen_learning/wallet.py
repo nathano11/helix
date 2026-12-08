@@ -238,11 +238,88 @@ def _wif_to_key(wif: str, network: str) -> bytes:
     return key
 
 
+_SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+_SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+
+
+def _secp_add(p1: tuple[int, int] | None, p2: tuple[int, int] | None) -> tuple[int, int] | None:
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % _SECP_P == 0:
+            return None
+        lam = (3 * x1 * x1 * pow(2 * y1, -1, _SECP_P)) % _SECP_P
+    else:
+        lam = ((y2 - y1) * pow(x2 - x1, -1, _SECP_P)) % _SECP_P
+    x3 = (lam * lam - x1 - x2) % _SECP_P
+    y3 = (lam * (x1 - x3) - y1) % _SECP_P
+    return (x3, y3)
+
+
+def _secp_mul(k: int, pt: tuple[int, int] = (_SECP_GX, _SECP_GY)) -> tuple[int, int] | None:
+    res: tuple[int, int] | None = None
+    addend: tuple[int, int] | None = pt
+    kk = k % _SECP_N
+    while kk:
+        if kk & 1:
+            res = _secp_add(res, addend)
+        addend = _secp_add(addend, addend)
+        kk >>= 1
+    return res
+
+
+def _rfc6979_k(priv_int: int, h1: bytes) -> int:
+    import hmac as _hmac
+
+    qlen = 256
+    rlen = 32
+    bx = priv_int.to_bytes(rlen, "big")
+    z = int.from_bytes(h1, "big")
+    if z >= _SECP_N:
+        z -= _SECP_N
+    bh = z.to_bytes(rlen, "big")
+    v = b"\x01" * 32
+    k = b"\x00" * 32
+    k = _hmac.new(k, v + b"\x00" + bx + bh, hashlib.sha256).digest()
+    v = _hmac.new(k, v, hashlib.sha256).digest()
+    k = _hmac.new(k, v + b"\x01" + bx + bh, hashlib.sha256).digest()
+    v = _hmac.new(k, v, hashlib.sha256).digest()
+    while True:
+        v = _hmac.new(k, v, hashlib.sha256).digest()
+        cand = int.from_bytes(v, "big")
+        if 1 <= cand < _SECP_N:
+            return cand
+        k = _hmac.new(k, v + b"\x00", hashlib.sha256).digest()
+        v = _hmac.new(k, v, hashlib.sha256).digest()
+
+
+def _der_int(val: int) -> bytes:
+    raw = val.to_bytes((val.bit_length() + 7) // 8 or 1, "big")
+    if raw[0] & 0x80:
+        raw = b"\x00" + raw
+    return bytes([0x02, len(raw)]) + raw
+
+
 def _pubkey(key: bytes) -> bytes:
-    import ecdsa
-    point = ecdsa.SigningKey.from_string(key, curve=ecdsa.SECP256k1).get_verifying_key().to_string()
-    prefix = b"\x03" if point[32] & 1 else b"\x02"
-    return prefix + point[:32]
+    try:
+        import ecdsa
+        point = ecdsa.SigningKey.from_string(key, curve=ecdsa.SECP256k1).get_verifying_key().to_string()
+        prefix = b"\x03" if point[32] & 1 else b"\x02"
+        return prefix + point[:32]
+    except ImportError:
+        d = int.from_bytes(key, "big")
+        if not 1 <= d < _SECP_N:
+            raise ValueError("private key out of secp256k1 range")
+        pt = _secp_mul(d)
+        assert pt is not None
+        x, y = pt
+        return (b"\x03" if (y & 1) else b"\x02") + x.to_bytes(32, "big")
 
 
 def _dsha256(payload: bytes) -> bytes:
@@ -281,12 +358,25 @@ def sighash_v0(outpoint: bytes, script_code: bytes, amount_sat: int,
 
 
 def sign_digest(key: bytes, digest: bytes) -> bytes:
-    """Deterministic RFC6979 (SHA256) DER signature, no low-S grinding;
+    """Deterministic RFC6979 (SHA256) canonical low-S DER signature;
     the BIP143 test proves it matches Bitcoin's reference signature."""
-    import ecdsa
-    sk = ecdsa.SigningKey.from_string(key, curve=ecdsa.SECP256k1)
-    return sk.sign_digest_deterministic(digest, hashfunc=hashlib.sha256,
-                                        sigencode=ecdsa.util.sigencode_der_canonize) + b"\x01"
+    try:
+        import ecdsa
+        sk = ecdsa.SigningKey.from_string(key, curve=ecdsa.SECP256k1)
+        return sk.sign_digest_deterministic(digest, hashfunc=hashlib.sha256,
+                                            sigencode=ecdsa.util.sigencode_der_canonize) + b"\x01"
+    except ImportError:
+        d = int.from_bytes(key, "big")
+        z = int.from_bytes(digest, "big")
+        k = _rfc6979_k(d, digest)
+        pt = _secp_mul(k)
+        assert pt is not None
+        r = pt[0] % _SECP_N
+        s = (pow(k, -1, _SECP_N) * (z + r * d)) % _SECP_N
+        if s > _SECP_N // 2:
+            s = _SECP_N - s
+        body = _der_int(r) + _der_int(s)
+        return bytes([0x30, len(body)]) + body + b"\x01"
 
 
 # ---------- network ----------

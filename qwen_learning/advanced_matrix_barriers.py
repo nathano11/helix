@@ -366,20 +366,40 @@ class OrthogonalNullspaceProjector:
         return sk.total_rows_seen
 
     @torch.no_grad()
+    def _merge_orthonormal_basis(self, layer_name: str, u_new: torch.Tensor) -> None:
+        """Append ONLY genuinely novel orthogonal directions (sigma > 1e-5) so duplicate tasks never bloat rank!"""
+        if u_new.numel() == 0 or int(u_new.shape[1]) == 0:
+            return
+        u_new_f = u_new.detach().float().cpu()
+        if layer_name in self.bases and int(self.bases[layer_name].shape[1]) > 0:
+            u_old = self.bases[layer_name]
+            u_perp = u_new_f - u_old @ (u_old.T @ u_new_f)
+            u_p, s_p, _vh = torch.linalg.svd(u_perp, full_matrices=False)
+            keep = s_p > 1e-5
+            if not bool(keep.any().item()):
+                return
+            room = max(0, self.max_basis_rank - int(u_old.shape[1]))
+            if room <= 0:
+                return
+            u_add = u_p[:, keep][:, :room]
+            self.bases[layer_name] = torch.cat([u_old, u_add], dim=1).contiguous()
+        else:
+            u_p, s_p, _vh = torch.linalg.svd(u_new_f, full_matrices=False)
+            keep = s_p > 1e-5
+            if not bool(keep.any().item()):
+                self.bases[layer_name] = torch.zeros((int(u_new_f.shape[0]), 0), dtype=torch.float32)
+                return
+            self.bases[layer_name] = u_p[:, keep][:, : self.max_basis_rank].contiguous()
+
+    @torch.no_grad()
     def finalize_stream(self, layer_name: str) -> dict[str, Any]:
         """Merge a layer's O(1)-RAM Frequent-Directions sketch into the orthonormal nullspace basis."""
         sk = self._fd_sketches.pop(layer_name, None)
         if sk is None:
             raise KeyError(f"No active Frequent-Directions stream for layer {layer_name!r}")
         u_new = sk.principal_basis(max_rank=self.max_basis_rank, energy_threshold=self.energy_threshold)
-        if layer_name in self.bases:
-            combined = torch.cat([self.bases[layer_name], u_new], dim=1)
-            q, _r = torch.linalg.qr(combined, mode="reduced")
-            self.bases[layer_name] = q[:, : min(self.max_basis_rank, q.shape[1])].contiguous()
-        else:
-            q, _r = torch.linalg.qr(u_new, mode="reduced")
-            self.bases[layer_name] = q.contiguous()
-        rank_now = int(self.bases[layer_name].shape[1])
+        self._merge_orthonormal_basis(layer_name, u_new)
+        rank_now = int(self.bases[layer_name].shape[1]) if layer_name in self.bases else 0
         return {
             "layer": layer_name,
             "d_in": sk.dim,
@@ -391,27 +411,31 @@ class OrthogonalNullspaceProjector:
 
     @torch.no_grad()
     def record_task_activations(self, layer_name: str, activations: torch.Tensor) -> dict[str, Any]:
-        """Extract principal input subspace of a mastered task and merge via incremental QR."""
+        """Extract principal input subspace of a mastered task and merge via rank-filtered orthogonal complement."""
         x = activations.detach().float().cpu()
         if x.ndim > 2:
             x = x.reshape(-1, x.shape[-1])
         d_in = int(x.shape[1])
         k_req = min(self.max_basis_rank, int(x.shape[0]), d_in)
         _u, s, vh = randomized_svd_fast(x, rank=k_req, oversample=6, n_iter=2)
-        energy = torch.cumsum(s * s, dim=0) / torch.sum(s * s).clamp_min(1e-12)
+        if s.numel() == 0 or float(s[0].item()) <= 1e-12:
+            rank_now = int(self.bases[layer_name].shape[1]) if layer_name in self.bases else 0
+            return {
+                "layer": layer_name,
+                "d_in": d_in,
+                "protected_basis_rank": rank_now,
+                "free_nullspace_dims": d_in - rank_now,
+            }
+        valid = s > (1e-7 * float(s[0].item()))
+        s_v = s[valid]
+        vh_v = vh[valid]
+        energy = torch.cumsum(s_v * s_v, dim=0) / torch.sum(s_v * s_v).clamp_min(1e-12)
         keep_mask = energy <= self.energy_threshold
-        k_keep = min(k_req, int(keep_mask.sum().item()) + 1)
-        u_new = vh[:k_keep, :].T.contiguous()  # (d_in, k_keep)
+        k_keep = min(int(vh_v.shape[0]), int(keep_mask.sum().item()) + 1)
+        u_new = vh_v[:k_keep, :].T.contiguous()  # (d_in, k_keep)
+        self._merge_orthonormal_basis(layer_name, u_new)
 
-        if layer_name in self.bases:
-            combined = torch.cat([self.bases[layer_name], u_new], dim=1)
-            q, _r = torch.linalg.qr(combined, mode="reduced")
-            self.bases[layer_name] = q[:, : min(self.max_basis_rank, q.shape[1])].contiguous()
-        else:
-            q, _r = torch.linalg.qr(u_new, mode="reduced")
-            self.bases[layer_name] = q.contiguous()
-
-        rank_now = int(self.bases[layer_name].shape[1])
+        rank_now = int(self.bases[layer_name].shape[1]) if layer_name in self.bases else 0
         return {
             "layer": layer_name,
             "d_in": d_in,

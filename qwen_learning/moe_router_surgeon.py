@@ -614,7 +614,9 @@ class SelectiveFusedExpertDoRA(nn.Module):
 
     @torch.no_grad()
     def merge_into_base_(self) -> int:
-        """Permanently merge all M selected expert DoRAs back into the 3D fused base tensor."""
+        """Permanently merge all M selected expert DoRAs back into the 3D fused base tensor (idempotent)."""
+        if not self.enabled:
+            return 0
         deltas = self.effective_deltas_fp32()
         for exp_id, dw in deltas.items():
             self.base_weight_3d.data[exp_id].add_(dw.to(device=self.base_weight_3d.device, dtype=self.base_weight_3d.dtype))
@@ -824,10 +826,16 @@ def train_qwen4_moe_grpo(
         for g in range(gen.shape[0]):
             comp_ids = gen[g, prompt_len:]
             valid_len = max(1, int(comp_ids.shape[0]))
-            if pad_id is not None:
+            if eos_id is not None:
+                eos_pos = (comp_ids == eos_id).nonzero(as_tuple=False)
+                if eos_pos.numel() > 0:
+                    valid_len = int(eos_pos[0].item()) + 1
+                elif pad_id is not None and pad_id != eos_id:
+                    non_pad = (comp_ids != pad_id).nonzero(as_tuple=False)
+                    valid_len = (int(non_pad[-1].item()) + 1) if non_pad.numel() > 0 else 1
+            elif pad_id is not None:
                 non_pad = (comp_ids != pad_id).nonzero(as_tuple=False)
-                if non_pad.numel() > 0:
-                    valid_len = int(non_pad[-1].item()) + 1
+                valid_len = (int(non_pad[-1].item()) + 1) if non_pad.numel() > 0 else 1
             seqs.append(gen[g : g + 1, : prompt_len + valid_len])
             text = tokenizer.decode(comp_ids[:valid_len], skip_special_tokens=True)
             r = float(verifier_fn(task, text))

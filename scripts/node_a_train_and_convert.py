@@ -301,15 +301,17 @@ def run_train_lora_gpu(state_dir: Path, *, steps: int = 36, rank: int = 8,
     if not train_path.is_file() or not val_path.is_file():
         raise FileNotFoundError("Run --task train-split-brain first to generate certified train/val episodes")
 
+    from qwen_learning.split_brain_trainer import assign_split  # noqa: PLC0415
+
     train_eps = [json.loads(l) for l in train_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     val_eps = [json.loads(l) for l in val_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    # Strict split hygiene check: refuse any non-train or uncertified record
+    # Strict LIVE canonical split hygiene check: refuse any stale-split, non-train, or uncertified record!
     for ep in train_eps:
-        if ep.get("split") != "train" or not ep.get("certified_exact"):
-            raise ValueError("Refusing non-train or uncertified record in LoRA training")
+        if ep.get("split") != "train" or assign_split(int(ep["n"])) != "train" or not ep.get("certified_exact"):
+            raise ValueError("Refusing stale-split, non-train, or uncertified record in LoRA training")
     for ep in val_eps:
-        if ep.get("split") != "val" or not ep.get("certified_exact"):
-            raise ValueError("Refusing non-val or uncertified record in LoRA validation")
+        if ep.get("split") != "val" or assign_split(int(ep["n"])) != "val" or not ep.get("certified_exact"):
+            raise ValueError("Refusing stale-split, non-val, or uncertified record in LoRA validation")
 
     def _format_pair(ep: dict[str, Any]) -> tuple[str, str]:
         p = ep["optimal_params"]
@@ -349,15 +351,18 @@ def run_train_lora_gpu(state_dir: Path, *, steps: int = 36, rank: int = 8,
             self.base = base
             self.r = r
             self.scaling = alpha / float(r)
+            # fp32 master parameters preserve small gradient updates cleanly on Blackwell bf16 base!
             self.lora_A = nn.Parameter(
-                torch.randn(r, base.in_features, device=base.weight.device, dtype=torch.bfloat16) * (1.0 / math.sqrt(base.in_features))
+                torch.randn(r, base.in_features, device=base.weight.device, dtype=torch.float32) * (1.0 / math.sqrt(base.in_features))
             )
             self.lora_B = nn.Parameter(
-                torch.zeros(base.out_features, r, device=base.weight.device, dtype=torch.bfloat16)
+                torch.zeros(base.out_features, r, device=base.weight.device, dtype=torch.float32)
             )
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return self.base(x) + (x @ self.lora_A.T @ self.lora_B.T) * self.scaling
+            a_c = self.lora_A.to(dtype=x.dtype)
+            b_c = self.lora_B.to(dtype=x.dtype)
+            return self.base(x) + (x @ a_c.T @ b_c.T) * self.scaling
 
     lora_modules: dict[str, LoRALinear] = {}
     for layer_idx, layer in enumerate(model.model.layers):
@@ -425,8 +430,8 @@ def run_train_lora_gpu(state_dir: Path, *, steps: int = 36, rank: int = 8,
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_lora = {}
     for name, mod in lora_modules.items():
-        raw_lora[f"{name}.lora_A"] = mod.lora_A.detach().cpu().contiguous()
-        raw_lora[f"{name}.lora_B"] = mod.lora_B.detach().cpu().contiguous()
+        raw_lora[f"{name}.lora_A"] = mod.lora_A.detach().cpu().to(torch.bfloat16).contiguous()
+        raw_lora[f"{name}.lora_B"] = mod.lora_B.detach().cpu().to(torch.bfloat16).contiguous()
     adapter_path = out_dir / "adapter_bf16.safetensors"
     save_file(raw_lora, str(adapter_path))
 

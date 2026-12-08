@@ -275,7 +275,7 @@ def select_kleinjung_nonmonic_gnfs(
         top_k=int(top_k),
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if lucky is not None:
+    if lucky is not None and int(lucky) > 1 and int(lucky) < n and (n % int(lucky)) == 0:
         chk = verify_factorization_exact(n, [int(lucky), n // int(lucky)])
         return {
             "ok": True,
@@ -486,6 +486,7 @@ def ingest_surgeon_rlvr_episodes(
     ingested = 0
     rejected = 0
     verified_rows: list[dict[str, Any]] = []
+    is_r29 = bool(surgeon_status().get("capabilities", {}).get("round29_non_monic_kleinjung"))
     for ep in episodes:
         if not isinstance(ep, dict):
             rejected += 1
@@ -512,7 +513,6 @@ def ingest_surgeon_rlvr_episodes(
         action = ep.get("action") if isinstance(ep.get("action"), dict) else {}
         engine = str(action.get("engine") or ep.get("engine") or "gnfs_surgeon")
         reward = float(ep.get("verifiable_reward", ep.get("reward", 1.0)))
-        is_r29 = bool(surgeon_status().get("capabilities", {}).get("round29_non_monic_kleinjung"))
         row = {
             "source": "round29:nonmonic_neural_sieve_surgeon" if is_r29 else "round28:neural_sieve_surgeon",
             "split": split,
@@ -626,6 +626,11 @@ class CerebellarSurgeonBank:
     ) -> dict[str, Any]:
         if name not in self.SURGEON_SPECS:
             raise ValueError(f"Unknown surgeon {name!r}; choose from {sorted(self.SURGEON_SPECS)}")
+        y_arr = np.asarray(y_train, dtype=np.float32)
+        exp_out = len(self.SURGEON_SPECS[name]["outputs"])
+        got_out = 1 if y_arr.ndim == 1 else int(y_arr.shape[1])
+        if got_out != exp_out:
+            raise ValueError(f"Surgeon {name!r} expects {exp_out} output(s) {self.SURGEON_SPECS[name]['outputs']}, got {got_out}")
         dim = int(self.SURGEON_SPECS[name]["dim"])
         model = SparseKrylovInt2Model(self.state_dir, name=f"surgeon-{name}", dim=dim, block_size=256)
         tr_csr = featurize_batch_csr(train_records, dim=dim)

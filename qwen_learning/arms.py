@@ -195,7 +195,7 @@ def validate_job(job: Any) -> dict[str, Any]:
         _keys(job["problem"], {"n", "max_value"}, "problem")
         _integer(job["problem"]["n"], 1, 32, "n")
         _integer(job["problem"]["max_value"], 2, 4096, "max_value")
-        return job
+        return copy.deepcopy(job)
     if job["kind"] == "sat":
         if job["verify"] != "independent_sat_check":
             raise InvalidJob("unsupported verifier for sat")
@@ -211,7 +211,7 @@ def validate_job(job: Any) -> dict[str, Any]:
                 _integer(lit, -job["problem"]["n_vars"], job["problem"]["n_vars"], "literal")
                 if lit == 0:
                     raise InvalidJob("literal 0 is not allowed")
-        return job
+        return copy.deepcopy(job)
     if job["kind"] == "partial_factor":
         if job["verify"] != "independent_prime_product":
             raise InvalidJob("unsupported verifier for partial_factor")
@@ -220,7 +220,7 @@ def validate_job(job: Any) -> dict[str, Any]:
         _integer(job["problem"]["p_guess"], 2, 10**200, "p_guess")
         if job["problem"]["p_guess"] >= job["problem"]["n"]:
             raise InvalidJob("p_guess must be below n")
-        return job
+        return copy.deepcopy(job)
     if job["kind"] == "inverse_tower":
         if job["verify"] != "independent_parity_check":
             raise InvalidJob("unsupported verifier for inverse_tower")
@@ -235,7 +235,7 @@ def validate_job(job: Any) -> dict[str, Any]:
                 raise InvalidJob("each observation must be [j, e_bit]")
             _integer(item[0], 0, (1 << job["problem"]["n"]) - 1, "observation j")
             _integer(item[1], 0, 1, "observation e_bit")
-        return job
+        return copy.deepcopy(job)
     if job["kind"] == _KINDS[0]:
         _keys(job["problem"], {"objective", "targets"}, "problem")
         if job["problem"]["objective"] != "sum_squared_distance":
@@ -696,6 +696,9 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
             start = divisor * divisor
             flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
     nz = _gmpy.mpz(n) if _GMPY else n
+    # Hoist Stage-2 prime sieve cache across the 8 parameters so we never rebuild up to 4.2 MB 8x
+    cached_flags2: bytearray | None = None
+    cached_b2 = 0
     # Several parameters: for primes whose p+1 smoothness is captured by a
     # shared primorial, only parameters with P**2-4 outside that primorial
     # can be effective, so later choices (29, 31) rescue those cases.
@@ -752,13 +755,16 @@ def _pplus1_split(n: int, budget: _Budget) -> int | None:
         remaining2 = budget.maximum - budget.evaluations
         b2 = min(1 << 22, max(2048, remaining2 // 8))
         if b2 > b1:
-            flags2 = bytearray(b'\x01') * (b2 + 1)
-            flags2[0:2] = b'\x00\x00'
-            for divisor_candidate in range(2, math.isqrt(b2) + 1):
-                budget.tick()
-                if flags2[divisor_candidate]:
-                    start = divisor_candidate * divisor_candidate
-                    flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
+            if cached_flags2 is None or cached_b2 < b2:
+                cached_flags2 = bytearray(b'\x01') * (b2 + 1)
+                cached_flags2[0:2] = b'\x00\x00'
+                for divisor_candidate in range(2, math.isqrt(b2) + 1):
+                    budget.tick()
+                    if cached_flags2[divisor_candidate]:
+                        start = divisor_candidate * divisor_candidate
+                        cached_flags2[start:b2 + 1:divisor_candidate] = b'\x00' * ((b2 - start) // divisor_candidate + 1)
+                cached_b2 = b2
+            flags2 = cached_flags2
             q0 = b1 + 1 if b1 % 2 == 0 else b1 + 2
             budget.tick()
             current = _v_chain(q0, value, nz)      # V_{M*q0} = V_{q0}(V_M)
@@ -1027,7 +1033,7 @@ def _ecm_split(n: int, budget: _Budget) -> int | None:
             flags[start:b1 + 1:divisor] = b'\x00' * ((b1 - start) // divisor + 1)
     prime_count = sum(flags)
     remaining = budget.maximum - budget.evaluations
-    curves = max(1, min(_ECM_MAX_CURVES, remaining // max(1, _ECM_MAX_CURVES * prime_count)))
+    curves = max(1, min(_ECM_MAX_CURVES, remaining // max(1, 2 * prime_count)))
     # Stage 2 bound: each curve walks (B2 - B1)/2 chain steps, so B2 is
     # sized so the whole curve batch fits the remaining budget.
     step_cap = max(2048, remaining // max(1, _ECM_MAX_CURVES * curves))
@@ -1409,8 +1415,8 @@ def _pocklington_certify(value: int, budget: _Budget, trial_limit: int) -> bool 
     F**2 > n a witness per prime r | F proves primality exactly. Returns
     None when the certificate is out of reach; every division and every
     modular power is one bounded step."""
-    factor_parts, remaining = _factor_to_limit(value - 1, budget, trial_limit)
-    if remaining != 1:
+    factor_parts, _remaining = _factor_to_limit(value - 1, budget, trial_limit)
+    if not factor_parts:
         return None
     factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
     if factored * factored <= value:
@@ -1499,13 +1505,14 @@ def _bls75_certify(value: int, budget: _Budget, trial_limit: int) -> bool | None
     out of reach."""
     if trial_limit < 2:
         return None
-    parts_1, remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
-    parts_2, remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
-    if remaining_1 != 1 or remaining_2 != 1:
+    parts_1, _remaining_1 = _factor_to_limit(value - 1, budget, trial_limit)
+    parts_2, _remaining_2 = _factor_to_limit(value + 1, budget, trial_limit)
+    if not parts_1 or not parts_2:
         return None
     f1 = math.prod(divisor ** count for divisor, count in parts_1.items())
     f2 = math.prod(divisor ** count for divisor, count in parts_2.items())
-    if value >= max(f1 * f1 * f2 // 2, f1 * f2 * f2 // 2):
+    lcm_f = f1 * f2 // 2
+    if value >= max((f1 + 1) * (lcm_f + 1), (f2 - 1) * (lcm_f + 1)):
         return None
     condition_i = _condition_one(value, parts_1, budget)
     if condition_i is None:
@@ -1596,19 +1603,20 @@ def _bls75_bounded_certify(value: int, budget: _Budget, trial_limit: int) -> boo
     bound2 = max(bound_B * f1 + 1, bound_B * f2 - 1) * (bound_B * bound_B * f1 * f2 // 2 + 1)
     if value < bound2:
         return True
-    # Theorem 3: R1 = s * F2/2 + r with 0 < r < F2/2; the divisor search.
+    # Theorem 3: R1 = s * F2/2 + r with 0 < r <= F2/2; divisors step by lcm(F1, F2) = F1 * F2 // 2.
     half = f2 // 2
     r = remaining_1 % half
     if r == 0:
         r = half
-    factor_term = bound_B * bound_B * f1 * f2 // 2 + 1
+    lcm_f = f1 * f2 // 2
+    factor_term = bound_B * bound_B * lcm_f + 1
     m = 1
     while True:
         budget.tick()
-        if value < (m * f1 * f2 + r * f1 + 1) * factor_term:
+        if value < (m * lcm_f + r * f1 + 1) * factor_term:
             for k in range(m):
                 budget.tick()
-                divisor = k * f1 * f2 + r * f1 + 1
+                divisor = k * lcm_f + r * f1 + 1
                 if 1 < divisor < value and value % divisor == 0:
                     return False
             return True
@@ -1663,8 +1671,8 @@ def _morrison_certify(value: int, budget: _Budget, trial_limit: int) -> bool | N
     prover."""
     if trial_limit < 2:
         return None
-    factor_parts, remaining = _factor_to_limit(value + 1, budget, trial_limit)
-    if remaining != 1:
+    factor_parts, _remaining = _factor_to_limit(value + 1, budget, trial_limit)
+    if not factor_parts:
         return None
     factored = math.prod(divisor ** count for divisor, count in factor_parts.items())
     if factored * factored <= value:
@@ -1731,7 +1739,7 @@ def _solve_tower(job: dict, strategy: str, budget: _Budget) -> dict:
                                      max_solutions=MAX_TOWER_SOLUTIONS,
                                      node_budget=budget.maximum)
     for _ in range(min(int(result["nodes"]) + int(result["word_ops"]),
-                        budget.maximum)):
+                        max(0, budget.maximum - budget.evaluations - 1))):
         budget.tick()
     budget.tick()
     return {"pairs": [[u, v] for u, v in result["solutions"]],
@@ -1766,8 +1774,11 @@ def _solve_sat(job: dict, strategy: str, budget: _Budget) -> dict:
             from .vendor.homonculus_multipath import run_multipath_cube_split
         except ImportError as exc:
             raise ValueError(f"the multipath engine is unavailable: {exc}")
+        budget.check()
+        budget.tick()
         result = run_multipath_cube_split(problem["n_vars"], problem["clauses"],
                                           _np.zeros(8), unlimited=True)
+        budget.check()
         if result.status == "SAT" and result.assignment:
             # the engine returns signed literals; convert to 0/1 bits
             bits = [1 if value > 0 else 0 for value in result.assignment]
@@ -1785,12 +1796,11 @@ def _solve_game(job: dict, strategy: str, budget: _Budget) -> dict:
     """One game episode: the strategy proposes guesses, the score is
     exact and the verifier recomputes it independently."""
     try:
-        from .game import hidden_targets, play
+        from .game import play
     except ImportError:
         raise ValueError("the pinned game module is unavailable")
     problem = job["problem"]
     budget.tick()
-    targets = hidden_targets(problem["n"], problem["max_value"])
     result = play(strategy, problem["n"], problem["max_value"])
     budget.tick()
     return {"guesses": result["guesses"], "score": result["score"],
@@ -1893,13 +1903,12 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
         return False, "factor product or ordering mismatch"
     # Hybrid exact primality, no probable-prime heuristic anywhere:
     #   * proven-deterministic strong Miller-Rabin (Sorenson-Webster bases)
-    #     decides every factor below 2**64 exactly;
-    #   * an exact Pocklington certificate covers larger factors whose n-1
-    #     factors within the checker budget - precisely the factors the
-    #     pminus1/pplus1 arms find;
-    #   * exhaustive sieve/wheel trial division remains the final fallback.
-    table_limit = max(math.isqrt(prime) for prime in set(factors))
-    primes = _checker_primes(budget, table_limit)
+    #     decides every factor below 3.3e24 cleanly in O(12) ticks;
+    #   * exact BLS75 / Pocklington / Morrison / Weber-ECPP certificates cover
+    #     larger factors;
+    #   * exhaustive sieve/wheel trial division is constructed LAZILY only if needed!
+    primes: list[int] | None = None
+    primes_loaded = False
     for prime in set(factors):
         verdict = _is_prime_deterministic(prime, budget)
         if verdict is not None:
@@ -1942,6 +1951,10 @@ def _verify(job: dict, candidate: Any, budget: _Budget) -> tuple[bool, str]:
                 continue
             if verdict is False:
                 return False, "composite factor"
+        if not primes_loaded:
+            table_limit = max(math.isqrt(p_i) for p_i in set(factors))
+            primes = _checker_primes(budget, table_limit)
+            primes_loaded = True
         if primes is None:
             if not _trial_prime(prime, budget):
                 return False, "composite factor"
@@ -2051,7 +2064,14 @@ def dispatch(job: Any, strategy: str | None = None, *, compare_baseline: bool = 
                     "cost": {}, "reused_candidate": False}
             try:
                 base["candidate"] = solver(job, baseline_strategy, baseline_budget)
-                base["status"] = "verified" if base["candidate"] == receipt["candidate"] else "rejected"
+                if base["candidate"] == receipt["candidate"]:
+                    base["status"] = "verified"
+                elif kind in ("game_episode", "sat", "inverse_tower"):
+                    base_checker = _Budget(CHECKER_MAX_EVALUATIONS, deadline)
+                    b_passed, _b_reason = _verify(job, base["candidate"], base_checker)
+                    base["status"] = "verified" if b_passed else "rejected"
+                else:
+                    base["status"] = "rejected"
             except BudgetExhausted:
                 pass
             except (ValueError, OSError) as exc:

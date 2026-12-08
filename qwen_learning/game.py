@@ -26,22 +26,23 @@ def hidden_targets(n: int, max_value: int) -> list[int]:
 def propose(strategy: str, n: int, max_value: int) -> list[int]:
     """One deterministic guess sequence per strategy."""
     if strategy == "midpoint":
-        return [max_value // 2] * n
+        return [max(1, max_value // 2)] * n
     if strategy == "ascending":
         return [max(1, min(max_value, (i + 1) * max_value // (n + 1)))
                 for i in range(n)]
     if strategy == "golden":
-        ratio = 0.61803398875
-        return [max(1, min(max_value, int(max_value * (1 - ratio ** (i + 1)))))
+        # Low-discrepancy Weyl golden-ratio sequence covering [1, max_value] uniformly without saturation
+        ratio = 0.6180339887498949
+        return [max(1, min(max_value, 1 + int((((i + 1) * ratio) % 1.0) * max_value)))
                 for i in range(n)]
     if strategy == "descending":
-        return [max(1, min(max_value, max_value - (i * max_value) // (n + 1)))
+        return [max(1, min(max_value, max_value - ((i + 1) * max_value) // (n + 1)))
                 for i in range(n)]
     raise ValueError("unknown game strategy")
 
 
 def score(guesses: list[int], targets: list[int]) -> int:
-    return sum(1 for guess, target in zip(guesses, targets) if guess == target)
+    return sum(1 for guess, target in zip(guesses, targets, strict=True) if guess == target)
 
 
 def play(strategy: str, n: int, max_value: int) -> dict:

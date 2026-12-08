@@ -147,16 +147,62 @@ def make_file(kind: str, path: str, spec: dict) -> dict:
             sheet.append(list(row))
         workbook.save(target)
     elif kind == "pdf":
-        from reportlab.pdfgen import canvas
-        pdf = canvas.Canvas(str(target))
-        y = 780
-        for line in spec.get("lines", []):
-            pdf.drawString(60, y, str(line)[:120])
-            y -= 18
-            if y < 60:
-                pdf.showPage()
-                y = 780
-        pdf.save()
+        lines = [str(line)[:120] for line in spec.get("lines", [])]
+        try:
+            from reportlab.pdfgen import canvas
+            pdf = canvas.Canvas(str(target))
+            y = 780
+            for text in lines:
+                pdf.drawString(60, y, text)
+                y -= 18
+                if y < 60:
+                    pdf.showPage()
+                    y = 780
+            pdf.save()
+        except ImportError:
+            # Zero-dependency minimal valid PDF 1.4 fallback when reportlab is not installed
+            def _esc(s: str) -> str:
+                return s.encode("latin-1", "replace").decode("latin-1").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+            pages: list[list[str]] = [lines[i : i + 40] for i in range(0, max(1, len(lines)), 40)]
+            objects: list[bytes] = []
+            page_ids: list[int] = []
+            # 1: Catalog, 2: Pages, 3: Helvetica Font; pages start at object 4 (pairs of page + content)
+            for idx, page_lines in enumerate(pages):
+                p_id = 4 + 2 * idx
+                c_id = p_id + 1
+                page_ids.append(p_id)
+                cmds = ["BT", "/F1 12 Tf", "60 780 Td", "18 TL"]
+                for i_l, text in enumerate(page_lines):
+                    cmds.append(f"({_esc(text)}) Tj" if i_l == 0 else f"T* ({_esc(text)}) Tj")
+                cmds.append("ET")
+                stream_b = ("\n".join(cmds) + "\n").encode("latin-1")
+                objects.append(
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    f"/Resources << /Font << /F1 3 0 R >> >> /Contents {c_id} 0 R >>".encode("ascii")
+                )
+                objects.append(
+                    f"<< /Length {len(stream_b)} >>\nstream\n".encode("ascii") + stream_b + b"endstream"
+                )
+            kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+            all_objs = [
+                b"<< /Type /Catalog /Pages 2 0 R >>",
+                f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii"),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            ] + objects
+            buf = bytearray(b"%PDF-1.4\n")
+            offsets = [0]
+            for obj_id, body in enumerate(all_objs, start=1):
+                offsets.append(len(buf))
+                buf.extend(f"{obj_id} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+            xref_pos = len(buf)
+            buf.extend(f"xref\n0 {len(all_objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offsets[1:]:
+                buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            buf.extend(
+                f"trailer\n<< /Size {len(all_objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+            )
+            target.write_bytes(bytes(buf))
     elif kind == "docx":
         from docx import Document
         document = Document()

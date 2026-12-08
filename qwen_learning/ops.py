@@ -37,8 +37,13 @@ def restore_state(state_dir: Path, archive_path: str) -> dict:
             for path in sorted(state_dir.rglob("*")):
                 if path.is_file():
                     keeper.write(path, path.relative_to(state_dir))
+    state_root = state_dir.resolve()
     with zipfile.ZipFile(archive) as source:
-        source.extractall(state_dir)
+        for member in source.infolist():
+            dest = (state_root / member.filename).resolve()
+            if not dest.is_relative_to(state_root):
+                raise ValueError(f"unsafe archive member path: {member.filename!r}")
+        source.extractall(state_root)
     return {"restored": archive_path, "previous_kept": "state-pre-restore.zip"
             if state_dir.is_dir() and (state_dir.parent / "state-pre-restore.zip").is_file()
             else None}
@@ -94,10 +99,11 @@ class JobSchedule:
         local = time.localtime(now)
         due = time.mktime((local.tm_year, local.tm_mon, local.tm_mday,
                            hour, minute, 0, 0, 0, -1))
-        if due <= now:
+        rolled = due <= now
+        if rolled:
             due += 86400
         if mode == "weekly":
-            due += 6 * 86400
+            due += (6 if rolled else 7) * 86400
         return int(due)
 
     def due(self, now: float | None = None) -> list:

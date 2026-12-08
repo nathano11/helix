@@ -6,6 +6,7 @@ Verified, Terminal-Bench 4.1, and NL2Repo).
 """
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -243,37 +244,71 @@ def normalize_math_answer(raw: str) -> str:
     s = s.replace("$", "").replace(",", "").replace("\\,", "").replace("\\ ", "")
     s = s.replace("\\left", "").replace("\\right", "").replace("\\%", "%")
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
-    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    # Handle shorthand \frac12 and nested \frac{\frac{1}{2}}{3} cleanly until fixed point
+    s = re.sub(r"\\(?:d|t)?frac([0-9a-zA-Z])([0-9a-zA-Z])", r"(\1)/(\2)", s)
+    for _ in range(8):
+        nxt = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+        if nxt == s:
+            break
+        s = nxt
     s = re.sub(r"\s+", "", s)
     return s.rstrip(".")
 
 
 def _parse_exact_rational(expr: str) -> Fraction | None:
-    """Parse exact integers, decimals, or simple (a)/(b) fractions without eval()."""
+    """Safely parse exact integers, decimals, and nested rational arithmetic (`((1)/(2))/(3)`) without eval()."""
     s = expr.strip()
-    if not s:
+    if not s or len(s) > 128:
         return None
-    if s.startswith("(") and s.endswith(")") and s.count("(") == 1 and s.count(")") == 1:
-        s = s[1:-1].strip()
-    m = re.fullmatch(r"\(?([-+]?\d+(?:\.\d+)?)\)?/\(?([-+]?\d+(?:\.\d+)?)\)?", s)
-    if m:
-        try:
-            den = Fraction(m.group(2))
-            if den == 0:
-                return None
-            return Fraction(m.group(1)) / den
-        except Exception:
-            return None
+    if not re.fullmatch(r"[0-9+\-*/().\s]+", s):
+        return None
+    # Preserve exact decimal literals by parsing flat scalars directly first
     if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
         try:
             return Fraction(s)
         except Exception:
             return None
-    return None
+    try:
+        tree = ast.parse(s, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _eval_node(node: ast.AST, depth: int = 0) -> Fraction | None:
+        if depth > 16:
+            return None
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body, depth + 1)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return Fraction(str(node.value))
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            v = _eval_node(node.operand, depth + 1)
+            if v is None:
+                return None
+            return v if isinstance(node.op, ast.UAdd) else -v
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+            lv = _eval_node(node.left, depth + 1)
+            rv = _eval_node(node.right, depth + 1)
+            if lv is None or rv is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return lv + rv
+            if isinstance(node.op, ast.Sub):
+                return lv - rv
+            if isinstance(node.op, ast.Mult):
+                return lv * rv
+            if rv == 0:
+                return None
+            return lv / rv
+        return None
+
+    try:
+        return _eval_node(tree)
+    except Exception:
+        return None
 
 
 def extract_gsm8k_number(text: str) -> str | None:
-    m = re.search(r"####\s*([-+]?\d[\d,]*(?:\.\d+)?)", text)
+    m = re.search(r"####\s*\$?\s*([-+]?\d[\d,]*(?:\.\d+)?)", text)
     if m:
         return m.group(1).replace(",", "").strip()
     boxed = extract_boxed(text)
@@ -290,9 +325,13 @@ def grade_gsm8k(prediction: str, reference_answer: str) -> bool:
     ref = extract_gsm8k_number(reference_answer)
     if pred is None or ref is None:
         return False
+    p_rat = _parse_exact_rational(pred)
+    r_rat = _parse_exact_rational(ref)
+    if p_rat is not None and r_rat is not None:
+        return p_rat == r_rat
     try:
         return abs(float(pred) - float(ref)) < 1e-6
-    except ValueError:
+    except (ValueError, OverflowError):
         return pred == ref
 
 
@@ -363,6 +402,11 @@ def _ifeval_script_match(text: str, lang: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     if not letters:
         return False
+    if code == "ja":
+        # Japanese mixes Kanji (0x4E00-0x9FFF) with Hiragana/Katakana (0x3040-0x30FF)
+        kana = sum(1 for ch in letters if 0x3040 <= ord(ch) <= 0x30FF)
+        ja_chars = sum(1 for ch in letters if (0x3040 <= ord(ch) <= 0x30FF) or (0x4E00 <= ord(ch) <= 0x9FFF))
+        return kana >= 1 and (ja_chars / len(letters)) >= 0.45
     if code in ranges:
         lo, hi = ranges[code]
         hits = sum(1 for ch in letters if lo <= ord(ch) <= hi)
@@ -503,6 +547,9 @@ def _verify_single_ifeval_instruction(response: str, instruction_id: str, kw: di
         s = text.strip().rstrip('"').strip()
         return bool(phrase and s.lower().endswith(phrase.lower()))
 
+    if instruction_id == "detectable_format:constrained_response":
+        return any(p in text for p in ("My answer is yes.", "My answer is no.", "My answer is maybe."))
+
     if instruction_id == "language:response_language":
         return _ifeval_script_match(text, str(kw.get("language", "")))
 
@@ -514,7 +561,7 @@ def grade_ifeval(
     instruction_id_list: list[str],
     kwargs_list: list[dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]]]:
-    """Official Google IFEval strict prompt-level & instruction-level verifier across all 24 families."""
+    """Official Google IFEval strict prompt-level & instruction-level verifier across all 25 families."""
     checks: list[dict[str, Any]] = []
     for iid, kw in zip(instruction_id_list, kwargs_list):
         passed = _verify_single_ifeval_instruction(response, str(iid), kw if isinstance(kw, dict) else {})
@@ -527,10 +574,13 @@ def grade_mmlu_pro(prediction: str, correct_letter: str) -> bool:
     target = correct_letter.strip().upper()
     if not target:
         return False
-    # Check explicit "Answer: X", "\boxed{X}", "(X)", or standalone trailing letter A-J
+    # Check explicit "\boxed{X}", "\boxed{\text{X}}", "\boxed{Answer: X}", "Answer: X", or standalone letter A-J
     boxed = extract_boxed(prediction)
-    if boxed and boxed.strip().upper()[:1] in "ABCDEFGHIJ":
-        return boxed.strip().upper()[:1] == target
+    if boxed:
+        b_clean = re.sub(r"\\text\{([^}]*)\}", r"\1", boxed).strip()
+        mb = re.fullmatch(r"(?:(?:final\s+)?answer\s*(?:is|:)\s*)?\(?([A-J])\)?\.?", b_clean, flags=re.IGNORECASE)
+        if mb:
+            return mb.group(1).upper() == target
     for pat in (
         r"(?:final\s+answer|answer)\s*(?:is|:)\s*\(?([A-J])\)?\b",
         r"\boption\s*\(?([A-J])\)?\b",
@@ -553,9 +603,8 @@ def grade_humaneval(prompt: str, completion: str, test_code: str, entry_point: s
     """Execute HumanEval solution + official unit tests in an isolated subprocess."""
     code = extract_python_code(completion)
     if f"def {entry_point}" in code:
-        # Model emitted full function definition (include imports from prompt)
-        header_lines = [l for l in prompt.splitlines() if l.startswith(("from ", "import "))]
-        program = "\n".join(header_lines) + "\n\n" + code + "\n\n" + test_code + f"\ncheck({entry_point})\n"
+        # Preserve ALL prompt helper functions/imports; `code`'s def cleanly overrides the prompt stub!
+        program = prompt + "\n\n" + code + "\n\n" + test_code + f"\ncheck({entry_point})\n"
     else:
         # Model emitted function body continuation
         program = prompt + code + "\n\n" + test_code + f"\ncheck({entry_point})\n"
@@ -592,7 +641,8 @@ def call_openai_chat(
     timeout_s: float = 180.0,
 ) -> tuple[str, float]:
     """Call an OpenAI-compatible /v1/chat/completions endpoint (Spark HELIX / vLLM / llama.cpp)."""
-    url = base_url.rstrip("/") + "/chat/completions"
+    base_clean = base_url.rstrip("/")
+    url = base_clean + ("/chat/completions" if base_clean.endswith("/v1") else "/v1/chat/completions")
     messages = []
     if system:
         messages.append({"role": "system", "content": system})

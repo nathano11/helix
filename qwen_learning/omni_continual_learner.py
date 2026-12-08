@@ -97,9 +97,11 @@ class ContextualOmniBandit:
         self.alpha = float(alpha)
         self.ridge = float(ridge)
         self.arms: dict[str, dict[str, dict[str, Any]]] = {}
+        self._cache: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         if not self.load():
             for dom, arm_list in DEFAULT_DOMAIN_ARMS.items():
                 self.arms[dom] = {a: self._fresh_arm() for a in arm_list}
+        self._rebuild_cache()
 
     def _fresh_arm(self) -> dict[str, Any]:
         return {
@@ -111,8 +113,36 @@ class ContextualOmniBandit:
             "ema_latency_ms": 0.0,
         }
 
+    def _rebuild_cache(self) -> None:
+        """Precompute (A_inv, b_vec, theta) in NumPy so select() runs in O(d^2) instead of 2x O(d^3) LU solves."""
+        self._cache.clear()
+        for dom, d_arms in self.arms.items():
+            for arm_name, st in d_arms.items():
+                a_mat = np.asarray(st["A"], dtype=np.float64)
+                b_vec = np.asarray(st["b"], dtype=np.float64)
+                try:
+                    a_inv = np.linalg.inv(a_mat)
+                except np.linalg.LinAlgError:
+                    a_inv = (1.0 / max(self.ridge, 1e-6)) * np.eye(self.dim, dtype=np.float64)
+                self._cache[(dom, arm_name)] = (a_inv, b_vec, a_inv @ b_vec)
+
+    def _get_cached(self, domain: str, arm_name: str, st: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        key = (domain, arm_name)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        a_mat = np.asarray(st["A"], dtype=np.float64)
+        b_vec = np.asarray(st["b"], dtype=np.float64)
+        try:
+            a_inv = np.linalg.inv(a_mat)
+        except np.linalg.LinAlgError:
+            a_inv = (1.0 / max(self.ridge, 1e-6)) * np.eye(self.dim, dtype=np.float64)
+        tup = (a_inv, b_vec, a_inv @ b_vec)
+        self._cache[key] = tup
+        return tup
+
     def select(self, domain: str, features: dict[str, Any], *, explore: bool = True) -> dict[str, Any]:
-        """Choose the highest-UCB (or greedy) arm for `(domain, features)` in microseconds."""
+        """Choose the highest-UCB (or greedy) arm for `(domain, features)` in microseconds via cached A_inv."""
         dom_arms = self.arms.setdefault(domain, {a: self._fresh_arm() for a in DEFAULT_DOMAIN_ARMS.get(domain, ["default"])})
         x = _context_vector(features, dim=self.dim)
         scores: dict[str, dict[str, float]] = {}
@@ -120,16 +150,9 @@ class ContextualOmniBandit:
         best_ucb = -1e18
 
         for arm_name, st in dom_arms.items():
-            a_mat = np.asarray(st["A"], dtype=np.float64)
-            b_vec = np.asarray(st["b"], dtype=np.float64)
-            try:
-                theta = np.linalg.solve(a_mat, b_vec)
-                a_inv_x = np.linalg.solve(a_mat, x)
-            except np.linalg.LinAlgError:
-                theta = np.zeros(self.dim, dtype=np.float64)
-                a_inv_x = x
+            a_inv, _b_vec, theta = self._get_cached(domain, arm_name, st)
             mean_est = float(np.dot(theta, x))
-            unc = math.sqrt(max(0.0, float(np.dot(x, a_inv_x))))
+            unc = math.sqrt(max(0.0, float(np.dot(x, a_inv @ x))))
             ucb = mean_est + (self.alpha * unc if explore else 0.0)
             scores[arm_name] = {"mean": round(mean_est, 4), "uncertainty": round(unc, 4), "ucb": round(ucb, 4), "pulls": int(st["pulls"])}
             if ucb > best_ucb:
@@ -149,16 +172,26 @@ class ContextualOmniBandit:
         latency_ms: float = 0.0,
         persist: bool = True,
     ) -> dict[str, Any]:
-        """Hard-gated LinUCB update: unverified outcomes can NEVER receive positive reward!"""
+        """Hard-gated LinUCB update via exact O(d^2) Sherman-Morrison rank-1 inverse update!"""
         dom_arms = self.arms.setdefault(domain, {})
         st = dom_arms.setdefault(arm, self._fresh_arm())
         eff_r = float(max(-1.0, min(2.0, reward))) if verified else min(-0.5, float(reward))
 
         x = _context_vector(features, dim=self.dim)
+        a_inv, b_vec, _theta = self._get_cached(domain, arm, st)
+        # Exact O(d^2) Sherman-Morrison inverse update: (A + x x^T)^{-1} = A^{-1} - (A^{-1} x)(A^{-1} x)^T / (1 + x^T A^{-1} x)
+        ax = a_inv @ x
+        denom = 1.0 + float(np.dot(x, ax))
+        if denom > 1e-12:
+            a_inv_new = a_inv - np.outer(ax, ax) / denom
+        else:
+            a_inv_new = a_inv
+        b_new = b_vec + eff_r * x
+        self._cache[(domain, arm)] = (a_inv_new, b_new, a_inv_new @ b_new)
+
         a_mat = np.asarray(st["A"], dtype=np.float64) + np.outer(x, x)
-        b_vec = np.asarray(st["b"], dtype=np.float64) + eff_r * x
         st["A"] = a_mat.tolist()
-        st["b"] = b_vec.tolist()
+        st["b"] = b_new.tolist()
         st["pulls"] = int(st["pulls"]) + 1
         if verified and eff_r > 0.0:
             st["verified_hits"] = int(st["verified_hits"]) + 1
@@ -205,6 +238,12 @@ class ContextualOmniBandit:
             obj = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(obj.get("arms"), dict):
                 self.arms = obj["arms"]
+                # Merge newly added DEFAULT_DOMAIN_ARMS (e.g. Round 30 ecm_rust_1024 / fecpp_rust_4096)
+                for dom, arm_list in DEFAULT_DOMAIN_ARMS.items():
+                    d_arms = self.arms.setdefault(dom, {})
+                    for arm_name in arm_list:
+                        d_arms.setdefault(arm_name, self._fresh_arm())
+                self._rebuild_cache()
                 return True
         except Exception:
             return False
@@ -277,6 +316,29 @@ class ContextSalienceScorer:
             np.concatenate(vals) if vals else np.zeros(0, dtype=np.float32),
         )
 
+    DEFAULT_SAL_TEXTS: list[str] = [
+        "verified=True factors=['39983995151', '43565057663'] gnfs=0.299s ecpp_certified=True",
+        "Requirement: never edit ui.html and keep C:\\code\\Reimann strictly read-only.",
+        "```python\ndef merge_intervals(a): return sorted(a)\n``` assert passed",
+        "Goal: fit Qwen4-35B-A3B 1048576 context inside 128 GB DGX Spark with Q8_0 K and Q4_0 V.",
+        "Error: ValueError: Use a local HTTP model endpoint in client.py line 186.",
+        "Compute exact remainder #### 42 with Kleinjung non-monic GNFS poly skew=48.",
+        "Architecture decision: use network_mode service:qwen4-model for loopback Pod sharing.",
+        "Constraint: 0% contamination against HumanEval, GSM8K, MATH-500, and frozen_eval.",
+        "ok cool thanks sounds good!",
+        "haha nice!!",
+        "still waiting on that build",
+        "yeah let's do it",
+        "awesome thanks bro",
+        "wait a second checking now",
+        "lol got it",
+        "one moment please",
+    ]
+    DEFAULT_SAL_TARGETS: list[float] = [
+        1.0, 1.0, 0.95, 1.0, 0.95, 0.9, 0.95, 1.0,
+        0.05, 0.02, 0.1, 0.05, 0.05, 0.1, 0.02, 0.08,
+    ]
+
     def fit_default_or_custom(
         self,
         texts: list[str] | None = None,
@@ -284,25 +346,8 @@ class ContextSalienceScorer:
     ) -> dict[str, Any]:
         """Train the 64 KB packed-int2 salience model (with Round 28 4x4 LS centroid refinement!)."""
         if not texts or not targets:
-            texts = [
-                "verified=True factors=['39983995151', '43565057663'] gnfs=0.299s ecpp_certified=True",
-                "Requirement: never edit ui.html and keep C:\\code\\Reimann strictly read-only.",
-                "```python\ndef merge_intervals(a): return sorted(a)\n``` assert passed",
-                "Goal: fit Qwen4-35B-A3B 1048576 context inside 128 GB DGX Spark with Q8_0 K and Q4_0 V.",
-                "Error: ValueError: Use a local HTTP model endpoint in client.py line 186.",
-                "Compute exact remainder #### 42 with Kleinjung non-monic GNFS poly skew=48.",
-                "Architecture decision: use network_mode service:qwen4-model for loopback Pod sharing.",
-                "Constraint: 0% contamination against HumanEval, GSM8K, MATH-500, and frozen_eval.",
-                "ok cool thanks sounds good!",
-                "haha nice!!",
-                "still waiting on that build",
-                "yeah let's do it",
-                "awesome thanks bro",
-                "wait a second checking now",
-                "lol got it",
-                "one moment please",
-            ]
-            targets = [1.0, 1.0, 0.95, 1.0, 0.95, 0.9, 0.95, 1.0, 0.05, 0.02, 0.1, 0.05, 0.05, 0.1, 0.02, 0.08]
+            texts = list(self.DEFAULT_SAL_TEXTS)
+            targets = list(self.DEFAULT_SAL_TARGETS)
 
         y = np.asarray(targets, dtype=np.float32)
         rp, ci, va = self._featurize(texts)
@@ -492,44 +537,87 @@ class OmniContinualLearner:
         self.miner = HardExampleMiner(self.state_dir)
         self.hippocampus = HippocampalReplayBuffer(self.state_dir)
 
+    def _map_rlvr_arm(self, ep: dict[str, Any]) -> str:
+        raw = str(ep.get("arm") or ep.get("engine") or ep.get("source") or "").lower()
+        if "ecm" in raw:
+            return "ecm_rust_1024"
+        if "fecpp" in raw and "4096" in raw:
+            return "fecpp_rust_4096"
+        if "fecpp" in raw or "ecpp" in raw:
+            return "fecpp_bernstein_2048"
+        if "rsa118" in raw or "2lp34" in raw:
+            return "spsc_gpu_rsa118_2lp34"
+        if "spsc" in raw:
+            return "spsc_gpu_lanczos"
+        if "analytic" in raw:
+            return "analytic_l1_class_group"
+        if "siqs" in raw:
+            return "siqs_avx2"
+        if "deg5" in raw:
+            return "gnfs_kleinjung_deg5_delta"
+        if "monic" in raw and "nonmonic" not in raw:
+            return "gnfs_monic_surgeon"
+        return "gnfs_kleinjung_nonmonic_surgeon"
+
     def consolidate_hippocampus(self) -> dict[str, Any]:
-        """Replay verified non-frozen_eval episodes into Bandit, Salience Scorer, & 40x256 Router (val-gated!)."""
+        """Replay NEW verified non-frozen_eval episodes into Bandit, Salience Scorer, & 40x256 Router (strict val-gate!)."""
+        import tempfile as _tf  # noqa: PLC0415
+
         t0 = time.perf_counter()
         replayed_hip = 0
         replayed_rlvr = 0
 
-        # 1. Replay Round 28/29 ECPP-certified RLVR episodes into ContextualOmniBandit!
-        rlvr_p = self.state_dir / "split-brain" / "episodes" / "surgeon_rlvr.jsonl"
-        if rlvr_p.is_file():
+        # Persistent deduplication cursor so repeated sleep cycles NEVER double-count the same RLVR episode!
+        cursor_p = self.state_dir / "spark-omni" / "consolidation_cursor.json"
+        seen_hashes: set[str] = set()
+        if cursor_p.is_file():
+            try:
+                cur_obj = json.loads(cursor_p.read_text(encoding="utf-8"))
+                seen_hashes = set(cur_obj.get("seen_rlvr_hashes") or [])
+            except Exception:
+                seen_hashes = set()
+
+        # 1. Replay NEW Round 28/29/30 verified RLVR episodes into ContextualOmniBandit!
+        for fname in ("surgeon_rlvr.jsonl", "round30_rlvr.jsonl"):
+            rlvr_p = self.state_dir / "split-brain" / "episodes" / fname
+            if not rlvr_p.is_file():
+                continue
             for line in rlvr_p.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
+                raw_ln = line.strip()
+                if not raw_ln:
+                    continue
+                h_ln = hashlib.sha256(f"{fname}:{raw_ln}".encode("utf-8")).hexdigest()[:20]
+                if h_ln in seen_hashes:
                     continue
                 try:
-                    ep = json.loads(line)
+                    ep = json.loads(raw_ln)
                 except Exception:
                     continue
                 if ep.get("split") == "frozen_eval" or not ep.get("verified"):
                     continue
-                eng = str(ep.get("engine") or "gnfs_monic_surgeon")
-                arm = (
-                    "analytic_l1_class_group" if "analytic" in eng
-                    else ("siqs_avx2" if "siqs" in eng else "gnfs_kleinjung_nonmonic_surgeon")
-                )
+                arm = self._map_rlvr_arm(ep)
                 self.bandit.update(
                     "frontier_math",
                     arm,
                     {"bits": float(ep.get("bits") or 80)},
                     verified=True,
                     reward=float(ep.get("reward", 1.0)),
-                    latency_ms=float(ep.get("policy_s") or 0.1) * 1000.0,
+                    latency_ms=float(ep.get("policy_s") or ep.get("elapsed_s") or ep.get("prove_s") or 0.1) * 1000.0,
                     persist=False,
                 )
+                seen_hashes.add(h_ln)
                 replayed_rlvr += 1
 
-        # 2. Replay verified Hippocampus turns into Salience Scorer + Bandit
+        cursor_p.parent.mkdir(parents=True, exist_ok=True)
+        cursor_p.write_text(
+            json.dumps({"seen_rlvr_hashes": sorted(seen_hashes)[-8192:]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. Replay verified Hippocampus turns into Salience Scorer (anchored with negative chatter examples!)
         hip_rows = self.hippocampus.sample_balanced(k=64, seed=42)
-        sal_texts: list[str] = []
-        sal_targets: list[float] = []
+        sal_texts: list[str] = list(ContextSalienceScorer.DEFAULT_SAL_TEXTS)
+        sal_targets: list[float] = list(ContextSalienceScorer.DEFAULT_SAL_TARGETS)
         for row in hip_rows:
             if not row.get("verified"):
                 continue
@@ -538,13 +626,19 @@ class OmniContinualLearner:
             sal_targets.append(min(1.0, max(0.75, float(row.get("reward", 1.0)))))
 
         self.bandit.save()
-        sal_rep = self.salience.fit_default_or_custom()
+        sal_rep = self.salience.fit_default_or_custom(sal_texts, sal_targets)
 
-        # 3. Validation-gated check on 40L x 256E PromptRouterSteeringSurgeon
+        # 3. Strict validation-gated update on 40L x 256E PromptRouterSteeringSurgeon (preserving ALL domains!)
         router_rep: dict[str, Any] = {"promoted": False, "reason": "no_corpus"}
         cdir = self.state_dir / "ultimate-corpus"
         if (cdir / "manifest.json").is_file():
-            domains = ["math_frontier", "code_swe", "helix_arms", "omni_cortex"]
+            try:
+                man = json.loads((cdir / "manifest.json").read_text(encoding="utf-8"))
+                domains = sorted((man.get("domains") or {}).keys())
+            except Exception:
+                domains = []
+            if not domains:
+                domains = ["math_frontier", "code_swe", "helix_arms", "omni_cortex", "long_context_yarn"]
             tr_p, tr_d, va_p, va_d = [], [], [], []
             for d in domains:
                 fp_tr = cdir / f"{d}_train.jsonl"
@@ -560,17 +654,37 @@ class OmniContinualLearner:
                             va_p.append(json.loads(ln)["prompt"])
                             va_d.append(d)
             if tr_p and va_p:
-                prs = PromptRouterSteeringSurgeon(self.state_dir, domains, num_layers=40, num_experts=256)
+                prs_live = PromptRouterSteeringSurgeon(self.state_dir, domains, num_layers=40, num_experts=256)
                 old_acc = -1.0
-                if prs.load():
-                    old_acc = sum(1 for p, y in zip(va_p, va_d) if prs.router.route(p)["expert"] == y) / len(va_p)
-                cand_biases = prs.domain_biases if prs.domain_biases else {d: np.zeros((40, 256), np.float32) for d in domains}
-                # Only re-fit if uninitialized or if new training data exists; strictly gate on val_acc >= old_acc!
+                if prs_live.load() and set(prs_live.domains) == set(domains):
+                    old_acc = sum(1 for p, y in zip(va_p, va_d) if prs_live.router.route(p)["expert"] == y) / len(va_p)
+                cand_biases = {
+                    d: (prs_live.domain_biases[d] if d in prs_live.domain_biases else np.zeros((40, 256), np.float32))
+                    for d in domains
+                }
                 if old_acc < 0.9999:
-                    fit_r = prs.fit(tr_p, tr_d, cand_biases, va_p, va_d)
-                    router_rep = {"promoted": True, "old_val_acc": round(old_acc, 4), "new_val_acc": fit_r["val_acc"]}
+                    # Fit candidate inside an isolated scratch dir FIRST; promote to live state ONLY if val_acc >= old_acc!
+                    with _tf.TemporaryDirectory() as scratch:
+                        prs_cand = PromptRouterSteeringSurgeon(scratch, domains, num_layers=40, num_experts=256)
+                        fit_r = prs_cand.fit(tr_p, tr_d, cand_biases, va_p, va_d)
+                        new_acc = float(fit_r["val_acc"])
+                    if new_acc >= old_acc:
+                        prs_live.fit(tr_p, tr_d, cand_biases, va_p, va_d)
+                        router_rep = {
+                            "promoted": True,
+                            "domains": domains,
+                            "old_val_acc": round(old_acc, 4),
+                            "new_val_acc": round(new_acc, 4),
+                        }
+                    else:
+                        router_rep = {
+                            "promoted": False,
+                            "reason": "val_regression_rejected",
+                            "old_val_acc": round(old_acc, 4),
+                            "candidate_val_acc": round(new_acc, 4),
+                        }
                 else:
-                    router_rep = {"promoted": False, "reason": "already_optimal", "val_acc": round(old_acc, 4)}
+                    router_rep = {"promoted": False, "reason": "already_optimal", "domains": domains, "val_acc": round(old_acc, 4)}
 
         receipt = {
             "ts": int(time.time()),

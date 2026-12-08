@@ -90,8 +90,8 @@ class BlackwellNVFP4Microscaler:
         n_blocks = n // block_size
         wb = w_rot.reshape(m, n_blocks, block_size)
         amax = wb.abs().amax(dim=-1).clamp_min(1e-7)        # (M, n_blocks)
-        # Global tensor fp32 scale keeps block scales cleanly inside FP8 E4M3 range [0.0625, 256]
-        global_scale = float(amax.amax().item() / (6.0 * 64.0)) if float(amax.amax().item()) > 0 else 1.0
+        # Global tensor fp32 scale uses full FP8 E4M3 headroom (448.0) -> 7x richer dynamic range!
+        global_scale = float(amax.amax().item() / (6.0 * 448.0)) if float(amax.amax().item()) > 0 else 1.0
         global_scale = max(1e-6, global_scale)
         block_scales_raw = amax / (6.0 * global_scale)
         block_scales_fp8 = _quantize_fp8_e4m3_scale(block_scales_raw)
@@ -107,9 +107,11 @@ class BlackwellNVFP4Microscaler:
         packed = (nibbles[..., 0] & 0x0F) | ((nibbles[..., 1] & 0x0F) << 4)
 
         raw_bytes = packed.numel() + block_scales_fp8.numel()  # 1 byte/scale in FP8 E4M3
+        scales_fp8_tensor = block_scales_fp8.to(torch.float8_e4m3fn) if hasattr(torch, "float8_e4m3fn") else None
         return {
             "packed_u8": packed,
             "block_scales_f32": block_scales_fp8,
+            "block_scales_fp8": scales_fp8_tensor,
             "global_scale": global_scale,
             "signs": signs,
             "shape": (m, n),
@@ -361,12 +363,17 @@ class HybridQwen4SpeculativeEngine:
             )
             self.total_rewound += r_rewind
 
-        self.tokens.extend(emitted)
+        # Track committed (cached) prefix tokens separately from any bonus residual token awaiting next prefill!
+        committed = emitted[:accepted_prefix]
+        bonus_token = emitted[accepted_prefix] if len(emitted) > accepted_prefix else None
+        self.tokens.extend(committed)
         self.total_accepted += accepted_prefix
         return {
             "gamma": gamma,
             "accepted_prefix": accepted_prefix,
             "rewound_steps": r_rewind,
             "emitted_tokens": emitted,
+            "bonus_token_pending_prefill": bonus_token,
             "kv_cache_len": self.kv_cache.seq_len,
+            "committed_tokens_len": len(self.tokens),
         }

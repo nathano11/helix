@@ -209,6 +209,9 @@ class HyperDualTensor:
         inv = o.reciprocal()
         return self * inv
 
+    def __rtruediv__(self, other: float | torch.Tensor) -> "HyperDualTensor":
+        return self._lift(other) * self.reciprocal()
+
     def _unary(self, f0: torch.Tensor, f1: torch.Tensor, f2: torch.Tensor) -> "HyperDualTensor":
         """Exact chain rule on D_2: f(a + b e1 + c e2 + d e1e2) = f0 + f1 b e1 + f1 c e2 + (f1 d + f2 b c) e1e2."""
         return HyperDualTensor(
@@ -296,7 +299,7 @@ class FreivaldsMatmulVerifier:
         trials: int = 40,
         atol: float = 1e-5,
         rtol: float = 1e-5,
-        seed: int = 2026,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         af = a.detach().to(torch.float64)
@@ -308,13 +311,20 @@ class FreivaldsMatmulVerifier:
             return {"verified": False, "reason": "shape_mismatch", "max_probe_err": float("inf")}
 
         # Batched Rademacher probes R in {-1, +1}^{n x trials} -> single O(trials * N^2) check!
-        gen = torch.Generator(device="cpu").manual_seed(seed)
+        # Use fresh entropy by default so an adversary cannot forge collisions against a fixed seed.
+        gen = torch.Generator(device="cpu")
+        if seed is not None:
+            gen.manual_seed(int(seed))
+        else:
+            gen.seed()
         r_mat = (torch.randint(0, 2, (n, int(trials)), generator=gen, dtype=torch.int8).to(torch.float64) * 2.0 - 1.0).to(af.device)
 
         lhs = af @ (bf @ r_mat)  # O(trials * (k*n + m*k)) = O(trials * N^2)!
         rhs = cf @ r_mat         # O(trials * m * n)
         diff = (lhs - rhs).abs()
-        tol = float(atol) + float(rtol) * rhs.abs()
+        # Normalize tolerance by sqrt(n) so sensitivity does not decay as O(sqrt(n)) for large matrices
+        scale = (rhs.abs() / math.sqrt(max(1.0, float(n)))).clamp_min(1.0)
+        tol = float(atol) + float(rtol) * scale
         passed = bool((diff <= tol).all().item())
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         flops_naive = 2.0 * m * k_dim * n
@@ -386,11 +396,16 @@ class FrequentDirectionsSketch:
         if self._sketch.numel() == 0:
             return torch.zeros((self.dim, 0), dtype=torch.float32)
         _u, s, vh = torch.linalg.svd(self._sketch, full_matrices=False)
-        energy = torch.cumsum(s * s, dim=0) / torch.sum(s * s).clamp_min(1e-15)
+        if s.numel() == 0 or float(s[0].item()) <= 1e-12:
+            return torch.zeros((self.dim, 0), dtype=torch.float32)
+        valid = s > (1e-7 * float(s[0].item()))
+        s_v = s[valid]
+        vh_v = vh[valid]
+        energy = torch.cumsum(s_v * s_v, dim=0) / torch.sum(s_v * s_v).clamp_min(1e-15)
         k_e = int((energy <= energy_threshold).sum().item()) + 1
         k_lim = self.sketch_rows if max_rank is None else min(int(max_rank), self.sketch_rows)
-        k_keep = max(1, min(k_e, k_lim, int(vh.shape[0])))
-        return vh[:k_keep, :].T.contiguous().to(torch.float32)
+        k_keep = max(1, min(k_e, k_lim, int(vh_v.shape[0])))
+        return vh_v[:k_keep, :].T.contiguous().to(torch.float32)
 
     def ram_bytes(self) -> int:
         return int(self.buf_limit * self.dim * 8)
@@ -468,19 +483,29 @@ class JacobiParallelDecoder:
         passes = 0
         w_cfg = max(1, int(window_size))
         n_max = max(1, int(ngram_max))
+        # Incremental O(1) n-gram index: maps tuple(seq[pos:pos+ng]) -> latest end index (pos + ng)
+        ngram_latest: dict[tuple[int, ...], int] = {}
+
+        def _index_up_to(end_idx: int, start_idx: int) -> None:
+            for pos in range(max(0, start_idx), end_idx):
+                for ng in range(1, min(n_max, pos + 1) + 1):
+                    # Only index n-grams that have at least 1 following token!
+                    if pos < len(full) - 1:
+                        ngram_latest[tuple(full[pos - ng + 1 : pos + 1])] = pos + 1
+
+        _index_up_to(max(0, len(full) - 1), 0)
 
         def _draft_from_history(seq: list[int], k_len: int) -> list[int]:
             n_seq = len(seq)
             for ng in range(min(n_max, n_seq), 0, -1):
-                needle = seq[-ng:]
-                # Search from right to left for freshest matching span in prompt/history!
-                for pos in range(n_seq - ng - 1, -1, -1):
-                    if seq[pos : pos + ng] == needle:
-                        span = seq[pos + ng : pos + ng + k_len]
-                        if span:
-                            if len(span) < k_len:
-                                span = span + [span[-1]] * (k_len - len(span))
-                            return span[:k_len]
+                needle = tuple(seq[-ng:])
+                hit = ngram_latest.get(needle)
+                if hit is not None and hit < n_seq:
+                    span = seq[hit : hit + k_len]
+                    if span:
+                        if len(span) < k_len:
+                            span = span + [span[-1]] * (k_len - len(span))
+                        return span[:k_len]
             return [seq[-1] if seq else 0] * k_len
 
         while len(out_tokens) < max_new_tokens:
@@ -501,8 +526,10 @@ class JacobiParallelDecoder:
                 accepted.append(preds[w])
             # Trim to max_new_tokens
             accepted = accepted[:rem]
+            prev_len = len(full)
             out_tokens.extend(accepted)
             full.extend(accepted)
+            _index_up_to(len(full) - 1, max(0, prev_len - n_max))
 
         return {
             "tokens": out_tokens,
@@ -532,15 +559,25 @@ class AndersonFixedPointAccelerator:
         reg: float = 1e-10,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         t0 = time.perf_counter()
-        x = x0.detach().to(torch.float64).clone()
+        orig_shape = x0.shape
+        orig_dtype = x0.dtype
+        x = x0.detach().to(torch.float64).reshape(-1).clone()
         x_hist: list[torch.Tensor] = []
         f_hist: list[torch.Tensor] = []
+
+        def _eval_g(xv: torch.Tensor) -> torch.Tensor:
+            shaped = xv.reshape(orig_shape)
+            try:
+                out = g_fn(shaped)
+            except RuntimeError:
+                out = g_fn(shaped.to(dtype=orig_dtype))
+            return out.detach().to(torch.float64).reshape(-1)
 
         iters = 0
         res_norm = float("inf")
         for it in range(1, max_iters + 1):
             iters = it
-            gx = g_fn(x).to(torch.float64)
+            gx = _eval_g(x)
             fx = gx - x
             res_norm = float(torch.linalg.vector_norm(fx).item())
             if res_norm <= tol:
@@ -568,7 +605,7 @@ class AndersonFixedPointAccelerator:
             f_bar = fx - df @ gamma
             x = x_bar + float(beta) * f_bar
 
-        return x.to(dtype=x0.dtype), {
+        return x.reshape(orig_shape).to(dtype=orig_dtype), {
             "iterations": iters,
             "final_residual": res_norm,
             "converged": bool(res_norm <= tol),

@@ -141,7 +141,7 @@ def generate_split_corpus(split: str, *, bits: int = 64, count: int = 16,
 # ---------------------------------------------------------------------------
 
 def _hash_slot(key: str, dim: int = FEATURE_DIM) -> tuple[int, float]:
-    raw = hashlib.blake2b(key.encode("ascii"), digest_size=8).digest()
+    raw = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     val = int.from_bytes(raw, "little")
     idx = val % dim
     sign = -1.0 if (val >> 63) else 1.0
@@ -477,6 +477,9 @@ def verify_factorization_exact(n: int, factors: list[int],
             except frontier_engines.FrontierUnavailable:
                 ecpp_ok = False
         else:
+            # Never certify a >= 2^64 composite cofactor when ECPP is disabled: run deterministic-base strong MR!
+            if not is_prime(f):
+                return {"certified_exact": False, "ecpp_verified": False, "reason": "composite_factor"}
             ecpp_ok = False
     return {"certified_exact": True, "ecpp_verified": ecpp_ok, "factors": sorted(clean)}
 

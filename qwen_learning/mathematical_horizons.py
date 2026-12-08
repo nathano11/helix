@@ -104,8 +104,14 @@ class ChunkwiseWYDeltaNetEngine:
         t0 = time.perf_counter()
         t_len, d = q.shape
         c_cfg = max(1, int(chunk_size))
-        state = torch.zeros((d, d), dtype=q.dtype, device=q.device) if s0 is None else s0.clone()
-        outs = torch.empty((t_len, d), dtype=q.dtype, device=q.device)
+        orig_dtype = q.dtype
+        work_dtype = torch.float64 if orig_dtype == torch.float64 else torch.float32
+        state = (
+            torch.zeros((d, d), dtype=work_dtype, device=q.device)
+            if s0 is None
+            else s0.to(dtype=work_dtype).clone()
+        )
+        outs = torch.empty((t_len, d), dtype=work_dtype, device=q.device)
         n_chunks = 0
 
         for start in range(0, t_len, c_cfg):
@@ -113,13 +119,13 @@ class ChunkwiseWYDeltaNetEngine:
             c = end - start
             n_chunks += 1
 
-            qc = q[start:end]          # (C, D)
-            kc = k[start:end]          # (C, D)
-            vc = v[start:end]          # (C, D)
-            ac = alpha[start:end]      # (C,)
-            bc = beta[start:end]       # (C,)
+            qc = q[start:end].to(work_dtype)          # (C, D)
+            kc = k[start:end].to(work_dtype)          # (C, D)
+            vc = v[start:end].to(work_dtype)          # (C, D)
+            ac = alpha[start:end].to(work_dtype)      # (C,)
+            bc = beta[start:end].to(work_dtype)       # (C,)
 
-            # Cumulative log-decays g_i = sum_{r=0}^i log(alpha_r)
+            # Cumulative log-decays g_i = sum_{r=0}^i log(alpha_r) (safe for fp16/bf16 via work_dtype!)
             log_a = torch.log(ac.clamp_min(1e-30))
             g = torch.cumsum(log_a, dim=0)                        # (C,)
             gamma_prev = torch.exp(g)                             # gamma_{i, -1} = prod_{r=0}^i alpha_r
@@ -127,18 +133,22 @@ class ChunkwiseWYDeltaNetEngine:
             idx = torch.arange(c, device=q.device)
             strict_lower = idx.unsqueeze(1) > idx.unsqueeze(0)    # j < i
             lower_eq = idx.unsqueeze(1) >= idx.unsqueeze(0)       # j <= i
-            g_diff = (g.unsqueeze(1) - g.unsqueeze(0)).clamp(-60.0, 60.0)
-            gamma_mat = torch.where(lower_eq, torch.exp(g_diff), torch.zeros((), dtype=q.dtype, device=q.device))
+            # Mask upper triangle BEFORE exp() so large positive upper differences never overflow!
+            g_diff = torch.where(
+                lower_eq,
+                (g.unsqueeze(1) - g.unsqueeze(0)).clamp(-60.0, 60.0),
+                torch.zeros((), dtype=work_dtype, device=q.device),
+            )
+            gamma_mat = torch.where(lower_eq, torch.exp(g_diff), torch.zeros((), dtype=work_dtype, device=q.device))
 
             # 1. Build tiny C x C unit lower-triangular system (I + M)
-            # Notice: alpha_i * S_{i-1} k_i has decay alpha_i * gamma_{i-1, j} == gamma_{i, j}!
             kk = kc @ kc.T                                        # (C, C) Tensor-Core GEMM!
             m_strict = torch.where(
                 strict_lower,
                 bc.unsqueeze(1) * gamma_mat * kk,
-                torch.zeros((), dtype=q.dtype, device=q.device),
+                torch.zeros((), dtype=work_dtype, device=q.device),
             )
-            eye_c = torch.eye(c, dtype=q.dtype, device=q.device)
+            eye_c = torch.eye(c, dtype=work_dtype, device=q.device)
             lhs = eye_c + m_strict                                # (C, C) unit lower triangular!
 
             # 2. RHS = beta_i * v_i - beta_i * gamma_{i, -1} * (K @ S_{-1}^T)
@@ -159,7 +169,7 @@ class ChunkwiseWYDeltaNetEngine:
             state = torch.exp(g_end) * state + (u_eff * decay_end.unsqueeze(1)).T @ kc
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return outs, state, {
+        return outs.to(dtype=orig_dtype), state.to(dtype=orig_dtype), {
             "seq_len": t_len,
             "head_dim": d,
             "chunk_size": c_cfg,
@@ -315,7 +325,12 @@ class KroneckerFactorizedLinear(nn.Module):
 
         # Van Loan-Pitsianis rearrangement R(W): (m1, m2, n1, n2) -> (m1*n1, m2*n2)
         rearr = wf.view(m1, m2, n1, n2).permute(0, 2, 1, 3).reshape(m1 * n1, m2 * n2)
-        u, s, vh = torch.linalg.svd(rearr, full_matrices=False)
+        min_r = min(m1 * n1, m2 * n2)
+        if kron_rank * 4 < min_r and min_r >= 64:
+            from .matrix_shortcuts import randomized_svd_fast  # noqa: PLC0415
+            u, s, vh = randomized_svd_fast(rearr, rank=int(kron_rank), oversample=8, n_iter=3)
+        else:
+            u, s, vh = torch.linalg.svd(rearr, full_matrices=False)
         k_eff = max(1, min(int(kron_rank), int(s.shape[0])))
         s_root = torch.sqrt(s[:k_eff].clamp_min(0.0))
 
@@ -441,7 +456,9 @@ class CayleyOrthogonalAdapter(nn.Module):
 
     @torch.no_grad()
     def merge_into_base_(self) -> dict[str, float]:
-        """Permanently merge exact orthogonal rotation W_0 <- R @ W_0 with 0.0% singular-value drift!"""
+        """Permanently merge exact orthogonal rotation W_0 <- R @ W_0 with 0.0% singular-value drift (idempotent)."""
+        if not self.enabled:
+            return {"orthogonality_max_err": 0.0, "rank": self.rank, "already_merged": True}
         r_mat = self.rotation_matrix()
         w0_f = self.base.weight.detach().float()
         w_new = r_mat @ w0_f

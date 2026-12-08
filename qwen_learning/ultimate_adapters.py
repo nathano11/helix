@@ -161,6 +161,8 @@ class DoRArsLoRALinear(nn.Module):
                 nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
         self._norm_cache_key: tuple[int, int, float] | None = None
         self._norm_cache_val: torch.Tensor | None = None
+        self.pure_additive: bool = False
+        self._merged: bool = False
 
     @torch.no_grad()
     def _detached_directional_norm(self, eff_scale: float) -> torch.Tensor:
@@ -201,6 +203,10 @@ class DoRArsLoRALinear(nn.Module):
         b_cast = self.lora_B.to(dtype=x.dtype)
         lora_out = F.linear(F.linear(x_drop, a_cast), b_cast) * eff_scale
 
+        # Pure additive mode preserves exact W_0 x_old when A U_old == 0 (provable 0.000000% forgetting!)
+        if self.pure_additive:
+            return base_out + lora_out
+
         # Official DoRA detached-norm trick: exact forward equivalence with ~50% less backward VRAM
         norm_det = self._detached_directional_norm(eff_scale)
         mag_ratio = (self.magnitude / norm_det).to(dtype=x.dtype)
@@ -213,6 +219,8 @@ class DoRArsLoRALinear(nn.Module):
     @torch.no_grad()
     def effective_delta_fp32(self) -> torch.Tensor:
         """Return exact merged weight delta W_effective - W_0 in fp32 (for TIES-Merging & release)."""
+        if self.pure_additive:
+            return (self.lora_B.detach() @ self.lora_A.detach()) * self.scaling
         w0 = self.base.weight.detach().float()
         w_dir = w0 + (self.lora_B.detach() @ self.lora_A.detach()) * self.scaling
         norm = torch.linalg.vector_norm(w_dir, ord=2, dim=1, keepdim=True).clamp_min(1e-6)
@@ -221,10 +229,14 @@ class DoRArsLoRALinear(nn.Module):
 
     @torch.no_grad()
     def merge_into_base_(self) -> None:
-        """Permanently merge DoRA weight into base.weight in-place and disable adapter."""
+        """Permanently merge DoRA weight into base.weight in-place and disable adapter (idempotent)."""
+        if self._merged or not self.enabled:
+            return
         delta = self.effective_delta_fp32()
         self.base.weight.add_(delta.to(dtype=self.base.weight.dtype))
+        self._merged = True
         self.enabled = False
+        self._norm_cache_key = None
 
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
         return {
@@ -238,13 +250,18 @@ class DoRArsLoRALinear(nn.Module):
         self.lora_A.copy_(a.to(device=self.lora_A.device, dtype=torch.float32))
         self.lora_B.copy_(b.to(device=self.lora_B.device, dtype=torch.float32))
         self.magnitude.copy_(mag.to(device=self.magnitude.device, dtype=torch.float32))
+        self._norm_cache_key = None
 
     @torch.no_grad()
     def reset_to_identity_(self) -> None:
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
         self.lora_B.zero_()
         w0 = self.base.weight.detach().float()
-        self.magnitude.copy_(torch.linalg.vector_norm(w0, ord=2, dim=1).clamp_min(1e-6))
+        base_norm_sq = torch.sum(w0 * w0, dim=1).clamp_min(1e-12)
+        self._w0_norm_sq.copy_(base_norm_sq)
+        self.magnitude.copy_(torch.sqrt(base_norm_sq).clamp_min(1e-6))
+        self._norm_cache_key = None
+        self._merged = False
 
 
 def _should_wrap_module(full_name: str, preset: str, target_suffixes: tuple[str, ...]) -> bool:
@@ -375,6 +392,7 @@ def save_dora_adapter(
         "alpha": float(alpha),
         "rs_lora": True,
         "dora": True,
+        "pure_additive": any(m.pure_additive for m in wrapped.values()),
         "modules": sorted(wrapped.keys()),
         "bf16_bytes": bf16_path.stat().st_size,
         "int2_bytes": int2_info.get("out_bytes") if isinstance(int2_info, dict) else None,
@@ -453,13 +471,24 @@ def train_dora_sft(
     """Assistant-only masked SFT for a DoRA+rsLoRA specialist adapter with cosine LR schedule."""
     torch.manual_seed(seed)
     device = next(model.parameters()).device
-    params = [p for m in wrapped.values() for p in (m.lora_A, m.lora_B, m.magnitude) if p.requires_grad]
+    if nullspace_projector is not None:
+        # True 0.000000% forgetting: disable base row-norm rescaling on nullspace-protected layers
+        # so W_eff(x_old) = W_0 x_old + s B (A x_old) === W_0 x_old identically!
+        for mod in wrapped.values():
+            mod.pure_additive = True
+            mod.magnitude.requires_grad_(False)
+    decay_params = [p for m in wrapped.values() for p in (m.lora_A, m.lora_B) if p.requires_grad]
+    nodecay_params = [m.magnitude for m in wrapped.values() if m.magnitude.requires_grad]
+    params = decay_params + nodecay_params
+    param_groups = [{"params": decay_params, "weight_decay": weight_decay}]
+    if nodecay_params:
+        param_groups.append({"params": nodecay_params, "weight_decay": 0.0})
     opt_name = str(optimizer or "adamw").strip().lower()
     if opt_name == "muon":
         from .mathematical_horizons import MuonNewtonSchulzOptimizer  # noqa: PLC0415
-        opt: torch.optim.Optimizer = MuonNewtonSchulzOptimizer(params, lr=lr, weight_decay=weight_decay)
+        opt: torch.optim.Optimizer = MuonNewtonSchulzOptimizer(param_groups, lr=lr, weight_decay=weight_decay)
     else:
-        opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.95))
+        opt = torch.optim.AdamW(param_groups, lr=lr, betas=(0.9, 0.95))
 
     def _encode_pair(ex: dict[str, str]) -> tuple[torch.Tensor, torch.Tensor] | None:
         sys_p = ex.get("system", "You are HELIX-Ultimate, a precise mathematical, coding, and tool-orchestrating assistant.")
@@ -470,17 +499,17 @@ def train_dora_sft(
         c_ids = tokenizer(comp_text, add_special_tokens=False)["input_ids"]
         if not c_ids:
             return None
-        # Never truncate away the assistant completion! If prompt exceeds budget, keep head + tail
-        # (preserving both task instruction and trailing question/assistant delimiter).
-        max_c = min(len(c_ids), max(32, max_length // 3))
-        c_ids = c_ids[:max_c]
-        max_p = max_length - len(c_ids)
-        if max_p < 8:
-            return None
-        if len(p_ids) > max_p:
-            head_k = max_p // 2
-            tail_k = max_p - head_k
-            p_ids = p_ids[:head_k] + p_ids[-tail_k:]
+        # NEVER truncate completions when prompt + completion already fits inside max_length!
+        if len(p_ids) + len(c_ids) > max_length:
+            max_c = min(len(c_ids), max(32, max_length - min(len(p_ids), max_length // 2)))
+            c_ids = c_ids[:max_c]
+            max_p = max_length - len(c_ids)
+            if max_p < 8:
+                return None
+            if len(p_ids) > max_p:
+                head_k = max_p // 2
+                tail_k = max_p - head_k
+                p_ids = p_ids[:head_k] + p_ids[-tail_k:]
         f_ids = p_ids + c_ids
         labels = [-100] * len(p_ids) + c_ids
         # Keep dataset tensors on CPU (0 idle GPU VRAM for large corpora); move per microbatch!
@@ -552,7 +581,9 @@ def train_dora_sft(
                 ])
                 micro_grads.append(g_flat.cpu())
             else:
-                loss = out.loss / float(grad_accum)
+                group_start = (idx_i // grad_accum) * grad_accum
+                cur_accum = min(grad_accum, len(order) - group_start)
+                loss = out.loss / float(max(1, cur_accum))
                 loss.backward()
 
             if (idx_i + 1) % grad_accum == 0 or (idx_i + 1) == len(order):
@@ -628,29 +659,42 @@ def train_dora_grpo(
     lr: float = 5.0e-5,
     kl_beta: float = 0.04,
     clip_eps: float = 0.2,
+    grpo_epochs: int = 1,
     max_new_tokens: int = 192,
     temperature: float = 0.75,
     top_p: float = 0.92,
     max_grad_norm: float = 1.0,
+    nullspace_projector: Any | None = None,
+    optimizer: str = "adamw",
     seed: int = 101,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Live Online Group Relative Policy Optimization (GRPO / RLVR) with 0-VRAM Reference KL.
+    """Live Online Group Relative Policy Optimization (GRPO / RLVR) with 0-VRAM Reference KL & Nullspace Protection.
 
     For each prompt:
       1. Sample G online completions from active policy pi_theta (under torch.no_grad).
-      2. Execute exact deterministic verifier -> rewards r_1 .. r_G.
+      2. Trim cleanly at first EOS token (keeping stop EOS even when pad_id == eos_id!) and score.
       3. Compute group-relative advantages A_i = (r_i - mean(r)) / (std(r) + 1e-4).
       4. Compute exact reference log-probs pi_ref with DoRA temporarily disabled (0 extra VRAM!).
-      5. Optimize clipped GRPO surrogate + Schulman KL(pi_theta || pi_ref) on DoRA params.
+      5. Optimize clipped GRPO surrogate + Schulman KL(pi_theta || pi_ref) with optional Muon + Nullspace projection.
     """
     torch.manual_seed(seed)
     device = next(model.parameters()).device
+    if nullspace_projector is not None:
+        for mod in wrapped.values():
+            mod.pure_additive = True
+            mod.magnitude.requires_grad_(False)
     params = [p for m in wrapped.values() for p in (m.lora_A, m.lora_B, m.magnitude) if p.requires_grad]
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0, betas=(0.9, 0.95))
+    opt_name = str(optimizer or "adamw").strip().lower()
+    if opt_name == "muon":
+        from .mathematical_horizons import MuonNewtonSchulzOptimizer  # noqa: PLC0415
+        opt: torch.optim.Optimizer = MuonNewtonSchulzOptimizer(params, lr=lr, weight_decay=0.0)
+    else:
+        opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0, betas=(0.9, 0.95))
 
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     eos_id = tokenizer.eos_token_id
+    n_grpo_ep = max(1, int(grpo_epochs))
 
     t0 = time.perf_counter()
     rewards_all: list[float] = []
@@ -682,17 +726,22 @@ def train_dora_grpo(
                 use_cache=True,
             )
 
-        # 2. Trim each completion at first EOS/PAD and score with exact verifier
+        # 2. Trim each completion at FIRST EOS token (keeping EOS!) even when pad_id == eos_id!
         seqs: list[torch.Tensor] = []
         group_rewards: list[float] = []
         for g in range(gen.shape[0]):
             comp_ids = gen[g, prompt_len:]
-            # Strip trailing pad tokens while keeping first eos
             valid_len = int(comp_ids.shape[0])
-            if pad_id is not None:
+            if eos_id is not None:
+                eos_pos = (comp_ids == eos_id).nonzero(as_tuple=False)
+                if eos_pos.numel() > 0:
+                    valid_len = int(eos_pos[0].item()) + 1
+                elif pad_id is not None and pad_id != eos_id:
+                    non_pad = (comp_ids != pad_id).nonzero(as_tuple=False)
+                    valid_len = (int(non_pad[-1].item()) + 1) if non_pad.numel() > 0 else 1
+            elif pad_id is not None:
                 non_pad = (comp_ids != pad_id).nonzero(as_tuple=False)
-                if non_pad.numel() > 0:
-                    valid_len = int(non_pad[-1].item()) + 1
+                valid_len = (int(non_pad[-1].item()) + 1) if non_pad.numel() > 0 else 1
             valid_len = max(1, valid_len)
             full_seq = gen[g : g + 1, : prompt_len + valid_len]
             text = tokenizer.decode(comp_ids[:valid_len], skip_special_tokens=True)
@@ -714,43 +763,55 @@ def train_dora_grpo(
 
         advs = (r_arr - float(np.mean(r_arr))) / (r_std + 1e-4)
 
-        # 3. Compute exact old-policy and 0-VRAM reference log-probs
-        old_lps: list[torch.Tensor] = []
+        # 3. Compute exact 0-VRAM reference log-probs (and old_lps only when multi-epoch clipping is active!)
+        # Keep model in eval() mode throughout so dropout never injects spurious KL / ratio noise!
+        old_lps: list[torch.Tensor] | None = [] if n_grpo_ep > 1 else None
         ref_lps: list[torch.Tensor] = []
         with torch.no_grad():
-            set_dora_enabled(wrapped, True)
-            for sq in seqs:
-                old_lps.append(_completion_token_logprobs(model, sq, prompt_len).detach())
+            if old_lps is not None:
+                set_dora_enabled(wrapped, True)
+                for sq in seqs:
+                    old_lps.append(_completion_token_logprobs(model, sq, prompt_len).detach())
             set_dora_enabled(wrapped, False)
             for sq in seqs:
                 ref_lps.append(_completion_token_logprobs(model, sq, prompt_len).detach())
 
-        # 4. GRPO gradient step on active DoRA adapter
+        # 4. GRPO gradient step(s) on active DoRA adapter (dropout consistent via eval())
         set_dora_enabled(wrapped, True)
-        model.train()
-        opt.zero_grad(set_to_none=True)
+        model.eval()
         step_kl = 0.0
-        for sq, adv_val, old_lp, ref_lp in zip(seqs, advs.tolist(), old_lps, ref_lps):
-            new_lp = _completion_token_logprobs(model, sq, prompt_len)
-            log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
-            ratio = torch.exp(log_ratio)
-            adv_t = torch.tensor(float(adv_val), dtype=torch.float32, device=device)
-            surr1 = ratio * adv_t
-            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-            pg_loss = -torch.minimum(surr1, surr2).mean()
+        for _ep_g in range(n_grpo_ep):
+            opt.zero_grad(set_to_none=True)
+            step_kl = 0.0
+            for idx_s, (sq, adv_val, ref_lp) in enumerate(zip(seqs, advs.tolist(), ref_lps)):
+                new_lp = _completion_token_logprobs(model, sq, prompt_len)
+                old_lp = old_lps[idx_s] if old_lps is not None else new_lp.detach()
+                log_ratio = (new_lp - old_lp).clamp(-10.0, 10.0)
+                ratio = torch.exp(log_ratio)
+                adv_t = torch.tensor(float(adv_val), dtype=torch.float32, device=device)
+                surr1 = ratio * adv_t
+                surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                pg_loss = -torch.minimum(surr1, surr2).mean()
 
-            # Schulman k3 unbiased non-negative KL estimator: exp(ref - new) - (ref - new) - 1
-            ref_diff = (ref_lp - new_lp).clamp(-10.0, 10.0)
-            kl = (torch.exp(ref_diff) - ref_diff - 1.0).mean()
-            step_kl += float(kl.detach().item()) / len(seqs)
+                # Schulman k3 unbiased non-negative KL estimator: exp(ref - new) - (ref - new) - 1
+                ref_diff = (ref_lp - new_lp).clamp(-10.0, 10.0)
+                kl = (torch.exp(ref_diff) - ref_diff - 1.0).mean()
+                step_kl += float(kl.detach().item()) / len(seqs)
 
-            loss = (pg_loss + float(kl_beta) * kl) / float(len(seqs))
-            loss.backward()
+                loss = (pg_loss + float(kl_beta) * kl) / float(len(seqs))
+                loss.backward()
 
-        torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
-        opt.step()
-        opt.zero_grad(set_to_none=True)
-        updates += 1
+            if nullspace_projector is not None:
+                for mod_name, mod in wrapped.items():
+                    if mod.lora_A.grad is not None:
+                        nullspace_projector.project_gradient_(mod_name, mod.lora_A.grad)
+            torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+            opt.step()
+            if nullspace_projector is not None and hasattr(nullspace_projector, "project_weight_init_"):
+                for mod_name, mod in wrapped.items():
+                    nullspace_projector.project_weight_init_(mod_name, mod.lora_A)
+            opt.zero_grad(set_to_none=True)
+            updates += 1
         kl_vals.append(step_kl)
         if log_fn:
             log_fn(
@@ -786,79 +847,89 @@ def ties_merge_dora_adapters(
     Each entry in adapter_specs: {"dir": Path, "weight": float}
     Operates strictly layer-by-layer on CPU fp32 so peak RAM stays tiny (< 250 MB per layer!).
     """
-    from safetensors.torch import load_file  # noqa: PLC0415
+    from contextlib import ExitStack  # noqa: PLC0415
+    from safetensors import safe_open  # noqa: PLC0415
 
-    loaded_adapters: list[tuple[dict[str, torch.Tensor], dict[str, Any], float]] = []
+    loaded_specs: list[tuple[Path, dict[str, Any], float]] = []
     all_module_names: set[str] = set()
     for sp in adapter_specs:
         ad_dir = Path(sp["dir"])
         cfg = json.loads((ad_dir / "adapter_config.json").read_text(encoding="utf-8"))
-        tensors = load_file(str(ad_dir / "adapter_dora_bf16.safetensors"))
         w = float(sp.get("weight", 1.0))
-        loaded_adapters.append((tensors, cfg, w))
+        loaded_specs.append((ad_dir / "adapter_dora_bf16.safetensors", cfg, w))
         all_module_names.update(cfg.get("modules", []))
 
     mod_map = dict(model.named_modules())
     merged_layers = 0
     mean_rel_norm = 0.0
 
-    for mod_name in sorted(all_module_names):
-        lin = mod_map.get(mod_name)
-        if not isinstance(lin, nn.Linear):
-            continue
-        w0 = lin.weight.detach().float().cpu()
-        trimmed_deltas: list[tuple[torch.Tensor, float]] = []
+    with ExitStack() as stack:
+        handles = [stack.enter_context(safe_open(str(path), framework="pt", device="cpu")) for path, _cfg, _w in loaded_specs]
+        handle_keys = [set(h.keys()) for h in handles]
 
-        for tensors, cfg, weight in loaded_adapters:
-            ka, kb, km = f"{mod_name}.lora_A", f"{mod_name}.lora_B", f"{mod_name}.magnitude"
-            if ka not in tensors or kb not in tensors or km not in tensors:
+        for mod_name in sorted(all_module_names):
+            lin = mod_map.get(mod_name)
+            if isinstance(lin, DoRArsLoRALinear):
+                lin = lin.base
+            if not isinstance(lin, nn.Linear):
                 continue
-            rank = int(cfg["rank"])
-            alpha = float(cfg["alpha"])
-            scaling = alpha / math.sqrt(float(rank))
-            a = tensors[ka].float()
-            b = tensors[kb].float()
-            mag = tensors[km].float()
+            w0 = lin.weight.detach().float().cpu()
+            trimmed_deltas: list[tuple[torch.Tensor, float]] = []
 
-            # Exact DoRA effective weight delta
-            w_dir = w0 + (b @ a) * scaling
-            norm = torch.linalg.vector_norm(w_dir, ord=2, dim=1, keepdim=True).clamp_min(1e-6)
-            delta = (mag.unsqueeze(1) / norm) * w_dir - w0
+            for h, keys, (_path, cfg, weight) in zip(handles, handle_keys, loaded_specs):
+                ka, kb, km = f"{mod_name}.lora_A", f"{mod_name}.lora_B", f"{mod_name}.magnitude"
+                if ka not in keys or kb not in keys or km not in keys:
+                    continue
+                a = h.get_tensor(ka).float()
+                b = h.get_tensor(kb).float()
+                mag = h.get_tensor(km).float()
+                eff_rank = max(1, int(a.shape[0]))
+                alpha = float(cfg["alpha"])
+                scaling = alpha / math.sqrt(float(eff_rank))
 
-            # Step 1 (Trim): retain top-k% magnitude entries per expert
-            if 0.0 < density < 1.0:
-                flat_abs = delta.abs().reshape(-1)
-                k_keep = max(1, int(flat_abs.numel() * density))
-                thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k_keep + 1).values
-                delta = torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+                # Exact DoRA (or pure-additive nullspace rsLoRA) effective weight delta
+                if cfg.get("pure_additive", False):
+                    delta = (b @ a) * scaling
+                else:
+                    w_dir = w0 + (b @ a) * scaling
+                    norm = torch.linalg.vector_norm(w_dir, ord=2, dim=1, keepdim=True).clamp_min(1e-6)
+                    delta = (mag.unsqueeze(1) / norm) * w_dir - w0
 
-            trimmed_deltas.append((delta, weight))
+                # Step 1 (Trim): retain top-k% magnitude entries per expert
+                if 0.0 < density < 1.0:
+                    abs_d = delta.abs()
+                    flat_abs = abs_d.reshape(-1)
+                    k_keep = max(1, int(flat_abs.numel() * density))
+                    thresh = torch.kthvalue(flat_abs, flat_abs.numel() - k_keep + 1).values
+                    delta = torch.where(abs_d >= thresh, delta, torch.zeros_like(delta))
 
-        if not trimmed_deltas:
-            continue
+                trimmed_deltas.append((delta, weight))
 
-        # Step 2 (Elect Sign): majority weighted sign per coordinate
-        signed_mass = torch.zeros_like(w0)
-        for d, w in trimmed_deltas:
-            signed_mass.add_(d, alpha=w)
-        elected_sign = torch.sign(signed_mass)
+            if not trimmed_deltas:
+                continue
 
-        # Step 3 (Disjoint Merge): average ONLY experts agreeing with elected sign
-        num = torch.zeros_like(w0)
-        den = torch.zeros_like(w0)
-        for d, w in trimmed_deltas:
-            agree = ((torch.sign(d) == elected_sign) & (d != 0.0)).float()
-            num.add_(d * agree, alpha=w)
-            den.add_(agree, alpha=w)
-        merged_delta = torch.where(den > 0.0, num / den.clamp_min(1e-8), torch.zeros_like(w0)) * float(global_scale)
+            # Step 2 (Elect Sign): majority weighted sign per coordinate
+            signed_mass = torch.zeros_like(w0)
+            for d, w in trimmed_deltas:
+                signed_mass.add_(d, alpha=w)
+            elected_sign = torch.sign(signed_mass)
 
-        rel = float(torch.linalg.vector_norm(merged_delta).item() / max(1e-6, float(torch.linalg.vector_norm(w0).item())))
-        mean_rel_norm += rel
-        lin.weight.copy_((w0 + merged_delta).to(device=lin.weight.device, dtype=lin.weight.dtype))
-        merged_layers += 1
+            # Step 3 (Disjoint Merge): average ONLY experts agreeing with elected sign
+            num = torch.zeros_like(w0)
+            den = torch.zeros_like(w0)
+            for d, w in trimmed_deltas:
+                agree = ((torch.sign(d) == elected_sign) & (d != 0.0)).float()
+                num.add_(d * agree, alpha=w)
+                den.add_(agree, alpha=w)
+            merged_delta = torch.where(den > 0.0, num / den.clamp_min(1e-8), torch.zeros_like(w0)) * float(global_scale)
+
+            rel = float(torch.linalg.vector_norm(merged_delta).item() / max(1e-6, float(torch.linalg.vector_norm(w0).item())))
+            mean_rel_norm += rel
+            lin.weight.copy_((w0 + merged_delta).to(device=lin.weight.device, dtype=lin.weight.dtype))
+            merged_layers += 1
 
     return {
-        "experts_merged": len(loaded_adapters),
+        "experts_merged": len(loaded_specs),
         "merged_layers": merged_layers,
         "density": float(density),
         "global_scale": float(global_scale),
@@ -897,24 +968,42 @@ def quantize_vector_int2_refined(
         dists = np.abs(w_fp32[nz_mask, None] - centroids[None, :])
         codes[nz_mask] = np.argmin(dists, axis=1).astype(np.uint8)
 
-    # Round 28 post-quantization 4x4 exact Least-Squares centroid + bias refinement directly against y_target!
+    # Exact 4x4 Least-Squares centroid + bias refinement over nonzero codes {1,2,3} + bias ONLY!
+    # Code 0 is STRICTLY pinned to exact 0.0 so >99% unseen sparse slots inject ZERO noise!
     n_samples = len(y_target)
-    z_mat = np.zeros((n_samples, 5), dtype=np.float64)
-    z_mat[:, 4] = 1.0
-    for i in range(n_samples):
-        s, e = int(indptr[i]), int(indptr[i + 1])
-        c_sub = codes[indices[s:e]]
-        v_sub = data[s:e]
-        for ck in range(4):
-            mk = c_sub == ck
+    y_f64 = y_target.astype(np.float64)
+    z_mat = np.zeros((n_samples, 4), dtype=np.float64)
+    z_mat[:, 3] = 1.0
+    if n_samples > 0 and len(indices) > 0:
+        row_lens = np.diff(indptr)
+        row_ids = np.repeat(np.arange(n_samples, dtype=np.int64), row_lens)
+        c_all = codes[indices]
+        v_all = data.astype(np.float64, copy=False)
+        for ck in (1, 2, 3):
+            mk = c_all == ck
             if np.any(mk):
-                z_mat[i, ck] = float(np.sum(v_sub[mk]))
-    # Tiny ridge (1e-4) keeps unused centroids finite and exact
-    lhs = z_mat.T @ z_mat + np.diag([1e-4, 1e-4, 1e-4, 1e-4, 1e-6])
-    rhs = z_mat.T @ y_target.astype(np.float64)
-    sol = np.linalg.solve(lhs, rhs)
-    refined_centroids = sol[:4].astype(np.float32)
-    refined_bias = float(sol[4])
+                z_mat[:, ck - 1] = np.bincount(row_ids[mk], weights=v_all[mk], minlength=n_samples)
+    base_pred = z_mat[:, :3] @ centroids[1:].astype(np.float64)
+    base_bias = float(np.mean(y_f64 - base_pred)) if n_samples > 0 else 0.0
+    base_mse = float(np.mean((base_pred + base_bias - y_f64) ** 2)) if n_samples > 0 else 0.0
+    lhs = z_mat.T @ z_mat + np.diag([1e-4, 1e-4, 1e-4, 1e-6])
+    rhs = z_mat.T @ y_f64
+    try:
+        sol = np.linalg.solve(lhs, rhs)
+        cand_c = np.array([0.0, float(sol[0]), float(sol[1]), float(sol[2])], dtype=np.float32)
+        cand_b = float(sol[3])
+        cand_mse = float(np.mean((z_mat @ sol - y_f64) ** 2)) if n_samples > 0 else 0.0
+        if np.all(np.isfinite(cand_c)) and math.isfinite(cand_b) and cand_mse <= base_mse + 1e-9:
+            refined_centroids = cand_c
+            refined_bias = cand_b
+        else:
+            refined_centroids = centroids.astype(np.float32)
+            refined_centroids[0] = 0.0
+            refined_bias = base_bias
+    except np.linalg.LinAlgError:
+        refined_centroids = centroids.astype(np.float32)
+        refined_centroids[0] = 0.0
+        refined_bias = base_bias
 
     # Pack 4 x 2-bit codes per uint8 byte -> exact 65,536 bytes for 262,144 features!
     pad = (-dim) % 4

@@ -97,10 +97,14 @@ class YaRN4MRoPE:
 
         x1 = x_rot[..., 0::2]
         x2 = x_rot[..., 1::2]
-        # Broadcast cos/sin cleanly across head dimensions
-        while cos.ndim < x1.ndim:
-            cos = cos.unsqueeze(-2)
-            sin = sin.unsqueeze(-2)
+        # Broadcast cos/sin cleanly across head dimensions (supports both (H, T, D) and 4D (B, H, T, D)!)
+        if cos.ndim == 3 and x1.ndim == 4 and cos.shape[1] == x1.shape[2]:
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+        else:
+            while cos.ndim < x1.ndim:
+                cos = cos.unsqueeze(-2)
+                sin = sin.unsqueeze(-2)
         out1 = x1 * cos - x2 * sin
         out2 = x1 * sin + x2 * cos
         rot_out = torch.stack((out1, out2), dim=-1).flatten(-2)
@@ -393,7 +397,9 @@ class FourierCirculantDoRA(nn.Module):
 
     @torch.no_grad()
     def merge_into_base_(self) -> None:
-        """Permanently merge full-rank Fourier adapter into plain nn.Linear (zero inference overhead!)."""
+        """Permanently merge full-rank Fourier adapter into plain nn.Linear (idempotent, zero overhead!)."""
+        if not self.enabled:
+            return
         dw = self.materialize_delta_fp32()
         self.base.weight.add_(dw.to(dtype=self.base.weight.dtype))
         self.enabled = False

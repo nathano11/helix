@@ -138,6 +138,14 @@ class DeltaNetParallelAssociativeEngine:
             stride *= 2
             levels += 1
 
+        if t_len == 0:
+            s_out = torch.zeros((d, d), dtype=k.dtype, device=k.device) if s0 is None else s0.clone()
+            return torch.empty((0, d, d), dtype=k.dtype, device=k.device), s_out, {
+                "seq_len": 0,
+                "parallel_tree_levels": 0,
+                "depth_reduction_x": 1.0,
+                "elapsed_ms": 0.0,
+            }
         if s0 is not None:
             states = s0.unsqueeze(0) @ a + b
         else:
@@ -175,6 +183,8 @@ class DeltaNetParallelAssociativeEngine:
             vt = v_rev[idx]
             at = alpha_rev[idx]
             bt = beta_rev[idx]
+            if float(at.abs().item()) < 1e-6:
+                raise ValueError(f"Singular DeltaNet transition at step {idx}: alpha = {float(at.item())}")
             kn2 = torch.dot(kt, kt)
             denom = 1.0 - bt * kn2
             if float(denom.abs().item()) < 1e-6:
@@ -454,7 +464,7 @@ class _ReversibleStackFunction(torch.autograd.Function):
             grads_g = torch.autograd.grad(
                 g_out, [y1_req, *g_params], grad_outputs=gy2, retain_graph=False, allow_unused=True,
             )
-            gy1_total = gy1 + grads_g[0]
+            gy1_total = gy1 + grads_g[0] if grads_g[0] is not None else gy1
             g_p_grads = [
                 (gr if gr is not None else torch.zeros_like(p))
                 for gr, p in zip(grads_g[1:], g_params)
@@ -469,7 +479,7 @@ class _ReversibleStackFunction(torch.autograd.Function):
             grads_f = torch.autograd.grad(
                 f_out, [x2_req, *f_params], grad_outputs=gy1_total, retain_graph=False, allow_unused=True,
             )
-            gx2_total = gy2 + grads_f[0]
+            gx2_total = gy2 + grads_f[0] if grads_f[0] is not None else gy2
             f_p_grads = [
                 (gr if gr is not None else torch.zeros_like(p))
                 for gr, p in zip(grads_f[1:], f_params)
@@ -626,8 +636,14 @@ class ChebyshevSpectralOperator:
         k_steps = max(2, min(int(n_lanczos), dim))
         alphas: list[float] = []
         betas: list[float] = []
+        def _safe_mv(x: torch.Tensor) -> torch.Tensor:
+            try:
+                return matvec(x).to(dtype)
+            except RuntimeError:
+                return matvec(x.to(torch.float32)).to(dtype)
+
         for j in range(k_steps):
-            w = matvec(q) - beta_prev * q_prev
+            w = _safe_mv(q) - beta_prev * q_prev
             a_j = float(torch.dot(q, w).item())
             w = w - a_j * q
             alphas.append(a_j)
@@ -673,11 +689,17 @@ class ChebyshevSpectralOperator:
         dim = int(vf.shape[0])
         k_max = max(2, min(int(steps), dim))
 
+        def _safe_mv(x: torch.Tensor) -> torch.Tensor:
+            try:
+                return matvec(x).to(torch.float64)
+            except RuntimeError:
+                return matvec(x.to(v.dtype)).to(torch.float64)
+
         q_basis: list[torch.Tensor] = [vf / nrm]
         alphas: list[float] = []
         betas: list[float] = []
         for j in range(k_max):
-            w = matvec(q_basis[j])
+            w = _safe_mv(q_basis[j])
             if j > 0:
                 w = w - betas[j - 1] * q_basis[j - 1]
             a_j = float(torch.dot(q_basis[j], w).item())

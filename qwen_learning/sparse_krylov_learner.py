@@ -293,40 +293,45 @@ def _refine_int2_codebooks_ls(
     shifts = ((ci_tr & 3) << 1).astype(np.uint8)
     blk_idx = ci_tr // bs
 
+    row_lens_tr = np.diff(rp_tr)
+    row_ids_tr = np.repeat(np.arange(n_samples, dtype=np.int64), row_lens_tr) if ci_tr.size else np.zeros(0, dtype=np.int64)
+    rp_ev, ci_ev, va_ev = eval_csr
+    n_eval = int(rp_ev.size - 1)
+    row_ids_ev = np.repeat(np.arange(n_eval, dtype=np.int64), np.diff(rp_ev)) if ci_ev.size else np.zeros(0, dtype=np.int64)
+    byte_idx_ev = ci_ev >> 2
+    shifts_ev = ((ci_ev & 3) << 1).astype(np.uint8)
+    blk_idx_ev = ci_ev // bs
+
     for k in range(n_out):
         # Only refine sparse zero-pinned codebooks (centroid 0 == 0.0)
         if abs(float(orig_cb[k, 0])) > 1e-6:
             continue
         codes_all = (packed[k, byte_idx] >> shifts) & np.uint8(3)
-        sv = scales[k, blk_idx] * va_tr
+        sv = (scales[k, blk_idx] * va_tr).astype(np.float64, copy=False)
         z_mat = np.zeros((n_samples, 4), dtype=np.float64)
         z_mat[:, 3] = 1.0
-        for i in range(n_samples):
-            s, e = int(rp_tr[i]), int(rp_tr[i + 1])
-            c_sub = codes_all[s:e]
-            v_sub = sv[s:e]
+        if ci_tr.size:
             for ck in (1, 2, 3):
-                mk = c_sub == ck
+                mk = codes_all == ck
                 if np.any(mk):
-                    z_mat[i, ck - 1] = float(np.sum(v_sub[mk]))
+                    z_mat[:, ck - 1] = np.bincount(row_ids_tr[mk], weights=sv[mk], minlength=n_samples)
         lhs = z_mat.T @ z_mat + np.diag([ridge, ridge, ridge, 1e-5])
         rhs = z_mat.T @ y_tr_n[:, k].astype(np.float64)
         try:
             sol = np.linalg.solve(lhs, rhs)
         except np.linalg.LinAlgError:
             continue
-        cand_cb = new_cb.copy()
-        cand_cb[k, 0] = 0.0
-        cand_cb[k, 1:4] = sol[:3].astype(np.float32)
-        cand_bias = new_bias.copy()
-        cand_bias[k] = float(sol[3])
-        cand_bundle = {**bundle, "codebooks_f32": cand_cb}
-        cand_pred = sparse_predict_int2_nibble_lut(*eval_csr, cand_bundle, bias=cand_bias)
-        if cand_pred.ndim == 1:
-            cand_pred = cand_pred[:, None]
-        if float(np.mean((cand_pred[:, k] - eval_y[:, k]) ** 2)) < float(np.mean((base_pred[:, k] - eval_y[:, k]) ** 2)):
-            new_cb[k] = cand_cb[k]
-            new_bias[k] = cand_bias[k]
+        cand_cb_k = np.array([0.0, float(sol[0]), float(sol[1]), float(sol[2])], dtype=np.float32)
+        cand_b_k = float(sol[3])
+        # Fast O(nnz) single-channel evaluation instead of O(n_out^2) full-bank predict!
+        cand_pred_k = np.full(n_eval, cand_b_k, dtype=np.float32)
+        if ci_ev.size:
+            c_ev = (packed[k, byte_idx_ev] >> shifts_ev) & np.uint8(3)
+            w_ev = cand_cb_k[c_ev] * scales[k, blk_idx_ev]
+            cand_pred_k += np.bincount(row_ids_ev, weights=(va_ev * w_ev).astype(np.float64), minlength=n_eval).astype(np.float32)
+        if float(np.mean((cand_pred_k - eval_y[:, k]) ** 2)) < float(np.mean((base_pred[:, k] - eval_y[:, k]) ** 2)):
+            new_cb[k] = cand_cb_k
+            new_bias[k] = cand_b_k
 
     final_bundle = {**bundle, "codebooks_f32": new_cb}
     final_bias_out = new_bias[0] if np.ndim(bias) == 0 else new_bias
@@ -441,17 +446,23 @@ def solve_sparse_cg(
     rel_res = 0.0
 
     if dev.startswith("cuda"):
+        import warnings  # noqa: PLC0415
         import torch  # noqa: PLC0415
 
         torch.cuda.reset_peak_memory_stats()
-        x_csr = torch.sparse_csr_tensor(
-            torch.as_tensor(rp, dtype=torch.int64, device=dev),
-            torch.as_tensor(ci, dtype=torch.int64, device=dev),
-            torch.as_tensor(va, dtype=torch.float32, device=dev),
-            size=(n_samples, p_dim),
-            device=dev,
-        )
-        x_t_csr = x_csr.transpose(0, 1).to_sparse_csr()
+        idx_dtype = torch.int32 if (p_dim < (1 << 31) and nnz < (1 << 31)) else torch.int64
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*Sparse CSR tensor support is in beta.*")
+            warnings.filterwarnings("ignore", message=".*Sparse invariant checks are implicitly disabled.*")
+            x_csr = torch.sparse_csr_tensor(
+                torch.as_tensor(rp, dtype=idx_dtype, device=dev),
+                torch.as_tensor(ci, dtype=idx_dtype, device=dev),
+                torch.as_tensor(va, dtype=torch.float32, device=dev),
+                size=(n_samples, p_dim),
+                device=dev,
+                check_invariants=False,
+            )
+            x_t_csr = x_csr.transpose(0, 1).to_sparse_csr()
         yt = torch.as_tensor(y_c, dtype=torch.float32, device=dev)
         inv_d = (
             torch.as_tensor(inv_diag, dtype=torch.float32, device=dev).unsqueeze(1)
@@ -466,23 +477,28 @@ def solve_sparse_cg(
         p = z.clone()
         rz_old = torch.sum(r * z, dim=0)
         b_norm = torch.sqrt(torch.clamp(torch.sum(b * b, dim=0), min=1e-20))
+        active = torch.ones((n_out,), dtype=torch.bool, device=dev)
 
         for it in range(1, max_iters + 1):
             iters_run = it
             xp = torch.sparse.mm(x_csr, p)
             ap = torch.sparse.mm(x_t_csr, xp) + lam * p
             pap = torch.sum(p * ap, dim=0).clamp_min(1e-20)
-            alpha = rz_old / pap
+            alpha = torch.where(active, rz_old / pap, torch.zeros_like(rz_old))
             w = w + p * alpha.unsqueeze(0)
             r = r - ap * alpha.unsqueeze(0)
-            max_rel = float(torch.max(torch.sqrt(torch.sum(r * r, dim=0)) / b_norm).item())
-            rel_res = max_rel
-            if max_rel <= tol:
-                break
+            rel_vec = torch.sqrt(torch.sum(r * r, dim=0)) / b_norm
+            active = active & (rel_vec > tol)
+            # Check host-side convergence every 4 iterations (or final iter) to eliminate per-step CUDA sync stalls!
+            if (it & 3) == 0 or it == max_iters:
+                max_rel = float(torch.max(rel_vec).item())
+                rel_res = max_rel
+                if max_rel <= tol:
+                    break
             z = (r * inv_d) if inv_d is not None else r
             rz_new = torch.sum(r * z, dim=0)
-            beta = rz_new / rz_old.clamp_min(1e-20)
-            p = z + p * beta.unsqueeze(0)
+            beta = torch.where(active, rz_new / rz_old.clamp_min(1e-20), torch.zeros_like(rz_new))
+            p = torch.where(active.unsqueeze(0), z + p * beta.unsqueeze(0), torch.zeros_like(p))
             rz_old = rz_new
 
         torch.cuda.synchronize()
@@ -490,19 +506,29 @@ def solve_sparse_cg(
         w_np = w.cpu().numpy()
         del x_csr, x_t_csr, yt, b, w, r, p
     else:
-        # Dependency-free CSR matvec fallback.  scipy is optional; a CPU
-        # reference path must still work on a bare Python install.
-        row_ids = np.repeat(np.arange(n_samples, dtype=np.int64), np.diff(rp).astype(np.int64))
+        # Fast scipy CSR SpMV on CPU (33x faster than np.add.at), with pure-NumPy fallback when scipy absent
+        try:
+            from scipy import sparse as _sp  # noqa: PLC0415
+            x_sp = _sp.csr_matrix((va, ci, rp), shape=(n_samples, p_dim), dtype=np.float32)
+            xt_sp = x_sp.T.tocsr()
 
-        def _matvec(vector):
-            out = np.zeros((n_samples, n_out), dtype=np.float32)
-            np.add.at(out, row_ids, va[:, None] * vector[ci])
-            return out
+            def _matvec(vector):
+                return np.asarray(x_sp.dot(vector), dtype=np.float32)
 
-        def _rmatvec(vector):
-            out = np.zeros((p_dim, n_out), dtype=np.float32)
-            np.add.at(out, ci, va[:, None] * vector[row_ids])
-            return out
+            def _rmatvec(vector):
+                return np.asarray(xt_sp.dot(vector), dtype=np.float32)
+        except Exception:
+            row_ids = np.repeat(np.arange(n_samples, dtype=np.int64), np.diff(rp).astype(np.int64))
+
+            def _matvec(vector):
+                out = np.zeros((n_samples, n_out), dtype=np.float32)
+                np.add.at(out, row_ids, va[:, None] * vector[ci])
+                return out
+
+            def _rmatvec(vector):
+                out = np.zeros((p_dim, n_out), dtype=np.float32)
+                np.add.at(out, ci, va[:, None] * vector[row_ids])
+                return out
 
         b = _rmatvec(y_c)
         w_np = np.zeros((p_dim, n_out), dtype=np.float32)
@@ -512,23 +538,26 @@ def solve_sparse_cg(
         p = z.copy()
         rz_old = np.sum(r * z, axis=0)
         b_norm = np.sqrt(np.maximum(np.sum(b * b, axis=0), 1e-20))
+        active_np = np.ones((n_out,), dtype=bool)
 
         for it in range(1, max_iters + 1):
             iters_run = it
             xp = _matvec(p)
             ap = _rmatvec(xp) + lam * p
             pap = np.maximum(np.sum(p * ap, axis=0), 1e-20)
-            alpha = rz_old / pap
+            alpha = np.where(active_np, rz_old / pap, 0.0)
             w_np += p * alpha[None, :]
             r -= ap * alpha[None, :]
-            max_rel = float(np.max(np.sqrt(np.sum(r * r, axis=0)) / b_norm))
+            rel_vec = np.sqrt(np.sum(r * r, axis=0)) / b_norm
+            active_np &= rel_vec > tol
+            max_rel = float(np.max(rel_vec))
             rel_res = max_rel
             if max_rel <= tol:
                 break
             z = (r * inv_d) if inv_d is not None else r
             rz_new = np.sum(r * z, axis=0)
-            beta = rz_new / np.maximum(rz_old, 1e-20)
-            p = z + p * beta[None, :]
+            beta = np.where(active_np, rz_new / np.maximum(rz_old, 1e-20), 0.0)
+            p = np.where(active_np[None, :], z + p * beta[None, :], 0.0)
             rz_old = rz_new
 
     elapsed_s = time.perf_counter() - t0
@@ -562,9 +591,31 @@ def solve_sparse_cg(
 # ---------------------------------------------------------------------------
 
 def _hash_feature(key: str, dim: int) -> tuple[int, float]:
-    h = hashlib.blake2b(key.encode("ascii"), digest_size=8).digest()
+    h = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     v = int.from_bytes(h, "little")
     return v % dim, (-1.0 if (v >> 63) else 1.0)
+
+
+def _accumulate_generic_features(acc: dict[int, float], feats: dict[str, Any], dim: int) -> None:
+    """Hash arbitrary numeric (with RFF harmonics) and categorical/string features into `acc`."""
+    for k, v in feats.items():
+        if k in ("n", "gnfs_poly", "gram_diag", "features"):
+            continue
+        if isinstance(v, bool):
+            ci, sg = _hash_feature(f"bool:{k}:{int(v)}", dim)
+            acc[ci] = acc.get(ci, 0.0) + sg
+        elif isinstance(v, (int, float)) and math.isfinite(float(v)):
+            fv = math.asinh(float(v))
+            ci, sg = _hash_feature(f"num:{k}", dim)
+            acc[ci] = acc.get(ci, 0.0) + sg * fv
+            for freq in (0.5, 1.5, 4.0):
+                ci_c, sg_c = _hash_feature(f"rff_c:{k}:{freq}", dim)
+                ci_s, sg_s = _hash_feature(f"rff_s:{k}:{freq}", dim)
+                acc[ci_c] = acc.get(ci_c, 0.0) + sg_c * math.cos(freq * fv) * 0.5
+                acc[ci_s] = acc.get(ci_s, 0.0) + sg_s * math.sin(freq * fv) * 0.5
+        elif isinstance(v, str):
+            ci, sg = _hash_feature(f"cat:{k}:{v}", dim)
+            acc[ci] = acc.get(ci, 0.0) + sg
 
 
 def featurize_batch_csr(
@@ -575,7 +626,8 @@ def featurize_batch_csr(
     """Build a CSR matrix (N x dim) from math/frontier OR media/workflow records.
 
     Works uniformly for:
-      - Factoring / GNFS / SIQS episodes (modulus ``n``, ``bits``, ``gnfs_poly``, ``gram_diag``)
+      - Factoring / GNFS / SIQS episodes (modulus ``n``, ``bits``, ``gnfs_poly``, ``gram_diag``,
+        Round 29/30 Kleinjung features, AND optional ``features`` dict!)
       - Media / Diffusion / Voice telemetry dicts (arbitrary numeric/categorical ``features``)
     """
     from .split_brain_trainer import extract_sparse_features  # noqa: PLC0415
@@ -586,21 +638,30 @@ def featurize_batch_csr(
 
     for rec in records:
         if "n" in rec:
+            n_val = int(rec["n"])
             idx, vals = extract_sparse_features(
-                int(rec["n"]),
+                n_val,
                 gnfs_poly=rec.get("gnfs_poly"),
                 gram_diag=rec.get("gram_diag"),
                 dim=dim,
             )
-            # Add extra polynomial / engine interaction features into the wide 262k..1M space
             extra: dict[int, float] = {int(i): float(v) for i, v in zip(idx.tolist(), vals.tolist())}
-            bits = int(rec["n"]).bit_length()
+            bits = n_val.bit_length()
             for shift in (4, 8, 12, 16):
-                ci, sg = _hash_feature(f"bgrid:{bits // shift}:{int(rec['n']) % (shift * 3 + 1)}", dim)
+                ci, sg = _hash_feature(f"bgrid:{bits // shift}:{n_val % (shift * 3 + 1)}", dim)
                 extra[ci] = extra.get(ci, 0.0) + sg * 0.35
-            if "engine" in rec:
-                ci, sg = _hash_feature(f"eng:{rec['engine']}", dim)
-                extra[ci] = extra.get(ci, 0.0) + sg * 0.5
+            # Degree-3 vs Degree-5 Kleinjung crossover & ECM-band indicator features
+            for tag, val in (
+                ("gnfs_xover_180", (bits - 180.0) / 40.0),
+                ("gnfs_xover_215", (bits - 215.0) / 30.0),
+                ("ecm_xover_400", (bits - 400.0) / 200.0),
+            ):
+                ci, sg = _hash_feature(tag, dim)
+                extra[ci] = extra.get(ci, 0.0) + sg * math.tanh(val)
+            # Merge ANY explicit `features` dict AND top-level Round 29/30 Kleinjung attributes!
+            if isinstance(rec.get("features"), dict):
+                _accumulate_generic_features(extra, rec["features"], dim)
+            _accumulate_generic_features(extra, rec, dim)
             # Pairwise hash expansion for non-linear curvature inside linear Krylov solve
             top_keys = sorted(extra.items(), key=lambda kv: -abs(kv[1]))[:12]
             for a_i in range(len(top_keys)):
@@ -615,20 +676,7 @@ def featurize_batch_csr(
         else:
             feats = rec.get("features") or rec
             acc: dict[int, float] = {}
-            for k, v in feats.items():
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                    fv = math.asinh(float(v))
-                    ci, sg = _hash_feature(f"num:{k}", dim)
-                    acc[ci] = acc.get(ci, 0.0) + sg * fv
-                    # Random Fourier Feature (RFF) cosine/sine harmonics for smooth nonlinearities
-                    for freq in (0.5, 1.5, 4.0):
-                        ci_c, sg_c = _hash_feature(f"rff_c:{k}:{freq}", dim)
-                        ci_s, sg_s = _hash_feature(f"rff_s:{k}:{freq}", dim)
-                        acc[ci_c] = acc.get(ci_c, 0.0) + sg_c * math.cos(freq * fv) * 0.5
-                        acc[ci_s] = acc.get(ci_s, 0.0) + sg_s * math.sin(freq * fv) * 0.5
-                elif isinstance(v, str):
-                    ci, sg = _hash_feature(f"cat:{k}:{v}", dim)
-                    acc[ci] = acc.get(ci, 0.0) + sg
+            _accumulate_generic_features(acc, feats, dim)
             # Pairwise cross-terms (e.g. steps * res^2 * modality) in the 262k..1M space
             base_items = list(acc.items())[:16]
             for a_i in range(len(base_items)):
@@ -706,7 +754,7 @@ class SparseKrylovInt2Model:
         for ridge in ridges:
             sol = solve_sparse_cg(
                 rp_tr, ci_tr, va_tr, y_tr_n,
-                n_features=self.dim, ridge=ridge, max_iters=max_iters, tol=tol, device=device,
+                n_features=self.dim, ridge=ridge, max_iters=max_iters, tol=tol, precond=True, device=device,
             )
             bundle = pack_weights_int2_blocked(sol["weights"], block_size=self.block_size)
             if val_csr is not None and y_va_n is not None:

@@ -92,6 +92,11 @@ from .matrix_shortcuts import (
     woodbury_natural_gradient_step,
 )
 from .ultimate_adapters import DoRArsLoRALinear
+from .unified_omni_model import (
+    UnifiedOmniBrainModel,
+    UnifiedOmniConfig,
+    estimate_spark_unified_omni_footprint,
+)
 
 
 class DeltaNetEngine:
@@ -243,11 +248,14 @@ __all__ = [
     "ReversibleCouplingDoRAStack",
     "SuperpositionSparseMemory",
     "TreeSpeculativeVerifier",
+    "UnifiedOmniBrainModel",
+    "UnifiedOmniConfig",
     "VerifiedDeltaNetTreeSearch",
     "WoodburyFastWeightMemory",
     "XNORPopcnt4MIndexer",
     "YaRN4MRoPE",
     "detect_accel_hardware",
+    "estimate_spark_unified_omni_footprint",
     "exact_speculative_marginal_distribution",
     "fwht_torch",
     "matmul_hadamard_int2_lut",

@@ -55,7 +55,7 @@ try:
         q_ptr,          # (H_q, W) int64 (viewed from uint64 bit pattern)
         k_ptr,          # (H_kv, N, W) int64
         out_ptr,        # (H_q, N) int32 -> exact match count (D - popcnt(q ^ k))
-        n_tokens: tl.constexpr,
+        n_tokens,       # runtime int32 -> ZERO per-token Triton re-JIT!
         n_words: tl.constexpr,
         gqa_group: tl.constexpr,
         head_dim: tl.constexpr,
@@ -113,6 +113,9 @@ def fwht_torch(x: torch.Tensor) -> torch.Tensor:
     return y.reshape(orig_shape).to(dtype=x.dtype)
 
 
+_BIT_WEIGHTS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
 def _byte_popcnt_lut(device: torch.device) -> torch.Tensor:
     """256-entry uint8 popcount lookup table for exact branchless PyTorch bit counting."""
     lut = torch.tensor([bin(i).count("1") for i in range(256)], dtype=torch.int16, device=device)
@@ -125,7 +128,10 @@ def pack_sign_bits_u8(x: torch.Tensor) -> torch.Tensor:
     if (d % 8) != 0:
         raise ValueError(f"Last dim must be a multiple of 8, got {d}")
     bits = (x >= 0).to(torch.uint8).reshape(*x.shape[:-1], d // 8, 8)
-    weights = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=x.device)
+    weights = _BIT_WEIGHTS_CACHE.get(x.device)
+    if weights is None:
+        weights = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=x.device)
+        _BIT_WEIGHTS_CACHE[x.device] = weights
     return (bits * weights).sum(dim=-1, dtype=torch.uint8)
 
 
@@ -245,17 +251,40 @@ class Blackwell4MHadamardCache:
         )
         self._popcnt_lut = _byte_popcnt_lut(self.device)
 
-        self._k_packed_chunks: list[torch.Tensor] = []
-        self._k_scales_chunks: list[torch.Tensor] = []
-        self._v_packed_chunks: list[torch.Tensor] = []
-        self._v_scales_chunks: list[torch.Tensor] = []
-        self._k_signs_chunks: list[torch.Tensor] = []
+        # Pre-allocated geometrically growing backing buffers -> O(1) amortized append (NO O(N^2) torch.cat!)
+        self._cap = 0
+        self._buf_k_packed: torch.Tensor | None = None
+        self._buf_k_scales: torch.Tensor | None = None
+        self._buf_v_packed: torch.Tensor | None = None
+        self._buf_v_scales: torch.Tensor | None = None
+        self._buf_k_signs: torch.Tensor | None = None
         self._flat_dirty = False
         self._k_packed: torch.Tensor | None = None
         self._k_scales: torch.Tensor | None = None
         self._v_packed: torch.Tensor | None = None
         self._v_scales: torch.Tensor | None = None
         self._k_signs: torch.Tensor | None = None
+
+    def _ensure_capacity(self, needed: int, kp: torch.Tensor, ks: torch.Tensor, vp: torch.Tensor, vs: torch.Tensor, ksign: torch.Tensor) -> None:
+        if needed <= self._cap and self._buf_k_packed is not None:
+            return
+        new_cap = max(needed, max(256, self._cap * 2))
+        h_kv = self.cfg.num_kv_heads
+        nb_kp = torch.empty((h_kv, new_cap, kp.shape[-1]), dtype=kp.dtype, device=self.device)
+        nb_ks = torch.empty((h_kv, new_cap, ks.shape[-1]), dtype=ks.dtype, device=self.device)
+        nb_vp = torch.empty((h_kv, new_cap, vp.shape[-1]), dtype=vp.dtype, device=self.device)
+        nb_vs = torch.empty((h_kv, new_cap, vs.shape[-1]), dtype=vs.dtype, device=self.device)
+        nb_sn = torch.empty((h_kv, new_cap, ksign.shape[-1]), dtype=ksign.dtype, device=self.device)
+        if self.seq_len > 0 and self._buf_k_packed is not None:
+            nb_kp[:, : self.seq_len, :] = self._buf_k_packed[:, : self.seq_len, :]
+            nb_ks[:, : self.seq_len, :] = self._buf_k_scales[:, : self.seq_len, :]
+            nb_vp[:, : self.seq_len, :] = self._buf_v_packed[:, : self.seq_len, :]
+            nb_vs[:, : self.seq_len, :] = self._buf_v_scales[:, : self.seq_len, :]
+            nb_sn[:, : self.seq_len, :] = self._buf_k_signs[:, : self.seq_len, :]
+        self._buf_k_packed, self._buf_k_scales = nb_kp, nb_ks
+        self._buf_v_packed, self._buf_v_scales = nb_vp, nb_vs
+        self._buf_k_signs = nb_sn
+        self._cap = new_cap
 
     def _apply_yarn_rope(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Apply exact float64-phase partial-rotary YaRN-4x RoPE to (H, T, D) tensor on device."""
@@ -265,12 +294,7 @@ class Blackwell4MHadamardCache:
 
     @torch.no_grad()
     def append(self, k: torch.Tensor, v: torch.Tensor, *, start_pos: int | None = None) -> int:
-        """Rotate new keys/values via YaRN-4x + FWHT, pack to K4/V2 + 1-bit XNOR index, and append.
-
-        Args:
-            k: (H_kv, T, D)
-            v: (H_kv, T, D)
-        """
+        """Rotate new keys/values via YaRN-4x + FWHT, pack to K4/V2 + 1-bit XNOR index, and append in O(T)."""
         if k.ndim != 3 or v.ndim != 3 or k.shape != v.shape:
             raise ValueError(f"Expected k, v of shape (H_kv, T, D), got {tuple(k.shape)} vs {tuple(v.shape)}")
         h_kv, t_new, d = k.shape
@@ -290,28 +314,32 @@ class Blackwell4MHadamardCache:
         vp, vs = pack_v_int2_groups(v_rot, self.cfg.group_size)
         ksign = pack_sign_bits_u8(k_rot)
 
-        self._k_packed_chunks.append(kp)
-        self._k_scales_chunks.append(ks)
-        self._v_packed_chunks.append(vp)
-        self._v_scales_chunks.append(vs)
-        self._k_signs_chunks.append(ksign)
+        end = self.seq_len + int(t_new)
+        self._ensure_capacity(end, kp, ks, vp, vs, ksign)
+        assert self._buf_k_packed is not None and self._buf_k_scales is not None
+        assert self._buf_v_packed is not None and self._buf_v_scales is not None
+        assert self._buf_k_signs is not None
+        self._buf_k_packed[:, self.seq_len : end, :] = kp
+        self._buf_k_scales[:, self.seq_len : end, :] = ks
+        self._buf_v_packed[:, self.seq_len : end, :] = vp
+        self._buf_v_scales[:, self.seq_len : end, :] = vs
+        self._buf_k_signs[:, self.seq_len : end, :] = ksign
+        self.seq_len = end
         self._flat_dirty = True
-        self.seq_len += int(t_new)
         return self.seq_len
 
     def _materialize(self) -> None:
         if not self._flat_dirty and self._k_packed is not None:
             return
-        self._k_packed = torch.cat(self._k_packed_chunks, dim=1)
-        self._k_scales = torch.cat(self._k_scales_chunks, dim=1)
-        self._v_packed = torch.cat(self._v_packed_chunks, dim=1)
-        self._v_scales = torch.cat(self._v_scales_chunks, dim=1)
-        self._k_signs = torch.cat(self._k_signs_chunks, dim=1)
-        self._k_packed_chunks = [self._k_packed]
-        self._k_scales_chunks = [self._k_scales]
-        self._v_packed_chunks = [self._v_packed]
-        self._v_scales_chunks = [self._v_scales]
-        self._k_signs_chunks = [self._k_signs]
+        assert self._buf_k_packed is not None and self._buf_k_scales is not None
+        assert self._buf_v_packed is not None and self._buf_v_scales is not None
+        assert self._buf_k_signs is not None
+        # Zero-copy slice views into pre-allocated geometric backing buffer!
+        self._k_packed = self._buf_k_packed[:, : self.seq_len, :]
+        self._k_scales = self._buf_k_scales[:, : self.seq_len, :]
+        self._v_packed = self._buf_v_packed[:, : self.seq_len, :]
+        self._v_scales = self._buf_v_scales[:, : self.seq_len, :]
+        self._k_signs = self._buf_k_signs[:, : self.seq_len, :]
         self._flat_dirty = False
 
     def _xnor_match_scores(self, q_signs_u8: torch.Tensor) -> torch.Tensor:
@@ -355,22 +383,10 @@ class Blackwell4MHadamardCache:
         target = max(0, min(int(new_len), self.seq_len))
         if target == self.seq_len:
             return self.seq_len
-        self._materialize()
-        assert self._k_packed is not None and self._k_scales is not None
-        assert self._v_packed is not None and self._v_scales is not None
-        assert self._k_signs is not None
-        self._k_packed = self._k_packed[:, :target, :]
-        self._k_scales = self._k_scales[:, :target, :]
-        self._v_packed = self._v_packed[:, :target, :]
-        self._v_scales = self._v_scales[:, :target, :]
-        self._k_signs = self._k_signs[:, :target, :]
-        self._k_packed_chunks = [self._k_packed]
-        self._k_scales_chunks = [self._k_scales]
-        self._v_packed_chunks = [self._v_packed]
-        self._v_scales_chunks = [self._v_scales]
-        self._k_signs_chunks = [self._k_signs]
-        self._flat_dirty = False
         self.seq_len = target
+        self._flat_dirty = True
+        if self._buf_k_packed is not None:
+            self._materialize()
         return self.seq_len
 
     @torch.no_grad()

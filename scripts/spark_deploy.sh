@@ -99,8 +99,19 @@ install_unit "$ROOT/deploy/helix-gpu-tune.timer" helix-gpu-tune.timer
 # explore/branch records for every learning domain (no source or setting writes).
 install_unit "$ROOT/deploy/helix-improve.service" helix-improve.service
 install_unit "$ROOT/deploy/helix-improve.timer" helix-improve.timer
+# Unified Omni Gateway (verified Unified/Cortical checkpoint + /api/omni/chat).
+install_unit "$ROOT/deploy/helix-omni-gateway.service" helix-omni-gateway.service
+# Nightly sleep consolidation (Qwen4 DoRA/GRPO + delta/adapter promotion gates).
+install_unit "$ROOT/deploy/helix-sleep.service" helix-sleep.service
+install_unit "$ROOT/deploy/helix-sleep.timer" helix-sleep.timer
+# Weekly Node A -> Node B scheduled QLoRA/NVFP4 training + delta/adapter gates.
+install_unit "$ROOT/deploy/helix-node-b-train.service" helix-node-b-train.service
+install_unit "$ROOT/deploy/helix-node-b-train.timer" helix-node-b-train.timer
+# Fast-forward-only repo & artifact sync timer (never force-pushes or resets).
+install_unit "$ROOT/deploy/helix-sync.service" helix-sync.service
+install_unit "$ROOT/deploy/helix-sync.timer" helix-sync.timer
 [ "$changed" = 1 ] && sudo_run systemctl daemon-reload
-for unit in helix.service llama.service helix-autonomy.service; do
+for unit in helix.service llama.service helix-autonomy.service helix-omni-gateway.service; do
   sudo_run systemctl enable "$unit" >/dev/null 2>&1
 done
 # Enable + (re)start only the timer; restarting is harmless and makes the
@@ -122,6 +133,12 @@ fi
 sudo_run systemctl enable helix-improve.timer >/dev/null 2>&1
 sudo_run systemctl restart helix-improve.timer 2>/dev/null \
   || sudo_run systemctl start helix-improve.timer 2>/dev/null || true
+# Nightly sleep consolidation, weekly Node B gated training, and fast-forward sync timers.
+for tunit in helix-sleep.timer helix-node-b-train.timer helix-sync.timer; do
+  sudo_run systemctl enable "$tunit" >/dev/null 2>&1
+  sudo_run systemctl restart "$tunit" 2>/dev/null \
+    || sudo_run systemctl start "$tunit" 2>/dev/null || true
+done
 
 # --- passwordless pause/resume for the model + service units ------------
 # The fine-tune runner pauses llama.service for memory and resumes it on any
@@ -174,11 +191,13 @@ else
   sudo_run systemctl start helix.service
 fi
 
-# --- autonomy driver ----------------------------------------------------
-# Always restart: it has no durable in-flight work, and "start" on an
-# already-active unit is a no-op that would keep OLD code running.
+# --- autonomy driver & omni gateway -------------------------------------
+# Always restart: no durable in-flight work, and "start" on an already-active
+# unit is a no-op that would keep OLD code running.
 sudo_run systemctl restart helix-autonomy.service 2>/dev/null \
   || sudo_run systemctl start helix-autonomy.service 2>/dev/null || true
+sudo_run systemctl restart helix-omni-gateway.service 2>/dev/null \
+  || sudo_run systemctl start helix-omni-gateway.service 2>/dev/null || true
 
 # --- verify -------------------------------------------------------------
 hok=0

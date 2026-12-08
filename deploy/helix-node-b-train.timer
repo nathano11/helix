@@ -1,0 +1,11 @@
+[Unit]
+Description=HELIX Node B scheduled QLoRA/NVFP4 training timer (weekly Sunday 04:00 local)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+RandomizedDelaySec=20min
+Persistent=true
+Unit=helix-node-b-train.service
+
+[Install]
+WantedBy=timers.target

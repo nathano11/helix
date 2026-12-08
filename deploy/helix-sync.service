@@ -1,0 +1,12 @@
+[Unit]
+Description=HELIX fast-forward-only repo & artifact sync (never force-pushes or touches dirty trees)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=nollspark
+WorkingDirectory=/home/nollspark/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/nollspark/helix/.venv/bin/python -B /home/nollspark/helix/scripts/sync_repo_and_spark.py pull --execute
+TimeoutStartSec=120

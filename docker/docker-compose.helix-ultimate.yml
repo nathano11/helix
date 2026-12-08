@@ -33,6 +33,19 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        # Selectable serving profile: 1.5m_2slot_q4v, 1.5m_2slot_q8, 2m_2slot_q4v, 1m_1slot_q8, 4m_1slot_q4
+        PROFILE="${QWEN4_SERVE_PROFILE:-4m_1slot_q4}"
+        case "$$PROFILE" in
+          1m_1slot_q8)    P_CTX=1048576; P_NP=1; P_K=q8_0; P_V=q8_0 ;;
+          1.5m_2slot_q8)  P_CTX=1572864; P_NP=2; P_K=q8_0; P_V=q8_0 ;;
+          1.5m_2slot_q4v) P_CTX=1572864; P_NP=2; P_K=q8_0; P_V=q4_0 ;;
+          2m_2slot_q4v)   P_CTX=2097152; P_NP=2; P_K=q8_0; P_V=q4_0 ;;
+          4m_1slot_q4|*)  P_CTX=4194304; P_NP=1; P_K=q4_0; P_V=q4_0 ;;
+        esac
+        CTX_FINAL="${QWEN4_CTX:-$$P_CTX}"
+        NP_FINAL="${QWEN4_PARALLEL:-$$P_NP}"
+        K_FINAL="${KV_TYPE_K:-$$P_K}"
+        V_FINAL="${KV_TYPE_V:-$$P_V}"
         EXTRA=""
         if [ -n "${QWEN4_MMPROJ:-}" ] && [ -f "/models/${QWEN4_MMPROJ}" ]; then
           EXTRA="$$EXTRA --mmproj /models/${QWEN4_MMPROJ}"
@@ -40,7 +53,7 @@ services:
         if [ -n "${QWEN4_LORA:-}" ] && [ -f "/models/${QWEN4_LORA}" ]; then
           EXTRA="$$EXTRA --lora /models/${QWEN4_LORA}"
         fi
-        if [ "${QWEN4_CTX:-4194304}" -gt 1048576 ]; then
+        if [ "$$CTX_FINAL" -gt 1048576 ] && [ "$$NP_FINAL" -eq 1 ]; then
           EXTRA="$$EXTRA --rope-scaling yarn --rope-freq-scale 0.25 --yarn-orig-ctx 1048576 --yarn-attn-factor 1.138629"
         fi
         if [ -n "${OPENAI_API_KEY:-}" ]; then
@@ -51,14 +64,14 @@ services:
           --alias "${MODEL_NAME:-helix-spark-omni}" \
           --host 0.0.0.0 \
           --port 8094 \
-          --ctx-size "${QWEN4_CTX:-4194304}" \
+          --ctx-size "$$CTX_FINAL" \
           --n-gpu-layers 999 \
           --flash-attn on \
-          --cache-type-k "${KV_TYPE_K:-q4_0}" \
-          --cache-type-v "${KV_TYPE_V:-q4_0}" \
+          --cache-type-k "$$K_FINAL" \
+          --cache-type-v "$$V_FINAL" \
           --cache-reuse 256 \
           --slot-save-path /cache/kv-slots \
-          --parallel "${QWEN4_PARALLEL:-1}" \
+          --parallel "$$NP_FINAL" \
           --cont-batching \
           --metrics $$EXTRA
 

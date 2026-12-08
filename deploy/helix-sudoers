@@ -4,9 +4,11 @@
 nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl stop llama.service, /usr/bin/systemctl start llama.service, /usr/bin/systemctl restart llama.service, /usr/bin/systemctl is-active llama.service
 nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl stop helix.service, /usr/bin/systemctl start helix.service, /usr/bin/systemctl restart helix.service, /usr/bin/systemctl is-active helix.service
 nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl stop helix-autonomy.service, /usr/bin/systemctl start helix-autonomy.service, /usr/bin/systemctl restart helix-autonomy.service, /usr/bin/systemctl is-active helix-autonomy.service
+nollspark ALL=(root) NOPASSWD: /usr/bin/systemctl stop helix-omni-gateway.service, /usr/bin/systemctl start helix-omni-gateway.service, /usr/bin/systemctl restart helix-omni-gateway.service, /usr/bin/systemctl is-active helix-omni-gateway.service
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop llama.service, /bin/systemctl start llama.service, /bin/systemctl restart llama.service, /bin/systemctl is-active llama.service
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop helix.service, /bin/systemctl start helix.service, /bin/systemctl restart helix.service, /bin/systemctl is-active helix.service
 nollspark ALL=(root) NOPASSWD: /bin/systemctl stop helix-autonomy.service, /bin/systemctl start helix-autonomy.service, /bin/systemctl restart helix-autonomy.service, /bin/systemctl is-active helix-autonomy.service
+nollspark ALL=(root) NOPASSWD: /bin/systemctl stop helix-omni-gateway.service, /bin/systemctl start helix-omni-gateway.service, /bin/systemctl restart helix-omni-gateway.service, /bin/systemctl is-active helix-omni-gateway.service
 # Company worker template units: scripts/company_reconcile.py converges the
 # systemd roster to company.json (one helix-worker@<instance>.service per
 # worker member) without a password. Unit installation/enable stays manual.

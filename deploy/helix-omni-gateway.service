@@ -1,0 +1,23 @@
+[Unit]
+Description=HELIX Unified Omni Gateway (verified cortical/4M checkpoint + planner controls)
+After=network-online.target llama.service helix.service
+Wants=llama.service
+
+[Service]
+Type=simple
+User=nollspark
+WorkingDirectory=/home/nollspark/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+Environment=HELIX_STATE_DIR=/home/nollspark/helix-state
+Environment=HELIX_UPSTREAM_URL=http://127.0.0.1:8091
+Environment=OMNI_PORT=8093
+EnvironmentFile=-/home/nollspark/.config/helix/inference.env
+EnvironmentFile=-/home/nollspark/.config/helix/omni.env
+ExecStart=/home/nollspark/ft-venv/bin/python -B -m qwen_learning.omni_harness --host 127.0.0.1 --port 8093 --state-dir /home/nollspark/helix-state
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

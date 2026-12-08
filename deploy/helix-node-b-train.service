@@ -1,0 +1,15 @@
+[Unit]
+Description=HELIX Node A -> Node B scheduled QLoRA/NVFP4 training + delta/adapter gating
+After=network-online.target helix.service
+
+[Service]
+Type=oneshot
+User=nollspark
+WorkingDirectory=/home/nollspark/helix
+Environment=HOME=/home/nollspark
+Environment=PYTHONUNBUFFERED=1
+Environment=FINETUNE_BASE_MODEL=/home/nollspark/models/Qwen4-35B-A3B-HF
+Environment=LLAMA_CPP_DIR=/home/nollspark/qwen4-spark/llama.cpp-b12994
+ExecStart=/home/nollspark/ft-venv/bin/python -B /home/nollspark/helix/scripts/node_b_scheduled_train.py --state-dir /home/nollspark/helix-state --params-b 35.0 --weight-dtype nf4 --available-gib 96.0
+TimeoutStartSec=7200
+Nice=10

@@ -64,10 +64,11 @@ OPEN_PATHS = frozenset({"/api/user/me", "/api/user/login", "/api/user/register",
 MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tools", "/api/learned",
                          "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/research",
-                         "/api/memory/stats"})
+                         "/api/memory/stats", "/api/omni/status"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
-                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/geometry"})
+                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/geometry",
+                          "/api/omni/chat"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
 MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
@@ -85,7 +86,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
-              "/api/comfyui", "/api/chats",
+              "/api/comfyui", "/api/chats", "/api/omni/chat",
               "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -174,6 +175,8 @@ class ServiceApp:
         self._live_turns = {}
         self._live_turns_lock = threading.Lock()
         self._memory_lock = threading.Lock()
+        self._omni_orchestrator = None
+        self._omni_lock = threading.Lock()
         self._foreground_token = None
         self._active_instance = "helix"
         self._rate_limiter = None
@@ -405,6 +408,12 @@ class ServiceApp:
                 return self._json(503, {"error": "The research notebook could not be read."})
         if method == "GET" and path == "/api/autonomy":
             return self._json(200, self._autonomy_status())
+        if method == "GET" and path == "/api/omni/status":
+            try:
+                orch = self._get_omni_orchestrator()
+                return self._json(200, orch.status())
+            except Exception as exc:  # noqa: BLE001
+                return self._json(503, {"error": f"Omni runtime unavailable: {str(exc)[:200]}"})
         if method == "GET" and path == "/api/tool-policy":
             try:
                 from . import tool_policy
@@ -509,6 +518,9 @@ class ServiceApp:
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
                                         "thinking", "tools"},
                    "/api/chat-stop": {"stream"},
+                   "/api/omni/chat": {"prompt", "messages", "attachments", "model", "chat_id", "temperature",
+                                      "spark_profile", "context_tokens_used", "max_output_tokens",
+                                      "max_tool_rounds", "llama_native"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -744,6 +756,8 @@ class ServiceApp:
             return self._tool_policy_action(headers, payload)
         if path == "/api/chat-stop":
             return self._chat_stop(headers, payload)
+        if path == "/api/omni/chat":
+            return self._omni_chat_request(payload, headers, remote)
         return self._chat_request(path, payload, headers, remote)
 
     @staticmethod
@@ -824,7 +838,42 @@ class ServiceApp:
                                      options=options, submitted=submitted, plan=plan,
                                      chat_saved=self._chat_exists(identity, chat_id))
         started = time.perf_counter()
-        response = client.chat(messages, max_tokens=None, **options)
+        planner_applied = None
+        state_dir = self._state_path()
+        if (
+            state_dir is not None
+            and state_dir.is_dir()
+            and submitted
+            and (
+                (state_dir / "spark-omni" / "fast_memory.json").is_file()
+                or (state_dir / "surgeons").is_dir()
+                or (state_dir / "qwen4-router-surgeon").is_dir()
+            )
+        ):
+            try:
+                from .omni_harness import OmniTurnRequest, apply_planner_controls_to_request
+                orch = self._get_omni_orchestrator()
+                o_plan = orch.plan_turn(OmniTurnRequest(prompt=submitted))
+                ctrl_req, planner_applied = apply_planner_controls_to_request(
+                    o_plan,
+                    {"messages": messages, "max_tokens": 2048},
+                    user_temperature=options.get("temperature"),
+                    llama_native=True,
+                )
+                messages = ctrl_req["messages"]
+                extra_knobs = {k: ctrl_req[k] for k in ("top_p", "n_keep", "min_p", "id_slot") if k in ctrl_req}
+                if extra_knobs:
+                    options["extra"] = extra_knobs
+                if "temperature" not in options:
+                    options["temperature"] = ctrl_req["temperature"]
+            except Exception:  # noqa: BLE001
+                planner_applied = None
+        try:
+            response = client.chat(messages, max_tokens=None, **options)
+        except TypeError:
+            # Minimal test doubles that do not accept `extra` fall back cleanly
+            fallback_opts = {k: v for k, v in options.items() if k != "extra"}
+            response = client.chat(messages, max_tokens=None, **fallback_opts)
         elapsed = max(time.perf_counter() - started, 1e-9)
         choices = response.get("choices")
         reply = ""
@@ -848,9 +897,192 @@ class ServiceApp:
         response["tokens_per_second"] = round(tokens / elapsed, 2)
         response["elapsed_seconds"] = round(elapsed, 3)
         response["user"] = identity["name"]
+        if planner_applied is not None:
+            response["controls_applied"] = planner_applied
         if chat_id:
             response["chat_id"] = chat_id
         return response
+
+    def _get_omni_orchestrator(self):
+        with self._omni_lock:
+            if self._omni_orchestrator is None:
+                from .omni_harness import OmniHarnessOrchestrator
+                state_dir = self._state_path() or Path("state")
+                self._omni_orchestrator = OmniHarnessOrchestrator(state_dir)
+            return self._omni_orchestrator
+
+    def _omni_chat_request(self, payload, headers, remote):
+        """Dedicated `/api/omni/chat` endpoint under the same token, session & rate-limit discipline as `/api/chat`.
+
+        Runs verified UnifiedOmniBrainModel / CorticalOmniShell checkpoint inference + Cerebellar
+        Surgeon Bank + LinUCB Bandit + Woodbury Fast Memory, injects real planner controls into the
+        live upstream completion call, and executes verified Omni tool calls cleanly.
+        """
+        from .omni_harness import (
+            OmniAttachment,
+            OmniTurnRequest,
+            apply_planner_controls_to_request,
+            _LLAMA_NATIVE_EXTRA_KEYS,
+        )
+
+        identity = self._require_identity(headers)
+        self._enforce_chat_rate(identity, remote)
+
+        chat_id = payload.get("chat_id")
+        if chat_id is not None and (not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id)):
+            raise ValueError("Invalid chat_id")
+
+        user_temp = None
+        if "temperature" in payload and payload["temperature"] is not None:
+            t_val = payload["temperature"]
+            if type(t_val) not in (float, int) or not 0 <= t_val <= 2:
+                raise ValueError("temperature must be a number between 0 and 2")
+            user_temp = float(t_val)
+
+        prompt_text = ""
+        raw_messages = payload.get("messages")
+        if raw_messages is not None:
+            validated_msgs = self._validate_messages(raw_messages)
+            for m in reversed(validated_msgs):
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    prompt_text = m["content"]
+                    break
+        if isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
+            prompt_text = payload["prompt"].strip()
+        if not prompt_text:
+            raise ValueError("prompt or user message is required")
+
+        raw_atts = payload.get("attachments") or []
+        if not isinstance(raw_atts, list):
+            raise ValueError("attachments must be a list")
+        atts = [
+            OmniAttachment(
+                kind=str(a.get("kind") or ""),
+                uri=str(a.get("uri") or ""),
+                mime_type=a.get("mime_type"),
+                metadata=dict(a.get("metadata") or {}),
+            )
+            for a in raw_atts
+            if isinstance(a, dict)
+        ]
+
+        ctx_used = int(payload.get("context_tokens_used", 4096))
+        max_out = max(64, min(32768, int(payload.get("max_output_tokens", 2048))))
+        max_rounds = max(1, min(8, int(payload.get("max_tool_rounds", 4))))
+        spark_profile = str(payload.get("spark_profile") or "spark_balanced_1m")
+        llama_native = bool(payload.get("llama_native", True))
+
+        orch = self._get_omni_orchestrator()
+        turn = OmniTurnRequest(
+            prompt=prompt_text,
+            attachments=atts,
+            context_tokens_used=ctx_used,
+            spark_profile=spark_profile,
+            max_output_tokens=max_out,
+        )
+        plan = orch.plan_turn(turn)
+        ckpt_inf = plan.get("omni_checkpoint_inference") or {}
+
+        base_messages = list(plan["openai_request"]["messages"])
+        if raw_messages is not None and len(validated_msgs) > 1:
+            # Preserve prior multi-turn history ahead of the normalized multimodal user turn
+            base_messages = [base_messages[0], *validated_msgs[:-1], base_messages[-1]]
+
+        controlled_payload, controls_applied = apply_planner_controls_to_request(
+            plan,
+            {
+                "messages": base_messages,
+                "tools": plan["openai_request"]["tools"],
+                "tool_choice": "auto",
+                "max_tokens": max_out,
+            },
+            user_temperature=user_temp,
+            llama_native=llama_native,
+        )
+
+        client = self._client_for("/api/chat", payload)
+        messages = list(controlled_payload["messages"])
+        tools = controlled_payload["tools"]
+        extra_knobs = {
+            k: controlled_payload[k]
+            for k in ("top_p", "n_keep", "id_slot", "min_p")
+            if k in controlled_payload
+        }
+
+        started = time.perf_counter()
+        tool_trace = []
+        reply = ""
+        response = {}
+        for _round in range(max_rounds):
+            chat_kwargs = {
+                "tools": tools,
+                "tool_choice": "auto",
+                "max_tokens": controlled_payload["max_tokens"],
+                "cache_prompt": bool(controlled_payload.get("cache_prompt", True)),
+                "temperature": controlled_payload["temperature"],
+                "extra": dict(extra_knobs) if extra_knobs else None,
+            }
+            try:
+                response = client.chat(messages, **chat_kwargs)
+            except TypeError:
+                # Minimal test doubles that do not accept tools/extra fall back cleanly
+                response = client.chat(messages, max_tokens=controlled_payload["max_tokens"],
+                                       temperature=controlled_payload["temperature"])
+            except Exception as exc:
+                # Retry once without llama-native extra keys if upstream returned 400/422
+                if extra_knobs and any(k in extra_knobs for k in _LLAMA_NATIVE_EXTRA_KEYS):
+                    extra_knobs = {k: v for k, v in extra_knobs.items() if k not in _LLAMA_NATIVE_EXTRA_KEYS}
+                    controls_applied["llama_native"] = False
+                    chat_kwargs["extra"] = dict(extra_knobs) if extra_knobs else None
+                    response = client.chat(messages, **chat_kwargs)
+                else:
+                    raise
+
+            choices = response.get("choices") if isinstance(response, dict) else None
+            msg = (choices[0].get("message") or {}) if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+            tool_calls = msg.get("tool_calls") or []
+            if not tool_calls:
+                reply = str(msg.get("content") or "")
+                break
+            messages.append(msg)
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                t_name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    t_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except Exception:
+                    t_args = {}
+                t_res = orch.dispatch_tool(t_name, t_args)
+                tool_trace.append({"tool": t_name, "arguments": t_args, "result": t_res})
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(tc.get("id") or f"call_{len(tool_trace)}"),
+                    "name": t_name,
+                    "content": json.dumps(t_res, sort_keys=True),
+                })
+
+        elapsed = max(time.perf_counter() - started, 1e-9)
+        chat_id = self._persist_chat(identity, chat_id, "user", prompt_text)
+        if reply:
+            chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
+        self._record_chat_context(identity, prompt_text, reply)
+
+        out = {
+            "ok": True,
+            "content": reply,
+            "choices": response.get("choices") if isinstance(response, dict) else None,
+            "usage": response.get("usage") if isinstance(response, dict) else None,
+            "elapsed_seconds": round(elapsed, 3),
+            "user": identity["name"],
+            "omni_checkpoint": ckpt_inf,
+            "controls_applied": controls_applied,
+            "tool_trace": tool_trace,
+            "plan": {k: v for k, v in plan.items() if k != "openai_request"},
+        }
+        if chat_id:
+            out["chat_id"] = chat_id
+        return out
 
     def _chat_stop(self, headers, payload):
         """Stop one reply that is being streamed. `stream` is the id from
@@ -1050,6 +1282,39 @@ class ServiceApp:
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))
+            # Feed live Omni planner (bandit / KV surgeon / Woodbury fast memory) into inference
+            # whenever planner artifacts are present in state_dir (leaves bare test state dirs untouched).
+            has_planner_state = (
+                (state_dir / "spark-omni" / "fast_memory.json").is_file()
+                or (state_dir / "surgeons").is_dir()
+                or (state_dir / "qwen4-router-surgeon").is_dir()
+            )
+            if has_planner_state and messages:
+                last_user = next(
+                    (m.get("content", "") for m in reversed(messages)
+                     if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)),
+                    "",
+                )
+                if last_user:
+                    from .omni_harness import OmniTurnRequest, apply_planner_controls_to_request
+                    orch = self._get_omni_orchestrator()
+                    o_plan = orch.plan_turn(OmniTurnRequest(prompt=last_user))
+                    ctrl_req, ctrl_applied = apply_planner_controls_to_request(
+                        o_plan,
+                        {"messages": plan["messages"], "max_tokens": plan.get("max_output") or 2048},
+                        user_temperature=plan.get("temperature"),
+                        llama_native=True,
+                    )
+                    plan["messages"] = ctrl_req["messages"]
+                    extra_merged = dict(plan.get("extra") or {})
+                    for k in ("top_p", "n_keep", "min_p", "id_slot"):
+                        if k in ctrl_req:
+                            extra_merged[k] = ctrl_req[k]
+                    if extra_merged:
+                        plan["extra"] = extra_merged
+                    if plan.get("temperature") is None:
+                        plan["temperature"] = ctrl_req["temperature"]
+                    plan["omni_controls"] = ctrl_applied
         except Exception:  # noqa: BLE001 - tools are an extra; chat itself must keep working
             pass
         return plan

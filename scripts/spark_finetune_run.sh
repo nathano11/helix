@@ -94,7 +94,8 @@ resume_services() {
   code=$(llama_health)
   props=$(llama_nctx)
   nctx_ok=no
-  [ "$props" = '"n_ctx":1048576' ] && nctx_ok=yes
+  nctx_val=$(printf '%s' "$props" | grep -o '[0-9]*' | head -n 1 || true)
+  if [ -n "${nctx_val:-}" ] && [ "$nctx_val" -ge 786432 ]; then nctx_ok=yes; fi
   for i in $(seq 1 60); do
     [ "$(helix_health)" = "200" ] && break
     sleep 2

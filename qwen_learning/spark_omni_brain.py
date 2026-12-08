@@ -256,7 +256,82 @@ SPARK_OMNI_PROFILES: dict[str, dict[str, Any]] = {
         "organs": ["qwen_image_2512", "spatial_3d_suite", "audio_voice_music_suite", "helix_neural_cortex_stack"],
         "os_and_activation_gb": 16.0,
     },
+    "spark_1.5m_2slot_q8": {
+        "description": "Measured 1.5M / 2-Slot Shared Context Pool (768K/slot x 2 slots, Q8_0 K + Q8_0 V, MTP n-max 2)",
+        "backbone_quant": "nvfp4",
+        "context_tokens": 786_432,
+        "concurrent_slots": 2,
+        "kv_k_type": "q8_0",
+        "kv_v_type": "q8_0",
+        "organs": ["qwen_image_2512", "spatial_3d_suite", "audio_voice_music_suite", "helix_neural_cortex_stack"],
+        "os_and_activation_gb": 14.0,
+    },
+    "spark_1.5m_2slot_q4v": {
+        "description": "Measured 1.5M / 2-Slot Q4-V Variant (768K/slot x 2 slots, Q8_0 K + Q4_0 V, extra RAM headroom & 0% NIAH loss)",
+        "backbone_quant": "nvfp4",
+        "context_tokens": 786_432,
+        "concurrent_slots": 2,
+        "kv_k_type": "q8_0",
+        "kv_v_type": "q4_0",
+        "organs": ["qwen_image_2512", "spatial_3d_suite", "audio_voice_music_suite", "helix_neural_cortex_stack"],
+        "os_and_activation_gb": 14.0,
+    },
 }
+
+# Operator-selectable live llama-server profiles mirrored by deploy/serve-1m-vision.sh & docker-compose.helix-ultimate.yml
+LLAMA_SERVE_PROFILES: dict[str, dict[str, Any]] = {
+    "1m_1slot_q8": {
+        "ctx_total": 1_048_576,
+        "parallel": 1,
+        "ctk": "q8_0",
+        "ctv": "q8_0",
+        "yarn": False,
+        "description": "Legacy single-slot 1M context (Q8_0 K/V)",
+    },
+    "1.5m_2slot_q8": {
+        "ctx_total": 1_572_864,
+        "parallel": 2,
+        "ctk": "q8_0",
+        "ctv": "q8_0",
+        "yarn": False,
+        "description": "Measured 1.5M two-slot shared pool (768K/slot x 2, Q8_0 K/V, MTP n-max 2)",
+    },
+    "1.5m_2slot_q4v": {
+        "ctx_total": 1_572_864,
+        "parallel": 2,
+        "ctk": "q8_0",
+        "ctv": "q4_0",
+        "yarn": False,
+        "description": "Measured 1.5M two-slot Q4-V variant (768K/slot x 2, Q8_0 K + Q4_0 V, MTP n-max 2)",
+    },
+    "2m_2slot_q4v": {
+        "ctx_total": 2_097_152,
+        "parallel": 2,
+        "ctk": "q8_0",
+        "ctv": "q4_0",
+        "yarn": False,
+        "description": "Two full 1M slots (2M total pool, Q8_0 K + Q4_0 V, MTP n-max 2)",
+    },
+    "4m_1slot_q4": {
+        "ctx_total": 4_194_304,
+        "parallel": 1,
+        "ctk": "q4_0",
+        "ctv": "q4_0",
+        "yarn": True,
+        "description": "4,194,304-token YaRN-4x single-slot context (Q4_0 K/V)",
+    },
+}
+
+
+def resolve_serve_profile(name: str = "1.5m_2slot_q4v") -> dict[str, Any]:
+    """Resolve an operator serving profile into validated llama-server parameters."""
+    key = str(name or "1.5m_2slot_q4v").strip()
+    if key not in LLAMA_SERVE_PROFILES:
+        raise ValueError(f"Unknown serve profile {key!r}; choose from {sorted(LLAMA_SERVE_PROFILES)}")
+    p = dict(LLAMA_SERVE_PROFILES[key])
+    p["name"] = key
+    p["ctx_per_slot"] = int(p["ctx_total"]) // max(1, int(p["parallel"]))
+    return p
 
 
 def compute_qwen4_kv_and_state_gb(

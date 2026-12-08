@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -35,8 +36,10 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import adapters as _adapters_mod
+from . import delta_gate as _delta_gate_mod
 from .omni_continual_learner import OmniContinualLearner
-from .ultimate_corpus import build_decontamination_index, is_contaminated
+from .ultimate_corpus import build_decontamination_index, is_contaminated, verify_ultimate_task
 
 
 class SleepLedger:
@@ -237,6 +240,372 @@ def evaluate_sleep_gate(
     }
 
 
+def _resolve_adapter_artifact_file(adapter_path: str | Path | None) -> Path | None:
+    if not adapter_path:
+        return None
+    p = Path(adapter_path)
+    if p.is_file():
+        return p
+    if p.is_dir():
+        for name in (
+            "adapter_model.safetensors",
+            "dora_adapter.safetensors",
+            "dora_adapter_int2.safetensors",
+            "adapter.gguf",
+        ):
+            cand = p / name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _format_sleep_examples(episodes: list[dict[str, Any]]) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """Convert harvested verified sleep episodes into SFT pairs + verifiable GRPO tasks."""
+    sft: list[dict[str, str]] = []
+    grpo: list[dict[str, Any]] = []
+    for ep in episodes:
+        if not isinstance(ep, dict) or ep.get("split") == "frozen_eval":
+            continue
+        prompt = str(ep.get("prompt") or "").strip()
+        if not prompt:
+            continue
+        completion = str(ep.get("completion") or ep.get("response") or "").strip()
+        if not completion and ep.get("expected") is not None:
+            completion = f"Verified answer:\n#### {ep['expected']}"
+        if not completion and ep.get("arm"):
+            completion = f"Route verified episode to arm `{ep['arm']}` (reward={ep.get('reward', 1.0)})."
+        if not completion:
+            continue
+        sft.append({"prompt": prompt, "completion": completion})
+        if ep.get("verifier") in ("math_exact", "code_exec", "json_exact", "needle_exact"):
+            grpo.append(dict(ep))
+    return sft, grpo
+
+
+def _eval_sft_val_loss(model: Any, tokenizer: Any, val_examples: list[dict[str, str]], *, max_length: int = 384) -> float:
+    import torch  # noqa: PLC0415
+
+    from .ultimate_adapters import _format_chat_prompt  # noqa: PLC0415
+
+    if not val_examples:
+        return 0.0
+    dev = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    count = 0
+    eos = getattr(tokenizer, "eos_token", None) or ""
+    with torch.no_grad():
+        for ex in val_examples:
+            sys_p = ex.get("system", "You are HELIX-Ultimate, a precise mathematical, coding, and tool-orchestrating assistant.")
+            prompt_text = _format_chat_prompt(tokenizer, sys_p, ex["prompt"], enable_thinking=False)
+            comp_text = ex["completion"].strip() + eos
+            p_ids = tokenizer(prompt_text, add_special_tokens=False)["input_ids"]
+            c_ids = tokenizer(comp_text, add_special_tokens=False)["input_ids"]
+            if not c_ids:
+                continue
+            max_p = max(8, int(max_length) - len(c_ids))
+            p_ids = p_ids[-max_p:]
+            full_ids = (p_ids + c_ids)[: int(max_length)]
+            p_len = min(len(p_ids), len(full_ids) - 1)
+            if len(full_ids) < 2 or p_len >= len(full_ids) - 1:
+                continue
+            input_ids = torch.tensor([full_ids], dtype=torch.long, device=dev)
+            labels = input_ids.clone()
+            labels[:, :p_len] = -100
+            out = model(input_ids=input_ids, labels=labels, use_cache=False)
+            loss = out.loss if hasattr(out, "loss") else out["loss"]
+            if loss is not None and torch.isfinite(loss):
+                total_loss += float(loss.item())
+                count += 1
+    if was_training:
+        model.train()
+    return (total_loss / count) if count else 0.0
+
+
+def _eval_grpo_pass_rate(
+    model: Any,
+    tokenizer: Any,
+    grpo_tasks: list[dict[str, Any]],
+    *,
+    max_new_tokens: int = 64,
+) -> float:
+    import torch  # noqa: PLC0415
+
+    if not grpo_tasks or not hasattr(model, "generate"):
+        return 0.0
+    dev = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    passed = 0
+    total = 0
+    with torch.no_grad():
+        for task in grpo_tasks[:8]:
+            prompt_text = f"### Instruction:\n{task['prompt']}\n\n### Response:\n"
+            enc = tokenizer(prompt_text, truncation=True, max_length=256, return_tensors="pt").to(dev)
+            gen = model.generate(
+                **enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", 0),
+            )
+            new_toks = gen[0, enc["input_ids"].shape[1] :]
+            text = tokenizer.decode(new_toks, skip_special_tokens=True) if hasattr(tokenizer, "decode") else ""
+            if float(verify_ultimate_task(task, text)) >= 0.99:
+                passed += 1
+            total += 1
+    if was_training:
+        model.train()
+    return (passed / total) if total else 0.0
+
+
+def build_qwen4_sleep_train_fn(
+    *,
+    base_model_dir: str | Path | None = None,
+    model: Any | None = None,
+    tokenizer: Any | None = None,
+    preset: str = "language_fast",
+    rank: int = 8,
+    alpha: float = 16.0,
+    sft_epochs: int = 2,
+    lr: float = 2e-4,
+    enable_grpo: bool = True,
+    grpo_group_size: int = 2,
+    max_length: int = 512,
+    device_map: str = "auto",
+) -> Callable[[list[dict[str, Any]], Path], dict[str, Any]]:
+    """Build a real Qwen4 DoRA/rsLoRA + Nullspace + GRPO `train_fn` for `ModelSleepConsolidator`!
+
+    Trains strictly on harvested verified non-`frozen_eval` episodes, records past-task
+    activations into `OrthogonalNullspaceProjector` (`pure_additive=True`), measures exact
+    before/after held-out `val_loss`, verifiable `pass_rate`, and `max_nullspace_drift`,
+    and exports a PEFT-compatible DoRA/LoRA adapter directory ready for GGUF conversion,
+    `delta_gate`, and staged `adapters` lifecycle management.
+    """
+
+    def _train_fn(episodes: list[dict[str, Any]], cycle_dir: Path) -> dict[str, Any]:
+        import torch  # noqa: PLC0415
+
+        from .advanced_matrix_barriers import OrthogonalNullspaceProjector  # noqa: PLC0415
+        from .ultimate_adapters import (  # noqa: PLC0415
+            inject_ultimate_dora,
+            save_dora_adapter,
+            set_dora_enabled,
+            strip_dora_wrappers,
+            train_dora_grpo,
+            train_dora_sft,
+        )
+
+        sft_all, grpo_all = _format_sleep_examples(episodes)
+        if not sft_all:
+            raise ValueError("No trainable (prompt, completion) pairs in harvested sleep batch")
+
+        # Deterministic train / held-out val split (never touches frozen_eval)
+        if len(sft_all) == 1:
+            train_ex = list(sft_all)
+            val_ex = list(sft_all)
+        else:
+            n_val = max(1, len(sft_all) // 5)
+            val_ex = sft_all[:n_val]
+            train_ex = sft_all[n_val:]
+
+        loaded_here = False
+        mdl = model
+        tok = tokenizer
+        base_label = str(base_model_dir or "injected-model")
+        if mdl is None or tok is None:
+            if not base_model_dir or not Path(base_model_dir).exists():
+                raise FileNotFoundError(
+                    f"Qwen4 sleep base_model_dir not found locally: {base_model_dir!r}"
+                )
+            import importlib.util  # noqa: PLC0415
+            from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
+
+            tok = AutoTokenizer.from_pretrained(str(base_model_dir), trust_remote_code=True)
+            if tok.pad_token_id is None and tok.eos_token_id is not None:
+                tok.pad_token = tok.eos_token
+            has_accel = importlib.util.find_spec("accelerate") is not None
+            dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+            load_kw: dict[str, Any] = {"dtype": dtype, "trust_remote_code": True}
+            move_cuda = False
+            if has_accel:
+                load_kw["low_cpu_mem_usage"] = True
+                if torch.cuda.is_available() and device_map:
+                    load_kw["device_map"] = device_map
+            elif torch.cuda.is_available():
+                move_cuda = True
+            try:
+                mdl = AutoModelForCausalLM.from_pretrained(str(base_model_dir), **load_kw)
+            except TypeError:
+                load_kw["torch_dtype"] = load_kw.pop("dtype")
+                mdl = AutoModelForCausalLM.from_pretrained(str(base_model_dir), **load_kw)
+            if move_cuda:
+                mdl = mdl.to("cuda")
+            loaded_here = True
+
+        wrapped = inject_ultimate_dora(mdl, preset=preset, rank=rank, alpha=alpha, dropout=0.0)
+        if not wrapped:
+            raise RuntimeError(f"inject_ultimate_dora matched 0 layers for preset={preset!r}")
+
+        # Freeze base weights; enable pure_additive zero-forgetting DoRA
+        for p in mdl.parameters():
+            p.requires_grad_(False)
+        for mod in wrapped.values():
+            mod.pure_additive = True
+            mod.lora_A.requires_grad_(True)
+            mod.lora_B.requires_grad_(True)
+            if hasattr(mod, "dora_m"):
+                mod.dora_m.requires_grad_(False)
+
+        projector = OrthogonalNullspaceProjector(max_basis_rank=16)
+        captured_inputs: dict[str, list[torch.Tensor]] = {}
+        hooks = []
+
+        def _make_hook(layer_name: str):
+            def _hook(_mod, inp, _out):
+                if inp and isinstance(inp[0], torch.Tensor):
+                    x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                    if x.shape[0] > 0:
+                        captured_inputs.setdefault(layer_name, []).append(x[:32].float().cpu())
+            return _hook
+
+        try:
+            # 1. Measure baseline BEFORE training (adapter disabled) + capture anchor activations
+            set_dora_enabled(wrapped, False)
+            for lname, wmod in wrapped.items():
+                hooks.append(wmod.register_forward_hook(_make_hook(lname)))
+            val_loss_before = _eval_sft_val_loss(mdl, tok, val_ex, max_length=max_length)
+            for h in hooks:
+                h.remove()
+            hooks.clear()
+
+            # Build nullspace basis on baseline activations when enough layers allow orthogonal capacity
+            baseline_x: dict[str, torch.Tensor] = {}
+            for lname, chunks in captured_inputs.items():
+                cat = torch.cat(chunks, dim=0)[:64]
+                if cat.shape[0] > 0 and cat.shape[1] > 4:
+                    baseline_x[lname] = cat
+                    # Only reserve at most half the input dimension so learning retains full capacity
+                    if projector.max_basis_rank < cat.shape[1]:
+                        projector.record_task_activations(lname, cat[: max(1, min(8, cat.shape[1] // 4))])
+            for lname, wmod in wrapped.items():
+                if lname in projector.bases:
+                    projector.project_weight_init_(lname, wmod.lora_A)
+
+            pass_rate_before = _eval_grpo_pass_rate(mdl, tok, grpo_all) if (enable_grpo and grpo_all) else 0.0
+
+            # 2. Run real DoRA SFT (+ optional GRPO on verifiable episodes)
+            set_dora_enabled(wrapped, True)
+            sft_rep = train_dora_sft(
+                mdl,
+                tok,
+                wrapped,
+                train_ex,
+                val_examples=val_ex,
+                epochs=max(1, int(sft_epochs)),
+                lr=float(lr),
+                grad_accum=1,
+                max_length=int(max_length),
+                nullspace_projector=projector if projector.bases else None,
+            )
+
+            grpo_rep: dict[str, Any] | None = None
+            if enable_grpo and grpo_all and hasattr(mdl, "generate"):
+                grpo_rep = train_dora_grpo(
+                    mdl,
+                    tok,
+                    wrapped,
+                    grpo_all[:16],
+                    verifier_fn=verify_ultimate_task,
+                    group_size=max(2, int(grpo_group_size)),
+                    lr=float(lr) * 0.25,
+                    grpo_epochs=1,
+                    max_new_tokens=64,
+                    nullspace_projector=projector if projector.bases else None,
+                )
+
+            # 3. Measure post-training held-out val loss, pass rate & exact nullspace drift!
+            val_loss_after = _eval_sft_val_loss(mdl, tok, val_ex, max_length=max_length)
+            pass_rate_after = _eval_grpo_pass_rate(mdl, tok, grpo_all) if (enable_grpo and grpo_all) else pass_rate_before
+
+            max_drift = 0.0
+            with torch.no_grad():
+                for lname, wmod in wrapped.items():
+                    if lname in projector.bases and lname in baseline_x:
+                        basis_cols = projector.bases[lname].to(wmod.lora_A.device, dtype=wmod.lora_A.dtype)
+                        # Exact projection of delta W onto protected anchor subspace
+                        proj_delta = wmod.lora_B @ (wmod.lora_A @ basis_cols) * wmod.scaling
+                        drift = float(proj_delta.abs().max().item()) if proj_delta.numel() else 0.0
+                        if math.isfinite(drift):
+                            max_drift = max(max_drift, drift)
+
+            # 4. Save adapter (safetensors + PEFT-compatible adapter_config.json)
+            adapter_dir = cycle_dir / "adapter"
+            save_rep = save_dora_adapter(
+                wrapped,
+                adapter_dir,
+                expert_name=cycle_dir.name,
+                base_model=base_label,
+                preset=preset,
+                rank=rank,
+                alpha=alpha,
+                metadata={
+                    "val_loss_before": round(val_loss_before, 6),
+                    "val_loss_after": round(val_loss_after, 6),
+                    "pass_rate_before": round(pass_rate_before, 6),
+                    "pass_rate_after": round(pass_rate_after, 6),
+                    "max_nullspace_drift": round(max_drift, 8),
+                    "train_examples": len(train_ex),
+                    "val_examples": len(val_ex),
+                    "grpo_tasks": len(grpo_all),
+                },
+                also_export_int2=True,
+            )
+            # Emit PEFT-standard adapter_config.json alongside DoRA safetensors for convert_lora_to_gguf.py
+            peft_cfg = {
+                "peft_type": "LORA",
+                "base_model_name_or_path": base_label,
+                "r": int(rank),
+                "lora_alpha": float(alpha),
+                "lora_dropout": 0.0,
+                "use_rslora": True,
+                "use_dora": True,
+                "target_modules": sorted({n.rsplit(".", 1)[-1] for n in wrapped}),
+            }
+            (adapter_dir / "adapter_config.json").write_text(
+                json.dumps(peft_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            return {
+                "val_loss_before": round(float(val_loss_before), 6),
+                "val_loss_after": round(float(val_loss_after), 6),
+                "pass_rate_before": round(float(pass_rate_before), 6),
+                "pass_rate_after": round(float(pass_rate_after), 6),
+                "max_nullspace_drift": round(float(max_drift), 8),
+                "adapter_path": str(adapter_dir),
+                "sft_report": sft_rep,
+                "grpo_report": grpo_rep,
+                "save_report": save_rep,
+            }
+        finally:
+            for h in hooks:
+                h.remove()
+            strip_dora_wrappers(mdl, merge=False)
+            if loaded_here:
+                del mdl
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+    return _train_fn
+
+
 def export_gguf_lora_if_available(
     adapter_dir: str | Path,
     base_model_dir: str | Path,
@@ -356,12 +725,89 @@ class ModelSleepConsolidator:
                 cycle_dir / f"{cycle_id}-lora.gguf",
             )
 
+        # Stage 4: Bind promoted artifacts into delta_gate + staged adapters lifecycle (NEVER auto-activates!)
+        delta_gate_rec: dict[str, Any] | None = None
+        registered_adapter: dict[str, Any] | None = None
+        artifact_file = (
+            Path(gguf_rep["gguf_lora_path"])
+            if gguf_rep.get("exported") and gguf_rep.get("gguf_lora_path")
+            else _resolve_adapter_artifact_file(train_out.get("adapter_path"))
+        )
+        if artifact_file is not None and artifact_file.is_file():
+            art_sha = _sha256_file(artifact_file)
+            base_score = float(train_out.get("pass_rate_before", 0.0)) - float(train_out["val_loss_before"])
+            cand_score = float(train_out.get("pass_rate_after", 0.0)) - float(train_out["val_loss_after"])
+            try:
+                delta_gate_rec = _delta_gate_mod.gate_delta(
+                    artifact_file,
+                    art_sha,
+                    baseline_metric=round(base_score, 6),
+                    candidate_metric=round(cand_score, 6),
+                    min_improvement=0.0,
+                    frozen_eval_touched=False,
+                    state_dir=self.state_dir / "split-brain" / "delta-gates",
+                )
+            except Exception as exc:  # noqa: BLE001
+                delta_gate_rec = {"accepted": False, "reason": f"delta_gate_error: {exc}"}
+
+        # When a real GGUF LoRA was exported and promoted, register it in the staged adapter
+        # registry (deployed=False) so scripts/adapter_lifecycle.sh controls stage/activate/rollback!
+        if (
+            gate["promote"]
+            and gguf_rep.get("exported")
+            and gguf_rep.get("gguf_lora_path")
+            and Path(gguf_rep["gguf_lora_path"]).is_file()
+        ):
+            try:
+                reg = _adapters_mod.register_artifact(
+                    self.state_dir,
+                    gguf_rep["gguf_lora_path"],
+                    cycle_id,
+                    source_dir=str(train_out.get("adapter_path") or ""),
+                    base_model=str(base_model_dir or ""),
+                    training_summary={
+                        "cycle_id": cycle_id,
+                        "harvested_count": harvest["harvested_count"],
+                        "val_loss_before": float(train_out["val_loss_before"]),
+                        "val_loss_after": float(train_out["val_loss_after"]),
+                        "pass_rate_before": float(train_out.get("pass_rate_before", 0.0)),
+                        "pass_rate_after": float(train_out.get("pass_rate_after", 0.0)),
+                        "max_nullspace_drift": float(train_out.get("max_nullspace_drift", 0.0)),
+                    },
+                    created_by="sleep_consolidator",
+                )
+                art_id = reg["id"]
+                _adapters_mod.record_report(
+                    self.state_dir,
+                    art_id,
+                    {
+                        "status": _adapters_mod.PROMOTED_STATUS,
+                        "deployed": False,
+                        "global_adapter_settings_changed": False,
+                        "selected_scale": 1.0,
+                        "gate": gate,
+                        "delta_gate_receipt": (delta_gate_rec or {}).get("receipt_path"),
+                    },
+                    kind="evaluation",
+                )
+                registered_adapter = {
+                    "id": art_id,
+                    "gguf_path": reg["gguf_path"],
+                    "gguf_sha256": reg["gguf_sha256"],
+                    "status": _adapters_mod.PROMOTED_STATUS,
+                    "deployed": False,
+                }
+            except Exception as exc:  # noqa: BLE001
+                registered_adapter = {"error": str(exc)[:240]}
+
         rec = {
             "cycle_id": cycle_id,
             "ts": int(time.time()),
             "status": "promoted" if gate["promote"] else "rejected_by_gate",
             "promoted": gate["promote"],
             "gate": gate,
+            "delta_gate": delta_gate_rec,
+            "registered_adapter": registered_adapter,
             "harvested_count": harvest["harvested_count"],
             "val_loss_before": train_out["val_loss_before"],
             "val_loss_after": train_out["val_loss_after"],

@@ -1,0 +1,12 @@
+[Unit]
+Description=HELIX repo & artifact sync timer (every 30 minutes, fast-forward only)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+RandomizedDelaySec=3min
+Persistent=true
+Unit=helix-sync.service
+
+[Install]
+WantedBy=timers.target

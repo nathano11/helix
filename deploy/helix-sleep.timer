@@ -1,0 +1,11 @@
+[Unit]
+Description=HELIX nightly sleep consolidation timer (03:30 local, gated promotion only)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=helix-sleep.service
+
+[Install]
+WantedBy=timers.target

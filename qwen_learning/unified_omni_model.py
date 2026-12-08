@@ -25,6 +25,7 @@ Joint Cross-Modal Training (`train_unified_omni_joint`):
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -43,6 +44,14 @@ import torch.nn.functional as F
 from .blackwell_kv_kernel import Blackwell4MConfig, Blackwell4MHadamardCache
 from .frontier_sorcery import YaRN4MRoPE
 from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, build_cortical_modules
+from .omni_media_heads import (
+    NativeMusicSynthesisDecoder,
+    NativeVideoLatentDecoder,
+    OmniGenerationControls,
+    pcm_tensor_to_wav_bytes,
+    rgb_tensor_to_png_bytes,
+    video_frames_to_gif_bytes,
+)
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _HF_CACHE_SNAPSHOT_RE = re.compile(
@@ -363,9 +372,11 @@ class UnifiedOmniConfig:
     kv_top_b_distant: int = 512
     image_size: int = 64
     patch_size: int = 16
+    video_default_frames: int = 8
     audio_sample_rate: int = 16000
     audio_n_mels: int = 80
     audio_out_frames: int = 32
+    music_out_frames: int = 64
     spatial_num_points: int = 32
     contrastive_dim: int = 256
     num_lobes: int = len(CORTICAL_LOBES)
@@ -745,11 +756,13 @@ class UnifiedOmniBrainModel(nn.Module):
             num_arms=cfg.num_arms,
         )
 
-        # Native Built-In Sensory Encoders, Motor Decoders, and 4,194,304-Token (4M) Context Engine!
+        # Native Built-In Sensory Encoders, Motor Decoders (Picture, Video, Speech, Stereo Music, 3D), and 4M Context Engine!
         self.vision_encoder = NativeVisionPatchEncoder(d_model, cfg.image_size, cfg.patch_size)
         self.image_decoder = NativeImagePixelDecoder(d_model, cfg.image_size)
+        self.video_decoder = NativeVideoLatentDecoder(d_model, cfg.image_size, cfg.video_default_frames)
         self.audio_encoder = NativeAudioWaveformEncoder(d_model, cfg.audio_n_mels, cfg.audio_sample_rate)
         self.audio_decoder = NativeAudioWaveformDecoder(d_model, cfg.audio_n_mels, cfg.audio_out_frames, cfg.audio_sample_rate)
+        self.music_decoder = NativeMusicSynthesisDecoder(d_model, cfg.audio_n_mels, cfg.music_out_frames, cfg.audio_sample_rate)
         self.spatial_3d = NativeSpatial3DCodec(d_model, cfg.spatial_num_points)
         self.context_4m = Native4MContextModule(d_model, cfg)
 
@@ -908,20 +921,242 @@ class UnifiedOmniBrainModel(nn.Module):
         if decode_modalities:
             out["imagery_metaquery_2560d"] = self.cortex.imagine(h_f32)
             out["native_rgb_64x64"] = self.image_decoder(h_pool)
+            out["native_video_frames"] = self.video_decoder(h_pool)
             out["broca_rvq"] = self.cortex.speak(h_pool)
             out["native_log_mel"] = self.audio_decoder.decode_mel(h_pool)
+            music_mel, music_harmony = self.music_decoder.decode_music_latents(h_pool)
+            out["native_music_mel"] = music_mel
+            out["native_music_harmony"] = music_harmony
             out["native_spatial_3d"] = self.spatial_3d.decode(h_pool)
         return out
 
-    @torch.no_grad()
-    def imagine_to_rgb(self, h_pool: torch.Tensor) -> torch.Tensor:
-        return self.image_decoder(h_pool.float())
+    @staticmethod
+    def _coerce_controls(controls: OmniGenerationControls | dict[str, Any] | None) -> OmniGenerationControls:
+        if isinstance(controls, OmniGenerationControls):
+            return controls
+        return OmniGenerationControls.from_dict(controls if isinstance(controls, dict) else None)
 
     @torch.no_grad()
-    def speak_to_pcm(self, h_pool: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mel = self.audio_decoder.decode_mel(h_pool.float())
+    def imagine_to_rgb(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        temperature: float = 0.0,
+        guidance: float = 4.5,
+        seed: int | None = None,
+        output_size: int | None = None,
+    ) -> torch.Tensor:
+        h = h_pool.float()
+        g_scale = max(0.5, min(3.0, float(guidance) / 4.5))
+        if abs(g_scale - 1.0) > 1e-6:
+            h = h * g_scale
+        if float(temperature) > 0.0:
+            gen = torch.Generator(device="cpu")
+            if seed is not None:
+                gen.manual_seed(int(seed))
+            noise = torch.randn(h.shape, generator=gen, dtype=torch.float32).to(device=h.device)
+            h = h + noise * (0.06 * float(temperature))
+        rgb = self.image_decoder(h)
+        if output_size is not None:
+            sz = max(32, min(512, int(output_size)))
+            if rgb.shape[-2] != sz or rgb.shape[-1] != sz:
+                rgb = F.interpolate(rgb, size=(sz, sz), mode="bilinear", align_corners=False)
+        return rgb
+
+    @torch.no_grad()
+    def imagine_to_png(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, bytes]:
+        c = self._coerce_controls(controls)
+        rgb = self.imagine_to_rgb(
+            h_pool,
+            temperature=c.image_temperature,
+            guidance=c.image_guidance,
+            seed=c.image_seed,
+            output_size=min(256, c.image_size),
+        )
+        return rgb, rgb_tensor_to_png_bytes(rgb)
+
+    @torch.no_grad()
+    def dream_to_video(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, bytes]:
+        c = self._coerce_controls(controls)
+        frames = self.video_decoder(
+            h_pool.float(),
+            num_frames=c.video_frames,
+            motion=c.video_motion,
+            temperature=c.video_temperature,
+            guidance=c.video_guidance,
+            seed=c.image_seed,
+        )
+        return frames, video_frames_to_gif_bytes(frames, fps=c.video_fps)
+
+    @torch.no_grad()
+    def compose_to_music(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, bytes]:
+        c = self._coerce_controls(controls)
+        mel, pcm = self.music_decoder.synthesize_music_pcm(
+            h_pool.float(),
+            bpm=c.music_bpm,
+            duration_s=c.music_duration_s,
+            temperature=c.music_temperature,
+            guidance=c.music_guidance,
+            stereo=c.music_stereo,
+            seed=c.image_seed,
+        )
+        return mel, pcm, pcm_tensor_to_wav_bytes(pcm, sample_rate=self.cfg.audio_sample_rate)
+
+    @torch.no_grad()
+    def speak_to_pcm(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        speed: float = 1.0,
+        temperature: float = 0.0,
+        seed: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h = h_pool.float()
+        if float(temperature) > 0.0:
+            gen = torch.Generator(device="cpu")
+            if seed is not None:
+                gen.manual_seed(int(seed))
+            h = h + torch.randn(h.shape, generator=gen, dtype=torch.float32).to(device=h.device) * (0.04 * float(temperature))
+        mel = self.audio_decoder.decode_mel(h)
         pcm = self.audio_decoder.mel_to_pcm(mel)
+        spd = max(0.5, min(2.0, float(speed)))
+        if abs(spd - 1.0) > 1e-3:
+            target_len = max(256, int(round(pcm.shape[-1] / spd)))
+            pcm = F.interpolate(pcm.unsqueeze(1), size=target_len, mode="linear", align_corners=False).squeeze(1)
         return mel, pcm
+
+    @torch.no_grad()
+    def speak_to_wav(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, bytes]:
+        c = self._coerce_controls(controls)
+        mel, pcm = self.speak_to_pcm(
+            h_pool,
+            speed=c.voice_speed,
+            temperature=c.voice_temperature,
+            seed=c.image_seed,
+        )
+        return mel, pcm, pcm_tensor_to_wav_bytes(pcm, sample_rate=self.cfg.audio_sample_rate)
+
+    @torch.no_grad()
+    def generate_media(
+        self,
+        *,
+        input_ids: torch.Tensor | None = None,
+        hidden_states: torch.Tensor | None = None,
+        modalities: tuple[str, ...] | list[str] = ("picture",),
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Generate Picture (PNG), Video (animated GIF89a), Stereo Music (WAV), Voice (WAV),
+        and/or 3D Spatial geometry directly from ONE shared linked brain hidden state!"""
+        self.eval()
+        c = self._coerce_controls(controls)
+        if hidden_states is None:
+            if input_ids is None:
+                raise ValueError("Provide either input_ids or hidden_states")
+            fused_emb, attn_mask, _lbl, _spans = self.build_unified_inputs(input_ids=input_ids)
+            h_seq, _logits, _ = self._backbone_forward_embeds(fused_emb, attn_mask, None)
+            h_f32 = h_seq.float()
+        else:
+            h_f32 = hidden_states.float()
+            if h_f32.ndim == 2:
+                h_f32 = h_f32.unsqueeze(1)
+        h_pool = h_f32.mean(dim=1)
+        route = self.cortex.route(h_pool)
+        lobe_idx = int(route["lobe_logits"][0].argmax().item())
+        arm_idx = int(route["arm_logits"][0].argmax().item())
+        metaquery = self.cortex.imagine(h_f32)
+
+        req_mods = [str(m).strip().lower() for m in modalities if str(m).strip()]
+        if not req_mods:
+            req_mods = ["picture"]
+        artifacts: dict[str, Any] = {}
+
+        if any(m in ("picture", "image", "img", "photo") for m in req_mods):
+            rgb, png_bytes = self.imagine_to_png(h_pool, controls=c)
+            artifacts["picture"] = {
+                "mime_type": "image/png",
+                "width": int(rgb.shape[-1]),
+                "height": int(rgb.shape[-2]),
+                "bytes": len(png_bytes),
+                "data_uri": "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii"),
+            }
+        if any(m in ("video", "animation", "clip") for m in req_mods):
+            vid, gif_bytes = self.dream_to_video(h_pool, controls=c)
+            artifacts["video"] = {
+                "mime_type": "image/gif",
+                "frames": int(vid.shape[1]),
+                "fps": int(c.video_fps),
+                "width": int(vid.shape[-1]),
+                "height": int(vid.shape[-2]),
+                "bytes": len(gif_bytes),
+                "data_uri": "data:image/gif;base64," + base64.b64encode(gif_bytes).decode("ascii"),
+            }
+        if any(m in ("music", "song", "soundtrack", "audio_music") for m in req_mods):
+            _mel, pcm, wav_bytes = self.compose_to_music(h_pool, controls=c)
+            artifacts["music"] = {
+                "mime_type": "audio/wav",
+                "channels": int(pcm.shape[1]),
+                "sample_rate": int(self.cfg.audio_sample_rate),
+                "duration_s": round(float(pcm.shape[-1]) / float(self.cfg.audio_sample_rate), 3),
+                "bpm": float(c.music_bpm),
+                "bytes": len(wav_bytes),
+                "data_uri": "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii"),
+            }
+        if any(m in ("voice", "speech", "tts") for m in req_mods):
+            _mel, pcm, wav_bytes = self.speak_to_wav(h_pool, controls=c)
+            artifacts["voice"] = {
+                "mime_type": "audio/wav",
+                "channels": 1,
+                "sample_rate": int(self.cfg.audio_sample_rate),
+                "duration_s": round(float(pcm.shape[-1]) / float(self.cfg.audio_sample_rate), 3),
+                "speed": float(c.voice_speed),
+                "bytes": len(wav_bytes),
+                "data_uri": "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii"),
+            }
+        if any(m in ("spatial_3d", "3d", "mesh") for m in req_mods):
+            h_3d = h_pool
+            if c.spatial_3d_temperature > 0.0:
+                gen = torch.Generator(device="cpu")
+                if c.image_seed is not None:
+                    gen.manual_seed(int(c.image_seed))
+                h_3d = h_3d + torch.randn(h_3d.shape, generator=gen, dtype=torch.float32).to(device=h_3d.device) * (0.04 * c.spatial_3d_temperature)
+            pts = self.spatial_3d.decode(h_3d)[0]  # (N, 6)
+            artifacts["spatial_3d"] = {
+                "num_points": int(pts.shape[0]),
+                "requested_points": int(c.spatial_3d_points),
+                "channels": int(pts.shape[1]),
+                "points_sample": [[round(float(v), 4) for v in row] for row in pts[:16].cpu().tolist()],
+            }
+
+        return {
+            "ok": True,
+            "single_linked_brain": True,
+            "backend": "unified_omni_native",
+            "selected_lobe": CORTICAL_LOBES[lobe_idx] if lobe_idx < len(CORTICAL_LOBES) else str(lobe_idx),
+            "selected_arm": OMNI_ARMS_V3[arm_idx] if arm_idx < len(OMNI_ARMS_V3) else str(arm_idx),
+            "imagery_metaquery_shape": list(metaquery.shape),
+            "controls_applied": c.to_dict(),
+            "artifacts": artifacts,
+        }
 
     @torch.no_grad()
     def generate_omni(
@@ -939,24 +1174,32 @@ class UnifiedOmniBrainModel(nn.Module):
         top_p: float | None = None,
         do_sample: bool | None = None,
         planner_controls: dict[str, Any] | None = None,
+        omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
+        generate_modalities: tuple[str, ...] | list[str] = (),
     ) -> dict[str, Any]:
         """True single-model multimodal generation: fuses vision/audio/3D + text and emits text + media + arm route!
 
-        Accepts optional `planner_controls` (from `apply_planner_controls_to_request`) so bandit,
-        surgeon, KV, and Woodbury fast-memory recommendations directly drive the custom decode path.
+        Accepts optional `planner_controls` (from `apply_planner_controls_to_request`) and per-modality
+        `omni_controls` (`OmniGenerationControls`) so every lobe of the ONE linked brain can be fine-tuned.
         """
         self.eval()
         dev = next(self.backbone.parameters()).device
         ctrl = dict(planner_controls or {})
-        eff_temp = temperature if temperature is not None else ctrl.get("temperature")
-        eff_top_p = top_p if top_p is not None else ctrl.get("top_p")
-        eff_max_new = int(ctrl.get("max_new_tokens") or max_new_tokens)
+        oc = self._coerce_controls(omni_controls) if omni_controls is not None else None
+        eff_temp = temperature if temperature is not None else (
+            ctrl.get("temperature") if ctrl.get("temperature") is not None else (oc.text_temperature if oc is not None else None)
+        )
+        eff_top_p = top_p if top_p is not None else (
+            ctrl.get("top_p") if ctrl.get("top_p") is not None else (oc.text_top_p if oc is not None else None)
+        )
+        eff_max_new = int(ctrl.get("max_new_tokens") or (oc.text_max_tokens if oc is not None else max_new_tokens))
         if ctrl.get("steering_note") and str(ctrl["steering_note"]) not in system:
             system = f"{system}\n{ctrl['steering_note']}"
         if hasattr(tokenizer, "apply_chat_template"):
             msgs = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+            enable_think = bool(oc.thinking) if oc is not None else False
             try:
-                text_in = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+                text_in = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=enable_think)
             except TypeError:
                 text_in = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         else:
@@ -999,10 +1242,21 @@ class UnifiedOmniBrainModel(nn.Module):
             gen_kwargs["top_k"] = None
         gen_ids = self.backbone.generate(**gen_kwargs)
         text_out = tokenizer.decode(gen_ids[0], skip_special_tokens=True).strip()
-        rgb_out = self.imagine_to_rgb(h_pool)
-        mel_out, pcm_out = self.speak_to_pcm(h_pool)
+        eff_oc = oc if oc is not None else OmniGenerationControls()
+        rgb_out = self.imagine_to_rgb(
+            h_pool,
+            temperature=eff_oc.image_temperature if oc is not None else 0.0,
+            guidance=eff_oc.image_guidance if oc is not None else 4.5,
+            seed=eff_oc.image_seed if oc is not None else None,
+        )
+        mel_out, pcm_out = self.speak_to_pcm(
+            h_pool,
+            speed=eff_oc.voice_speed if oc is not None else 1.0,
+            temperature=eff_oc.voice_temperature if oc is not None else 0.0,
+            seed=eff_oc.image_seed if oc is not None else None,
+        )
         geo_out = self.spatial_3d.decode(h_pool)
-        return {
+        out_dict: dict[str, Any] = {
             "text": text_out,
             "selected_lobe": CORTICAL_LOBES[lobe_idx] if lobe_idx < len(CORTICAL_LOBES) else str(lobe_idx),
             "selected_arm": OMNI_ARMS_V3[arm_idx] if arm_idx < len(OMNI_ARMS_V3) else str(arm_idx),
@@ -1022,6 +1276,15 @@ class UnifiedOmniBrainModel(nn.Module):
             "mel_tensor": mel_out.cpu(),
             "spatial_3d_tensor": geo_out.cpu(),
         }
+        if generate_modalities:
+            media_pack = self.generate_media(
+                hidden_states=h_prefill,
+                modalities=tuple(generate_modalities),
+                controls=eff_oc,
+            )
+            out_dict["native_media"] = media_pack["artifacts"]
+            out_dict["omni_controls_applied"] = media_pack["controls_applied"]
+        return out_dict
 
     def init_4m_cache(self, device: torch.device | str | None = None) -> Blackwell4MHadamardCache:
         """Initialize or reset the built-in 4,194,304-token Hadamard K4/V2 + XNOR-POPCNT cache."""
@@ -1106,7 +1369,9 @@ class UnifiedOmniBrainModel(nn.Module):
         backbone_p = sum(p.numel() for p in self.backbone.parameters())
         cortex_p = sum(p.numel() for p in self.cortex.parameters())
         native_vis_p = sum(p.numel() for p in self.vision_encoder.parameters()) + sum(p.numel() for p in self.image_decoder.parameters())
+        native_vid_p = sum(p.numel() for p in self.video_decoder.parameters())
         native_aud_p = sum(p.numel() for p in self.audio_encoder.parameters()) + sum(p.numel() for p in self.audio_decoder.parameters())
+        native_mus_p = sum(p.numel() for p in self.music_decoder.parameters())
         native_3d_p = sum(p.numel() for p in self.spatial_3d.parameters())
         ctx_4m_p = sum(p.numel() for p in self.context_4m.parameters())
         fusion_p = (
@@ -1122,11 +1387,15 @@ class UnifiedOmniBrainModel(nn.Module):
             "backbone_params": backbone_p,
             "cortical_bridges_params": cortex_p,
             "native_vision_codec_params": native_vis_p,
+            "native_video_codec_params": native_vid_p,
             "native_audio_codec_params": native_aud_p,
+            "native_music_codec_params": native_mus_p,
             "native_spatial_3d_codec_params": native_3d_p,
             "native_4m_context_bridge_params": ctx_4m_p,
             "fusion_contrastive_params": fusion_p,
-            "total_single_model_params": backbone_p + cortex_p + native_vis_p + native_aud_p + native_3d_p + ctx_4m_p + fusion_p,
+            "total_single_model_params": (
+                backbone_p + cortex_p + native_vis_p + native_vid_p + native_aud_p + native_mus_p + native_3d_p + ctx_4m_p + fusion_p
+            ),
         }
 
     def save_unified_checkpoint(
@@ -1285,9 +1554,11 @@ class UnifiedOmniBrainModel(nn.Module):
             kv_top_b_distant=int(cfg_raw.get("kv_top_b_distant", 512)),
             image_size=int(cfg_raw.get("image_size", 64)),
             patch_size=int(cfg_raw.get("patch_size", 16)),
+            video_default_frames=int(cfg_raw.get("video_default_frames", 8)),
             audio_sample_rate=int(cfg_raw.get("audio_sample_rate", 16000)),
             audio_n_mels=int(cfg_raw.get("audio_n_mels", 80)),
             audio_out_frames=int(cfg_raw.get("audio_out_frames", 32)),
+            music_out_frames=int(cfg_raw.get("music_out_frames", 64)),
             spatial_num_points=int(cfg_raw.get("spatial_num_points", 32)),
             contrastive_dim=int(cfg_raw.get("contrastive_dim", 256)),
             num_lobes=int(cfg_raw.get("num_lobes", len(CORTICAL_LOBES))),
@@ -1301,19 +1572,24 @@ class UnifiedOmniBrainModel(nn.Module):
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
+        # Backward-compat: checkpoints exported prior to native video/music heads may omit those two prefixes
+        compat_optional = ("video_decoder.", "music_decoder.")
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))
-            model.load_state_dict(sd, strict=True)
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            bad_missing = [m for m in missing if not m.startswith(compat_optional)]
+            if bad_missing or unexpected:
+                raise RuntimeError(f"Unified full load mismatch: missing={bad_missing[:5]} unexpected={unexpected[:5]}")
         elif cort_bf16_p.is_file():
             sd = load_file(str(cort_bf16_p), device=str(device))
             missing, unexpected = model.load_state_dict(sd, strict=False)
-            bad_missing = [m for m in missing if not m.startswith("backbone.")]
+            bad_missing = [m for m in missing if not m.startswith(("backbone.", *compat_optional))]
             if bad_missing or unexpected:
                 raise RuntimeError(f"Cortical load mismatch: missing={bad_missing[:5]} unexpected={unexpected[:5]}")
         elif cort_nvfp4_p.is_file():
             sd = unpack_nvfp4_cortical_state_dict(cort_nvfp4_p)
             missing, unexpected = model.load_state_dict(sd, strict=False)
-            bad_missing = [m for m in missing if not m.startswith("backbone.")]
+            bad_missing = [m for m in missing if not m.startswith(("backbone.", *compat_optional))]
             if bad_missing or unexpected:
                 raise RuntimeError(f"NVFP4 cortical load mismatch: missing={bad_missing[:5]} unexpected={unexpected[:5]}")
             model = model.to(device)

@@ -55,6 +55,7 @@ from .matrix_shortcuts import GF2ParityInvariantSolver
 from .moe_router_surgeon import PromptRouterSteeringSurgeon
 from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, HippocampalReplayBuffer
 from .omni_continual_learner import OmniContinualLearner
+from .omni_media_heads import OmniGenerationControls, omni_controls_schema
 from .ratelimit import RateLimiter
 from .sieve_surgeon_bridge import (
     CerebellarSurgeonBank,
@@ -99,6 +100,7 @@ class OmniTurnRequest:
     spark_profile: str = "spark_balanced_1m"
     free_ram_gb: float = 71.0
     max_output_tokens: int = 2048
+    omni_controls: dict[str, Any] | None = None
 
 
 def omni_harness_tools_schema() -> list[dict[str, Any]]:
@@ -116,12 +118,16 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
     return [
         _tool(
             "omni_image_generate",
-            "Generate an image via Qwen-Image-2512 or Z-Image-Turbo with diffusion_step_surgeon TeaCache tuning.",
+            "Generate a picture or video natively from the ONE linked UnifiedOmniBrainModel (native=true) or external ComfyUI with diffusion_step_surgeon tuning.",
             {
                 "prompt": {"type": "string"},
-                "resolution": {"type": "integer", "enum": [512, 768, 1024]},
-                "model": {"type": "string", "enum": ["qwen_image_2512", "zimage_turbo", "sd15"]},
+                "output_kind": {"type": "string", "enum": ["picture", "video"]},
+                "resolution": {"type": "integer", "enum": [64, 128, 256, 512, 768, 1024]},
+                "model": {"type": "string", "enum": ["unified_omni_native", "qwen_image_2512", "zimage_turbo", "sd15"]},
                 "motion": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "frames": {"type": "integer", "minimum": 4, "maximum": 64},
+                "fps": {"type": "integer", "minimum": 4, "maximum": 30},
+                "native": {"type": "boolean"},
             },
             ["prompt"],
         ),
@@ -475,6 +481,7 @@ class OmniCheckpointRuntime:
         self._tokenizer: Any | None = None
         self._full_backbone_loaded: bool = False
         self._model: Any | None = None
+        self._ephemeral_media_model: Any | None = None
         self._cortex: Any | None = None
         self._discovered = self._discover()
 
@@ -626,8 +633,10 @@ class OmniCheckpointRuntime:
         *,
         max_new_tokens: int = 128,
         planner_controls: dict[str, Any] | None = None,
+        omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
+        generate_modalities: tuple[str, ...] | list[str] = (),
     ) -> dict[str, Any]:
-        """Run local single-model generation through `UnifiedOmniBrainModel.generate_omni` with planner controls."""
+        """Run local single-model generation through `UnifiedOmniBrainModel.generate_omni` with planner + Omni controls."""
         if not self.can_generate_local():
             raise RuntimeError("Full unified Omni backbone/tokenizer is not loaded for local text generation")
         with self._lock:
@@ -636,7 +645,60 @@ class OmniCheckpointRuntime:
                 prompt,
                 max_new_tokens=max(16, min(2048, int(max_new_tokens))),
                 planner_controls=planner_controls,
+                omni_controls=omni_controls,
+                generate_modalities=generate_modalities,
             )
+
+    @torch.no_grad()
+    def generate_media(
+        self,
+        prompt: str,
+        *,
+        modalities: tuple[str, ...] | list[str] = ("picture",),
+        controls: OmniGenerationControls | dict[str, Any] | None = None,
+        context_position: int = 4096,
+    ) -> dict[str, Any]:
+        """Generate native Picture (PNG), Video (GIF89a), Stereo Music (WAV), Voice (WAV), and/or 3D
+        directly from ONE linked `UnifiedOmniBrainModel` forward pass."""
+        t0 = time.perf_counter()
+        ctrl = controls if isinstance(controls, OmniGenerationControls) else OmniGenerationControls.from_dict(controls)
+        ids = self._encode_prompt_ids(prompt)
+        loaded_ok = self._ensure_loaded()
+        with self._lock:
+            if loaded_ok and self._model is not None:
+                model = self._model
+                ckpt_verified = bool(self._sha256)
+                ckpt_kind = self._kind or "unified_omni"
+                ckpt_sha = self._sha256
+                max_ctx = self._max_context_tokens
+            else:
+                if self._ephemeral_media_model is None:
+                    from .unified_omni_model import UnifiedOmniBrainModel, UnifiedOmniConfig  # noqa: PLC0415
+
+                    bb = _CorticalServingBackbone(d_model=256)
+                    self._ephemeral_media_model = UnifiedOmniBrainModel(
+                        bb, UnifiedOmniConfig(d_model=256, max_context_tokens=4_194_304)
+                    )
+                    self._ephemeral_media_model.eval()
+                    self._ephemeral_media_model.init_4m_cache()
+                model = self._ephemeral_media_model
+                ckpt_verified = False
+                ckpt_kind = "ephemeral_untrained_unified_omni"
+                ckpt_sha = None
+                max_ctx = 4_194_304
+
+            # Run ONE unified forward pass + store in 4M context cache before decoding requested media lobes
+            t_len = int(ids.shape[1])
+            pos = max(0, min(int(context_position), max(0, max_ctx - t_len)))
+            model.remember_in_4m_context(input_ids=ids, start_pos=pos)
+            res = model.generate_media(input_ids=ids, modalities=modalities, controls=ctrl)
+
+        res["checkpoint_verified"] = ckpt_verified
+        res["checkpoint_kind"] = ckpt_kind
+        res["checkpoint_sha256"] = ckpt_sha
+        res["max_context_tokens"] = max_ctx
+        res["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return res
 
     def status(self) -> dict[str, Any]:
         if not self._discovered.get("found"):
@@ -746,11 +808,20 @@ def apply_planner_controls_to_request(
     user_temperature: float | None = None,
     llama_native: bool = True,
     interactive: bool = True,
+    omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Inject ALL planner outputs (bandit, surgeons, KV-cache, MoE router, fast-memory & cortical
-    checkpoint) into the live upstream inference payload and custom decode control dictionary."""
+    checkpoint) plus user-tuned `OmniGenerationControls` into live inference payloads."""
     payload = dict(base_payload)
     messages = [dict(m) for m in (base_payload.get("messages") or [])]
+
+    raw_oc = omni_controls if isinstance(omni_controls, dict) else None
+    oc = (
+        omni_controls
+        if isinstance(omni_controls, OmniGenerationControls)
+        else (OmniGenerationControls.from_dict(raw_oc) if raw_oc is not None else None)
+    )
+    planner_enabled = True if oc is None else bool(oc.use_planner_controls)
 
     bandit_rec = plan.get("bandit_recommendation") or {}
     domain = str(bandit_rec.get("domain") or "prefrontal_serving")
@@ -769,53 +840,69 @@ def apply_planner_controls_to_request(
         or 1_048_576
     )
 
-    # 1. Domain, bandit & surgeon-calibrated decoding controls (respect explicit user temperature!)
+    # 1. Domain, bandit & user-tuned Omni decoding controls (explicit user overrides always win!)
     base_temp, base_top_p = _DOMAIN_DECODE_DEFAULTS.get(domain, (0.60, 0.95))
-    temp = float(user_temperature) if user_temperature is not None else float(base_temp)
+    has_oc_temp = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_temperature" in raw_oc and raw_oc["text_temperature"] is not None))
+    has_oc_top_p = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_top_p" in raw_oc and raw_oc["text_top_p"] is not None))
+    has_oc_min_p = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_min_p" in raw_oc and raw_oc["text_min_p"] is not None))
+    has_oc_max_tok = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_max_tokens" in raw_oc and raw_oc["text_max_tokens"] is not None))
+    has_oc_think = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "thinking" in raw_oc and raw_oc["thinking"] is not None))
+
+    if user_temperature is not None:
+        temp = float(user_temperature)
+    elif has_oc_temp or not planner_enabled:
+        temp = float(oc.text_temperature) if oc is not None else float(base_temp)
+    else:
+        temp = float(base_temp)
+    eff_top_p = float(oc.text_top_p) if (oc is not None and (has_oc_top_p or not planner_enabled)) else float(base_top_p)
     payload["temperature"] = round(max(0.0, min(2.0, temp)), 3)
-    payload["top_p"] = round(base_top_p, 3)
+    payload["top_p"] = round(max(0.05, min(1.0, eff_top_p)), 3)
 
     # 2. Clamp max_tokens safely when RAM headroom OR KV surgeon eviction pressure is tight
-    req_max_toks = int(payload.get("max_tokens") or 2048)
+    req_max_toks = int(oc.text_max_tokens) if (oc is not None and has_oc_max_tok) else int(payload.get("max_tokens") or 2048)
     free_gb = float(budget.get("free_headroom_gb") or 64.0)
     evict_thresh = float(kv_pred.get("evict_threshold") or 0.85)
     fill_ratio = float(ctx_used) / float(max(1, slot_ctx))
-    if free_gb < 12.0 or fill_ratio >= evict_thresh:
+    if planner_enabled and (free_gb < 12.0 or fill_ratio >= evict_thresh):
         req_max_toks = min(req_max_toks, 1024)
     payload["max_tokens"] = max(64, req_max_toks)
+    if has_oc_think and oc is not None and "chat_template_kwargs" not in payload:
+        payload["chat_template_kwargs"] = {"enable_thinking": bool(oc.thinking)}
 
     # 3. Summarize active surgeon recommendations (beyond KV cache) so none are silently ignored!
     surgeon_recs: dict[str, dict[str, Any]] = {}
-    for s_name, s_val in surgeon_controls.items():
-        if not isinstance(s_val, dict):
-            continue
-        pred = s_val.get("prediction")
-        if isinstance(pred, dict) and pred:
-            surgeon_recs[str(s_name)] = {
-                str(k): (round(float(v), 4) if isinstance(v, (int, float)) else v)
-                for k, v in list(pred.items())[:6]
-            }
+    if planner_enabled:
+        for s_name, s_val in surgeon_controls.items():
+            if not isinstance(s_val, dict):
+                continue
+            pred = s_val.get("prediction")
+            if isinstance(pred, dict) and pred:
+                surgeon_recs[str(s_name)] = {
+                    str(k): (round(float(v), 4) if isinstance(v, (int, float)) else v)
+                    for k, v in list(pred.items())[:6]
+                }
 
     # 4. Inject concise planner steering + surgeon hints + recalled Woodbury facts into system message
     directive_parts: list[str] = []
-    if selected_arm:
-        directive_parts.append(f"bandit_domain={domain} selected_arm={selected_arm} moe_domain={moe_dom}")
-    if ckpt_inf.get("verified") and ckpt_inf.get("predicted_lobe"):
-        directive_parts.append(
-            f"omni_lobe={ckpt_inf['predicted_lobe']}({ckpt_inf.get('lobe_confidence', 0.0):.2f})"
-        )
-    if surgeon_recs:
-        s_summary = "; ".join(
-            f"{sn}:{','.join(f'{k}={v}' for k, v in list(sv.items())[:3])}"
-            for sn, sv in list(surgeon_recs.items())[:3]
-        )
-        directive_parts.append(f"surgeons=[{s_summary}]")
-    if fast_hits:
-        facts_str = "; ".join(
-            f"{str(h.get('key', ''))[:40]}={str(h.get('fact', ''))[:120]}"
-            for h in fast_hits[:3]
-        )
-        directive_parts.append(f"recalled_facts=[{facts_str}]")
+    if planner_enabled:
+        if selected_arm:
+            directive_parts.append(f"bandit_domain={domain} selected_arm={selected_arm} moe_domain={moe_dom}")
+        if ckpt_inf.get("verified") and ckpt_inf.get("predicted_lobe"):
+            directive_parts.append(
+                f"omni_lobe={ckpt_inf['predicted_lobe']}({ckpt_inf.get('lobe_confidence', 0.0):.2f})"
+            )
+        if surgeon_recs:
+            s_summary = "; ".join(
+                f"{sn}:{','.join(f'{k}={v}' for k, v in list(sv.items())[:3])}"
+                for sn, sv in list(surgeon_recs.items())[:3]
+            )
+            directive_parts.append(f"surgeons=[{s_summary}]")
+        if fast_hits:
+            facts_str = "; ".join(
+                f"{str(h.get('key', ''))[:40]}={str(h.get('fact', ''))[:120]}"
+                for h in fast_hits[:3]
+            )
+            directive_parts.append(f"recalled_facts=[{facts_str}]")
     steering_note = ""
     if directive_parts:
         steering_note = "[HELIX-PLANNER] " + " | ".join(directive_parts)
@@ -844,7 +931,8 @@ def apply_planner_controls_to_request(
     else:
         id_slot = 0
 
-    min_p = 0.05 if domain in ("frontier_math", "code_swe") else 0.03
+    default_min_p = 0.05 if domain in ("frontier_math", "code_swe") else 0.03
+    min_p = round(float(oc.text_min_p), 4) if (oc is not None and (has_oc_min_p or not planner_enabled)) else default_min_p
     repeat_penalty = 1.05 if domain in ("frontier_math", "code_swe") else 1.02
 
     if llama_native:
@@ -855,12 +943,13 @@ def apply_planner_controls_to_request(
         if slots_avail >= 2:
             payload["id_slot"] = id_slot
 
-    controls_applied = {
+    controls_applied: dict[str, Any] = {
         "temperature": payload["temperature"],
         "top_p": payload["top_p"],
         "max_tokens": payload["max_tokens"],
         "max_new_tokens": payload["max_tokens"],
         "llama_native": bool(llama_native),
+        "use_planner_controls": planner_enabled,
         "cache_prompt": bool(payload.get("cache_prompt", False)),
         "n_keep": payload.get("n_keep"),
         "kv_keep_ratio": round(keep_ratio, 4),
@@ -872,11 +961,15 @@ def apply_planner_controls_to_request(
         "bandit_arm": selected_arm,
         "moe_domain": moe_dom,
         "surgeon_recommendations": surgeon_recs,
-        "fast_memory_injected": len(fast_hits[:3]),
+        "fast_memory_injected": len(fast_hits[:3]) if planner_enabled else 0,
         "omni_checkpoint_lobe": ckpt_inf.get("predicted_lobe") if ckpt_inf.get("verified") else None,
         "serving_profile": budget.get("profile"),
         "steering_note": steering_note,
     }
+    if oc is not None:
+        controls_applied["omni_controls"] = oc.to_dict()
+        controls_applied["context_4m_top_k"] = int(oc.context_4m_top_k)
+        controls_applied["prefer_native_media"] = bool(oc.prefer_native_media)
     return payload, controls_applied
 
 
@@ -1064,10 +1157,52 @@ class OmniHarnessOrchestrator:
             plan_obj,
             base_openai_payload,
             llama_native=True,
+            omni_controls=turn.omni_controls,
         )
         plan_obj["controls_applied"] = controls_applied
         plan_obj["openai_request"] = controlled_payload
         return plan_obj
+
+    def generate_media(
+        self,
+        prompt: str,
+        *,
+        modalities: tuple[str, ...] | list[str] = ("picture",),
+        omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
+        context_tokens_used: int = 4096,
+    ) -> dict[str, Any]:
+        """Generate Picture (PNG), Video (animated GIF89a), Stereo Music (WAV), Voice (WAV), and/or 3D
+        directly from the ONE linked `UnifiedOmniBrainModel` under fine-tunable `OmniGenerationControls`."""
+        ctrl = (
+            omni_controls
+            if isinstance(omni_controls, OmniGenerationControls)
+            else OmniGenerationControls.from_dict(omni_controls)
+        )
+        req_mods = [str(m).strip().lower() for m in modalities if str(m).strip()] or ["picture"]
+        out = self.checkpoint.generate_media(
+            prompt,
+            modalities=req_mods,
+            controls=ctrl,
+            context_position=int(context_tokens_used),
+        )
+        bank_st = self.bank.status()["surgeons"]
+        surgeon_hints: dict[str, Any] = {}
+        if any(m in ("picture", "image", "video", "spatial_3d", "3d") for m in req_mods) and bank_st["diffusion_step_surgeon"]["ready"]:
+            surgeon_hints["diffusion"] = self.bank.predict(
+                "diffusion_step_surgeon",
+                {"features": {"res": float(ctrl.image_size), "model": "wan21" if "video" in req_mods else "zimage_turbo", "motion": float(ctrl.video_motion)}},
+            )
+        if any(m in ("music", "voice", "speech") for m in req_mods) and bank_st["audio_prosody_surgeon"]["ready"]:
+            surgeon_hints["audio"] = self.bank.predict(
+                "audio_prosody_surgeon",
+                {"features": {"mode": "ambient_music" if "music" in req_mods else "speech_brief", "bpm": float(ctrl.music_bpm), "urgency": 0.4}},
+            )
+        out["surgeon_controls"] = surgeon_hints
+        out["external_refiners"] = {
+            "comfyui_configured": bool(os.environ.get("HELIX_COMFYUI_URL")),
+            "piper_configured": bool(os.environ.get("HELIX_PIPER_URL")),
+        }
+        return out
 
     def dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Execute a gated Omni or Round 28/29 Math Surgeon tool with fail-closed verification."""
@@ -1267,7 +1402,28 @@ class OmniHarnessOrchestrator:
                 return {"ok": bool(res.get("proven")), "tool": name, "result": res}
             return {"ok": False, "tool": name, "error": f"Unknown op {op!r}"}
 
-        if name in ("omni_image_generate", "omni_image_edit", "omni_3d_reconstruct"):
+        if name in ("omni_image_generate", "omni_video_generate", "omni_image_edit", "omni_3d_reconstruct"):
+            want_native = bool(args.get("native") or args.get("prefer_native_media") or args.get("model") == "unified_omni_native")
+            if want_native:
+                out_kind = str(args.get("output_kind") or ("video" if name == "omni_video_generate" else ("spatial_3d" if name == "omni_3d_reconstruct" else "picture"))).lower()
+                ctrl_ov: dict[str, Any] = {}
+                if args.get("resolution") is not None:
+                    ctrl_ov["image_size"] = int(args["resolution"])
+                if args.get("motion") is not None:
+                    ctrl_ov["video_motion"] = float(args["motion"])
+                if args.get("frames") is not None:
+                    ctrl_ov["video_frames"] = int(args["frames"])
+                if args.get("fps") is not None:
+                    ctrl_ov["video_fps"] = int(args["fps"])
+                if isinstance(args.get("omni_controls"), dict):
+                    ctrl_ov.update(args["omni_controls"])
+                gen = self.generate_media(
+                    str(args.get("prompt") or args.get("instruction") or args.get("image_uri") or "omni scene"),
+                    modalities=(out_kind,),
+                    omni_controls=ctrl_ov,
+                )
+                return {"ok": True, "available": True, "tool": name, **gen}
+
             comfy = (os.environ.get("HELIX_COMFYUI_URL") or "").rstrip("/")
             ctrl = None
             if self.bank.status()["surgeons"]["diffusion_step_surgeon"]["ready"]:
@@ -1280,8 +1436,10 @@ class OmniHarnessOrchestrator:
                     "ok": False,
                     "available": False,
                     "tool": name,
+                    "native_omni_available": True,
+                    "native_endpoint": "/api/omni/generate",
                     "surgeon_controls": ctrl,
-                    "reason": "HELIX_COMFYUI_URL not configured — abstaining honestly (surgeon controls computed).",
+                    "reason": "HELIX_COMFYUI_URL not configured — abstaining honestly on external refiner (pass native=true or call /api/omni/generate for ONE-linked-brain synthesis).",
                 }
             # Real bounded HTTP health + optional workflow submission to ComfyUI
             try:
@@ -1317,6 +1475,23 @@ class OmniHarnessOrchestrator:
                 }
 
         if name in ("omni_voice_speak", "omni_audio_music"):
+            want_native = bool(args.get("native") or args.get("prefer_native_media"))
+            if want_native:
+                a_mod = "music" if name == "omni_audio_music" else "voice"
+                ctrl_ov: dict[str, Any] = {}
+                if args.get("bpm") is not None:
+                    ctrl_ov["music_bpm"] = float(args["bpm"])
+                if args.get("duration_s") is not None:
+                    ctrl_ov["music_duration_s"] = float(args["duration_s"])
+                if isinstance(args.get("omni_controls"), dict):
+                    ctrl_ov.update(args["omni_controls"])
+                gen = self.generate_media(
+                    str(args.get("prompt") or args.get("text") or "omni audio"),
+                    modalities=(a_mod,),
+                    omni_controls=ctrl_ov,
+                )
+                return {"ok": True, "available": True, "tool": name, **gen}
+
             ctrl = None
             if self.bank.status()["surgeons"]["audio_prosody_surgeon"]["ready"]:
                 mode = "ambient_music" if name == "omni_audio_music" else "speech_brief"
@@ -1330,8 +1505,10 @@ class OmniHarnessOrchestrator:
                     "ok": False,
                     "available": False,
                     "tool": name,
+                    "native_omni_available": True,
+                    "native_endpoint": "/api/omni/generate",
                     "surgeon_controls": ctrl,
-                    "reason": "HELIX_PIPER_URL / audio backend not configured — abstaining honestly (prosody controls computed).",
+                    "reason": "HELIX_PIPER_URL / audio backend not configured — abstaining honestly on external refiner (pass native=true or call /api/omni/generate for ONE-linked-brain synthesis).",
                 }
             try:
                 payload = {
@@ -1428,6 +1605,7 @@ class OmniHarnessOrchestrator:
             },
             user_temperature=temperature,
             llama_native=llama_native,
+            omni_controls=turn.omni_controls,
         )
 
         # Dedicated local UnifiedOmniBrainModel custom decode path (when full unified backbone is loaded)
@@ -1436,6 +1614,7 @@ class OmniHarnessOrchestrator:
                 turn.prompt,
                 max_new_tokens=int(controlled_base["max_tokens"]),
                 planner_controls=controls_applied,
+                omni_controls=turn.omni_controls,
             )
             return {
                 "ok": True,
@@ -1662,6 +1841,8 @@ def create_omni_http_handler(
                 return
             if path == "/api/omni/status":
                 self._send_json(200, orch.status())
+            elif path == "/api/omni/controls":
+                self._send_json(200, omni_controls_schema())
             elif path == "/api/omni/tools":
                 self._send_json(200, {"tools": omni_harness_tools_schema()})
             elif path == "/api/omni/budget":
@@ -1706,6 +1887,7 @@ def create_omni_http_handler(
             try:
                 if path == "/api/omni/plan":
                     atts = [OmniAttachment(**a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
+                    oc_raw = body.get("omni_controls") if isinstance(body.get("omni_controls"), dict) else None
                     turn = OmniTurnRequest(
                         prompt=str(body.get("prompt") or ""),
                         attachments=atts,
@@ -1713,8 +1895,33 @@ def create_omni_http_handler(
                         spark_profile=str(body.get("spark_profile") or "spark_balanced_1m"),
                         free_ram_gb=float(body.get("free_ram_gb", 71.0)),
                         max_output_tokens=int(body.get("max_output_tokens", 2048)),
+                        omni_controls=oc_raw,
                     )
                     self._send_json(200, orch.plan_turn(turn))
+                elif path == "/api/omni/generate":
+                    prompt_str = str(body.get("prompt") or "").strip()
+                    if not prompt_str:
+                        raise ValueError("prompt is required")
+                    raw_mods = body.get("modalities")
+                    if raw_mods is None:
+                        mods = ["picture"]
+                    elif isinstance(raw_mods, str):
+                        mods = [raw_mods]
+                    elif isinstance(raw_mods, list):
+                        mods = [str(m) for m in raw_mods if str(m).strip()]
+                    else:
+                        raise ValueError("modalities must be a list of modality names")
+                    oc_raw = body.get("omni_controls") if isinstance(body.get("omni_controls"), dict) else None
+                    ctx_used = int(body.get("context_tokens_used", 4096))
+                    self._send_json(
+                        200,
+                        orch.generate_media(
+                            prompt_str,
+                            modalities=mods,
+                            omni_controls=oc_raw,
+                            context_tokens_used=ctx_used,
+                        ),
+                    )
                 elif path == "/api/omni/dispatch":
                     name = str(body.get("tool") or "")
                     args = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
@@ -1722,6 +1929,7 @@ def create_omni_http_handler(
                 elif path == "/api/omni/chat":
                     atts = [OmniAttachment(**a) for a in (body.get("attachments") or []) if isinstance(a, dict)]
                     raw_msgs = body.get("messages") if isinstance(body.get("messages"), list) else None
+                    oc_raw = body.get("omni_controls") if isinstance(body.get("omni_controls"), dict) else None
                     prompt_str = str(body.get("prompt") or "")
                     if not prompt_str and raw_msgs:
                         for m in reversed(raw_msgs):
@@ -1735,6 +1943,7 @@ def create_omni_http_handler(
                         spark_profile=str(body.get("spark_profile") or "spark_balanced_1m"),
                         free_ram_gb=float(body.get("free_ram_gb", 71.0)),
                         max_output_tokens=int(body.get("max_output_tokens", 2048)),
+                        omni_controls=oc_raw,
                     )
                     raw_temp = body.get("temperature")
                     temp_val = float(raw_temp) if isinstance(raw_temp, (int, float)) else None

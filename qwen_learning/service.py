@@ -49,7 +49,7 @@ def _script_json(value):
 
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
                              "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
-                             "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
+                             "/api/omni/generate", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
                              "/api/chat-stop", "/api/autonomy",
                              "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
 
@@ -64,11 +64,11 @@ OPEN_PATHS = frozenset({"/api/user/me", "/api/user/login", "/api/user/register",
 MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tools", "/api/learned",
                          "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
                          "/api/company", "/api/autonomy", "/api/tool-policy", "/api/research",
-                         "/api/memory/stats", "/api/omni/status"})
+                         "/api/memory/stats", "/api/omni/status", "/api/omni/controls"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
                           "/api/company", "/api/autonomy", "/api/tool-policy", "/api/geometry",
-                          "/api/omni/chat"})
+                          "/api/omni/chat", "/api/omni/generate"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
 MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
@@ -86,7 +86,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
-              "/api/comfyui", "/api/chats", "/api/omni/chat",
+              "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate",
               "/api/settings", "/api/company", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -410,6 +410,9 @@ class ServiceApp:
                 return self._json(503, {"error": "The research notebook could not be read."})
         if method == "GET" and path == "/api/autonomy":
             return self._json(200, self._autonomy_status())
+        if method == "GET" and path == "/api/omni/controls":
+            from .omni_media_heads import omni_controls_schema
+            return self._json(200, omni_controls_schema())
         if method == "GET" and path == "/api/omni/status":
             try:
                 state_dir = self._state_path()
@@ -419,11 +422,13 @@ class ServiceApp:
                     st["routed_via"] = "dedicated_omni_gateway"
                     st["omni_gateway_url"] = gw_url
                     st["omni_chat_enabled"] = self._omni_chat_enabled(state_dir)
+                    st["native_media_generation"] = True
                     return self._json(200, st)
                 orch = self._get_omni_orchestrator()
                 st = orch.status()
                 st["routed_via"] = "in_process"
                 st["omni_chat_enabled"] = self._omni_chat_enabled(state_dir)
+                st["native_media_generation"] = True
                 return self._json(200, st)
             except Exception as exc:  # noqa: BLE001
                 return self._json(503, {"error": f"Omni runtime unavailable: {str(exc)[:200]}"})
@@ -529,14 +534,17 @@ class ServiceApp:
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research"},
+                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research",
+                                 "omni_controls", "spark_profile"},
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
-                                        "thinking", "tools"},
+                                        "thinking", "tools", "omni_controls", "spark_profile"},
                    "/api/chat-stop": {"stream"},
                    "/api/omni/chat": {"prompt", "messages", "attachments", "model", "chat_id", "temperature",
                                       "spark_profile", "context_tokens_used", "max_output_tokens",
                                       "max_tool_rounds", "llama_native", "stream", "images",
-                                      "thinking", "tools", "use_research", "prefer_local_omni"},
+                                      "thinking", "tools", "use_research", "prefer_local_omni",
+                                      "omni_controls"},
+                   "/api/omni/generate": {"prompt", "modalities", "omni_controls", "context_tokens_used"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -774,6 +782,8 @@ class ServiceApp:
             return self._chat_stop(headers, payload)
         if path == "/api/omni/chat":
             return self._omni_chat_request(payload, headers, remote)
+        if path == "/api/omni/generate":
+            return self._omni_generate_request(payload, headers, remote)
         return self._chat_request(path, payload, headers, remote)
 
     @staticmethod
@@ -808,18 +818,44 @@ class ServiceApp:
             return None
         return self._json(403, {"error": "This account is not an operator."})
 
+    @staticmethod
+    def _validate_omni_controls(raw):
+        """Validate optional `omni_controls` JSON object and return `(raw_dict, OmniGenerationControls)` or `(None, None)`."""
+        if raw is None:
+            return None, None
+        if type(raw) is not dict:
+            raise ValueError("omni_controls must be a JSON object")
+        from .omni_media_heads import OmniGenerationControls
+        return dict(raw), OmniGenerationControls.from_dict(raw)
+
+    @staticmethod
+    def _validate_spark_profile(raw):
+        if raw is None:
+            return None
+        if not isinstance(raw, str) or not raw.strip() or len(raw) > 64:
+            raise ValueError("spark_profile must be a valid profile name")
+        from .spark_omni_brain import SPARK_OMNI_PROFILES
+        prof = raw.strip()
+        if prof not in SPARK_OMNI_PROFILES:
+            raise ValueError(f"Unknown spark_profile: {prof}")
+        return prof
+
     def _chat_request(self, path, payload, headers, remote):
         identity = self._require_identity(headers)
         messages = self._validate_messages(payload["messages"])
         chat_id = payload.get("chat_id")
         if chat_id is not None and (not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id)):
             raise ValueError("Invalid chat_id")
+        raw_oc, parsed_oc = self._validate_omni_controls(payload.get("omni_controls"))
+        spark_profile = self._validate_spark_profile(payload.get("spark_profile"))
         options = {"cache_prompt": True}
         if "temperature" in payload:
             temperature = payload["temperature"]
             if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
                 raise ValueError("temperature must be a number between 0 and 2")
             options["temperature"] = temperature
+        elif parsed_oc is not None and raw_oc is not None and raw_oc.get("text_temperature") is not None:
+            options["temperature"] = float(parsed_oc.text_temperature)
         for flag in ("thinking", "tools"):
             if payload.get(flag) is not None and type(payload[flag]) is not bool:
                 raise ValueError(flag + " must be true or false")
@@ -855,18 +891,32 @@ class ServiceApp:
                 "chat_id": chat_id,
                 **({"temperature": options["temperature"]} if "temperature" in options else {}),
                 **({"model": payload["model"]} if payload.get("model") else {}),
+                **({"omni_controls": raw_oc} if raw_oc is not None else {}),
+                **({"spark_profile": spark_profile} if spark_profile is not None else {}),
                 "stream": path == "/api/chat-stream",
             }
             return self._omni_chat_request(omni_payload, headers, remote, force_stream=(path == "/api/chat-stream"))
         client = self._client_for(path, payload)
         if path == "/api/chat-stream":
-            plan = self._chat_plan(identity, messages, payload.get("thinking"), payload.get("tools"))
+            plan = self._chat_plan(
+                identity,
+                messages,
+                payload.get("thinking"),
+                payload.get("tools"),
+                omni_controls=raw_oc,
+                spark_profile=spark_profile,
+            )
             chat_id = self._persist_chat(identity, chat_id, "user", submitted, once=True)
             return self._chat_stream(plan["messages"], client, identity=identity, chat_id=chat_id,
                                      options=options, submitted=submitted, plan=plan,
                                      chat_saved=self._chat_exists(identity, chat_id))
         started = time.perf_counter()
         planner_applied = None
+        max_toks_req = (
+            int(parsed_oc.text_max_tokens)
+            if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None)
+            else None
+        )
         if (
             state_dir is not None
             and state_dir.is_dir()
@@ -881,27 +931,57 @@ class ServiceApp:
             try:
                 from .omni_harness import OmniTurnRequest, apply_planner_controls_to_request
                 orch = self._get_omni_orchestrator()
-                o_plan = orch.plan_turn(OmniTurnRequest(prompt=submitted))
+                o_plan = orch.plan_turn(OmniTurnRequest(
+                    prompt=submitted,
+                    spark_profile=spark_profile or "spark_balanced_1m",
+                    max_output_tokens=max_toks_req or 2048,
+                    omni_controls=raw_oc,
+                ))
                 ctrl_req, planner_applied = apply_planner_controls_to_request(
                     o_plan,
-                    {"messages": messages, "max_tokens": 2048},
+                    {"messages": messages, "max_tokens": max_toks_req or 2048},
                     user_temperature=options.get("temperature"),
                     llama_native=True,
+                    omni_controls=raw_oc,
                 )
                 messages = ctrl_req["messages"]
-                extra_knobs = {k: ctrl_req[k] for k in ("top_p", "n_keep", "min_p", "id_slot", "repeat_penalty") if k in ctrl_req}
+                extra_knobs = {
+                    k: ctrl_req[k]
+                    for k in ("top_p", "n_keep", "min_p", "id_slot", "repeat_penalty", "chat_template_kwargs")
+                    if k in ctrl_req
+                }
                 if extra_knobs:
                     options["extra"] = extra_knobs
                 if "temperature" not in options:
                     options["temperature"] = ctrl_req["temperature"]
+                max_toks_req = int(ctrl_req.get("max_tokens") or max_toks_req or 2048) if raw_oc is not None else max_toks_req
             except Exception:  # noqa: BLE001
                 planner_applied = None
+        elif parsed_oc is not None and raw_oc is not None:
+            extra_knobs = {}
+            if raw_oc.get("text_top_p") is not None:
+                extra_knobs["top_p"] = float(parsed_oc.text_top_p)
+            if raw_oc.get("text_min_p") is not None:
+                extra_knobs["min_p"] = float(parsed_oc.text_min_p)
+            if raw_oc.get("thinking") is not None:
+                extra_knobs["chat_template_kwargs"] = {"enable_thinking": bool(parsed_oc.thinking)}
+            if extra_knobs:
+                options["extra"] = extra_knobs
+            planner_applied = {
+                "temperature": options.get("temperature", parsed_oc.text_temperature),
+                "top_p": extra_knobs.get("top_p", parsed_oc.text_top_p),
+                "min_p": extra_knobs.get("min_p", parsed_oc.text_min_p),
+                "max_tokens": max_toks_req,
+                "use_planner_controls": bool(parsed_oc.use_planner_controls),
+                "serving_profile": spark_profile or "spark_balanced_1m",
+                "omni_controls": parsed_oc.to_dict(),
+            }
         try:
-            response = client.chat(messages, max_tokens=None, **options)
+            response = client.chat(messages, max_tokens=max_toks_req, **options)
         except TypeError:
             # Minimal test doubles that do not accept `extra` fall back cleanly
             fallback_opts = {k: v for k, v in options.items() if k != "extra"}
-            response = client.chat(messages, max_tokens=None, **fallback_opts)
+            response = client.chat(messages, max_tokens=max_toks_req, **fallback_opts)
         elapsed = max(time.perf_counter() - started, 1e-9)
         choices = response.get("choices")
         reply = ""
@@ -1041,6 +1121,8 @@ class ServiceApp:
             if type(t_val) not in (float, int) or not 0 <= t_val <= 2:
                 raise ValueError("temperature must be a number between 0 and 2")
             user_temp = float(t_val)
+        raw_oc, parsed_oc = self._validate_omni_controls(payload.get("omni_controls"))
+        spark_profile = self._validate_spark_profile(payload.get("spark_profile")) or "spark_balanced_1m"
 
         prompt_text = ""
         validated_msgs = None
@@ -1066,15 +1148,26 @@ class ServiceApp:
             fwd = {
                 "prompt": prompt_text,
                 "context_tokens_used": int(payload.get("context_tokens_used", 4096)),
-                "max_output_tokens": max(64, min(32768, int(payload.get("max_output_tokens", 2048)))),
+                "max_output_tokens": max(
+                    64,
+                    min(
+                        32768,
+                        int(
+                            payload.get("max_output_tokens")
+                            or (parsed_oc.text_max_tokens if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None) else 2048)
+                        ),
+                    ),
+                ),
                 "max_tool_rounds": max(1, min(8, int(payload.get("max_tool_rounds", 4)))),
-                "spark_profile": str(payload.get("spark_profile") or "spark_balanced_1m"),
+                "spark_profile": spark_profile,
                 "prefer_local_omni": bool(payload.get("prefer_local_omni", False)),
             }
             if validated_msgs is not None:
                 fwd["messages"] = validated_msgs
             if user_temp is not None:
                 fwd["temperature"] = user_temp
+            if raw_oc is not None:
+                fwd["omni_controls"] = raw_oc
             if payload.get("model"):
                 fwd["model"] = payload["model"]
             if payload.get("attachments"):
@@ -1119,9 +1212,17 @@ class ServiceApp:
         ]
 
         ctx_used = int(payload.get("context_tokens_used", 4096))
-        max_out = max(64, min(32768, int(payload.get("max_output_tokens", 2048))))
+        max_out = max(
+            64,
+            min(
+                32768,
+                int(
+                    payload.get("max_output_tokens")
+                    or (parsed_oc.text_max_tokens if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None) else 2048)
+                ),
+            ),
+        )
         max_rounds = max(1, min(8, int(payload.get("max_tool_rounds", 4))))
-        spark_profile = str(payload.get("spark_profile") or "spark_balanced_1m")
         llama_native = bool(payload.get("llama_native", True))
 
         orch = self._get_omni_orchestrator()
@@ -1131,6 +1232,7 @@ class ServiceApp:
             context_tokens_used=ctx_used,
             spark_profile=spark_profile,
             max_output_tokens=max_out,
+            omni_controls=raw_oc,
         )
         plan = orch.plan_turn(turn)
         ckpt_inf = plan.get("omni_checkpoint_inference") or {}
@@ -1149,6 +1251,7 @@ class ServiceApp:
             },
             user_temperature=user_temp,
             llama_native=llama_native,
+            omni_controls=raw_oc,
         )
 
         client = self._client_for("/api/chat", payload)
@@ -1156,7 +1259,7 @@ class ServiceApp:
         tools = controlled_payload["tools"]
         extra_knobs = {
             k: controlled_payload[k]
-            for k in ("top_p", "n_keep", "id_slot", "min_p", "repeat_penalty")
+            for k in ("top_p", "n_keep", "id_slot", "min_p", "repeat_penalty", "chat_template_kwargs")
             if k in controlled_payload
         }
 
@@ -1232,6 +1335,55 @@ class ServiceApp:
         if chat_id:
             out["chat_id"] = chat_id
         return self._omni_result_to_sse(out) if wants_stream else out
+
+    def _omni_generate_request(self, payload, headers, remote):
+        """Native Picture (PNG), Video (GIF89a), Stereo Music (WAV), Voice (WAV) & 3D generation
+        directly from ONE linked `UnifiedOmniBrainModel` under the same token/session/rate-limit discipline."""
+        identity = self._require_identity(headers)
+        self._enforce_chat_rate(identity, remote)
+        prompt_text = self._text(payload.get("prompt"), "prompt", 4096)
+        raw_mods = payload.get("modalities")
+        allowed_mods = {"picture", "image", "video", "music", "voice", "speech", "spatial_3d", "3d"}
+        if raw_mods is None:
+            mods = ["picture"]
+        elif isinstance(raw_mods, list) and 1 <= len(raw_mods) <= 5:
+            mods = []
+            for m in raw_mods:
+                if not isinstance(m, str) or m.strip().lower() not in allowed_mods:
+                    raise ValueError(f"Unsupported modality: {m!r}")
+                mods.append(m.strip().lower())
+        else:
+            raise ValueError("modalities must be a list of 1..5 supported media names")
+        raw_oc, _parsed_oc = self._validate_omni_controls(payload.get("omni_controls"))
+        ctx_used = self._integer(payload.get("context_tokens_used", 4096), "context_tokens_used", 0, 4_194_304)
+
+        state_dir = self._state_path()
+        gw_url = self._omni_gateway_url(state_dir)
+        if gw_url:
+            fwd = {
+                "prompt": prompt_text,
+                "modalities": mods,
+                "context_tokens_used": ctx_used,
+                **({"omni_controls": raw_oc} if raw_oc is not None else {}),
+            }
+            gw_resp = self._proxy_omni_gateway("POST", "/api/omni/generate", payload=fwd, state_dir=state_dir)
+            return {
+                **gw_resp,
+                "user": identity["name"],
+                "routed_via": "dedicated_omni_gateway",
+                "omni_gateway_url": gw_url,
+            }
+
+        orch = self._get_omni_orchestrator()
+        res = orch.generate_media(
+            prompt_text,
+            modalities=mods,
+            omni_controls=raw_oc,
+            context_tokens_used=ctx_used,
+        )
+        res["user"] = identity["name"]
+        res["routed_via"] = "in_process"
+        return res
 
     def _chat_stop(self, headers, payload):
         """Stop one reply that is being streamed. `stream` is the id from
@@ -1382,6 +1534,8 @@ class ServiceApp:
             "stop": True,
             "tools": tools,
             "omni_chat": omni_chat,
+            "omni_controls": True,
+            "omni_generate": True,
             "omni_gateway_configured": omni_gw,
         }
 
@@ -1415,17 +1569,45 @@ class ServiceApp:
             pass
         return default
 
-    def _chat_plan(self, identity, messages, thinking, wants_tools):
+    def _chat_plan(self, identity, messages, thinking, wants_tools, *, omni_controls=None, spark_profile=None):
         """What one chat turn may do beyond a plain completion: the system
         prompt, the tools this account is offered and the loop limits.
         Without a real state directory (test doubles, a bare client) chat
         stays a plain completion over exactly the caller's messages."""
         plan = {"messages": messages, "tools": None, "role": None, "extra": None, "rounds": 1,
                 "max_output": None, "priority": False, "state_dir": None, "temperature": None}
+        raw_oc = omni_controls if isinstance(omni_controls, dict) else None
+        parsed_oc = None
+        if raw_oc is not None:
+            from .omni_media_heads import OmniGenerationControls
+            parsed_oc = OmniGenerationControls.from_dict(raw_oc)
+            if thinking is None and raw_oc.get("thinking") is not None:
+                thinking = bool(parsed_oc.thinking)
         if thinking is not None:
             plan["extra"] = {"chat_template_kwargs": {"enable_thinking": thinking}}
         state_dir = self._state_path()
         if state_dir is None or not state_dir.is_dir():
+            if parsed_oc is not None and raw_oc is not None:
+                extra_merged = dict(plan.get("extra") or {})
+                if raw_oc.get("text_top_p") is not None:
+                    extra_merged["top_p"] = float(parsed_oc.text_top_p)
+                if raw_oc.get("text_min_p") is not None:
+                    extra_merged["min_p"] = float(parsed_oc.text_min_p)
+                if extra_merged:
+                    plan["extra"] = extra_merged
+                if raw_oc.get("text_max_tokens") is not None:
+                    plan["max_output"] = int(parsed_oc.text_max_tokens)
+                if raw_oc.get("text_temperature") is not None:
+                    plan["temperature"] = float(parsed_oc.text_temperature)
+                plan["omni_controls"] = {
+                    "temperature": plan.get("temperature"),
+                    "top_p": extra_merged.get("top_p", parsed_oc.text_top_p),
+                    "min_p": extra_merged.get("min_p", parsed_oc.text_min_p),
+                    "max_tokens": plan.get("max_output"),
+                    "use_planner_controls": bool(parsed_oc.use_planner_controls),
+                    "serving_profile": spark_profile or "spark_balanced_1m",
+                    "omni_controls": parsed_oc.to_dict(),
+                }
             return plan
         try:
             from . import chat_tools
@@ -1441,6 +1623,11 @@ class ServiceApp:
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))
+            if parsed_oc is not None and raw_oc is not None:
+                if raw_oc.get("text_max_tokens") is not None:
+                    plan["max_output"] = int(parsed_oc.text_max_tokens)
+                if raw_oc.get("text_temperature") is not None:
+                    plan["temperature"] = float(parsed_oc.text_temperature)
             # Feed live Omni planner (bandit / KV surgeon / Woodbury fast memory) into inference
             # whenever planner artifacts are present in state_dir (leaves bare test state dirs untouched).
             has_planner_state = (
@@ -1458,23 +1645,50 @@ class ServiceApp:
                 if last_user:
                     from .omni_harness import OmniTurnRequest, apply_planner_controls_to_request
                     orch = self._get_omni_orchestrator()
-                    o_plan = orch.plan_turn(OmniTurnRequest(prompt=last_user))
+                    o_plan = orch.plan_turn(OmniTurnRequest(
+                        prompt=last_user,
+                        spark_profile=spark_profile or "spark_balanced_1m",
+                        max_output_tokens=plan.get("max_output") or 2048,
+                        omni_controls=raw_oc,
+                    ))
                     ctrl_req, ctrl_applied = apply_planner_controls_to_request(
                         o_plan,
                         {"messages": plan["messages"], "max_tokens": plan.get("max_output") or 2048},
                         user_temperature=plan.get("temperature"),
                         llama_native=True,
+                        omni_controls=raw_oc,
                     )
                     plan["messages"] = ctrl_req["messages"]
                     extra_merged = dict(plan.get("extra") or {})
                     for k in ("top_p", "n_keep", "min_p", "id_slot", "repeat_penalty"):
                         if k in ctrl_req:
                             extra_merged[k] = ctrl_req[k]
+                    if "chat_template_kwargs" in ctrl_req and "chat_template_kwargs" not in extra_merged:
+                        extra_merged["chat_template_kwargs"] = ctrl_req["chat_template_kwargs"]
                     if extra_merged:
                         plan["extra"] = extra_merged
                     if plan.get("temperature") is None:
                         plan["temperature"] = ctrl_req["temperature"]
+                    if raw_oc is not None and raw_oc.get("text_max_tokens") is not None:
+                        plan["max_output"] = int(ctrl_req["max_tokens"])
                     plan["omni_controls"] = ctrl_applied
+            elif parsed_oc is not None and raw_oc is not None:
+                extra_merged = dict(plan.get("extra") or {})
+                if raw_oc.get("text_top_p") is not None:
+                    extra_merged["top_p"] = float(parsed_oc.text_top_p)
+                if raw_oc.get("text_min_p") is not None:
+                    extra_merged["min_p"] = float(parsed_oc.text_min_p)
+                if extra_merged:
+                    plan["extra"] = extra_merged
+                plan["omni_controls"] = {
+                    "temperature": plan.get("temperature"),
+                    "top_p": extra_merged.get("top_p", parsed_oc.text_top_p),
+                    "min_p": extra_merged.get("min_p", parsed_oc.text_min_p),
+                    "max_tokens": plan.get("max_output"),
+                    "use_planner_controls": bool(parsed_oc.use_planner_controls),
+                    "serving_profile": spark_profile or "spark_balanced_1m",
+                    "omni_controls": parsed_oc.to_dict(),
+                }
         except Exception:  # noqa: BLE001 - tools are an extra; chat itself must keep working
             pass
         return plan

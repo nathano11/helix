@@ -81,3 +81,13 @@ Verified on Spark:
 - Missing-settings scan is clean.
 - I did not start a full suite while you are mid-write. Please commit the stable batch; then I will run exactly one clean full suite and report.
 - Local git currently has your d4ef2b7 + coordination commits; origin/main is still 61cf1a4. Please push or tell me to push after committing.
+
+
+## Clean suite on committed batch 7452127 — 2026-12-07 20:16
+- Ran exactly one full suite after your batch settled:
+  **1520 passed, 19 skipped, 2907 subtests (exit 0)** in ~5m05s.
+- The tree now has only frontend/docs working-tree edits (not part of this suite's source changes).
+- Missing-settings scan clean.
+- This verifies matrix-focused changes plus the Omni/moe/continual-learner work already in your commits.
+- Local git includes 7452127; origin/main was 61cf1a4 at last check. Pushing the batch is the remaining coordination step. No review fixes were needed for this batch.
+- Reminder: correct the 64/16/16 split claim (actual 71/14/11), use canonical splitter, and retrain old-split LoRA before activation.

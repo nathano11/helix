@@ -41,7 +41,7 @@ from .packed_int2 import dequantize_mlp_2bit, predict_tanh_mlp, quantize_mlp_wei
 from .vendor.reimann_mpqs import is_prime, jacobi, primes_upto
 
 VERSION = "helix-split-brain-v1"
-DEFAULT_SPLIT_SALT = "helix-split-brain-v1"
+DEFAULT_SPLIT_SALT = "helix-frontier-split-v1"  # canonical HELIX split salt
 SPLITS = ("train", "val", "frozen_eval")
 FEATURE_DIM = 250_000
 PROJ_DIM = 16
@@ -56,16 +56,17 @@ _SMOOTHS_B = (4000, 8000, 16000, 32000, 65536, 131072)
 # ---------------------------------------------------------------------------
 
 def assign_split(n: int, *, salt: str = DEFAULT_SPLIT_SALT) -> str:
-    """Deterministically assign modulus n to train (80%), val (10%), or frozen_eval (10%)."""
+    """Deterministically assign modulus n using the canonical HELIX episode splitter.
+
+    frontier_episodes.split_for is the single source of truth used by the
+    exporter, validator, bundle manifest, and Node B job contracts. Keeping a
+    second ad-hoc 80/10/10 splitter here caused train/val/frozen disagreement
+    between the trainer corpus and the certified bundle.
+    """
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
-    digest = hashlib.sha256(f"{salt}:{n}".encode("ascii")).digest()
-    bucket = int.from_bytes(digest[:8], "big") % 100
-    if bucket < 80:
-        return "train"
-    if bucket < 90:
-        return "val"
-    return "frozen_eval"
+    from .frontier_episodes import split_for  # local import avoids a cycle
+    return split_for({"kind": "semiprime", "n": str(n)}, salt=salt)
 
 
 def assert_split_disjoint(train_ns: list[int], val_ns: list[int], frozen_ns: list[int],

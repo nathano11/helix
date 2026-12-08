@@ -32,3 +32,10 @@ Verified on Spark:
 - Node B has no large-model learner/trainer; the job manifest is only a contract.
 - GPU music/video and large-model QLoRA/NVFP4 training remain paused-LLM-window work.
 - Remote git is behind local commits; please do not force-push or rewrite history.
+
+
+## Critical review finding: split mismatch fixed
+- split_brain_trainer.assign_split used its own SHA-256 80/10/10 splitter with salt "helix-split-brain-v1"; frontier_episodes.split_for (used by the exporter/validator/bundle/job) uses 70/15/15 with salt "helix-frontier-split-v1". They disagreed for 147 of 385 tested n values.
+- The trainer now delegates to frontier_episodes.split_for; DEFAULT_SPLIT_SALT is the canonical frontier salt. tests/test_split_consistency.py asserts agreement.
+- Consequence: the previously trained 1.5B LoRA used the old trainer splitter, so it must be treated as experimental/retrain-before-activation. The certified bundle and job already use the canonical split (actual 71/14/11 over 96 records).
+- Node B learner must be restarted with the updated trainer before accepting new rollouts.

@@ -34,6 +34,9 @@ MERSENNE_HARD_CAP = 4_000_000
 BATCH_GCD_MAX_KEYS = 8_192
 SPSC_MAX_POLYS = 20_000_000
 SPSC_MAX_POLYS_350B = 32_000_000
+SPSC_MAX_POLYS_380B = 64_000_000
+FECPP_BUDGET_MAX_S = 900
+SPSC_BUDGET_MAX_S = 3600
 
 
 def _mersenne_digits(exponent: int) -> int:
@@ -79,14 +82,17 @@ def _mersenne_safety_cap() -> int:
 
 
 def frontier_limits() -> dict[str, int]:
-    """Bounded safety limits of the frontier adapter."""
+    """Bounded safety limits of the frontier adapter (Round 29 RSA-118 & 2048b FECPP ready)."""
     return {
         "mersenne_exponent_cap": _mersenne_safety_cap(),
         "mersenne_exponent_hard_cap": MERSENNE_HARD_CAP,
         "prove_budget_max_s": 300,
+        "fecpp_budget_max_s": FECPP_BUDGET_MAX_S,
         "factor_budget_max_s": 1800,
+        "spsc_budget_max_s": SPSC_BUDGET_MAX_S,
         "spsc_max_polys": SPSC_MAX_POLYS,
         "spsc_max_polys_350b": SPSC_MAX_POLYS_350B,
+        "spsc_max_polys_380b": SPSC_MAX_POLYS_380B,
         "batch_gcd_max_keys": BATCH_GCD_MAX_KEYS,
     }
 
@@ -161,18 +167,30 @@ def frontier_status() -> dict[str, Any]:
     extra: dict[str, Any] = {"spsc_siqs": False, "gpu_siqs": False,
                              "ecpp_verifier": False, "ibdwt_watchdog": False,
                              "gpu_ibdwt_ll": False, "gnfs": False,
-                             "gpu_block_lanczos": False, "batch_gcd": False}
+                             "gpu_block_lanczos": False, "batch_gcd": False,
+                             "kleinjung_nonmonic_gnfs": False,
+                             "fecpp_bernstein_2048": False,
+                             "yui_zagier_weber_synth": False,
+                             "hilbert_poly_synth": False,
+                             "neural_sieve_surgeon_r29": False,
+                             "spsc_lp2_slack": False}
     try:
         siqs_mod = _provider_module("homonculus.siqs_engine")
         fn = getattr(siqs_mod, "siqs_factor_spsc", None)
+        sig_p = inspect.signature(fn).parameters if callable(fn) else {}
         extra["spsc_siqs"] = callable(fn)
-        extra["gpu_siqs"] = bool(callable(fn) and "use_gpu" in inspect.signature(fn).parameters)
+        extra["gpu_siqs"] = bool(callable(fn) and "use_gpu" in sig_p)
+        extra["spsc_lp2_slack"] = bool(callable(fn) and "lp2_slack_bits" in sig_p)
     except FrontierUnavailable:
         pass
     try:
         bridge_mod = _provider_module("homonculus.helix_math_bridge")
         extra["ibdwt_watchdog"] = hasattr(bridge_mod, "_mersenne_ll_ibdwt_watched")
         extra["ecpp_verifier"] = hasattr(bridge_mod, "verify_ecpp_certificate")
+        extra["fecpp_bernstein_2048"] = bool(
+            callable(getattr(bridge_mod, "fecpp_prove_prime", None))
+            and callable(getattr(bridge_mod, "verify_ecpp_certificate", None))
+        )
     except FrontierUnavailable:
         pass
     try:
@@ -182,10 +200,14 @@ def frontier_status() -> dict[str, Any]:
         pass
     for key, module_name, symbol in (
             ("gnfs", "homonculus.gnfs_engine", "gnfs_factor"),
+            ("kleinjung_nonmonic_gnfs", "homonculus.gnfs_engine", "generate_kleinjung_poly_candidates"),
             ("gpu_block_lanczos", "homonculus.gpu_block_lanczos",
              "gf2_nullspace_gpu_block_lanczos"),
             ("batch_gcd", "homonculus.complexity_lab",
-             "batch_gcd_product_remainder_tree")):
+             "batch_gcd_product_remainder_tree"),
+            ("yui_zagier_weber_synth", "homonculus.weber_tables", "synthesize_weber_class_poly"),
+            ("hilbert_poly_synth", "homonculus.weber_tables", "synthesize_hilbert_class_poly"),
+            ("neural_sieve_surgeon_r29", "homonculus.neural_sieve_surgeon", "select_siqs_params_neural")):
         try:
             extra[key] = callable(getattr(_provider_module(module_name), symbol, None))
         except FrontierUnavailable:
@@ -226,6 +248,109 @@ def prove_prime(n: int, budget_s: float = 30.0) -> dict[str, Any]:
     return out
 
 
+def prove_prime_fecpp(
+    n: int,
+    budget_s: float = 240.0,
+    *,
+    b_smooth: int = 1_200_000,
+    max_depth: int = 180,
+) -> dict[str, Any]:
+    """Round 29 Bernstein Remainder-Tree + Yui-Zagier / Hilbert Fast-ECPP (up to 2,048b / 617d!).
+
+    Always independently verifies the returned Atkin-Morain-Goldwasser-Kilian certificate via
+    `verify_ecpp_certificate(n, cert)` before setting `certificate_verified=True`.
+    """
+    import time as _time  # noqa: PLC0415
+
+    if type(n) is not int or n < 2:
+        raise ValueError("n must be an exact integer >= 2")
+    budget = min(float(FECPP_BUDGET_MAX_S), max(1.0, float(budget_s)))
+    b_sm = max(10_000, min(4_000_000, int(b_smooth)))
+    depth_lim = max(16, min(400, int(max_depth)))
+    bridge = _provider_module("homonculus.helix_math_bridge")
+    fn = getattr(bridge, "fecpp_prove_prime", None)
+    verifier = getattr(bridge, "verify_ecpp_certificate", None)
+    if not callable(fn) or not callable(verifier):
+        raise FrontierUnavailable("provider Round 29 fecpp_prove_prime / verify_ecpp_certificate unavailable")
+    t0 = _time.perf_counter()
+    cert = fn(n, max_depth=depth_lim, b_smooth=b_sm, time_budget_s=budget)
+    prove_s = _time.perf_counter() - t0
+    proven = bool(isinstance(cert, dict) and cert.get("proven"))
+    t_ver = _time.perf_counter()
+    cert_ok = bool(proven and verifier(n, cert))
+    verify_s = _time.perf_counter() - t_ver
+    steps = cert.get("steps") if isinstance(cert, dict) and isinstance(cert.get("steps"), list) else []
+    discriminants = [int(s["d"]) for s in steps if isinstance(s, dict) and isinstance(s.get("d"), int)]
+    avg_drop = round(float(n.bit_length()) / max(1, len(steps)), 2) if steps else 0.0
+    return {
+        "engine": "homonculus:fecpp_bernstein_r29",
+        "n": str(n),
+        "bits": n.bit_length(),
+        "digits": len(str(n)),
+        "proven": proven,
+        "certificate_verified": cert_ok,
+        "fecpp_bernstein_tree": bool(cert.get("fecpp_bernstein_tree")) if isinstance(cert, dict) else False,
+        "b_smooth": b_sm,
+        "steps": len(steps),
+        "avg_bits_per_step": avg_drop,
+        "deepest_discriminant": min(discriminants) if discriminants else None,
+        "prove_s": round(prove_s, 3),
+        "verify_s": round(verify_s, 4),
+        "provenance": "external:homonculus; Round 29 Bernstein-Tree + Yui-Zagier/Hilbert Fast-ECPP independently verified",
+    }
+
+
+def synthesize_class_poly(
+    discriminant: int,
+    *,
+    kind: str = "auto",
+    max_class_number: int = 36,
+) -> dict[str, Any]:
+    """Round 29 on-the-fly Yui-Zagier Weber W_D(x) (D=1 mod 8, 3!|D) or Hilbert H_D(x) synthesis."""
+    if type(discriminant) is not int or discriminant >= 0:
+        raise ValueError("discriminant must be a negative exact integer")
+    if kind not in ("auto", "weber", "hilbert"):
+        raise ValueError("kind must be 'auto', 'weber', or 'hilbert'")
+    h_cap = max(1, min(64, int(max_class_number)))
+    wt = _provider_module("homonculus.weber_tables")
+    use_weber = (kind == "weber") or (kind == "auto" and (discriminant % 8) == 1 and (discriminant % 3) != 0)
+    if use_weber:
+        fn = getattr(wt, "synthesize_weber_class_poly", None)
+        if not callable(fn):
+            raise FrontierUnavailable("provider synthesize_weber_class_poly is unavailable")
+        res = fn(discriminant, max_class_number=h_cap)
+        if res is None:
+            return {"engine": "homonculus:yui_zagier_weber_r29", "discriminant": discriminant, "found": False}
+        coeffs = [int(c) for c in res[4]]
+        return {
+            "engine": "homonculus:yui_zagier_weber_r29",
+            "kind": "weber",
+            "discriminant": discriminant,
+            "found": True,
+            "degree": len(coeffs) - 1,
+            "monic": bool(coeffs and coeffs[-1] == 1),
+            "coeffs": [str(c) for c in coeffs],
+            "provenance": "external:homonculus; Round 29 Yui-Zagier 48th-root Weber class polynomial",
+        }
+    fn_h = getattr(wt, "synthesize_hilbert_class_poly", None)
+    if not callable(fn_h):
+        raise FrontierUnavailable("provider synthesize_hilbert_class_poly is unavailable")
+    coeffs_h = fn_h(discriminant, max_class_number=h_cap)
+    if coeffs_h is None:
+        return {"engine": "homonculus:hilbert_poly_r29", "discriminant": discriminant, "found": False}
+    coeffs_list = [int(c) for c in coeffs_h]
+    return {
+        "engine": "homonculus:hilbert_poly_r29",
+        "kind": "hilbert",
+        "discriminant": discriminant,
+        "found": True,
+        "degree": len(coeffs_list) - 1,
+        "monic": bool(coeffs_list and coeffs_list[-1] == 1),
+        "coeffs": [str(c) for c in coeffs_list],
+        "provenance": "external:homonculus; Round 29 arbitrary-discriminant Hilbert class polynomial",
+    }
+
+
 def mersenne_gpu(exponent: int, *, alt: bool = False) -> dict[str, Any]:
     """Exact RTX 5090 fp64 Bailey 4-step IBDWT Lucas-Lehmer proof, when available."""
     if type(exponent) is not int or exponent < 2:
@@ -256,8 +381,11 @@ def mersenne_gpu(exponent: int, *, alt: bool = False) -> dict[str, Any]:
 
 
 def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
-                use_gpu: bool = True, sieve_mode: str = "hybrid") -> dict[str, Any]:
-    """Factor via the provider Special-q Lattice-Sieving GNFS engine, when present."""
+                use_gpu: bool = True, sieve_mode: str = "hybrid",
+                *, degree: int | None = None,
+                poly_override: tuple[list[int], int, float] | None = None,
+                params_override: dict[str, int] | None = None) -> dict[str, Any]:
+    """Factor via Round 29 Kleinjung Non-Monic Skewed Special-q Lattice-Sieving GNFS."""
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
     if sieve_mode not in ("hybrid", "line", "special_q"):
@@ -269,8 +397,20 @@ def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
     fn = getattr(module, "gnfs_factor", None)
     if not callable(fn):
         raise FrontierUnavailable("provider gnfs_factor is unavailable")
-    factor_value, info = fn(n, threads=threads, use_gpu=bool(use_gpu),
-                            sieve_mode=sieve_mode, time_budget_s=budget)
+    sig_p = inspect.signature(fn).parameters
+    kwargs: dict[str, Any] = {
+        "threads": threads,
+        "use_gpu": bool(use_gpu),
+        "sieve_mode": sieve_mode,
+        "time_budget_s": budget,
+    }
+    if degree is not None and "degree" in sig_p:
+        kwargs["degree"] = int(degree)
+    if poly_override is not None and "poly_override" in sig_p:
+        kwargs["poly_override"] = poly_override
+    if params_override is not None and "params_override" in sig_p:
+        kwargs["params_override"] = params_override
+    factor_value, info = fn(n, **kwargs)
     ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
     factors = ([str(min(factor_value, n // factor_value)),
                 str(max(factor_value, n // factor_value))] if ok else [])
@@ -280,9 +420,11 @@ def factor_gnfs(n: int, budget_s: float = 300.0, threads: int | None = None,
             "gpu_requested": bool(use_gpu), "sieve_mode": sieve_mode,
             "gnfs_info": {k: info.get(k) for k in
                            ("method", "elapsed_s", "sqrt_s", "deps_found",
-                            "relations", "polys", "degree", "sieve_mode")
+                            "relations", "polys", "degree", "sieve_mode",
+                            "nonmonic", "c_d", "skew", "projective_ideals",
+                            "alg_vs_siqs", "special_q_count", "merges_2lp")
                            if isinstance(info, dict) and k in info},
-            "provenance": "external:homonculus; GNFS factor re-checked by exact division"}
+            "provenance": "external:homonculus; Round 29 Kleinjung non-monic GNFS factor re-checked by exact division"}
 
 
 def gf2_sparse_nullspace(row_sparse_cols: list[list[int]], *, max_deps: int = 64) -> dict[str, Any]:
@@ -403,20 +545,25 @@ def mersenne_certificate(exponent: int) -> dict[str, Any]:
 
 def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
                 use_gpu: bool = True, use_cpu_cosieve: bool = True,
-                max_polys: int | None = None) -> dict[str, Any]:
-    """Factor via the provider SPSC SIQS engine, GPU + CPU co-sieving when supported.
+                max_polys: int | None = None,
+                *, lp2_slack_bits: int | None = None) -> dict[str, Any]:
+    """Factor via Round 29 heterogeneous RTX 5090 + 26t AVX2 co-sieve + GPU Block Lanczos SIQS.
 
-    On the RTX 5090 provider this uses the Round 26-27 heterogeneous v2b GPU +
-    multi-thread CPU co-sieve + Sparse Montgomery Block Lanczos path (with up to
-    32M polynomials for >=350-bit targets); elsewhere the provider falls back to
-    its Rust CPU engine. HELIX supplies no kernels of its own here.
+    Supports up to 64M polynomials & 3,600s budget for >=380-bit (RSA-118) targets and exposes
+    Round 29's tuned `lp2_slack_bits` (e.g., extra_2lp=34) parameter.
     """
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
-    budget = min(1800.0, max(1.0, float(budget_s)))
+    max_b = float(SPSC_BUDGET_MAX_S) if n.bit_length() >= 385 else 1800.0
+    budget = min(max_b, max(1.0, float(budget_s)))
     if threads is not None:
         threads = max(1, min(int(threads), 64))
-    polys_cap = SPSC_MAX_POLYS_350B if n.bit_length() >= 350 else SPSC_MAX_POLYS
+    if n.bit_length() >= 385:
+        polys_cap = SPSC_MAX_POLYS_380B
+    elif n.bit_length() >= 350:
+        polys_cap = SPSC_MAX_POLYS_350B
+    else:
+        polys_cap = SPSC_MAX_POLYS
     selected_polys = (polys_cap if max_polys is None
                       else max(1, min(int(max_polys), polys_cap)))
     module = _provider_module("homonculus.siqs_engine")
@@ -430,6 +577,8 @@ def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
         kwargs["use_gpu"] = bool(use_gpu)
     if "use_cpu_cosieve" in params:
         kwargs["use_cpu_cosieve"] = bool(use_cpu_cosieve) if use_gpu else False
+    if lp2_slack_bits is not None and "lp2_slack_bits" in params:
+        kwargs["lp2_slack_bits"] = max(16, min(48, int(lp2_slack_bits)))
     factor_value, info = fn(n, **kwargs)
     ok = bool(factor_value is not None and 1 < factor_value < n and n % factor_value == 0)
     factors = [str(min(factor_value, n // factor_value)), str(max(factor_value, n // factor_value))] if ok else []
@@ -444,16 +593,18 @@ def factor_spsc(n: int, budget_s: float = 600.0, threads: int | None = None,
         "residuals": [] if ok else [str(n)],
         "gpu_requested": bool(use_gpu),
         "cpu_cosieve_requested": bool(kwargs.get("use_cpu_cosieve", False)),
+        "lp2_slack_bits": kwargs.get("lp2_slack_bits"),
         "max_polys": selected_polys,
         "hardware": info.get("gpu_device") if isinstance(info, dict) else None,
         "siqs_info": {k: info.get(k) for k in
                       ("method", "backend", "gpu_device", "threads", "sieve_dtype",
-                       "fb_size", "a_count", "polys", "relations", "sieve_hits",
+                       "fb_size", "b_bound", "half_m", "lp2_slack_bits",
+                       "a_count", "polys", "cosieve_polys", "relations", "sieve_hits",
                        "merges_1lp", "merges_2lp", "deps_checked", "rust_init_s",
                        "rust_sieve_s", "py_div_s", "gf2_sge_s", "gf2_method",
                        "gf2_bl_s", "elapsed_s")
                       if isinstance(info, dict) and k in info},
-        "provenance": "external:homonculus; SPSC/Round26-27 GPU+cosieve engine factor re-checked by exact division",
+        "provenance": "external:homonculus; Round 29 RTX GPU+26t AVX2 co-sieve+Block Lanczos factor re-checked by exact division",
     }
 
 

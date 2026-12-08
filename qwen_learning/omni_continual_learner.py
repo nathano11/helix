@@ -44,8 +44,10 @@ DEFAULT_DOMAIN_ARMS: dict[str, list[str]] = {
         "analytic_l1_class_group",
         "siqs_avx2",
         "spsc_gpu_lanczos",
+        "spsc_gpu_rsa118_2lp34",
         "gnfs_monic_surgeon",
         "gnfs_kleinjung_nonmonic_surgeon",
+        "fecpp_bernstein_2048",
     ],
     "visual_imagery": [
         "zimage_turbo_int4_teacache",

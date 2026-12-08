@@ -543,23 +543,27 @@ def _gen_helix_arms_items(rng: np.random.Generator, count: int) -> list[dict[str
     )
     regimes = [
         (
-            lambda r: f"Factor a {int(r.integers(175, 215))}-bit (55-64 digit) balanced semiprime using Kleinjung non-monic polynomial selection and wave-parallel 2-LP sieving.",
+            lambda r: f"Factor a {int(r.integers(160, 212))}-bit (50-64 digit) balanced semiprime using Round 29 Kleinjung non-monic (c_d > 1) polynomial selection, projective AFB ideals, and Dedekind Monic-Lift Couveignes square root.",
             {"arm": "frontier:gnfs_special_q", "surgeon": "gnfs_poly_surgeon", "verify": "independent_prime_product_ecpp", "node": "node_a_5090_avx2"},
         ),
         (
-            lambda r: f"Factor a {int(r.integers(115, 165))}-bit semiprime with GPU SIQS and sparse GF(2) Block Lanczos (up to RSA-118 scale).",
+            lambda r: f"Factor a {int(r.integers(260, 392))}-bit (up to RSA-118 / 118-digit) safe-prime semiprime with RTX 5090 GPU SIQS (lp2_slack_bits=34), 26t AVX2 co-sieving, and 100%-GPU Sparse Block Lanczos.",
             {"arm": "frontier:spsc", "surgeon": "siqs_param_surgeon", "verify": "independent_prime_product_ecpp", "node": "node_a_5090_gpu"},
         ),
         (
-            lambda r: f"Certify primality of a {int(r.choice([512, 1024, 2048]))}-bit probable prime using Bernstein-tree Fast-ECPP with 242 Weber discriminants.",
-            {"arm": "frontier:ecpp_weber", "surgeon": "none", "verify": "independent_ecpp_certificate_chain", "node": "node_a_5090_avx2"},
+            lambda r: f"Certify primality of an unstructured {int(r.choice([768, 1024, 1280, 1536, 2048]))}-bit (up to RSA-4096 prime scale) probable prime using Round 29 Bernstein-tree + on-the-fly Yui-Zagier/Hilbert Fast-ECPP.",
+            {"arm": "frontier:fecpp_bernstein_2048", "surgeon": "none", "verify": "independent_ecpp_certificate_chain", "node": "node_a_5090_avx2"},
         ),
         (
-            lambda r: f"Prove primality of Mersenne number M_{int(r.choice([1257787, 3021377, 6972593]))} with disjoint N2 verification.",
+            lambda r: f"Synthesize the exact class polynomial for fundamental discriminant D = -{int(r.choice([59, 71, 647, 15283]))} using Round 29 Yui-Zagier 48th-root Weber or D=5 mod 8 Hilbert synthesis.",
+            {"arm": "frontier:class_poly_r29", "surgeon": "none", "verify": "monic_exact_integer_polynomial", "node": "node_a_5090_avx2"},
+        ),
+        (
+            lambda r: f"Prove primality of Mersenne number M_{int(r.choice([110503, 1257787, 3021377]))} with dual-radix disjoint N2 GPU IBDWT verification.",
             {"arm": "frontier:ibdwt_ll", "surgeon": "none", "verify": "disjoint_n2_residue_zero", "node": "node_a_5090_gpu"},
         ),
         (
-            lambda r: f"Scan a batch of {int(r.choice([512, 2048, 8192]))} RSA moduli for shared prime factors via product-remainder tree.",
+            lambda r: f"Scan a batch of {int(r.choice([64, 512, 2048, 8192]))} RSA moduli for shared prime factors via Bernstein product-remainder tree.",
             {"arm": "frontier:batch_gcd", "surgeon": "none", "verify": "exact_divisor_check", "node": "node_a_5090_avx2"},
         ),
         (

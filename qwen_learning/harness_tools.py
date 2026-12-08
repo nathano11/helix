@@ -99,14 +99,19 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {}, []),
         tool("harness_tool_policy_summary", "Read the learned tool-selection policy: which tool wins for which intent, with observation counts.",
              {}, []),
-        tool("harness_frontier", "Optional external frontier math engines (242-discriminant Weber ECPP, exact Mersenne Lucas-Lehmer, Rust-AVX2/RTX GPU SIQS, GNFS, Sparse Block Lanczos, batch GCD). Reports honest unavailability when the research checkout is absent.",
-             {"sub": {"type": "string", "enum": ["status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
-              "n": {"type": "integer", "minimum": 2},
+        tool("harness_frontier", "Optional external frontier math engines (Round 29 Kleinjung Non-Monic Skewed GNFS, 2048b Bernstein-Tree + Yui-Zagier/Hilbert Fast-ECPP, exact Mersenne IBDWT Lucas-Lehmer, RSA-118 RTX GPU+26t AVX2 SIQS, Sparse Block Lanczos, 64KB int2 Sieve Surgeon, batch GCD). Reports honest unavailability when the research checkout is absent.",
+             {"sub": {"type": "string", "enum": ["status", "prove", "fecpp_prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise", "class_poly", "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp"]},
+              "n": {"description": "Exact integer or decimal integer string (>= 2; pass as string for >53-bit integers to avoid JSON float truncation)."},
+              "discriminant": {"type": "integer", "description": "Negative fundamental discriminant D for class_poly synthesis."},
+              "poly_kind": {"type": "string", "enum": ["auto", "weber", "hilbert"]},
+              "max_class_number": {"type": "integer", "minimum": 1, "maximum": 64},
+              "b_smooth": {"type": "integer", "minimum": 10000, "maximum": 4000000},
               "exponent": {"type": "integer", "minimum": 2},
-              "budget_s": {"type": "number", "minimum": 1, "maximum": 1800},
+              "budget_s": {"type": "number", "minimum": 1, "maximum": 3600},
               "use_gpu": {"type": "boolean"},
               "use_cpu_cosieve": {"type": "boolean"},
-              "max_polys": {"type": "integer", "minimum": 1, "maximum": 32000000},
+              "lp2_slack_bits": {"type": "integer", "minimum": 16, "maximum": 48},
+              "max_polys": {"type": "integer", "minimum": 1, "maximum": 64000000},
               "sieve_mode": {"type": "string", "enum": ["hybrid", "line", "special_q"]},
               "moduli": {"type": "array", "items": {"type": "integer", "minimum": 4}},
               "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer", "minimum": 0}}},
@@ -475,30 +480,63 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 gf2_sparse_nullspace as frontier_gf2_nullspace,
                 verify_ecpp as frontier_verify_ecpp,
                 prove_prime as frontier_prove,
+                prove_prime_fecpp as frontier_prove_fecpp,
+                synthesize_class_poly as frontier_synth_class_poly,
                 frontier_status,
             )
+            from .sieve_surgeon_bridge import (
+                select_kleinjung_nonmonic_gnfs,
+                select_siqs_params_surgeon,
+            )
+            def _parse_exact_int(raw_val) -> int:
+                if isinstance(raw_val, bool):
+                    raise ValueError("n must be an exact integer")
+                if isinstance(raw_val, int):
+                    return raw_val
+                if isinstance(raw_val, str) and raw_val.strip().lstrip("-").isdigit():
+                    return int(raw_val.strip())
+                return int(raw_val or 0)
+
             sub = str(arguments.get("sub", "status"))
             if sub == "status":
                 return frontier_status()
             if sub == "prove":
-                return frontier_prove(int(arguments.get("n", 0)),
+                return frontier_prove(_parse_exact_int(arguments.get("n", 0)),
                                       float(arguments.get("budget_s", 30.0)))
+            if sub == "fecpp_prove":
+                return frontier_prove_fecpp(
+                    _parse_exact_int(arguments.get("n", 0)),
+                    float(arguments.get("budget_s", 240.0)),
+                    b_smooth=int(arguments.get("b_smooth", 1_200_000)),
+                )
+            if sub == "class_poly":
+                return frontier_synth_class_poly(
+                    _parse_exact_int(arguments.get("discriminant", 0)),
+                    kind=str(arguments.get("poly_kind", "auto")),
+                    max_class_number=int(arguments.get("max_class_number", 36)),
+                )
+            if sub == "kleinjung_poly":
+                return select_kleinjung_nonmonic_gnfs(_parse_exact_int(arguments.get("n", 0)))
+            if sub == "siqs_advise":
+                return select_siqs_params_surgeon(_parse_exact_int(arguments.get("n", 0)))
             if sub == "mersenne":
                 return frontier_mersenne(int(arguments.get("exponent", 0)))
             if sub == "factor":
-                return frontier_factor(int(arguments.get("n", 0)),
+                return frontier_factor(_parse_exact_int(arguments.get("n", 0)),
                                        float(arguments.get("budget_s", 60.0)))
             if sub == "spsc_factor":
                 raw_polys = arguments.get("max_polys")
+                raw_slack = arguments.get("lp2_slack_bits")
                 return frontier_factor_spsc(
-                    int(arguments.get("n", 0)),
+                    _parse_exact_int(arguments.get("n", 0)),
                     float(arguments.get("budget_s", 600.0)),
                     use_gpu=bool(arguments.get("use_gpu", True)),
                     use_cpu_cosieve=bool(arguments.get("use_cpu_cosieve", True)),
                     max_polys=(int(raw_polys) if raw_polys is not None else None),
+                    lp2_slack_bits=(int(raw_slack) if raw_slack is not None else None),
                 )
             if sub == "gnfs_factor":
-                return frontier_factor_gnfs(int(arguments.get("n", 0)),
+                return frontier_factor_gnfs(_parse_exact_int(arguments.get("n", 0)),
                                             float(arguments.get("budget_s", 300.0)),
                                             use_gpu=bool(arguments.get("use_gpu", True)),
                                             sieve_mode=str(arguments.get("sieve_mode", "hybrid")))
@@ -512,9 +550,16 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if sub == "mersenne_watched":
                 return frontier_mersenne_watched(int(arguments.get("exponent", 0)))
             if sub == "verify_ecpp":
-                return frontier_verify_ecpp(int(arguments.get("n", 0)),
+                return frontier_verify_ecpp(_parse_exact_int(arguments.get("n", 0)),
                                             arguments.get("certificate") or {})
-            return {"error": "unknown frontier subcommand", "allowed": ["status", "prove", "mersenne", "mersenne_gpu", "factor", "spsc_factor", "gnfs_factor", "batch_gcd", "mersenne_watched", "verify_ecpp"]}
+            return {
+                "error": "unknown frontier subcommand",
+                "allowed": [
+                    "status", "prove", "fecpp_prove", "mersenne", "mersenne_gpu", "factor",
+                    "spsc_factor", "gnfs_factor", "kleinjung_poly", "siqs_advise", "class_poly",
+                    "batch_gcd", "gf2_nullspace", "mersenne_watched", "verify_ecpp",
+                ],
+            }
 
         if short == "comfyui":
             from . import comfyui

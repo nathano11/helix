@@ -62,6 +62,8 @@ from .sieve_surgeon_bridge import (
     select_kleinjung_nonmonic_gnfs,
     select_siqs_params_surgeon,
     surgeon_status,
+    synthesize_hilbert_poly_r29,
+    synthesize_weber_poly_r29,
 )
 from .sleep_consolidator import ModelSleepConsolidator
 from .spark_omni_brain import (
@@ -175,12 +177,16 @@ def omni_harness_tools_schema() -> list[dict[str, Any]]:
                         "factor_spsc_gpu",
                         "prove_ecpp",
                         "prove_prime_fecpp",
+                        "synthesize_class_poly",
                         "batch_gcd",
                         "solve_gf2",
                         "ingest_rlvr",
                     ],
                 },
                 "n": {"type": "string", "description": "Exact decimal integer string (never float-truncated)."},
+                "discriminant": {"type": "integer", "description": "Negative fundamental discriminant D for synthesize_class_poly."},
+                "poly_kind": {"type": "string", "enum": ["auto", "weber", "hilbert"]},
+                "lp2_slack_bits": {"type": "integer", "minimum": 16, "maximum": 48},
                 "moduli": {"type": "array", "items": {"type": "string"}, "description": "Exact integer strings for batch_gcd."},
                 "matrix_a": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
                 "vector_b": {"type": "array", "items": {"type": "integer"}},
@@ -568,6 +574,15 @@ class OmniHarnessOrchestrator:
                     "nullspace_dim": int(gf2["nullspace_dim"]),
                     "solution": gf2["solution"].tolist() if gf2.get("solution") is not None else None,
                 }
+            if op == "synthesize_class_poly":
+                d_raw = args.get("discriminant")
+                if d_raw is None or not str(d_raw).strip().lstrip("-").isdigit():
+                    return {"ok": False, "tool": name, "error": "discriminant must be a negative integer"}
+                d_int = int(str(d_raw).strip())
+                pkind = str(args.get("poly_kind") or "auto").lower()
+                use_w = (pkind == "weber") or (pkind == "auto" and (d_int % 8) == 1 and (d_int % 3) != 0)
+                res = synthesize_weber_poly_r29(d_int) if use_w else synthesize_hilbert_poly_r29(d_int)
+                return {"ok": bool(res.get("ok")), "tool": name, "result": res}
 
             n_raw = args.get("n")
             if n_raw is None or not str(n_raw).strip().isdigit():
@@ -599,7 +614,7 @@ class OmniHarnessOrchestrator:
                     })
                     self.learner.bandit.update(
                         "frontier_math",
-                        "fecpp_bernstein_tree",
+                        "fecpp_bernstein_2048",
                         {"bits": float(n_int.bit_length())},
                         verified=True,
                         reward=1.0,
@@ -628,10 +643,25 @@ class OmniHarnessOrchestrator:
                     )
                 return {"ok": bool(res.get("verified")), "tool": name, "result": res}
             if op == "factor_spsc_gpu":
-                res = frontier_engines.factor_spsc(n_int, budget_s=float(args.get("budget_s", 30.0)), use_gpu=True)
+                raw_slack = args.get("lp2_slack_bits")
+                res = frontier_engines.factor_spsc(
+                    n_int,
+                    budget_s=float(args.get("budget_s", 30.0)),
+                    use_gpu=True,
+                    lp2_slack_bits=(int(raw_slack) if raw_slack is not None else None),
+                )
                 facs = [int(x) for x in (res.get("factors") or [])]
                 import math as _m  # noqa: PLC0415
                 ok = len(facs) >= 2 and _m.prod(facs) == n_int and all(1 < f < n_int for f in facs)
+                if ok:
+                    self.learner.bandit.update(
+                        "frontier_math",
+                        "spsc_gpu_rsa118_2lp34" if raw_slack else "spsc_gpu_lanczos",
+                        {"bits": float(n_int.bit_length())},
+                        verified=True,
+                        reward=1.0,
+                        latency_ms=float((res.get("siqs_info") or {}).get("elapsed_s") or 0.1) * 1000.0,
+                    )
                 return {"ok": bool(ok), "tool": name, "verified": bool(ok), "factors": [str(f) for f in facs], "result": res}
             if op == "prove_ecpp":
                 res = frontier_engines.prove_prime(n_int, budget_s=float(args.get("budget_s", 30.0)))

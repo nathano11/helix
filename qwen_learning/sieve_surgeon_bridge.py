@@ -83,8 +83,12 @@ def surgeon_status() -> dict[str, Any]:
         try:
             import homonculus.weber_tables as wt  # noqa: PLC0415
             has_weber_r29 = hasattr(wt, "synthesize_weber_class_poly")
+            has_hilbert_r29 = hasattr(wt, "synthesize_hilbert_class_poly")
         except Exception:
             has_weber_r29 = False
+            has_hilbert_r29 = False
+    else:
+        has_hilbert_r29 = False
     return {
         "available": available,
         "provider_root": str(_provider_root()),
@@ -103,6 +107,7 @@ def surgeon_status() -> dict[str, Any]:
             "round29_fast_ecpp_bernstein": bool(has_bernstein),
             "round29_siqs_neural_advisor": bool(available and hasattr(nss, "select_siqs_params_neural")),
             "round29_yui_zagier_weber": bool(has_weber_r29),
+            "round29_hilbert_synth": bool(has_hilbert_r29),
         },
         "error": err,
     }
@@ -121,10 +126,10 @@ def select_gnfs_poly_surgeon(
     n: int,
     *,
     degree: int | None = None,
-    search_radius: int = 480,
-    top_k_polys: int = 10,
+    search_radius: int = 720,
+    top_k_polys: int = 12,
 ) -> dict[str, Any]:
-    """Run Round 28 64 KB int2 Neural Sieve Surgeon to choose GNFS polynomial & Pollard skew."""
+    """Run Round 29 Non-Monic 64 KB int2 Neural Sieve Surgeon to choose Kleinjung GNFS polynomial & skew."""
     if type(n) is not int or n < 16:
         raise ValueError("n must be an exact integer >= 16")
     nss, _gnfs, err = _load_surgeon_provider()
@@ -141,13 +146,17 @@ def select_gnfs_poly_surgeon(
         top_k_polys=top_k_polys,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    c_int = [int(c) for c in coeffs]
+    cd = int(c_int[-1]) if c_int else 1
     return {
         "ok": True,
         "available": True,
         "provenance": "external_provider:homonculus.neural_sieve_surgeon",
         "n": str(n),
         "bits": n.bit_length(),
-        "coeffs": [int(c) for c in coeffs],
+        "coeffs": c_int,
+        "c_d": cd,
+        "nonmonic": bool(cd > 1),
         "m": int(m_val),
         "murphy_alpha": float(alpha),
         "params_override": {str(k): int(v) if isinstance(v, (int, np.integer)) else float(v) for k, v in params_ov.items()},
@@ -161,10 +170,11 @@ def factor_gnfs_with_surgeon(
     n: int,
     *,
     budget_s: float = 60.0,
-    search_radius: int = 480,
-    top_k_polys: int = 10,
+    search_radius: int = 720,
+    top_k_polys: int = 12,
+    use_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Closed-loop 64 KB int2 Surgeon selection -> 28t Special-q GNFS with exact local re-verification."""
+    """Closed-loop Round 29 Non-Monic 64 KB int2 Surgeon -> Kleinjung Special-q GNFS with exact local re-check."""
     if type(n) is not int or n < 16:
         raise ValueError("n must be an exact integer >= 16")
     nss, gnfs_mod, err = _load_surgeon_provider()
@@ -181,6 +191,7 @@ def factor_gnfs_with_surgeon(
     t_gnfs = time.perf_counter()
     fac, info = gnfs_mod.gnfs_factor(
         n,
+        use_gpu=bool(use_gpu),
         time_budget_s=float(budget_s),
         poly_override=(coeffs, m_val, alpha),
         params_override=params_ov,
@@ -190,6 +201,8 @@ def factor_gnfs_with_surgeon(
     if isinstance(fac, int) and 1 < fac < n and (n % fac) == 0:
         raw_factors = sorted([fac, n // fac])
     check = verify_factorization_exact(n, raw_factors)
+    c_d = int(coeffs[-1]) if coeffs else 1
+    info_d = info if isinstance(info, dict) else {}
     return {
         "verified": bool(check["certified_exact"]),
         "available": True,
@@ -197,12 +210,16 @@ def factor_gnfs_with_surgeon(
         "n": str(n),
         "bits": n.bit_length(),
         "factors": [str(f) for f in check.get("factors", [])],
+        "nonmonic": bool(info_d.get("nonmonic", c_d > 1)),
+        "c_d": int(info_d.get("c_d", c_d)),
+        "projective_ideals": info_d.get("projective_ideals"),
+        "alg_vs_siqs": info_d.get("alg_vs_siqs"),
         "selection_ms": round(sel_ms, 2),
         "gnfs_s": round(gnfs_s, 3),
         "total_s": round(time.perf_counter() - t0, 3),
         "skew": params_ov.get("skew"),
         "surgeon_bytes": int(getattr(surgeon, "model_bytes", 65560)),
-        "gnfs_info": info if isinstance(info, dict) else {},
+        "gnfs_info": info_d,
         "diagnostics": diag if isinstance(diag, dict) else {},
     }
 
@@ -210,9 +227,10 @@ def factor_gnfs_with_surgeon(
 def select_kleinjung_nonmonic_gnfs(
     n: int,
     *,
-    degree: int = 3,
-    max_nonmonic_cd: int = 800,
-    top_k: int = 12,
+    degree: int | None = None,
+    monic_radius: int = 240,
+    max_nonmonic_cd: int = 9000,
+    top_k: int = 24,
 ) -> dict[str, Any]:
     """Round 29 Kleinjung non-monic (c_d > 1) GNFS candidate generator with exact algebraic re-check."""
     if type(n) is not int or n < 16:
@@ -223,7 +241,11 @@ def select_kleinjung_nonmonic_gnfs(
 
     t0 = time.perf_counter()
     cands, lucky = gnfs_mod.generate_kleinjung_poly_candidates(
-        n, degree=int(degree), max_nonmonic_cd=int(max_nonmonic_cd), top_k=int(top_k),
+        n,
+        degree=degree,
+        monic_radius=int(monic_radius),
+        max_nonmonic_cd=int(max_nonmonic_cd),
+        top_k=int(top_k),
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if lucky is not None:
@@ -301,10 +323,11 @@ def select_siqs_params_surgeon(n: int) -> dict[str, Any]:
 def prove_prime_fast_ecpp(
     n: int,
     *,
-    b_smooth: int = 200_000,
-    time_budget_s: float = 30.0,
+    b_smooth: int = 1_200_000,
+    max_depth: int = 180,
+    time_budget_s: float = 240.0,
 ) -> dict[str, Any]:
-    """Round 29 Bernstein-tree + Yui-Zagier Fast-ECPP with mandatory independent certificate check."""
+    """Round 29 Bernstein-tree + Yui-Zagier / Hilbert Fast-ECPP (up to 2,048b!) with mandatory verification."""
     if type(n) is not int or n < 2:
         raise ValueError("n must be an exact integer >= 2")
     _nss, _gnfs, err = _load_surgeon_provider()
@@ -318,11 +341,16 @@ def prove_prime_fast_ecpp(
         return {"verified": False, "available": False, "error": "Round 29 fecpp_prove_prime API unavailable"}
 
     t0 = time.perf_counter()
-    cert = hmb.fecpp_prove_prime(n, b_smooth=int(b_smooth), time_budget_s=float(time_budget_s))
+    cert = hmb.fecpp_prove_prime(
+        n, max_depth=int(max_depth), b_smooth=int(b_smooth), time_budget_s=float(time_budget_s)
+    )
     prove_s = time.perf_counter() - t0
     proven = bool(isinstance(cert, dict) and cert.get("proven"))
+    t_ver = time.perf_counter()
     cert_valid = bool(proven and hmb.verify_ecpp_certificate(n, cert))
+    verify_s = time.perf_counter() - t_ver
     steps = cert.get("steps") if isinstance(cert, dict) and isinstance(cert.get("steps"), list) else []
+    discs = [int(s["d"]) for s in steps if isinstance(s, dict) and isinstance(s.get("d"), int)]
     return {
         "verified": cert_valid,
         "proven": proven,
@@ -330,14 +358,18 @@ def prove_prime_fast_ecpp(
         "provenance": "external_provider:homonculus.helix_math_bridge.round29_fecpp",
         "n": str(n),
         "bits": n.bit_length(),
+        "digits": len(str(n)),
         "fecpp_bernstein_tree": bool(cert.get("fecpp_bernstein_tree")) if isinstance(cert, dict) else False,
         "certificate_steps": len(steps),
+        "avg_bits_per_step": round(float(n.bit_length()) / max(1, len(steps)), 2) if steps else 0.0,
+        "deepest_discriminant": min(discs) if discs else None,
         "elapsed_s": round(prove_s, 3),
+        "verify_s": round(verify_s, 4),
     }
 
 
-def synthesize_weber_poly_r29(discriminant: int, *, max_class_number: int = 32) -> dict[str, Any]:
-    """Round 29 Yui-Zagier on-the-fly Weber class polynomial synthesis (read-only external bridge)."""
+def synthesize_weber_poly_r29(discriminant: int, *, max_class_number: int = 36) -> dict[str, Any]:
+    """Round 29 Yui-Zagier on-the-fly Weber class polynomial synthesis (D == 1 mod 8, 3 !| D)."""
     if type(discriminant) is not int or discriminant >= 0:
         raise ValueError("discriminant must be a negative exact integer")
     _nss, _gnfs, err = _load_surgeon_provider()
@@ -358,11 +390,44 @@ def synthesize_weber_poly_r29(discriminant: int, *, max_class_number: int = 32) 
     return {
         "ok": True,
         "available": True,
+        "kind": "weber",
         "provenance": "external_provider:homonculus.weber_tables.round29_yui_zagier",
         "discriminant": discriminant,
         "class_number_degree": len(poly) - 1,
         "monic": bool(poly and poly[-1] == 1),
         "coeffs": poly,
+        "elapsed_ms": round(elapsed_ms, 2),
+    }
+
+
+def synthesize_hilbert_poly_r29(discriminant: int, *, max_class_number: int = 36) -> dict[str, Any]:
+    """Round 29 arbitrary-discriminant Hilbert class polynomial H_D(x) synthesis (incl. D == 5 mod 8!)."""
+    if type(discriminant) is not int or discriminant >= 0:
+        raise ValueError("discriminant must be a negative exact integer")
+    _nss, _gnfs, err = _load_surgeon_provider()
+    if err is not None:
+        return {"ok": False, "available": False, "error": err}
+    try:
+        import homonculus.weber_tables as wt  # noqa: PLC0415
+    except Exception as exc:
+        return {"ok": False, "available": False, "error": f"{type(exc).__name__}: {str(exc)[:180]}"}
+    if not hasattr(wt, "synthesize_hilbert_class_poly"):
+        return {"ok": False, "available": False, "error": "Round 29 synthesize_hilbert_class_poly unavailable"}
+    t0 = time.perf_counter()
+    res = wt.synthesize_hilbert_class_poly(discriminant, max_class_number=int(max_class_number))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res is None:
+        return {"ok": False, "available": True, "discriminant": discriminant, "elapsed_ms": round(elapsed_ms, 2)}
+    poly = [int(c) for c in res]
+    return {
+        "ok": True,
+        "available": True,
+        "kind": "hilbert",
+        "provenance": "external_provider:homonculus.weber_tables.round29_hilbert",
+        "discriminant": discriminant,
+        "class_number_degree": len(poly) - 1,
+        "monic": bool(poly and poly[-1] == 1),
+        "coeffs": [str(c) for c in poly],
         "elapsed_ms": round(elapsed_ms, 2),
     }
 
@@ -420,14 +485,18 @@ def ingest_surgeon_rlvr_episodes(
         action = ep.get("action") if isinstance(ep.get("action"), dict) else {}
         engine = str(action.get("engine") or ep.get("engine") or "gnfs_surgeon")
         reward = float(ep.get("verifiable_reward", ep.get("reward", 1.0)))
+        is_r29 = bool(surgeon_status().get("capabilities", {}).get("round29_non_monic_kleinjung"))
         row = {
-            "source": "round28:neural_sieve_surgeon",
+            "source": "round29:nonmonic_neural_sieve_surgeon" if is_r29 else "round28:neural_sieve_surgeon",
             "split": split,
             "verified": True,
             "ecpp_certified": bool(ep.get("ecpp_certified", False)),
             "reward": reward,
             "engine": engine,
             "action": action,
+            "nonmonic": bool(action.get("c_d", 1) > 1) if isinstance(action.get("c_d"), (int, float)) else bool(ep.get("nonmonic", False)),
+            "c_d": action.get("c_d", ep.get("c_d")),
+            "skew": action.get("skew", ep.get("skew")),
             "policy_s": ep.get("policy_s"),
             "baseline_s": ep.get("baseline_s"),
             "bits": ep.get("bits"),

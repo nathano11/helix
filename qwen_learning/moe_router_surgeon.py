@@ -866,12 +866,12 @@ def train_qwen4_moe_grpo(
                 ref_lps.append(_completion_token_logprobs(model, sq, prompt_len).detach())
                 ref_rprobs.append({l: p.detach() for l, p in _collect_router_probs(prompt_len).items()})
 
-        # Joint Token + MoE-Router GRPO Gradient Update
+        # Joint Token + MoE-Router GRPO Gradient Update (keep eval() so dropout matches old_lps/ref_lps!)
         _toggle_all(True)
         for rs in router_surgeons.values():
             rs.capture_telemetry = False
             rs.keep_grad_logits = True
-        model.train()
+        model.eval()
         opt.zero_grad(set_to_none=True)
 
         step_r_kl = 0.0

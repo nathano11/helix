@@ -302,7 +302,9 @@ def _tokenize(tokenizer, texts):
     masked. A prefix with no shared token prefix, or one as long as the whole
     text, falls back to unmasked labels.
     """
-    pad_id = getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", None) or 0
+    p_id = getattr(tokenizer, "pad_token_id", None)
+    e_id = getattr(tokenizer, "eos_token_id", None)
+    pad_id = p_id if p_id is not None else (e_id if e_id is not None else 0)
     rows = []
     for item in texts:
         if isinstance(item, tuple) and len(item) == 2:
@@ -332,13 +334,15 @@ def _tokenize(tokenizer, texts):
     width = min(256, max((len(ids) for ids, _labels, _masked in rows), default=1))
     input_ids, attention_mask, labels_out = [], [], []
     for ids, labels, masked in rows:
-        row = (ids + [pad_id] * width)[:width]
+        n_real = min(len(ids), width)
+        pad_len = width - n_real
+        row = ids[:n_real] + [pad_id] * pad_len
         input_ids.append(row)
-        attention_mask.append([1 if token != pad_id else 0 for token in row])
-        if masked:
-            labels_out.append(labels[:width] + [-100] * max(0, width - len(labels)))
-        else:
-            labels_out.append(row[:])
+        # Position-based attention mask: never mask genuine EOS tokens when pad_id == eos_id!
+        attention_mask.append([1] * n_real + [0] * pad_len)
+        base_lbl = labels[:n_real] if masked else ids[:n_real]
+        # Padding positions MUST always be -100 so loss never trains on pad tokens!
+        labels_out.append(base_lbl + [-100] * pad_len)
     return {"input_ids": input_ids, "attention_mask": attention_mask,
             "labels": labels_out}
 
@@ -473,14 +477,16 @@ def main() -> int:
             if NGRAM_MODE == "on":
                 raise
     _mem_report("before-load")
-    available_gib = _meminfo().get("MemAvailable", 0) / 1048576.0
-    if available_gib < MIN_AVAIL_GIB:
-        print(f"fine-tune pipeline: blocked honestly - MemAvailable {available_gib:.1f} GiB "
-              f"is below the {MIN_AVAIL_GIB:.1f} GiB guard; refusing to load (it would OOM).",
-              flush=True)
-        if loader is not None:
-            loader.uninstall()
-        return 3
+    mem_info = _meminfo()
+    if mem_info:
+        available_gib = mem_info.get("MemAvailable", 0) / 1048576.0
+        if available_gib < MIN_AVAIL_GIB:
+            print(f"fine-tune pipeline: blocked honestly - MemAvailable {available_gib:.1f} GiB "
+                  f"is below the {MIN_AVAIL_GIB:.1f} GiB guard; refusing to load (it would OOM).",
+                  flush=True)
+            if loader is not None:
+                loader.uninstall()
+            return 3
     tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token

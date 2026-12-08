@@ -26,8 +26,10 @@ on disk and become effective again when the switch returns.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
+import threading
 import os
 import tempfile
 import time
@@ -199,6 +201,51 @@ def _load_state(state_dir):
     return state, False
 
 
+_COMPANY_THREAD_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _company_lock(state_dir):
+    """Cross-process + intra-process advisory lock serializing company.json RMW."""
+    lock_path = Path(state_dir) / "company.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _COMPANY_THREAD_LOCK:
+        fh = lock_path.open("a+b")
+        locked = False
+        try:
+            try:
+                import fcntl  # type: ignore[import-not-found]
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+            except ImportError:
+                try:
+                    import msvcrt
+                    fh.seek(0)
+                    for _ in range(50):
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            time.sleep(0.02)
+                except Exception:
+                    pass
+            yield
+        finally:
+            if locked:
+                try:
+                    import fcntl  # type: ignore[import-not-found]
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    try:
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except Exception:
+                        pass
+            fh.close()
+
+
 def _save_state(state_dir, state) -> None:
     path = _state_path(state_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +256,16 @@ def _save_state(state_dir, state) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(payload, stream, indent=2, sort_keys=True, default=str)
-        os.replace(tmp, path)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -415,30 +471,31 @@ def spawn_worker(state_dir, *, name=None, parent=None, tier=None,
     """Create a RAW named instance and append it to the company hierarchy."""
     actor = _validate_actor(actor)
     from . import instances
-    state = _require_state(state_dir)
-    names = _member_names(state)
-    if parent is None:
-        parent = state["boss"]
-    if parent not in names:
-        raise ValueError(f"parent {parent!r} is not a company member")
-    parent_member = next(m for m in state["members"] if m["instance"] == parent)
-    parent_tier = parent_member.get("tier", 0)
-    if tier is None:
-        if parent_tier >= MAX_TIERS:
-            raise ValueError(f"no deeper tier available: the company is capped at {MAX_TIERS} tiers")
-        tier = parent_tier + 1
-    if type(tier) is not int or not 1 <= tier <= MAX_TIERS:
-        raise ValueError(f"tier must be an integer from 1 through {MAX_TIERS}")
-    if tier <= parent_tier:
-        raise ValueError(f"tier {tier} must be deeper than the parent tier {parent_tier}")
-    if len(state["members"]) >= MAX_MEMBERS:
-        raise ValueError(f"the company is full: at most {MAX_MEMBERS} members")
-    entry = instances.create_instance(name, parent=parent, tier=tier, raw=True,
-                                      created_by=actor)
-    member = {"instance": entry["name"], "tier": tier, "parent": parent,
-              "role": "worker", "created_at": entry["created_at"], "raw": True}
-    state["members"].append(member)
-    _save_state(state_dir, state)
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        names = _member_names(state)
+        if parent is None:
+            parent = state["boss"]
+        if parent not in names:
+            raise ValueError(f"parent {parent!r} is not a company member")
+        parent_member = next(m for m in state["members"] if m["instance"] == parent)
+        parent_tier = parent_member.get("tier", 0)
+        if tier is None:
+            if parent_tier >= MAX_TIERS:
+                raise ValueError(f"no deeper tier available: the company is capped at {MAX_TIERS} tiers")
+            tier = parent_tier + 1
+        if type(tier) is not int or not 1 <= tier <= MAX_TIERS:
+            raise ValueError(f"tier must be an integer from 1 through {MAX_TIERS}")
+        if tier <= parent_tier:
+            raise ValueError(f"tier {tier} must be deeper than the parent tier {parent_tier}")
+        if len(state["members"]) >= MAX_MEMBERS:
+            raise ValueError(f"the company is full: at most {MAX_MEMBERS} members")
+        entry = instances.create_instance(name, parent=parent, tier=tier, raw=True,
+                                          created_by=actor)
+        member = {"instance": entry["name"], "tier": tier, "parent": parent,
+                  "role": "worker", "created_at": entry["created_at"], "raw": True}
+        state["members"].append(member)
+        _save_state(state_dir, state)
     _audit(state_dir, EVENT_MEMBER_ADDED,
            {"instance": entry["name"], "parent": parent, "tier": tier,
             "role": "worker", "actor": actor, "members": len(state["members"])})
@@ -451,33 +508,34 @@ def spawn_worker(state_dir, *, name=None, parent=None, tier=None,
 def assign(state_dir, *, to, task, from_instance=None, actor="agent") -> dict:
     """Deliver a bounded task to a member's inbox as an assignment record."""
     actor = _validate_actor(actor)
-    state = _require_state(state_dir)
-    members = _member_names(state)
-    to_name = _validate_instance_name(to, "to")
-    if to_name not in members:
-        raise ValueError(f"{to_name!r} is not a company member")
-    if from_instance is None:
-        from_name = state["boss"]
-    else:
-        from_name = _validate_instance_name(from_instance, "from_instance")
-    if from_name not in members and from_name != state["boss"]:
-        raise ValueError(f"{from_name!r} is not a company member")
     if not isinstance(task, str) or not task.strip():
         raise ValueError("task must be a non-empty string")
     task = task.strip()
     if len(task) > MAX_TASK:
         raise ValueError(f"task must be at most {MAX_TASK} characters")
-    inbox = _inbox_dir(state_dir, to_name)
-    from . import mailbox
-    sent = mailbox.send_message(inbox, to_name, "main", task,
-                                from_instance=from_name, from_chat="main")
-    envelope = sent.get("envelope") if isinstance(sent, dict) else None
-    assignment = {"id": uuid.uuid4().hex[:16], "from": from_name, "to": to_name,
-                  "task": task, "at": round(time.time()), "status": "assigned",
-                  "message_id": (envelope or {}).get("id"),
-                  "inbox": str(inbox), "created_by": actor}
-    state["assignments"] = (state["assignments"] + [assignment])[-MAX_ASSIGNMENTS:]
-    _save_state(state_dir, state)
+    to_name = _validate_instance_name(to, "to")
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        members = _member_names(state)
+        if to_name not in members:
+            raise ValueError(f"{to_name!r} is not a company member")
+        if from_instance is None:
+            from_name = state["boss"]
+        else:
+            from_name = _validate_instance_name(from_instance, "from_instance")
+        if from_name not in members and from_name != state["boss"]:
+            raise ValueError(f"{from_name!r} is not a company member")
+        inbox = _inbox_dir(state_dir, to_name)
+        from . import mailbox
+        sent = mailbox.send_message(inbox, to_name, "main", task,
+                                    from_instance=from_name, from_chat="main")
+        envelope = sent.get("envelope") if isinstance(sent, dict) else None
+        assignment = {"id": uuid.uuid4().hex[:16], "from": from_name, "to": to_name,
+                      "task": task, "at": round(time.time()), "status": "assigned",
+                      "message_id": (envelope or {}).get("id"),
+                      "inbox": str(inbox), "created_by": actor}
+        state["assignments"] = (state["assignments"] + [assignment])[-MAX_ASSIGNMENTS:]
+        _save_state(state_dir, state)
     _audit(state_dir, EVENT_TASK_ASSIGNED,
            {"id": assignment["id"], "from": from_name, "to": to_name,
             "task": task[:MAX_REPLY_CHARS], "actor": actor})
@@ -672,22 +730,23 @@ def claim_work(state_dir, instance, *, limit=1) -> list:
     instance = _validate_instance_name(instance, "instance")
     if type(limit) is not int or not 1 <= limit <= MAX_CLAIM_BATCH:
         raise ValueError(f"limit must be an integer from 1 through {MAX_CLAIM_BATCH}")
-    state = _require_state(state_dir)
-    if instance not in _member_names(state):
-        raise ValueError(f"{instance!r} is not a company member")
-    now = round(time.time())
-    claimed = []
-    for assignment in state["assignments"]:
-        if len(claimed) >= limit:
-            break
-        if assignment.get("status") != "assigned" or assignment.get("to") != instance:
-            continue
-        assignment["status"] = "claimed"
-        assignment["claimed_at"] = now
-        claimed.append(dict(assignment))
-    if not claimed:
-        return []
-    _save_state(state_dir, state)
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        if instance not in _member_names(state):
+            raise ValueError(f"{instance!r} is not a company member")
+        now = round(time.time())
+        claimed = []
+        for assignment in state["assignments"]:
+            if len(claimed) >= limit:
+                break
+            if assignment.get("status") != "assigned" or assignment.get("to") != instance:
+                continue
+            assignment["status"] = "claimed"
+            assignment["claimed_at"] = now
+            claimed.append(dict(assignment))
+        if not claimed:
+            return []
+        _save_state(state_dir, state)
     marked = 0
     for item in claimed:
         message_id = item.get("message_id")
@@ -722,42 +781,43 @@ def complete_assignment(state_dir, assignment_id, instance, *, summary,
     summary = summary.strip()
     if len(summary) > MAX_WORK_SUMMARY:
         raise ValueError(f"summary must be at most {MAX_WORK_SUMMARY} characters")
-    state = _require_state(state_dir)
-    assignment = _find_assignment(state, assignment_id)
-    if assignment is None:
-        raise ValueError(f"no assignment {assignment_id!r}")
-    if assignment.get("to") != instance:
-        raise ValueError(f"assignment {assignment_id!r} belongs to "
-                         f"{assignment.get('to')!r}, not {instance!r}")
-    status = assignment.get("status")
-    if status not in ("assigned", "claimed"):
-        raise ValueError(f"assignment {assignment_id!r} is {status!r}; only "
-                         "assigned or claimed assignments can be completed")
-    tag = "[" + assignment_id + "]"
-    assigner = assignment.get("from", "")
-    inbox = str(_inbox_dir(state_dir, assigner))
-    reply_text = None
-    reply_id = None
-    reply_at = None
-    try:
-        for entry in mailbox.read_messages(inbox, to_instance=assigner, limit=100):
-            text = entry.get("text")
-            if isinstance(text, str) and tag in text:
-                reply_text = text
-                reply_id = entry.get("id")
-                reply_at = entry.get("at")
-                break
-    except (OSError, TypeError, ValueError):
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        assignment = _find_assignment(state, assignment_id)
+        if assignment is None:
+            raise ValueError(f"no assignment {assignment_id!r}")
+        if assignment.get("to") != instance:
+            raise ValueError(f"assignment {assignment_id!r} belongs to "
+                             f"{assignment.get('to')!r}, not {instance!r}")
+        status = assignment.get("status")
+        if status not in ("assigned", "claimed"):
+            raise ValueError(f"assignment {assignment_id!r} is {status!r}; only "
+                             "assigned or claimed assignments can be completed")
+        tag = "[" + assignment_id + "]"
+        assigner = assignment.get("from", "")
+        inbox = str(_inbox_dir(state_dir, assigner))
         reply_text = None
-    if reply_text is None:
-        raise ValueError(
-            f"no mailbox evidence for assignment {assignment_id!r}: send a "
-            f"message to {assigner!r} whose text contains {tag!r} first")
-    now = round(time.time())
-    assignment["status"] = "completed"
-    assignment["completed_at"] = now
-    assignment["reply"] = reply_text[:MAX_REPLY_CHARS]
-    _save_state(state_dir, state)
+        reply_id = None
+        reply_at = None
+        try:
+            for entry in mailbox.read_messages(inbox, to_instance=assigner, limit=100):
+                text = entry.get("text")
+                if isinstance(text, str) and tag in text:
+                    reply_text = text
+                    reply_id = entry.get("id")
+                    reply_at = entry.get("at")
+                    break
+        except (OSError, TypeError, ValueError):
+            reply_text = None
+        if reply_text is None:
+            raise ValueError(
+                f"no mailbox evidence for assignment {assignment_id!r}: send a "
+                f"message to {assigner!r} whose text contains {tag!r} first")
+        now = round(time.time())
+        assignment["status"] = "completed"
+        assignment["completed_at"] = now
+        assignment["reply"] = reply_text[:MAX_REPLY_CHARS]
+        _save_state(state_dir, state)
     _audit(state_dir, EVENT_ASSIGNMENT_COMPLETED,
            {"id": assignment_id, "from": assigner, "to": instance,
             "reply": reply_text[:MAX_REPLY_CHARS], "actor": actor,
@@ -780,20 +840,21 @@ def release_claim(state_dir, assignment_id, instance, *, actor="worker") -> dict
     assignment_id = _validate_assignment_id(assignment_id)
     instance = _validate_instance_name(instance, "instance")
     actor = _validate_actor(actor)
-    state = _require_state(state_dir)
-    assignment = _find_assignment(state, assignment_id)
-    if assignment is None:
-        raise ValueError(f"no assignment {assignment_id!r}")
-    if assignment.get("to") != instance:
-        raise ValueError(f"assignment {assignment_id!r} belongs to "
-                         f"{assignment.get('to')!r}, not {instance!r}")
-    if assignment.get("status") != "claimed":
-        raise ValueError(f"assignment {assignment_id!r} is "
-                         f"{assignment.get('status')!r}; only claimed assignments "
-                         "can be released")
-    assignment["status"] = "assigned"
-    assignment.pop("claimed_at", None)
-    _save_state(state_dir, state)
+    with _company_lock(state_dir):
+        state = _require_state(state_dir)
+        assignment = _find_assignment(state, assignment_id)
+        if assignment is None:
+            raise ValueError(f"no assignment {assignment_id!r}")
+        if assignment.get("to") != instance:
+            raise ValueError(f"assignment {assignment_id!r} belongs to "
+                             f"{assignment.get('to')!r}, not {instance!r}")
+        if assignment.get("status") != "claimed":
+            raise ValueError(f"assignment {assignment_id!r} is "
+                             f"{assignment.get('status')!r}; only claimed assignments "
+                             "can be released")
+        assignment["status"] = "assigned"
+        assignment.pop("claimed_at", None)
+        _save_state(state_dir, state)
     _audit(state_dir, EVENT_ASSIGNMENT_RELEASED,
            {"id": assignment_id, "instance": instance, "actor": actor})
     return dict(assignment)

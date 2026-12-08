@@ -33,6 +33,7 @@ MAX_LINEAGE = 32
 HALF_LIFE_EPOCHS = 4
 DEFAULT_DIMENSIONS = 512
 EMBEDDING_ID = "featurehash-word-bigram-char3-4-v1-d512"
+_SIDECAR_LOCK = threading.Lock()
 _WORD_RE = re.compile(r"[^\W_]+")
 _ID_RE = re.compile(r"[0-9a-f]{32}")
 try:
@@ -467,7 +468,6 @@ class MemoryStore:
 
     def search(self, query, k=5, epoch=None, context=None):
         query = _text(query, MAX_QUERY, "query")
-        epoch = _epoch(self.current_epoch() if epoch is None else epoch)
         if type(k) is not int or not 1 <= k <= 20:
             raise ValueError("k must be an integer from 1 through 20")
         if context is not None:
@@ -476,6 +476,14 @@ class MemoryStore:
         if not any(vector):
             return []
         with self._connection() as conn:
+            if epoch is None:
+                clock_row = conn.execute(
+                    "SELECT epoch FROM memory_clocks WHERE namespace=? AND model_id=?",
+                    (self.namespace, self.model_id),
+                ).fetchone()
+                epoch = _epoch(clock_row["epoch"] if clock_row else 0)
+            else:
+                epoch = _epoch(epoch)
             sql = "SELECT * FROM memories WHERE namespace=? AND model_id=?"
             params = [self.namespace, self.model_id]
             if context is not None:
@@ -484,20 +492,27 @@ class MemoryStore:
             rows = conn.execute(sql + " LIMIT ?", params + [self.max_rows + 1]).fetchall()
             if len(rows) > self.max_rows:
                 raise ValueError("Memory row cap invariant failed")
-            q_vec = _np.asarray(vector, dtype=_np.float64) if _np is not None else None
             candidates = []
-            for row in rows:
-                stored = self._check_entry(row)
-                if q_vec is not None:
-                    s64 = stored.astype(_np.float64, copy=False)
-                    norm = float(_np.linalg.norm(s64))
-                    similarity = max(-1.0, min(1.0, float(_np.dot(q_vec, s64)) / norm)) if norm else 0.0
-                else:
+            if rows and _np is not None:
+                # Verify integrity and stack stored vectors into one matrix for vectorized M @ q scoring!
+                q_vec = _np.asarray(vector, dtype=_np.float64)
+                vecs = [self._check_entry(row) for row in rows]
+                mat = _np.vstack(vecs).astype(_np.float64, copy=False)
+                norms = _np.linalg.norm(mat, axis=1)
+                dots = mat @ q_vec
+                with _np.errstate(divide="ignore", invalid="ignore"):
+                    sims = _np.where(norms > 0.0, _np.clip(dots / norms, -1.0, 1.0), 0.0)
+                for row, sim in zip(rows, sims.tolist()):
+                    if sim > 0.0:
+                        candidates.append((row, float(sim)))
+            else:
+                for row in rows:
+                    stored = self._check_entry(row)
                     norm = math.sqrt(sum(value * value for value in stored))
                     similarity = max(-1.0, min(1.0, sum(a * b for a, b in zip(vector, stored)) / norm)) if norm else 0.0
-                if similarity <= 0:
-                    continue
-                candidates.append((row, similarity))
+                    if similarity <= 0:
+                        continue
+                    candidates.append((row, similarity))
             matches = []
             if candidates:
                 clocks = {(r[0], r[1]): r[2]
@@ -666,18 +681,26 @@ class MemoryStore:
     def _save_search_context(self, query, features):
         target = self._context_path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        handle, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                json.dump({"query": query, "candidates": features}, stream,
-                          sort_keys=True, separators=(",", ":"), allow_nan=False)
-            os.replace(tmp, target)
-        except BaseException:
+        with _SIDECAR_LOCK:
+            handle, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    json.dump({"query": query, "candidates": features}, stream,
+                              sort_keys=True, separators=(",", ":"), allow_nan=False)
+                for attempt in range(4):
+                    try:
+                        os.replace(tmp, target)
+                        break
+                    except PermissionError:
+                        if attempt == 3:
+                            raise
+                        time.sleep(0.01 * (attempt + 1))
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
 
     def _load_picks(self):
         path = self._picks_path()
@@ -707,33 +730,34 @@ class MemoryStore:
         this usage ground truth is what the memory policy learns from."""
         if type(identifier) is not str or not re.fullmatch(r"[0-9a-f]{32}", identifier):
             raise ValueError("Memory ID must be the returned 32-character identifier")
-        try:
-            context = json.loads(self._context_path().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {"picked": False, "reason": "no search context yet: search first, then pick"}
-        candidates = context.get("candidates")
-        if not isinstance(candidates, list) or not any(
-                isinstance(item, dict) and item.get("id") == identifier for item in candidates):
-            return {"picked": False, "reason": "identifier is not among the last search candidates"}
-        picks = self._load_picks()[-127:]
-        picks.append({"query": str(context.get("query", ""))[:MAX_QUERY],
-                      "candidates": candidates, "winner": identifier,
-                      "at": int(time.time())})
-        path = self._picks_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                for item in picks:
-                    stream.write(json.dumps(item, sort_keys=True,
-                                            separators=(",", ":"), allow_nan=False) + "\n")
-            os.replace(tmp, path)
-        except BaseException:
+        with _SIDECAR_LOCK:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                context = json.loads(self._context_path().read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {"picked": False, "reason": "no search context yet: search first, then pick"}
+            candidates = context.get("candidates")
+            if not isinstance(candidates, list) or not any(
+                    isinstance(item, dict) and item.get("id") == identifier for item in candidates):
+                return {"picked": False, "reason": "identifier is not among the last search candidates"}
+            picks = self._load_picks()[-127:]
+            picks.append({"query": str(context.get("query", ""))[:MAX_QUERY],
+                          "candidates": candidates, "winner": identifier,
+                          "at": int(time.time())})
+            path = self._picks_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                    for item in picks:
+                        stream.write(json.dumps(item, sort_keys=True,
+                                                separators=(",", ":"), allow_nan=False) + "\n")
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         return {"picked": True, "total_picks": len(picks)}
 
     @staticmethod

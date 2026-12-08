@@ -88,23 +88,42 @@ def is_prime(n: int) -> bool:
 
 
 def tonelli(n: int, p: int) -> int:
+    if p == 2:
+        return n & 1
+    if p < 3 or p % 2 == 0:
+        raise ValueError("tonelli requires an odd modulus >= 3")
+    n %= p
+    if n == 0:
+        return 0
     if p % 4 == 3:
-        return pow(n, (p + 1) // 4, p)
+        r = pow(n, (p + 1) // 4, p)
+        if (r * r) % p != n:
+            raise ValueError("not a quadratic residue mod p")
+        return r
+    if pow(n, (p - 1) // 2, p) != 1:
+        raise ValueError("not a quadratic residue mod p")
     q, s = p - 1, 0
     while q % 2 == 0:
         q //= 2
         s += 1
     z = 2
-    while pow(z, (p - 1) // 2, p) != p - 1:
+    z_limit = min(p, 1000)
+    while z < z_limit and pow(z, (p - 1) // 2, p) != p - 1:
         z += 1
+    if z >= z_limit:
+        raise ValueError("no quadratic nonresidue found (composite modulus)")
     m, c, t, r = s, pow(z, q, p), pow(n, q, p), pow(n, (q + 1) // 2, p)
     while t != 1:
         i, tt = 0, t
         while tt != 1:
             tt = tt * tt % p
             i += 1
+            if i >= m:
+                raise ValueError("tonelli failed to converge (non-residue or composite modulus)")
         b = pow(c, 1 << (m - i - 1), p)
         m, c, t, r = i, b * b % p, t * b * b % p, r * b % p
+    if (r * r) % p != n:
+        raise ValueError("tonelli verification failed")
     return r
 
 
@@ -172,11 +191,9 @@ def mpqs(n: int, B: int = 2000, M: int = 1 << 16, max_polys: int = 24, tick=None
                 continue
             rp = tonelli(n % p, p)
             ainv = pow(a, -1, p)
-            for sgn in (1, -1):
+            for sgn in ((1,) if (p == 2 or rp == 0) else (1, -1)):
                 x0 = ((-b + sgn * rp) * ainv) % p
-                if x0 > M:
-                    x0 -= p
-                start = x0 + M
+                start = (x0 + M) % p
                 if 0 <= start < size:
                     logs[start::p] += log2(p)
         # |Q(x)| ~ a*M^2 dominates the window; rank candidates by how close

@@ -200,7 +200,7 @@ def test_prompt_masking_pads_only_answer_labels_and_masks_short_rows():
     assert batch["labels"][0] == [-100, -100, ord("A")]
     assert batch["input_ids"][1] == [ord("z"), ord("z"), 0]
     assert batch["attention_mask"][1] == [1, 1, 0]
-    assert batch["labels"][1] == [ord("z"), ord("z"), 0]
+    assert batch["labels"][1] == [ord("z"), ord("z"), -100]
     assert len(batch["labels"][0]) == width
 
 

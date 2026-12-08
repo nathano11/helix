@@ -51,8 +51,11 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
+
+_STORE_LOCK = threading.Lock()
 
 VERSION = 1
 STATE_FILE = "tool-policy.json"
@@ -418,38 +421,39 @@ def observe(state_dir, prompt, tool, outcome):
     if not enabled(state_dir):
         return {"recorded": False, "reason": "disabled",
                 "bucket": bucket, "tool": tool[:MAX_PROMPT_REPORT_CHARS]}
-    store, corrupt = _read_store(state_dir)
-    buckets = store["buckets"]
-    tools = buckets.get(bucket)
-    if tools is None:
-        if len(buckets) >= MAX_BUCKETS:
-            return {"recorded": False, "reason": "bucket_capacity_reached",
-                    "bucket": bucket, "tool": tool}
-        tools = buckets[bucket] = {}
-    else:
-        for stat in tools.values():
-            stat["observations"] = round(min(MAX_EVIDENCE,
-                                             stat["observations"] * DECAY), 4)
-            stat["score"] = round(max(-MAX_SCORE, min(MAX_SCORE,
-                                                      stat["score"] * DECAY)), 4)
-    if tool not in tools:
-        if len(tools) >= MAX_TOOLS_PER_BUCKET:
-            return {"recorded": False, "reason": "tool_capacity_reached",
-                    "bucket": bucket, "tool": tool}
-        tools[tool] = {"observations": 0.0, "score": 0.0, "last_at": 0}
-    stat = tools[tool]
-    stat["observations"] = round(min(MAX_EVIDENCE, stat["observations"] + 1.0), 4)
-    stat["score"] = round(max(-MAX_SCORE, min(MAX_SCORE,
-                                              stat["score"] + OUTCOME_WEIGHTS[outcome])), 4)
-    stat["last_at"] = int(time.time())
-    store["totals"]["observations"] = min(MAX_TOTAL_OBSERVATIONS,
-                                          store["totals"]["observations"] + 1)
-    store["totals"]["updated_at"] = stat["last_at"]
-    try:
-        _write_store(state_dir, store)
-    except (OSError, ValueError) as exc:
-        return {"recorded": False, "reason": "store_unwritable",
-                "bucket": bucket, "tool": tool, "error": type(exc).__name__}
+    with _STORE_LOCK:
+        store, corrupt = _read_store(state_dir)
+        buckets = store["buckets"]
+        tools = buckets.get(bucket)
+        if tools is None:
+            if len(buckets) >= MAX_BUCKETS:
+                return {"recorded": False, "reason": "bucket_capacity_reached",
+                        "bucket": bucket, "tool": tool}
+            tools = buckets[bucket] = {}
+        else:
+            for stat in tools.values():
+                stat["observations"] = round(min(MAX_EVIDENCE,
+                                                 stat["observations"] * DECAY), 4)
+                stat["score"] = round(max(-MAX_SCORE, min(MAX_SCORE,
+                                                          stat["score"] * DECAY)), 4)
+        if tool not in tools:
+            if len(tools) >= MAX_TOOLS_PER_BUCKET:
+                return {"recorded": False, "reason": "tool_capacity_reached",
+                        "bucket": bucket, "tool": tool}
+            tools[tool] = {"observations": 0.0, "score": 0.0, "last_at": 0}
+        stat = tools[tool]
+        stat["observations"] = round(min(MAX_EVIDENCE, stat["observations"] + 1.0), 4)
+        stat["score"] = round(max(-MAX_SCORE, min(MAX_SCORE,
+                                                  stat["score"] + OUTCOME_WEIGHTS[outcome])), 4)
+        stat["last_at"] = int(time.time())
+        store["totals"]["observations"] = min(MAX_TOTAL_OBSERVATIONS,
+                                              store["totals"]["observations"] + 1)
+        store["totals"]["updated_at"] = stat["last_at"]
+        try:
+            _write_store(state_dir, store)
+        except (OSError, ValueError) as exc:
+            return {"recorded": False, "reason": "store_unwritable",
+                    "bucket": bucket, "tool": tool, "error": type(exc).__name__}
     _audit(state_dir, "tool_policy_observed",
            {"bucket": bucket, "tool": tool, "outcome": outcome,
             "observations": stat["observations"], "score": stat["score"]})
@@ -572,13 +576,14 @@ def reset(state_dir):
     if path is None:
         return {"reset": False, "removed": False, "reason": "invalid_state_dir"}
     removed = False
-    try:
-        if path.is_file():
-            path.unlink()
-            removed = True
-    except OSError as exc:
-        return {"reset": False, "removed": False,
-                "reason": type(exc).__name__, "file": STATE_FILE}
+    with _STORE_LOCK:
+        try:
+            if path.is_file():
+                path.unlink()
+                removed = True
+        except OSError as exc:
+            return {"reset": False, "removed": False,
+                    "reason": type(exc).__name__, "file": STATE_FILE}
     _audit(state_dir, "tool_policy_reset", {"removed": removed})
     return {"reset": True, "removed": removed, "file": STATE_FILE}
 

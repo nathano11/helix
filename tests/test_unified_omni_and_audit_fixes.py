@@ -287,3 +287,177 @@ def test_audit_p0_p1_fixes_arms_game_nullspace_sleep_and_graders(tmp_path: Path)
         zf.writestr("../escape.txt", "pwned")
     with pytest.raises(ValueError):
         ops.restore_state(tmp_path / "state_restore", str(bad_zip))
+
+
+def test_wave_abc_math_security_and_pipeline_fixes(tmp_path: Path) -> None:
+    import hashlib
+    import time
+
+    from qwen_learning import (
+        coppersmith,
+        delta_gate,
+        ecpp,
+        gf2,
+        harness_tools,
+        nfs_scaffold,
+        packed_int2,
+        quantum,
+        remote_exec,
+        sat,
+        smoothness,
+        sse,
+        ultimate_corpus,
+        users,
+        webhooks,
+        weight_gate,
+        worker,
+    )
+
+    # ---- Wave A: Local Math & Solvers ----
+    b = arms._Budget(100_000, time.monotonic() + 5.0)
+    assert ecpp.ecpp_certify(7, b) is True
+    assert ecpp.ecpp_certify(25, b) is False
+    assert ecpp.ecpp_certify(2, b) is True
+    assert ecpp.ecpp_certify(3, b) is True
+    assert ecpp.ecpp_certify(9, b) is False
+    assert ecpp.cornacchia_4n(11, 7, 9) == (4, 2)  # 4^2 + 7*2^2 == 44 == 4*11
+
+    # Coppersmith small_root + exact-Fraction incremental LLL handles 10**400 without float64 OverflowError
+    assert coppersmith.small_root(65537 * 65539, 65542, budget=b) == 65537
+    big = 10**400
+    red_big = coppersmith.lll([[big, 1], [big + 1, 2]])
+    assert len(red_big) == 2 and all(isinstance(v, int) for row in red_big for v in row)
+    assert min(v[0] * v[0] + v[1] * v[1] for v in red_big) <= 5
+
+    # Quantum SIS inhomogeneous & homogeneous
+    sis_inhom = quantum.lattice_attack_sis([[3, 5, 1], [2, 1, 4]], [6, 1], 11)
+    assert sis_inhom["solved"] is True
+    sis_hom = quantum.lattice_attack_sis([[3, 5, 1], [2, 1, 4]], [0, 0], 11)
+    assert sis_hom["solved"] is True and any(x != 0 for x in sis_hom["e"])
+
+    # NFS scaffold: _smooth(0) must not hang; select_polynomial(55, d=3) must satisfy f(m) == 55; Rabin + Tonelli even degree
+    assert nfs_scaffold._smooth(0, [2, 3, 5]) is None
+    poly55 = nfs_scaffold.select_polynomial(55, d=3)
+    m55 = poly55["m"]
+    assert sum(c * (m55**i) for i, c in enumerate(poly55["f"])) == 55
+    assert nfs_scaffold._is_irreducible_mod_p([1, 0, 1], 3) is True  # x^2 + 1 mod 3 is irreducible
+    assert nfs_scaffold._is_irreducible_mod_p([1, 0, 1], 5) is False  # x^2 + 1 = (x-2)(x-3) mod 5
+
+    # SAT all-solutions must not drop models via pure-literal elimination
+    sat_res = sat.solve_sat(2, [[1, 2]], b, max_solutions=10)
+    assert sat_res["complete"] is True and len(sat_res["solutions"]) == 3
+
+    # Dickman rho accuracy across 38+ orders of magnitude
+    assert abs(smoothness.rho(10.0) - 2.770172e-11) / 2.770172e-11 < 1e-3
+    assert abs(smoothness.rho(20.0) - 2.461783e-29) / 2.461783e-29 < 1e-3
+    assert abs(smoothness.rho(30.0) - 3.269046e-50) / 3.269046e-50 < 1e-3
+
+    # GF(2) parity bit masking (entry 2 is 0 mod 2)
+    assert list(gf2.dependency_masks([[2, 0]])) == [1]
+
+    # ---- Wave B: Compression, Gates, Worker & Corpus Sandbox ----
+    # packed_int2 all-zero vector maps strictly to 0.0 (not -0.5)
+    z_codes, z_scale = packed_int2._best_clip_scale_int2(np.zeros(8, dtype=np.float32))
+    assert z_scale == 0.0 and int(np.count_nonzero(z_codes)) == 0
+
+    # ultimate_corpus verify_ultimate_task isolates code_exec in a safe subprocess (blocks sys.exit & os)
+    code_task = {
+        "verifier": "code_exec",
+        "code_preamble": "",
+        "code_tests": "assert solve(1) == 1",
+    }
+    assert ultimate_corpus.verify_ultimate_task(code_task, "```python\nimport sys\nsys.exit(42)\n```") < 0.0
+    assert ultimate_corpus.verify_ultimate_task(code_task, "```python\nimport os\ndef solve(x): return len(os.listdir('.'))\n```") < 0.0
+    assert ultimate_corpus.verify_ultimate_task(code_task, "```python\ndef solve(x): return x\n```") == 1.0
+
+    # weight_gate rejects non-dict verify_jobs & stale caller policy violating authoritative on-disk layers
+    wg_dir = tmp_path / "wg_state"
+    wg_dir.mkdir(parents=True, exist_ok=True)
+    disk_policy = {"version": 1, "weights": {"routing": 0.5, "memory": 0.5}, "mutable_layers": ["routing"]}
+    (wg_dir / "combo-policy.json").write_text(json.dumps(disk_policy), encoding="utf-8")
+    stale_caller = {"version": 1, "weights": {"routing": 0.5, "memory": 0.9}, "mutable_layers": ["routing"]}
+    r_stale = weight_gate.propose_weight_update(stale_caller, "routing", 0.05, allow_writes=True, state_dir=wg_dir)
+    assert r_stale["accepted"] is False
+    r_bad_job = weight_gate.propose_weight_update(
+        disk_policy, "routing", 0.05, verify_jobs=["not-a-dict"], allow_writes=True, state_dir=wg_dir
+    )
+    assert r_bad_job["accepted"] is False
+
+    # delta_gate.mark_activated rejects post-gate delta file tampering
+    dg_dir = tmp_path / "dg_state"
+    delta_file = tmp_path / "candidate.bin"
+    delta_file.write_bytes(b"original-verified-delta")
+    digest = hashlib.sha256(b"original-verified-delta").hexdigest()
+    gate_rec = delta_gate.gate_delta(
+        delta_file,
+        digest,
+        baseline_metric=0.50,
+        candidate_metric=0.60,
+        min_improvement=0.02,
+        state_dir=dg_dir,
+    )
+    assert gate_rec["accepted"] is True
+    delta_file.write_bytes(b"tampered-after-gate")
+    with pytest.raises(ValueError):
+        delta_gate.mark_activated(gate_rec["receipt_path"], actor="tester")
+
+    # worker._bounded_action preserves tools/at/completed keys
+    act = worker._bounded_action(
+        {"at": "2026-01-01T00:00:00Z", "tools": ["harness_note"], "completed": True, "reply": "ok"}
+    )
+    assert act["at"] == "2026-01-01T00:00:00Z" and act["tools"] == ["harness_note"] and act["completed"] is True
+
+    # ---- Wave C: Server, Security, Tools & Auth ----
+    # SSE normalizes \r and rejects CRLF header injection in event/id
+    formatted = sse.format_sse(event="token", data="a\rb\r\nc")
+    assert "\r" not in formatted and "data: a\ndata: b\ndata: c\n" in formatted
+    with pytest.raises(ValueError):
+        sse.format_sse(event="bad\nevent", data="hi")
+
+    # webhooks.sanitize strips uppercase & nested secrets
+    san = webhooks.sanitize({"PASSWORD": "s3cr3t", "nested": [[{"MyToken": "abc", "ok": 1}]]})
+    assert "PASSWORD" not in san
+    assert "MyToken" not in san["nested"][0][0]
+    assert san["nested"][0][0]["ok"] == 1
+
+    # remote_exec counts only active pending/in_flight items (no 1-hour lockout after 16 completed items)
+    re_dir = tmp_path / "re_state"
+    for i in range(18):
+        req = remote_exec.request_exec(re_dir, f"echo {i}", target="ui", mode="ask")
+        assert req["status"] == "pending"
+        remote_exec.submit_result(re_dir, req["id"], {"ok": True, "stdout": str(i)})
+    req19 = remote_exec.request_exec(re_dir, "echo 19", target="ui", mode="ask")
+    assert req19["status"] == "pending"
+
+    # harness_tools blocks operator-only settings and SSRF to loopback/private IPs
+    ht_dir = tmp_path / "ht_state"
+    ht_dir.mkdir(parents=True, exist_ok=True)
+    res_set = harness_tools.execute_harness_tool(
+        "harness_setting_set",
+        {"name": "voice_tts_cmd", "value": "calc.exe"},
+        state_dir=ht_dir,
+        memory=None,
+    )
+    assert "error" in res_set
+    res_ssrf = harness_tools.execute_harness_tool(
+        "harness_http",
+        {"url": "http://127.0.0.1:8092/health"},
+        state_dir=ht_dir,
+        memory=None,
+    )
+    assert "error" in res_ssrf
+
+    # users.has_accounts fails CLOSED on corrupt users.json, and append_turn updates "New chat" title
+    u_dir = tmp_path / "u_state"
+    u_dir.mkdir(parents=True, exist_ok=True)
+    assert users.has_accounts(u_dir) is False
+    (u_dir / "users.json").write_text("{corrupt-json", encoding="utf-8")
+    assert users.has_accounts(u_dir) is True  # fail-closed!
+    (u_dir / "users.json").unlink()
+    users.create_user("alice", "StrongPass123!", state_dir=u_dir)
+    chat = users.new_chat(u_dir, "alice")
+    assert chat["title"] == "New chat"
+    users.append_turn(u_dir, "alice", "user", "Factor RSA-128 using SIQS", chat_id=chat["chat_id"])
+    loaded = users.get_chat(u_dir, "alice", chat["chat_id"])
+    assert loaded["title"] != "New chat" and "Factor RSA-128" in loaded["title"]
+

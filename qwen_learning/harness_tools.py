@@ -8,7 +8,47 @@ same validation and measured gates. Nothing here bypasses a gate.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
+import socket
+import urllib.parse
+
+# Settings that control OS execution, authentication, billing/wallet, or external routing
+# are strictly operator-only and must NEVER be mutated by the model/agent tool loop.
+_OPERATOR_ONLY_SETTINGS = frozenset({
+    "voice_tts_cmd", "remote_exec_auto", "multiuser",
+    "open_registration", "wallet_enabled", "wallet_auto_spend",
+    "wallet_daily_cap_usd", "wallet_per_tx_cap_usd", "public_url", "smtp_host",
+    "smtp_port", "smtp_user", "smtp_sender", "smtp_tls", "webhook_urls",
+    "allow_model_weight_writes", "remote_ok",
+})
+
+
+def _is_security_sensitive_setting(name: str) -> bool:
+    low = str(name or "").strip().lower()
+    if low in _OPERATOR_ONLY_SETTINGS:
+        return True
+    return any(tok in low for tok in ("password", "secret", "token", "smtp", "wallet", "tts_cmd", "exec_auto"))
+
+
+def _is_private_or_loopback_url(url: str) -> bool:
+    """SSRF guard for model-initiated HTTP/browse calls."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False  # let downstream validator return its own schema error
+        host = parsed.hostname.lower()
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+            return True
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        for _fam, _type, _proto, _canon, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            ip = ipaddress.ip_address(sockaddr[0])
+            if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+                return True
+        return False
+    except Exception:
+        return False
 
 SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "memory_pick", "memory_propose", "tune_current", "tune_propose",
@@ -295,10 +335,13 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                             "text": candidate.read_text(encoding="utf-8", errors="replace")[:12000]}
             return {"error": "doc not found", "name": name}
         if short == "http":
+            url_str = str(arguments.get("url", ""))
+            if _is_private_or_loopback_url(url_str):
+                return {"error": "refused private/loopback/metadata URL (SSRF guard)"}
             from .agent import http_request
             with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
-                    state_dir, "harness_http", str(arguments.get("url", ""))[:120]):
-                return http_request(str(arguments.get("url", "")),
+                    state_dir, "harness_http", url_str[:120]):
+                return http_request(url_str,
                                     method=str(arguments.get("method", "GET")),
                                     headers=arguments.get("headers"),
                                     body=str(arguments.get("body", "")),
@@ -309,17 +352,22 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
             if mode == "auto" and __import__("os").environ.get("HELIX_REMOTE_EXEC_AUTO") != "on":
                 mode = "ask"  # auto mode is an explicit operator opt-in
             target = str(arguments.get("target", "ui"))
-            if target == "local":
+            # Never bypass the operator approval gate for target="local": only run env_command
+            # directly when mode == "auto" (HELIX_REMOTE_EXEC_AUTO=on), else queue ask-mode!
+            if target == "local" and mode == "auto":
                 from .agent import env_command
                 with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
                         state_dir, "harness_exec_local", str(arguments.get("command", ""))[:120]):
                     return env_command(str(arguments.get("command", "")), shell="bash")
             return request_exec(state_dir, str(arguments.get("command", "")), target=target, mode=mode)
         if short == "browse":
+            url_str = str(arguments.get("url", ""))
+            if _is_private_or_loopback_url(url_str):
+                return {"error": "refused private/loopback/metadata URL (SSRF guard)"}
             from .agent import browse
             with __import__("qwen_learning.computer", fromlist=["activity"]).activity(
-                    state_dir, "harness_browse", str(arguments.get("url", ""))[:120]):
-                return browse(str(arguments.get("url", "")))
+                    state_dir, "harness_browse", url_str[:120]):
+                return browse(url_str)
         if short == "learned":
             from .learned import ledger
             return ledger(state_dir)
@@ -411,6 +459,8 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None) -
                 return settings_summary(state_dir)
             if not name:
                 return {"error": "setting name is required"}
+            if _is_security_sensitive_setting(name):
+                return {"error": f"setting {name!r} is operator-only and cannot be modified by the agent"}
             if short == "setting_set":
                 if "value" not in arguments:
                     return {"error": "value is required"}

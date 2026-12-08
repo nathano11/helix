@@ -146,7 +146,7 @@ def _write_json(path, payload, max_bytes):
         encoded = json.dumps(payload, sort_keys=True, indent=2, allow_nan=False).encode('utf-8')
     except (TypeError, ValueError) as exc:
         raise ValueError(f'state is not JSON-safe: {exc}') from None
-    if len(encoded) > max_bytes:
+    if len(encoded) + 1 > max_bytes:
         raise ValueError(f'state exceeds the {max_bytes}-byte cap')
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=str(path.parent))
@@ -277,7 +277,15 @@ def register_artifact(state_dir, gguf_path, label, *, source_dir=None, base_mode
     digest = _sha256_file(source)
     artifact_id = 'lora-' + digest[:16]
     entry = {'id': artifact_id, 'label': _text(label, MAX_LABEL, 'label'), 'gguf_path': str(source), 'gguf_sha256': digest, 'size_bytes': size, 'registered_at': _now(), 'created_by': _clip(created_by, 64) or 'operator', 'provenance': {'source_dir': None if source_dir is None else _text(source_dir, MAX_PATH, 'source_dir'), 'base_model': None if base_model is None else _text(base_model, MAX_PATH, 'base_model'), 'training_summary': None if training_summary is None else _bounded_dict(training_summary, MAX_TRAINING_SUMMARY_BYTES, 'training_summary')}}
-    registry, _corrupt = _load_registry(state_dir)
+    registry, corrupt = _load_registry(state_dir)
+    if corrupt:
+        # Preserve corrupt file as timestamped backup before recovering with fresh registry
+        reg_p = _registry_path(state_dir)
+        if reg_p.is_file():
+            try:
+                reg_p.replace(reg_p.with_name(f"registry.corrupt.{_now()}.json"))
+            except OSError:
+                pass
     for existing in registry['artifacts']:
         if existing['id'] == artifact_id and existing['gguf_sha256'] == digest:
             return dict(existing, duplicate=True)
@@ -478,7 +486,12 @@ def _selected_scales(state_dir, artifact_id):
         envelope = _load_envelope(path)
         if envelope is None or envelope['artifact_id'] != artifact_id:
             continue
-        value = _number(envelope['report'].get('selected_scale'))
+        rep = envelope.get('report') or {}
+        gate = rep.get('gate')
+        # Only scales from PROMOTED gate-passing evaluations may authorize activation!
+        if rep.get('status') != PROMOTED_STATUS or not (isinstance(gate, dict) and gate.get('promote') is True):
+            continue
+        value = _number(rep.get('selected_scale'))
         if value is not None:
             scales.add(float(value))
     return scales
@@ -537,6 +550,9 @@ def _check_identity(report, artifact, artifact_id):
     digests = (identity.get('registry_entry_sha256'), identity.get('file_sha256'))
     if not any((isinstance(item, str) and _SHA_RE.match(item) for item in digests)):
         raise ValueError('latest report has no stable observed adapter digest')
+    file_sha = identity.get('file_sha256')
+    if isinstance(file_sha, str) and file_sha.lower() != artifact['gguf_sha256'].lower():
+        raise ValueError('observed adapter file_sha256 does not match the registered GGUF digest')
     observed = identity.get('registry_entry')
     if not isinstance(observed, dict) or not isinstance(observed.get('path'), str):
         raise ValueError('latest report has no observed adapter registry path')

@@ -124,7 +124,7 @@ def _ibdwt_ll(exponent: int, fft_len: int) -> tuple[bool, float] | None:
             x[0] += carry[-1]
 
     xi = x.astype(np.int64)
-    for _ in range(6):
+    while True:
         c = xi >> widths
         if not c.any():
             break

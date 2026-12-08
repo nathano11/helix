@@ -18,21 +18,31 @@ _RHO_TABLE: list[float] | None = None
 
 
 def _build_table() -> list[float]:
-    """rho(u) via trapezoidal integration of the delayed ODE; rho(u) = 1
-    for u <= 1 exactly, then rho(u) = rho(u-1) - integral step."""
-    count = int(_RHO_MAX / _RHO_STEP) + 1
+    """Exact all-positive Dickman rho(u) via u*rho(u) = int_{u-1}^{u} rho(t) dt.
+
+    - u in [0, 1] : rho(u) = 1.0 exactly
+    - u in (1, 2] : rho(u) = 1 - ln(u) exactly
+    - u > 2       : composite Simpson quadrature over the strictly positive
+                    interval [u - 1, u] (100 even steps, ZERO subtraction ->
+                    zero catastrophic cancellation even at u = 30 ~ 1e-46!).
+    """
+    steps_per_unit = int(round(1.0 / _RHO_STEP))  # 100 (even)
+    count = int(round(_RHO_MAX / _RHO_STEP)) + 1
     table = [1.0] * count
-    for i in range(count):
-        u = i * _RHO_STEP
-        if u <= 1.0:
-            continue
-        # trapezoid: rho(u) = rho(u-h) - h * (rho(u-1)/(u) + rho(u-1-h)/(u-h)) / 2
-        previous = _at(table, u - _RHO_STEP)
-        delayed = _at(table, u - 1.0)
-        delayed_prev = _at(table, u - 1.0 - _RHO_STEP)
-        slope = (delayed / u + delayed_prev / (u - _RHO_STEP)) / 2.0
-        value = previous - _RHO_STEP * slope
-        table[i] = max(value, 0.0)
+    h = _RHO_STEP
+    for i in range(steps_per_unit + 1, min(count, 2 * steps_per_unit + 1)):
+        table[i] = 1.0 - math.log(i * h)
+    # Composite Simpson over [i - S, i]:
+    # u * rho[i] = (h/3) * (rho[i-S] + 4*rho[i-S+1] + 2*rho[i-S+2] + ... + 4*rho[i-1] + rho[i])
+    # => rho[i] = ((h/3) * S_known) / (u - h/3)  (strictly positive!)
+    h_over_3 = h / 3.0
+    for i in range(2 * steps_per_unit + 1, count):
+        u = i * h
+        base = i - steps_per_unit
+        acc = table[base]
+        for k in range(1, steps_per_unit):
+            acc += (4.0 if (k & 1) else 2.0) * table[base + k]
+        table[i] = (h_over_3 * acc) / (u - h_over_3)
     return table
 
 
@@ -78,8 +88,13 @@ def scheduled_siqs_params(bits: int) -> tuple[int, int, int]:
     width = 1 << 17 if bits > 110 else 1 << 16
     max_a_cap = 2400 if bits > 120 else (1200 if bits > 110 else (600 if bits > 96 else 200))
     kernel_margin = 24
+    # SIQS polynomial values |Q(x)| ~ sqrt(n/2) * M have bit-length ~ bits/2 + log2(width);
+    # size B so a modest ~120 polynomials (30 a-values) already cover the GF(2) kernel need.
+    val_bits = max(8, bits // 2 + int(math.log2(width)))
+    target_polys = min(4 * max_a_cap, 120)
+    window_positions = 2 * width + 1
     for B in (2000, 3000, 4000, 6000, 8000, 12000, 16000, 20000, 24000):
-        yield_ = expected_full_relations(bits - 1, B, width, 4)
+        yield_ = expected_full_relations(val_bits, B, window_positions, target_polys)
         need = int(B / math.log(B)) + kernel_margin
         if yield_ >= need:
             max_a = max_a_cap

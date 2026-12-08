@@ -51,7 +51,7 @@ extern "C" __global__ void ladder(const long long* x0s,
             t1 = (xx * xx) % p;
             t2 = (yy * yy) % p;
             x2 = (t1 * t2) % p;
-            t3 = ((4 * x2) % p * z2) % p;
+            t3 = (t1 - t2 + p) % p;
             z2 = (t3 * ((t2 + (a24 * t3) % p) % p)) % p;
         } else {
             x2 = nx; z2 = nz;
@@ -60,7 +60,7 @@ extern "C" __global__ void ladder(const long long* x0s,
             t1 = (xx * xx) % p;
             t2 = (yy * yy) % p;
             x1 = (t1 * t2) % p;
-            t3 = ((4 * x1) % p * z1) % p;
+            t3 = (t1 - t2 + p) % p;
             z1 = (t3 * ((t2 + (a24 * t3) % p) % p)) % p;
         }
     }
@@ -72,9 +72,11 @@ extern "C" __global__ void ladder(const long long* x0s,
 
 def _next_prime(n):
     """First prime >= n by trial division (tiny, dependency-free)."""
+    if n <= 2:
+        return 2
+    if n % 2 == 0:
+        n += 1
     while True:
-        if n % 2 == 0:
-            n += 1
         if all(n % d for d in range(3, int(n ** 0.5) + 1, 2)):
             return n
         n += 2
@@ -131,7 +133,7 @@ def _numpy_ladder(x0s, p, a24, bits):
             t1 = xx * xx % P
             t2 = yy * yy % P
             x2 = t1 * t2 % P
-            t3 = (4 * x2) % P * z2 % P
+            t3 = (t1 - t2) % P
             z2 = t3 * ((t2 + A24 * t3 % P) % P) % P
         else:
             x2, z2 = nx, nz
@@ -140,7 +142,7 @@ def _numpy_ladder(x0s, p, a24, bits):
             t1 = xx * xx % P
             t2 = yy * yy % P
             x1 = t1 * t2 % P
-            t3 = (4 * x1) % P * z1 % P
+            t3 = (t1 - t2) % P
             z1 = t3 * ((t2 + A24 * t3 % P) % P) % P
     return x1, z1
 
@@ -164,7 +166,8 @@ def _gpu_ladder(x0s, p, a24, bits):
     outx = cp.empty(padded, dtype=cp.int64)
     outz = cp.empty(padded, dtype=cp.int64)
     kernel((padded // 128,), (128,),
-            (cp.asarray(seeds), bits_g, len(bits), p, a24, outx, outz))
+           (cp.asarray(seeds), bits_g, np.int32(len(bits)),
+            np.int64(p), np.int64(a24), outx, outz, np.int32(batch)))
     cp.cuda.Stream.null.synchronize()
     return cp.asnumpy(outx)[:batch], cp.asnumpy(outz)[:batch]
 def batch_ecm_stage1(curves, device="cuda"):
@@ -184,14 +187,14 @@ def batch_ecm_stage1(curves, device="cuda"):
         p, a, b1, x0 = curve
         if not all(type(v) is int for v in (p, a, b1, x0)):
             raise ValueError("curve fields must be integers")
-        if not 2 <= p < MAX_P or not 1 <= a < p or not 1 <= x0 < p or not 1 <= b1 <= MAX_B1:
-            raise ValueError("bounds: 2 <= p < 2**24, 1 <= a,x0 < p, 1 <= b1 <= 1024")
+        if not 3 <= p < MAX_P or (p & 1) == 0 or not 1 <= a < p or not 1 <= x0 < p or not 1 <= b1 <= MAX_B1:
+            raise ValueError("bounds: odd 3 <= p < 2**24, 1 <= a,x0 < p, 1 <= b1 <= 1024")
         parsed.append((p, a, b1, x0))
     p0, a0, b10, _ = parsed[0]
     if any(c[0] != p0 or c[1] != a0 or c[2] != b10 for c in parsed):
         raise ValueError("one batch shares one (p, a, b1); only x0 varies")
     bits = ladder_bits(b10)
-    a24 = (a0 + 2) * pow(4, p0 - 2, p0) % p0
+    a24 = (a0 + 2) * pow(4, -1, p0) % p0
     import numpy as np
     x0s = np.array([c[3] for c in parsed], dtype=np.int64)
     started = time.perf_counter()

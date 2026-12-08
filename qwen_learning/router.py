@@ -35,7 +35,16 @@ class RouterError(ValueError):
 class _Reader:
     def __init__(self, fp):
         self.fp = fp
-        self.size = os.fstat(fp.fileno()).st_size
+        if hasattr(fp, "getbuffer"):
+            self.size = fp.getbuffer().nbytes
+        else:
+            try:
+                self.size = os.fstat(fp.fileno()).st_size
+            except (AttributeError, OSError, io.UnsupportedOperation):
+                pos = fp.tell()
+                fp.seek(0, os.SEEK_END)
+                self.size = fp.tell()
+                fp.seek(pos)
 
     def read(self, n):
         if n < 0 or self.fp.tell() + n > min(self.size, MAX_HEADER):
@@ -90,6 +99,63 @@ class _Reader:
         raise RouterError("Unknown GGUF metadata type")
 
 
+def _read_gguf_header_stream(fp, path_str: str):
+    r = _Reader(fp)
+    if r.read(4) != b"GGUF" or r.unpack("I") not in (2, 3):
+        raise RouterError("Only little-endian GGUF v2/v3 is supported")
+    nt, nk = r.unpack("Q"), r.unpack("Q")
+    if nt > 100_000 or nk > 100_000:
+        raise RouterError("GGUF count exceeds parser limit")
+    metadata = {}
+    metadata_types = {}
+    seen = set()
+    for _ in range(nk):
+        key = r.string(limit=65535)
+        if key in seen:
+            raise RouterError("Duplicate metadata key")
+        seen.add(key)
+        typ = r.unpack("I")
+        keep = not key.startswith("tokenizer.")
+        value = r.value(typ, keep)
+        if keep and typ != 9:
+            metadata[key], metadata_types[key] = value, typ
+    tensors = {}
+    for _ in range(nt):
+        name = r.string(limit=255)
+        nd = r.unpack("I")
+        if name in tensors or not 1 <= nd <= 4:
+            raise RouterError("Duplicate tensor or unsupported dimensions")
+        dims = [r.unpack("Q") for _ in range(nd)]
+        if any(d == 0 or d > 2**32 for d in dims):
+            raise RouterError("Invalid tensor dimensions")
+        tensors[name] = {"dimensions": dims, "type": r.unpack("I"), "offset": r.unpack("Q")}
+    alignment = metadata.get("general.alignment", 32)
+    if type(alignment) is not int or not 8 <= alignment <= 4096 or alignment % 8:
+        raise RouterError("Unsupported GGUF alignment")
+    header_end = fp.tell()
+    data_offset = (header_end + alignment - 1) // alignment * alignment
+    if data_offset > r.size:
+        raise RouterError("Missing GGUF tensor data")
+    for tensor in tensors.values():
+        if tensor["offset"] % alignment or data_offset + tensor["offset"] >= r.size:
+            raise RouterError("Invalid tensor data offset")
+        byte_width = {0: 4, 1: 2, 30: 2}.get(tensor["type"])
+        if byte_width and data_offset + tensor["offset"] + math.prod(tensor["dimensions"]) * byte_width > r.size:
+            raise RouterError("Truncated tensor data")
+    fp.seek(0)
+    digest = hashlib.sha256()
+    remaining = header_end
+    while remaining:
+        block = fp.read(min(1024 * 1024, remaining))
+        if not block:
+            raise RouterError("Header changed during read")
+        digest.update(block)
+        remaining -= len(block)
+    return {"path": path_str, "size_bytes": r.size, "header_sha256": digest.hexdigest(),
+            "metadata": metadata, "metadata_types": metadata_types, "tensors": tensors,
+            "data_offset": data_offset}
+
+
 def read_gguf_header(path):
     """Read bounded metadata/descriptors, never model tensor bytes.
 
@@ -98,61 +164,7 @@ def read_gguf_header(path):
     """
     path = Path(path).resolve(strict=True)
     with path.open("rb") as fp:
-        r = _Reader(fp)
-        if r.read(4) != b"GGUF" or r.unpack("I") not in (2, 3):
-            raise RouterError("Only little-endian GGUF v2/v3 is supported")
-        nt, nk = r.unpack("Q"), r.unpack("Q")
-        if nt > 100_000 or nk > 100_000:
-            raise RouterError("GGUF count exceeds parser limit")
-        metadata = {}
-        metadata_types = {}
-        seen = set()
-        for _ in range(nk):
-            key = r.string(limit=65535)
-            if key in seen:
-                raise RouterError("Duplicate metadata key")
-            seen.add(key)
-            typ = r.unpack("I")
-            keep = not key.startswith("tokenizer.")
-            value = r.value(typ, keep)
-            if keep and typ != 9:
-                metadata[key], metadata_types[key] = value, typ
-        tensors = {}
-        for _ in range(nt):
-            name = r.string(limit=255)
-            nd = r.unpack("I")
-            if name in tensors or not 1 <= nd <= 4:
-                raise RouterError("Duplicate tensor or unsupported dimensions")
-            dims = [r.unpack("Q") for _ in range(nd)]
-            if any(d == 0 or d > 2**32 for d in dims):
-                raise RouterError("Invalid tensor dimensions")
-            tensors[name] = {"dimensions": dims, "type": r.unpack("I"), "offset": r.unpack("Q")}
-        alignment = metadata.get("general.alignment", 32)
-        if type(alignment) is not int or not 8 <= alignment <= 4096 or alignment % 8:
-            raise RouterError("Unsupported GGUF alignment")
-        header_end = fp.tell()
-        data_offset = (header_end + alignment - 1) // alignment * alignment
-        if data_offset > r.size:
-            raise RouterError("Missing GGUF tensor data")
-        for tensor in tensors.values():
-            if tensor["offset"] % alignment or data_offset + tensor["offset"] >= r.size:
-                raise RouterError("Invalid tensor data offset")
-            # Validate exact unquantized sizes without needing quantization tables.
-            byte_width = {0: 4, 1: 2, 30: 2}.get(tensor["type"])
-            if byte_width and data_offset + tensor["offset"] + math.prod(tensor["dimensions"]) * byte_width > r.size:
-                raise RouterError("Truncated tensor data")
-        fp.seek(0)
-        digest = hashlib.sha256()
-        remaining = header_end
-        while remaining:
-            block = fp.read(min(1024 * 1024, remaining))
-            if not block:
-                raise RouterError("Header changed during read")
-            digest.update(block)
-            remaining -= len(block)
-    return {"path": str(path), "size_bytes": r.size, "header_sha256": digest.hexdigest(),
-            "metadata": metadata, "metadata_types": metadata_types, "tensors": tensors,
-            "data_offset": data_offset}
+        return _read_gguf_header_stream(fp, str(path))
 
 
 def inspect_base(paths, layer=0):
@@ -337,13 +349,18 @@ def validate_candidate(manifest_path, *, scale=1.0, state_dir=None):
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
         raise RouterError("Malformed candidate manifest") from exc
     adapter = path.parent / "router.gguf"
-    if adapter.is_symlink() or adapter.stat().st_size > 1024 * 1024:
-        raise RouterError("Adapter must be a bounded local regular file")
-    raw = adapter.read_bytes()
+    try:
+        if adapter.is_symlink() or not adapter.is_file() or adapter.stat().st_size > 1024 * 1024:
+            raise RouterError("Adapter must be a bounded local regular file")
+        raw = adapter.read_bytes()
+    except OSError as exc:
+        raise RouterError("Adapter file unreadable") from exc
     digest = hashlib.sha256(raw).hexdigest()
     if digest != manifest.get("adapter_sha256"):
         raise RouterError("Candidate adapter hash mismatch")
-    header = read_gguf_header(adapter)
+    # Parse header directly from the already-hashed bytes (eliminates TOCTOU file-swap window!)
+    import io  # noqa: PLC0415
+    header = _read_gguf_header_stream(io.BytesIO(raw), str(adapter))
     md = header["metadata"]
     if (md.get("general.type") != "adapter" or md.get("adapter.type") != "lora" or
             md.get("general.architecture") != base["architecture"] or

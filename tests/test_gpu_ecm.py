@@ -108,7 +108,7 @@ class GpuEcmTests(unittest.TestCase):
                 t1 = xx * xx % P_BIG
                 t2 = yy * yy % P_BIG
                 x2 = t1 * t2 % P_BIG
-                t3 = 4 * x2 % P_BIG * z2 % P_BIG
+                t3 = (t1 - t2) % P_BIG
                 z2 = t3 * ((t2 + a24 * t3 % P_BIG) % P_BIG) % P_BIG
             else:
                 x2, z2 = nx, nz
@@ -117,9 +117,13 @@ class GpuEcmTests(unittest.TestCase):
                 t1 = xx * xx % P_BIG
                 t2 = yy * yy % P_BIG
                 x1 = t1 * t2 % P_BIG
-                t3 = 4 * x1 % P_BIG * z1 % P_BIG
+                t3 = (t1 - t2) % P_BIG
                 z1 = t3 * ((t2 + a24 * t3 % P_BIG) % P_BIG) % P_BIG
         self.assertEqual((int(xr[0]), int(zr[0])), (int(x1), int(z1)))
+        # Exact elliptic curve check: y^2 = x^3 + 6x^2 + x mod 101, P=(3,36), b1=3 (K=6) -> x(6P) == 20
+        a24_101 = (6 + 2) * pow(4, -1, 101) % 101
+        xr_c, zr_c = _numpy_ladder(np.array([3], dtype=np.int64), 101, a24_101, ladder_bits(3))
+        self.assertEqual((int(xr_c[0]) * pow(int(zr_c[0]), -1, 101)) % 101, 20)
 
     def test_cpu_run_report_shape(self):
         with mock.patch.dict("os.environ", {"HELIX_GPU_ECM": "on"}, clear=False):

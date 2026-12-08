@@ -22,6 +22,8 @@ def _env_int(name: str, default: int) -> int:
 
 
 class RateLimiter:
+    MAX_KEYS = 4096
+
     def __init__(self, rate_per_min: int | None = None, burst: int | None = None):
         self.rate_per_min = rate_per_min if rate_per_min is not None \
             else _env_int("HELIX_RATE_LIMIT_PER_MIN", DEFAULT_PER_MIN)
@@ -35,10 +37,15 @@ class RateLimiter:
         """Take one token for key; False when the bucket is empty."""
         now = now if now is not None else time.monotonic()
         with self._lock:
+            if key not in self._tokens and len(self._tokens) >= self.MAX_KEYS:
+                # Evict oldest-touched bucket to guarantee bounded memory under key spray
+                oldest = min(self._last, key=self._last.get)
+                self._tokens.pop(oldest, None)
+                self._last.pop(oldest, None)
             tokens = self._tokens.get(key, float(self.burst))
             last = self._last.get(key, now)
             refill_rate = self.rate_per_min / 60.0
-            tokens = min(float(self.burst), tokens + (now - last) * refill_rate)
+            tokens = min(float(self.burst), tokens + max(0.0, now - last) * refill_rate)
             if tokens < 1.0:
                 self._tokens[key] = tokens
                 self._last[key] = now

@@ -16,83 +16,159 @@ def solve_sat(n_vars: int, clauses: list[list[int]], budget, max_solutions: int 
     """Return up to max_solutions satisfying assignments, exact and bounded."""
     if n_vars < 1:
         return {"solutions": [], "complete": True, "assignments": []}
+    # Deduplicate literals within each clause and drop tautological clauses (x and -x)
+    norm_clauses: list[tuple[int, ...]] = []
+    for cl in clauses:
+        if not cl:
+            return {"solutions": [], "complete": True, "assignments": []}
+        lset = set(cl)
+        if any(-lit in lset for lit in lset):
+            continue
+        norm_clauses.append(tuple(lset))
+
+    # Build variable -> clause-index occurrence lists for fast unit propagation
+    occ_pos: list[list[int]] = [[] for _ in range(n_vars + 1)]
+    occ_neg: list[list[int]] = [[] for _ in range(n_vars + 1)]
+    for ci, cl in enumerate(norm_clauses):
+        for lit in cl:
+            v = abs(lit)
+            if 1 <= v <= n_vars:
+                (occ_pos[v] if lit > 0 else occ_neg[v]).append(ci)
+
     solutions: list[list[int]] = []
     stopped = [False]
-    assignment: dict[int, int] = {}
+    # Assignment array: -1 = unassigned, 0 = False, 1 = True (in-place backtrack trail!)
+    assign = [-1] * (n_vars + 1)
+    trail: list[int] = []
 
-    def propagate(assign: dict[int, int], unit: dict[int, int]):
-        # returns True when consistent
-        queue = dict(unit)
-        # Seed the queue with every unit clause before cascading.
-        for clause in clauses:
-            if any(abs(lit) in assign and assign[abs(lit)] == (1 if lit > 0 else 0)
-                   for lit in clause):
+    def _undo(mark: int) -> None:
+        while len(trail) > mark:
+            assign[trail.pop()] = -1
+
+    def _assign_var(var: int, val: int, queue: list[tuple[int, int]]) -> bool:
+        cur = assign[var]
+        if cur != -1:
+            return cur == val
+        assign[var] = val
+        trail.append(var)
+        # Only clauses containing the falsified literal can become unit or conflicting!
+        for ci in (occ_neg[var] if val == 1 else occ_pos[var]):
+            cl = norm_clauses[ci]
+            sat = False
+            unassigned_lit = 0
+            unassigned_cnt = 0
+            for lit in cl:
+                lv = assign[abs(lit)]
+                if lv == -1:
+                    unassigned_lit = lit
+                    unassigned_cnt += 1
+                    if unassigned_cnt > 1:
+                        break
+                elif lv == (1 if lit > 0 else 0):
+                    sat = True
+                    break
+            if sat:
                 continue
-            unresolved = [lit for lit in clause if abs(lit) not in assign]
-            if not unresolved:
+            if unassigned_cnt == 0:
                 return False
-            if len(unresolved) == 1:
-                lit = unresolved[0]
-                queue[abs(lit)] = 1 if lit > 0 else 0
-        while queue:
-            variable = next(iter(queue))
-            value = queue.pop(variable)
-            if variable in assign:
-                if assign[variable] != value:
-                    return False
-                continue
-            assign[variable] = value
-            for clause in clauses:
-                satisfied = any(abs(lit) in assign and
-                                assign[abs(lit)] == (1 if lit > 0 else 0)
-                                for lit in clause)
-                if satisfied:
-                    continue
-                unresolved = [lit for lit in clause if abs(lit) not in assign]
-                if not unresolved:
-                    return False
-                if len(unresolved) == 1:
-                    lit = unresolved[0]
-                    queue[abs(lit)] = 1 if lit > 0 else 0
+            if unassigned_cnt == 1:
+                queue.append((abs(unassigned_lit), 1 if unassigned_lit > 0 else 0))
         return True
 
-    def search(assign: dict[int, int]):
+    def _propagate(seed: list[tuple[int, int]]) -> bool:
+        queue = list(seed)
+        head = 0
+        while head < len(queue):
+            var, val = queue[head]
+            head += 1
+            if not _assign_var(var, val, queue):
+                return False
+        return True
+
+    # Seed initial unit clauses once before search
+    init_units: list[tuple[int, int]] = []
+    for cl in norm_clauses:
+        if len(cl) == 1:
+            lit = cl[0]
+            init_units.append((abs(lit), 1 if lit > 0 else 0))
+
+    def search(seed: list[tuple[int, int]]) -> None:
         if stopped[0] or len(solutions) >= max_solutions:
             return
         budget.tick()
-        work = dict(assign)
-        if not propagate(work, {}):
+        mark = len(trail)
+        if not _propagate(seed):
+            _undo(mark)
             return
-        # pure literal elimination
-        for variable in range(1, n_vars + 1):
-            if variable in work:
-                continue
-            signs = {1 if lit > 0 else 0 for clause in clauses for lit in clause
-                     if abs(lit) == variable}
-            if len(signs) == 1:
-                work[variable] = signs.pop()
-        if len(work) == n_vars:
-            solutions.append([work[v] for v in range(1, n_vars + 1)])
-            if len(solutions) >= max_solutions:
-                stopped[0] = True
-            return
-        # branch on the smallest-occurrence variable
-        counts = {v: 0 for v in range(1, n_vars + 1) if v not in work}
-        for clause in clauses:
-            for lit in clause:
-                if abs(lit) in counts:
-                    counts[abs(lit)] += 1
-        if not counts:
-            return
-        variable = max(counts, key=lambda v: (counts[v], -v))
-        for value in (0, 1):
-            branch = dict(work)
-            branch[variable] = value
-            search(branch)
-            if stopped[0]:
+
+        # Pure-literal elimination is ONLY sound in 1-solution decision mode (max_solutions == 1)!
+        # In all-solutions enumeration (max_solutions > 1), it would silently drop valid models.
+        if max_solutions == 1:
+            pos_seen = [False] * (n_vars + 1)
+            neg_seen = [False] * (n_vars + 1)
+            for cl in norm_clauses:
+                sat = False
+                for lit in cl:
+                    lv = assign[abs(lit)]
+                    if lv == (1 if lit > 0 else 0):
+                        sat = True
+                        break
+                if sat:
+                    continue
+                for lit in cl:
+                    v = abs(lit)
+                    if assign[v] == -1:
+                        if lit > 0:
+                            pos_seen[v] = True
+                        else:
+                            neg_seen[v] = True
+            pure_units: list[tuple[int, int]] = []
+            for v in range(1, n_vars + 1):
+                if assign[v] == -1:
+                    if pos_seen[v] and not neg_seen[v]:
+                        pure_units.append((v, 1))
+                    elif neg_seen[v] and not pos_seen[v]:
+                        pure_units.append((v, 0))
+            if pure_units and not _propagate(pure_units):
+                _undo(mark)
                 return
 
-    search(assignment)
+        # Count occurrences in unsatisfied clauses to pick next branching variable
+        best_var = 0
+        best_cnt = -1
+        counts = [0] * (n_vars + 1)
+        for cl in norm_clauses:
+            sat = False
+            for lit in cl:
+                lv = assign[abs(lit)]
+                if lv == (1 if lit > 0 else 0):
+                    sat = True
+                    break
+            if sat:
+                continue
+            for lit in cl:
+                v = abs(lit)
+                if assign[v] == -1:
+                    counts[v] += 1
+        for v in range(1, n_vars + 1):
+            if assign[v] == -1 and counts[v] > best_cnt:
+                best_cnt = counts[v]
+                best_var = v
+
+        if best_var == 0:
+            solutions.append([assign[v] for v in range(1, n_vars + 1)])
+            if len(solutions) >= max_solutions:
+                stopped[0] = True
+            _undo(mark)
+            return
+
+        for value in (0, 1):
+            search([(best_var, value)])
+            if stopped[0]:
+                break
+        _undo(mark)
+
+    search(init_units)
     return {"solutions": solutions, "complete": not stopped[0],
             "assignments": solutions}
 

@@ -482,13 +482,14 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                          "content": (message.get("content")
                                      if isinstance(message.get("content"), str) else "")}
             accepted = calls[:MAX_TOOL_CALLS_PER_ROUND]
-            assistant["tool_calls"] = accepted
-            messages.append(assistant)
+            tool_messages: list[dict] = []
+            executed_calls: list[dict] = []
             for call in accepted:
                 executed = execute_tool_call(call, state_dir=state_dir,
                                              memory=memory)
                 if executed is None:
                     continue
+                executed_calls.append(call)
                 name, _arguments, result = executed
                 try:
                     from .tool_policy import observe as observe_tool_policy
@@ -501,9 +502,16 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                 if len(rounds) < MAX_TOOL_ROUNDS_LOGGED:
                     rounds.append({"tool": name[:MAX_TOOL_NAME_CHARS],
                                    "result": result})
-                messages.append({"role": "tool",
-                                 "tool_call_id": str(call.get("id", ""))[:64],
-                                 "content": _bounded_json(result)})
+                tool_messages.append({"role": "tool",
+                                      "tool_call_id": str(call.get("id", ""))[:64],
+                                      "content": _bounded_json(result)})
+            if executed_calls:
+                assistant["tool_calls"] = executed_calls
+                messages.append(assistant)
+                messages.extend(tool_messages)
+            else:
+                messages.append(assistant)
+                break
         if not answer:
             if stop_event is not None and stop_event.is_set():
                 return {"status": "interrupted", "answer": "",
@@ -548,11 +556,14 @@ def _bounded_action(entry) -> dict:
     """A JSON-safe action record bounded to MAX_ACTION_BYTES."""
     clean = {}
     for key in ("event", "instance", "assignment_id", "status", "summary",
-                "error", "tool", "released", "rounds", "pending"):
+                "error", "tools", "tool", "released", "rounds", "pending",
+                "at", "completed"):
+        if key not in entry:
+            continue
         value = entry.get(key)
         if isinstance(value, str):
             clean[key] = value[:MAX_SUMMARY if key == "summary" else MAX_ERROR_CHARS]
-        elif type(value) in (int, bool) or value is None:
+        elif type(value) in (int, float, bool) or value is None:
             clean[key] = value
         elif isinstance(value, list):
             clean[key] = [str(item)[:MAX_TOOL_NAME_CHARS] for item in value[:8]]
@@ -562,39 +573,59 @@ def _bounded_action(entry) -> dict:
     return {"truncated": True, "text": encoded[:MAX_ACTION_BYTES]}
 
 
+_ACTION_LOCK = threading.Lock()
+_ACTION_COUNTS: dict[str, tuple[int, int]] = {}  # str(path) -> (line_count, st_size)
+
+
 def append_action(state_dir, instance, entry) -> bool:
-    """Append one bounded action line, capped at ACTIONS_CAP; never raises."""
+    """Amortized O(1) append to bounded actions.jsonl, compacting at ACTIONS_CAP; never raises."""
     try:
         path = actions_path(state_dir, instance)
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(_bounded_action(dict(entry)),
                           separators=(",", ":"), sort_keys=True,
                           default=str, allow_nan=False)
-        entries = []
-        if path.is_file():
-            try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError):
-                lines = []
-            for item in lines:
-                if not item.strip():
-                    continue
+        raw = (line + "\n").encode("utf-8")
+        pkey = str(path.resolve())
+        with _ACTION_LOCK:
+            cached = _ACTION_COUNTS.get(pkey)
+            cur_size = path.stat().st_size if path.is_file() else 0
+            # O(1) append fast path when we own the file state and are below cap;
+            # on fresh/externally-modified files or at cap, scrub & compact atomically!
+            if cached is not None and cached[1] == cur_size and cached[0] < ACTIONS_CAP:
+                with path.open("ab") as fh_a:
+                    fh_a.write(raw)
+                _ACTION_COUNTS[pkey] = (cached[0] + 1, cur_size + len(raw))
+                return True
+            entries = []
+            if path.is_file():
                 try:
-                    json.loads(item)
-                except ValueError:
-                    continue  # tolerant corrupt-state read: drop the bad line
-                entries.append(item)
-        entries = entries[-(ACTIONS_CAP - 1):]
-        entries.append(line)
-        handle, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write("\n".join(entries) + "\n")
-            os.replace(tmp, path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-            raise
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    lines = []
+                for item in lines:
+                    if not item.strip():
+                        continue
+                    try:
+                        json.loads(item)
+                    except ValueError:
+                        continue
+                    entries.append(item)
+            entries = entries[-(ACTIONS_CAP - 1):]
+            entries.append(line)
+            body = ("\n".join(entries) + "\n").encode("utf-8")
+            handle, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+            try:
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(body)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+            _ACTION_COUNTS[pkey] = (len(entries), len(body))
         return True
     except (OSError, ValueError, TypeError):
         return False
@@ -777,7 +808,7 @@ def run_cycle(state_dir, instance, *, client, rounds, stop_event=None) -> dict:
             result["status"] = "reply_sent_complete_failed"
             result["error"] = _bounded_error(exc)
             result["released"] = release_claim(state_dir, assignment_id, instance)
-    except (ValueError, TypeError, OSError) as exc:
+    except Exception as exc:  # noqa: BLE001 - guarantee claim release on any unexpected error
         result["status"] = "error"
         result["error"] = _bounded_error(exc)
         if assignment_id:

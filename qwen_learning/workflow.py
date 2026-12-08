@@ -354,9 +354,17 @@ class Workflow:
                 verified = receipt
                 break
         if verified is not None:
-            return verified, {"updated": False, "reason": "portfolio_split_active"}, attempts
+            winner_learning = next(
+                (a["learning"] for a in reversed(attempts) if a.get("learning", {}).get("updated")),
+                attempts[-1]["learning"],
+            )
+            return verified, winner_learning, attempts
+        if not attempts:
+            receipt = dispatch(job, compare_baseline=compare)
+            learning = self.learner.observe(context, receipt) if compare else {"updated": False}
+            return receipt, learning, []
         last = attempts[-1]
-        return last["receipt"], {"updated": False, "reason": "portfolio_split_active_no_winner"}, attempts
+        return last["receipt"], last["learning"], attempts
 
     def run_batch(self, jobs, *, phase="learn", batch_size=8, explore=False, strategy=None, persist=True):
         """Run up to 128 typed jobs with explicit, synchronous consolidation.
@@ -554,9 +562,8 @@ class Workflow:
                 if not isinstance(calls, list) or not calls:
                     break
                 assistant = {"role": "assistant", "content": message.get("content") or ""}
-                if calls:
-                    assistant["tool_calls"] = calls
-                messages.append(assistant)
+                executed_calls = []
+                tool_msgs = []
                 for call in calls[:4]:
                     if not isinstance(call, dict) or call.get("type", "function") != "function":
                         continue
@@ -572,14 +579,24 @@ class Workflow:
                         arguments = json.loads(function.get("arguments", "{}"))
                     except (ValueError, TypeError):
                         arguments = {}
+                    if not isinstance(arguments, dict):
+                        arguments = {}
                     result = execute_harness_tool(name, arguments,
                                                   state_dir=self.state_dir,
                                                   memory=self.memory if use_memory else None,
                                                   workflow=self)
+                    executed_calls.append(call)
                     rounds.append({"tool": name, "arguments": arguments,
                                    "result": result if isinstance(result, dict) else {"value": result}})
-                    messages.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
-                                     "content": json.dumps(result)[:8000]})
+                    tool_msgs.append({"role": "tool", "tool_call_id": str(call.get("id", "")),
+                                      "content": json.dumps(result, default=str)[:8000]})
+                if executed_calls:
+                    assistant["tool_calls"] = executed_calls
+                    messages.append(assistant)
+                    messages.extend(tool_msgs)
+                else:
+                    messages.append(assistant)
+                    break
         finally:
             # Executed rounds are measured evidence even when a later model
             # response is malformed: record what really ran.
@@ -895,12 +912,24 @@ class Workflow:
             return None
 
     def _save(self, result):
+        import tempfile  # noqa: PLC0415
+
         directory = self.state_dir / "receipts"
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (str(uuid.uuid4()) + ".json")
         # Prompts and ordinary chat are intentionally absent from receipts.
-        with path.open("x", encoding="utf-8") as handle:
-            json.dump(result, handle, indent=2, allow_nan=False)
+        payload = json.dumps(result, indent=2, allow_nan=False)
+        fd, tmp = tempfile.mkstemp(dir=str(directory), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
 
 
 def _unique_keys(pairs):

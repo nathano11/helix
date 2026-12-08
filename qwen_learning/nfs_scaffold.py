@@ -50,7 +50,25 @@ def select_polynomial(n: int, d: int = 3) -> dict:
     if d < 2 or n < 2:
         raise ValueError("need d >= 2 and n >= 2")
     m = _integer_root(n, d)
+    if m < 2 or n - m ** d >= m ** d:
+        # Ensure base-m digits of (n - m^d) fit strictly inside degree < d so f(m) == n exactly!
+        m = max(m, 2)
+        while n >= 2 * (m ** d):
+            m += 1
     rest = n - m ** d
+    if rest < 0:
+        # Signed centered representation when m^d > n: f(m) = m^d + rest == n
+        f = [0] * (d + 1)
+        f[d] = 1
+        rem = rest
+        for i in range(d):
+            digit = rem % m
+            if digit > m // 2:
+                digit -= m
+            f[i] = digit
+            rem = (rem - digit) // m
+        f[d] += rem
+        return {"d": d, "m": m, "f": f, "score": max(abs(c) for c in f)}
     f = [0] * (d + 1)
     f[d] = 1
     for i in range(d):
@@ -148,6 +166,8 @@ def _poly_gcd_mod(a: list[int], b: list[int], p: int) -> list[int]:
 
 def _smooth(value: int, base: list[int]):
     """Exponent vector over base, or None; the sign is reported separately."""
+    if value == 0:
+        return None
     e = [0] * len(base)
     v = abs(value)
     for i, p in enumerate(base):
@@ -198,8 +218,12 @@ def _line_sieve(n: int, f: list[int], m: int, rational_lim: int,
         if gcd(a, b) != 1:
             continue
         value_r = a - b * m
+        if value_r == 0:
+            continue
         value_a = sum(c * (a ** i) * (b ** (len(f) - 1 - i))
                       for i, c in enumerate(f))
+        if value_a == 0:
+            continue
         e_r = _smooth(value_r, rational_primes)
         e_a = _smooth(value_a, algebraic_primes)
         if e_r is not None and e_a is not None:
@@ -208,6 +232,78 @@ def _line_sieve(n: int, f: list[int], m: int, rational_lim: int,
             relations.append((a, b, e_r, e_a, 1 if value_r < 0 else 0,
                               1 if value_a < 0 else 0))
     return relations, rational_primes, algebraic_primes
+
+
+def _is_irreducible_mod_p(f: list[int], p: int) -> bool:
+    """Exact Rabin irreducibility test over F_p for arbitrary degree d >= 2."""
+    d = len(f) - 1
+    if d < 2:
+        return True
+    x_poly = [0] * (d + 1)
+    x_poly[1] = 1
+    cur = list(x_poly)
+    for k in range(1, d // 2 + 1):
+        cur = _poly_pow_mod(cur, p, f, p)
+        diff = [(cur[i] - x_poly[i]) % p for i in range(d + 1)]
+        if len(_poly_gcd_mod(diff, f, p)) > 1:
+            return False
+    # Check x^(p^d) == x mod (f, p)
+    for _ in range(d // 2 + 1, d + 1):
+        cur = _poly_pow_mod(cur, p, f, p)
+    return cur == x_poly
+
+
+def _field_sqrt_mod_p(seed: list[int], f: list[int], p: int) -> list[int] | None:
+    """Square root of `seed` in the finite field F_p[x]/(f) for ANY odd prime power q = p^d."""
+    d = len(f) - 1
+    q = p ** d
+    one = [0] * (d + 1)
+    one[0] = 1
+    if _poly_pow_mod(seed, (q - 1) // 2, f, p) != one:
+        return None
+    if q % 4 == 3:
+        g = _poly_pow_mod(seed, (q + 1) // 4, f, p)
+        return g if _poly_mul_mod(g, g, f, p) == seed else None
+    # Tonelli-Shanks in F_{p^d} (handles even degrees d = 2, 4, ... cleanly!)
+    s = 0
+    q_odd = q - 1
+    while q_odd % 2 == 0:
+        q_odd //= 2
+        s += 1
+    # Find non-square z in F_p[x]/(f)
+    z = None
+    for c0 in range(1, min(p, 64)):
+        for c1 in range(0, min(p, 8)):
+            cand = [0] * (d + 1)
+            cand[0] = c0
+            if d >= 1:
+                cand[1] = c1
+            if _poly_pow_mod(cand, (q - 1) // 2, f, p) != one and any(cand):
+                z = cand
+                break
+        if z is not None:
+            break
+    if z is None:
+        return None
+    m_cur = s
+    c = _poly_pow_mod(z, q_odd, f, p)
+    t = _poly_pow_mod(seed, q_odd, f, p)
+    r = _poly_pow_mod(seed, (q_odd + 1) // 2, f, p)
+    while t != one:
+        i = 0
+        tt = t
+        while tt != one:
+            tt = _poly_mul_mod(tt, tt, f, p)
+            i += 1
+            if i >= m_cur:
+                return None
+        b = _poly_pow_mod(c, 1 << (m_cur - i - 1), f, p)
+        b2 = _poly_mul_mod(b, b, f, p)
+        m_cur = i
+        c = b2
+        t = _poly_mul_mod(t, b2, f, p)
+        r = _poly_mul_mod(r, b, f, p)
+    return r if _poly_mul_mod(r, r, f, p) == seed else None
 
 
 def _algebraic_root(chosen, f, primes, max_steps: int = 96):
@@ -240,23 +336,17 @@ def _algebraic_root(chosen, f, primes, max_steps: int = 96):
     t_max = max((abs(c) for c in T), default=0)
     bound = (d + 2) ** 3 * (t_max + 2)
     for p in primes:
-        if any(_poly_eval_mod(f, r, p) == 0 for r in range(p)):
-            continue  # keep f irreducible mod p for the field sqrt
+        if not _is_irreducible_mod_p(f, p):
+            continue  # Rabin test guarantees F_p[x]/(f) is a genuine finite field for any degree d!
         seed = [c % p for c in T]
         if all(c == 0 for c in seed):
             continue
-        # The dependency guarantees integrality, not field squareness: keep
-        # only primes where T mod (p, f) is actually a square (quadratic
-        # character test), which is what the (q+1)/4 root requires.
-        one = [0] * (d + 1)
-        one[0] = 1
-        if _poly_pow_mod(seed, (p ** d - 1) // 2, f, p) != one:
+        gamma0 = _field_sqrt_mod_p(seed, f, p)
+        if gamma0 is None:
             continue
-        gamma0 = _poly_pow_mod(seed, (p ** d + 1) // 4, f, p)
         # Newton lift doubling p-adic precision; once the modulus exceeds
-        # twice the effective bound, two consecutive identical symmetric
-        # reconstructions certify the exact square root, and a mismatch
-        # proves no square exists in Z[theta].
+        # twice the effective bound, exact verification gamma^2 == T in Z[theta]
+        # certifies the exact square root.
         x = _poly_pow_mod(gamma0, p ** d - 2, f, p)
         precision = p
         exact_candidate = None
@@ -291,6 +381,8 @@ def _algebraic_root(chosen, f, primes, max_steps: int = 96):
 def nfs(n: int, d: int = 3, rational_lim: int = 200, algebraic_lim: int = 400,
         a_bound: int = 4000, b_bound: int = 300, tick=None):
     """End-to-end small-scale NFS; returns a nontrivial factor of n or None."""
+    if n < 4:
+        return None
     if n % 2 == 0:
         return 2
     r = isqrt(n)

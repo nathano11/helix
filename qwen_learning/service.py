@@ -11,7 +11,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -219,12 +219,21 @@ class ServiceApp:
             return 200, "text/html; charset=utf-8", page.encode()
         if method == "GET" and path == "/health":
             return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
-        if not hmac.compare_digest(headers.get("x-qwen-token", ""), self.token):
+        if not hmac.compare_digest(
+            headers.get("x-qwen-token", "").encode("utf-8", "surrogatepass"),
+            self.token.encode("utf-8"),
+        ):
             return self._json(403, {"error": "Missing or invalid session token"})
-        if self._rate_limited():
+        rate_key = f"ip:{remote}" if remote else self.token
+        if self._rate_limited(rate_key):
             return self._json(429, {"error": "Rate limit exceeded; wait for the bucket to refill"})
         self._metric("requests_total")
-        self._metric("requests_" + path.partition("?")[0].strip("/").replace("/", "_").replace(".", "_"))
+        clean_route = path.partition("?")[0]
+        if clean_route in ("/metrics", "/health") or clean_route.startswith(("/api/", "/v1/")):
+            safe_metric = _re.sub(r"[^a-zA-Z0-9_]", "_", clean_route.strip("/"))[:64]
+            self._metric("requests_" + (safe_metric or "root"))
+        else:
+            self._metric("requests_other")
         denied = self._access_denied(method, path.partition("?")[0], headers, remote)
         if denied is not None:
             self._metric("failures_total")
@@ -476,7 +485,12 @@ class ServiceApp:
         except (ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError) as exc:
             self._metric("failures_total")
             return self._json(400, {"error": str(exc)[:300]})
-        except (OSError, URLError, TimeoutError, sqlite3.Error):
+        except (OSError, URLError, TimeoutError, sqlite3.Error) as exc:
+            if isinstance(exc, HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             self._metric("failures_total")
             return self._json(503, {"error": "The local model or state could not be accessed. Check the server and permissions."})
         except Exception:
@@ -1673,31 +1687,30 @@ class ServiceApp:
                 self.inference_busy.set()
             else:
                 self.inference_busy.clear()
-        # Tell background learning (autonomy/company workers) to yield while a
-        # foreground benchmark/chat request holds the single model slot.
+        # Serialize foreground lease transitions under _inference_lock so a finishing
+        # request can never steal and release a newly started request's active lease token!
         state = self._state_path()
         usable_state = state is not None and Path(state).is_dir()
         if usable_state and before == 0 and after > 0:
             try:
                 from . import foreground
-                live = foreground.active(state)
-                if live is None or live.get("source") in self.OWN_LEASES:
-                    self._foreground_token = self._lease(foreground.activate, state, "inference").get("token")
-                # Otherwise another owner already holds background work off.
+                with self._inference_lock:
+                    if self._inference_count > 0 and self._foreground_token is None:
+                        live = foreground.active(state)
+                        if live is None or live.get("source") in self.OWN_LEASES:
+                            self._foreground_token = self._lease(foreground.activate, state, "inference").get("token")
             except (OSError, ValueError):
                 pass
         elif usable_state and before > 0 and after == 0:
             try:
                 from . import foreground
-                token, self._foreground_token = self._foreground_token, None
+                with self._inference_lock:
+                    if self._inference_count > 0:
+                        return
+                    token, self._foreground_token = self._foreground_token, None
                 if token is not None:
                     self._lease(foreground.release, state, token=token)
                 if grace and foreground.active(state) is None and not self._asked_research_running():
-                    # A person is chatting: hold background work off a little
-                    # longer so their next message finds the model free and
-                    # its prompt cache intact. The lease expires by itself.
-                    # Research the operator asked for is not background work
-                    # in that sense: it goes on as soon as the reply is done.
                     self._lease(foreground.activate, state, "chat-recent", ttl=self.CHAT_GRACE_SECONDS)
             except (OSError, ValueError):
                 pass
@@ -2027,16 +2040,17 @@ class ServiceApp:
                     return {"name": name, "role": (entry or {}).get("role", "member"),
                             "legacy": False}
         try:
-            registered = users.list_users(state_dir=state_dir) if users is not None else []
+            # Fail closed via locked users.has_accounts(): corrupt/locked users.json NEVER grants legacy operator!
+            has_any_accounts = users.has_accounts(state_dir=state_dir) if users is not None else False
         except (OSError, ValueError, TypeError):
-            registered = []
+            has_any_accounts = True
         try:
             multiuser = (users.multiuser_enabled(state_dir=state_dir)
                          if users is not None
                          else self._setting_on("multiuser", state_dir))
         except (OSError, ValueError, TypeError):
             multiuser = self._setting_on("multiuser", state_dir)
-        if not multiuser or not registered:
+        if not multiuser or not has_any_accounts:
             return {"name": "operator", "role": "operator", "legacy": True}
         return None
 
@@ -2166,10 +2180,13 @@ class ServiceApp:
             attempts.append(now)
             self._login_failures[key] = attempts
             if len(self._login_failures) > 4096:
-                # Names that were tried long ago no longer need a counter.
                 for old in [item for item, stamps in self._login_failures.items()
                             if not any(now - stamp < window for stamp in stamps)]:
                     del self._login_failures[old]
+                # Hard cap even when all 4096+ entries are within the active window (prevents O(N^2) spray DoS)
+                while len(self._login_failures) > 4096:
+                    oldest_key = min(self._login_failures, key=lambda k: self._login_failures[k][-1])
+                    del self._login_failures[oldest_key]
         return key, now
 
     def _release_login_attempt(self, reservation):
@@ -2219,7 +2236,7 @@ class ServiceApp:
         # people registering at the same moment would both find the store
         # empty and both become operators.
         with self._account_lock:
-            existing = users.list_users(state_dir=state)
+            existing = users.has_accounts(state_dir=state)
             open_mode = self._setting_on("open_registration", state)
             if existing and not open_mode:
                 identity = self._require_operator(headers)
@@ -2295,7 +2312,7 @@ class ServiceApp:
                 # A link may create an account: whether it may, and creating
                 # it, happen under the same lock as registration.
                 with self._account_lock:
-                    allow_new = (not users.list_users(state_dir=state)
+                    allow_new = (not users.has_accounts(state_dir=state)
                                  or bool(self._setting_on("open_registration", state)))
                     result = magic_link.redeem(payload["token"], state_dir=state, allow_new=allow_new,
                                                remote=remote)
@@ -2306,7 +2323,7 @@ class ServiceApp:
                 raise
             self._clear_login_failures("email-link", remote)
             return result
-        allow_new = not users.list_users(state_dir=state) or bool(self._setting_on("open_registration", state))
+        allow_new = not users.has_accounts(state_dir=state) or bool(self._setting_on("open_registration", state))
         email = users.normalize_email(payload["email"])
         identity = self._identity(headers)
         attach_to = identity["name"] if identity is not None and not identity.get("legacy") else None
@@ -2632,10 +2649,17 @@ class ServiceApp:
             if not objective.strip():
                 raise ValueError("autopilot needs an objective")
             goal = GoalStore(Path(self.workflow.state_dir)).create(objective)
+            prev_sentinel = getattr(self, "_sentinel_instance", None)
+            if prev_sentinel is not None and hasattr(prev_sentinel, "stop"):
+                try:
+                    prev_sentinel.stop()
+                except Exception:
+                    pass
+            cycle_s = max(1, min(3600, int(payload.get("cycle_seconds", 60))))
             autopilot = Autopilot(self.workflow.state_dir, self.workflow.client.chat,
                                   self._get_memory().remember, goal=goal,
                                   job=payload.get("job"),
-                                  cycle_seconds=int(payload.get("cycle_seconds", 60)))
+                                  cycle_seconds=cycle_s)
             self._sentinel_instance = autopilot
             autopilot.start()
             return {"op": op, **autopilot.status()}
@@ -2813,7 +2837,8 @@ class ServiceApp:
             memory = vars(self.workflow).get("memory")
             if memory is None:
                 from .memory import MemoryStore
-                memory = MemoryStore(Path(self.workflow.state_dir) / "memory.sqlite3", model_id=self.workflow.client.model)
+                base_client = getattr(self, "_inference_client", None) or self.workflow.client
+                memory = MemoryStore(Path(self.workflow.state_dir) / "memory.sqlite3", model_id=base_client.model)
                 self.workflow.memory = memory
             return memory
 
@@ -2945,7 +2970,16 @@ def make_handler(app):
             except (AttributeError, OSError, TypeError, ValueError):
                 return None
 
+        def _has_duplicate_security_headers(self):
+            for hdr in ("Host", "Origin", "Sec-Fetch-Site", "X-Qwen-Token"):
+                if len(self.headers.get_all(hdr, [])) > 1:
+                    return True
+            return False
+
         def do_GET(self):
+            if self._has_duplicate_security_headers():
+                self._body_error(400, "Duplicate security-sensitive request headers are not allowed")
+                return
             self._respond(*app.handle("GET", self.path, dict(self.headers),
                                       remote=self._remote(), local=self._local()))
 
@@ -2960,8 +2994,11 @@ def make_handler(app):
             self._respond(*app._json(status, payload))
 
         def do_POST(self):
+            if self._has_duplicate_security_headers():
+                self._body_error(400, "Duplicate security-sensitive request headers are not allowed")
+                return
             lengths = self.headers.get_all("Content-Length", [])
-            if len(lengths) != 1 or self.headers.get("Transfer-Encoding"):
+            if len(lengths) != 1 or ("transfer-encoding" in self.headers):
                 self._body_error(400, "One Content-Length is required; chunked bodies are disabled")
                 return
             try:

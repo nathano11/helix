@@ -739,9 +739,9 @@ def convert_safetensors(
                 metric_weight_sum += w_weight
                 compressed_count += 1
             else:
-                # Keep small norms/biases/embeddings in fp16 (or original integer dtype)
+                # Keep small norms/biases/embeddings in float32 (no fp16 overflow/underflow) or original integer dtype
                 if is_float:
-                    keep_arr = t_pt.half().numpy()
+                    keep_arr = t_pt.float().numpy()
                 else:
                     keep_arr = t_pt.numpy()
                 out_tensors[key] = np.ascontiguousarray(keep_arr)
@@ -756,11 +756,21 @@ def convert_safetensors(
         "layers": layer_meta,
     }
     tmp = dst.with_suffix(dst.suffix + ".tmp")
-    save_file(out_tensors, str(tmp), metadata={"helix_manifest": json.dumps(manifest, separators=(",", ":"))})
-    tmp.replace(dst)
+    try:
+        save_file(out_tensors, str(tmp), metadata={"helix_manifest": json.dumps(manifest, separators=(",", ":"))})
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    # Free full tensor dict BEFORE computing streaming SHA-256 (avoids 2x multi-GB host RAM spike!)
+    del out_tensors
     elapsed_s = time.perf_counter() - t0
     file_bytes = int(dst.stat().st_size)
-    sha256 = hashlib.sha256(dst.read_bytes()).hexdigest()
+    h_sha = hashlib.sha256()
+    with dst.open("rb") as fh_sha:
+        for chunk in iter(lambda: fh_sha.read(1 << 20), b""):
+            h_sha.update(chunk)
+    sha256 = h_sha.hexdigest()
 
     report = {
         "format": FORMAT_VERSION,
@@ -998,7 +1008,10 @@ def benchmark_pingpong_stack(
         # Single LUT index_select decodes 4 bf16 weights per uint8 byte!
         flat = lut_int2[q2.int()].reshape(q2.shape[0], -1)[:, :cols]
         n_g = sc.shape[-1]
-        return (flat.view(q2.shape[0], n_g, 64) * sc.unsqueeze(-1)).reshape(q2.shape[0], cols)
+        pad = n_g * 64 - cols
+        if pad > 0:
+            flat = torch.nn.functional.pad(flat, (0, pad))
+        return (flat.view(q2.shape[0], n_g, 64) * sc.unsqueeze(-1)).reshape(q2.shape[0], -1)[:, :cols]
 
     # 1) Sequential LUT decode + factored matmul
     def _run_svd_lut_seq():
@@ -1034,9 +1047,12 @@ def benchmark_pingpong_stack(
                     a_q2, a_sc, b_q2, b_sc = svd_layers[idx + 1]
                     slots[nxt] = (_lut_unpack(b_q2, b_sc, n), _lut_unpack(a_q2, a_sc, m))
                     events[nxt].record(decode_stream)
-            # Compute stream waits ONLY for cur slot event, then fires Tensor Core GEMM
+            # Compute stream waits ONLY for cur slot event, then fires Tensor Core GEMM;
+            # record_stream prevents CUDA caching allocator UAF while compute_stream reads b_m/a_m!
             compute_stream.wait_event(events[cur])
             b_m, a_m = slots[cur]  # type: ignore[misc]
+            b_m.record_stream(compute_stream)
+            a_m.record_stream(compute_stream)
             h = (h @ b_m.T) @ a_m
         return h
 
@@ -1049,16 +1065,11 @@ def benchmark_pingpong_stack(
     fp8_vram = n_layers * m * n
     if hasattr(torch, "float8_e4m3fn") and hasattr(torch, "_scaled_mm"):
         try:
-            w_fp8_stack = [
-                torch.randn(m, n, device=dev, dtype=torch.float32).clamp(-448, 448).to(torch.float8_e4m3fn).T.contiguous().T.T
-                for _ in range(n_layers)
-            ]
-            # Build column-major fp8 weights properly via (n, m) transpose
+            # Build column-major fp8 weights properly via (n, m) transpose (no wasted duplicate 384 MB stack!)
             w_fp8_col = [
                 torch.randn(m, n, device=dev, dtype=torch.float32).clamp(-448, 448).to(torch.float8_e4m3fn).T
                 for _ in range(n_layers)
             ]
-            del w_fp8_stack
             sc1 = torch.tensor(1.0, device=dev, dtype=torch.float32)
 
             def _run_fp8_stack():

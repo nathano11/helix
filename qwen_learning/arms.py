@@ -1269,6 +1269,8 @@ def _factor(job: dict, strategy: str, budget: _Budget, *, allow_power: bool = Tr
             factors.extend(_trial_factors(remaining, "wheel_trial", budget))
             continue
         divisor = splitter(remaining, budget)
+        if divisor is None and strategy in ("siqs", "mpqs") and remaining.bit_length() < 80:
+            divisor = _rho_split(remaining, budget)
         if divisor is None:
             factors.extend(_trial_factors(remaining, "wheel_trial", budget))
         else:

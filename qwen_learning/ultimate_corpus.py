@@ -422,40 +422,43 @@ def _gen_code_swe_items(rng: np.random.Generator, count: int) -> list[dict[str, 
             name, prompt, code, tests = templates[idx]
         else:
             fam = idx % 6
-            tag = int(rng.integers(2, 16))
+            tag = idx + 2
             if fam == 0:
+                hi = tag * 5
+                lo = -(idx % 7)
                 name = f"fix_bug_clamp_{tag}"
                 prompt = (
-                    f"Fix the bug in this Python codebase helper: implement `clamp_scores(values: list[int]) -> list[int]` "
-                    f"to clamp each entry into `[0, {tag * 10}]` and pass unit tests."
+                    f"Fix the bug in this Python codebase helper (case #{tag}): implement `clamp_scores(values: list[int]) -> list[int]` "
+                    f"to clamp each entry into `[{lo}, {hi}]` and pass unit tests."
                 )
-                hi = tag * 10
-                code = f"def clamp_scores(values: list[int]) -> list[int]:\n    return [max(0, min({hi}, int(v))) for v in values]\n"
-                tests = f"assert clamp_scores([-5, 0, {hi // 2}, {hi + 9}]) == [0, 0, {hi // 2}, {hi}]\nassert clamp_scores([]) == []\n"
+                code = f"def clamp_scores(values: list[int]) -> list[int]:\n    return [max({lo}, min({hi}, int(v))) for v in values]\n"
+                tests = f"assert clamp_scores([{lo - 5}, {lo}, {hi // 2}, {hi + 9}]) == [{lo}, {lo}, {hi // 2}, {hi}]\nassert clamp_scores([]) == []\n"
             elif fam == 1:
                 name = f"parse_kv_config_{tag}"
                 sep = "=" if (tag % 2 == 0) else ":"
+                cmt = "#" if (tag % 3 != 0) else ";"
                 prompt = (
-                    f"Refactor the config parser in Python: write `parse_pairs(lines: list[str]) -> dict[str, str]` "
-                    f"that splits non-comment lines on `{sep}`, strips whitespace, and skips malformed entries."
+                    f"Refactor the config parser in Python (variant #{tag}): write `parse_pairs(lines: list[str]) -> dict[str, str]` "
+                    f"that splits non-`{cmt}` comment lines on `{sep}`, strips whitespace, and skips malformed entries."
                 )
                 code = (
                     f"def parse_pairs(lines: list[str]) -> dict[str, str]:\n"
                     f"    out = {{}}\n"
                     f"    for raw in lines:\n"
                     f"        s = raw.strip()\n"
-                    f"        if not s or s.startswith('#') or '{sep}' not in s:\n"
+                    f"        if not s or s.startswith('{cmt}') or '{sep}' not in s:\n"
                     f"            continue\n"
                     f"        k, v = s.split('{sep}', 1)\n"
                     f"        out[k.strip()] = v.strip()\n"
                     f"    return out\n"
                 )
-                tests = f"assert parse_pairs(['# c', 'host {sep} spark', 'bad', 'port{sep}8094']) == {{'host': 'spark', 'port': '8094'}}\n"
+                tests = f"assert parse_pairs(['{cmt} c', 'host {sep} spark', 'bad', 'port{sep}{8000 + tag}']) == {{'host': 'spark', 'port': '{8000 + tag}'}}\n"
             elif fam == 2:
+                k_lim = (idx % 12) + 2
                 name = f"dedupe_preserve_order_{tag}"
                 prompt = (
-                    f"Analyze the codebase deduplication utility and write a Python function "
-                    f"`unique_prefix(items: list[str]) -> list[str]` returning the first `{tag}` distinct strings preserving order."
+                    f"Analyze the codebase deduplication utility (task #{tag}) and write a Python function "
+                    f"`unique_prefix(items: list[str]) -> list[str]` returning the first `{k_lim}` distinct strings preserving order."
                 )
                 code = (
                     f"def unique_prefix(items: list[str]) -> list[str]:\n"
@@ -464,17 +467,17 @@ def _gen_code_swe_items(rng: np.random.Generator, count: int) -> list[dict[str, 
                     f"        if x not in seen:\n"
                     f"            seen.add(x)\n"
                     f"            out.append(x)\n"
-                    f"            if len(out) >= {tag}:\n"
+                    f"            if len(out) >= {k_lim}:\n"
                     f"                break\n"
                     f"    return out\n"
                 )
-                exp_u = ["a", "b", "c"][:tag]
+                exp_u = ["a", "b", "c"][:k_lim]
                 tests = f"assert unique_prefix(['a', 'b', 'a', 'c', 'b']) == {exp_u!r}\nassert unique_prefix([]) == []\n"
             elif fam == 3:
                 name = f"lru_evict_keys_{tag}"
-                cap = max(2, tag % 5 + 2)
+                cap = (idx % 7) + 2
                 prompt = (
-                    f"Debug our Python cache layer: write `simulate_lru(ops: list[str]) -> list[str]` maintaining an LRU cache "
+                    f"Debug our Python cache layer (scenario #{tag}): write `simulate_lru(ops: list[str]) -> list[str]` maintaining an LRU cache "
                     f"of capacity `{cap}` where each key access moves it to most-recent and returns the final keys oldest-to-newest."
                 )
                 code = (
@@ -495,27 +498,28 @@ def _gen_code_swe_items(rng: np.random.Generator, count: int) -> list[dict[str, 
                 tests = f"assert simulate_lru({seq!r}) == {exp!r}\n"
             elif fam == 4:
                 name = f"flatten_nested_json_{tag}"
+                jsep = "." if (tag % 2 == 0) else "/"
                 prompt = (
-                    f"Write a Python SWE utility `flatten_dict(obj: dict, prefix: str = '') -> dict` that flattens nested dicts "
-                    f"using `.` separators so unit tests pass cleanly."
+                    f"Write a Python SWE utility (spec #{tag}) `flatten_dict(obj: dict, prefix: str = '') -> dict` that flattens nested dicts "
+                    f"using `{jsep}` separators so unit tests pass cleanly."
                 )
                 code = (
-                    "def flatten_dict(obj: dict, prefix: str = '') -> dict:\n"
-                    "    out = {}\n"
-                    "    for k, v in obj.items():\n"
-                    "        nk = f'{prefix}.{k}' if prefix else str(k)\n"
-                    "        if isinstance(v, dict) and v:\n"
-                    "            out.update(flatten_dict(v, nk))\n"
-                    "        else:\n"
-                    "            out[nk] = v\n"
-                    "    return out\n"
+                    f"def flatten_dict(obj: dict, prefix: str = '') -> dict:\n"
+                    f"    out = {{}}\n"
+                    f"    for k, v in obj.items():\n"
+                    f"        nk = f'{{prefix}}{jsep}{{k}}' if prefix else str(k)\n"
+                    f"        if isinstance(v, dict) and v:\n"
+                    f"            out.update(flatten_dict(v, nk))\n"
+                    f"        else:\n"
+                    f"            out[nk] = v\n"
+                    f"    return out\n"
                 )
-                tests = "assert flatten_dict({'a': {'b': 1}, 'c': 2}) == {'a.b': 1, 'c': 2}\nassert flatten_dict({}) == {}\n"
+                tests = f"assert flatten_dict({{'a': {{'b': {tag}}}, 'c': 2}}) == {{'a{jsep}b': {tag}, 'c': 2}}\nassert flatten_dict({{}}) == {{}}\n"
             else:
                 name = f"batch_chunk_stream_{tag}"
-                chunk = max(2, tag % 4 + 2)
+                chunk = (idx % 6) + 2
                 prompt = (
-                    f"Implement a Python repository helper `chunk_records(records: list[int]) -> list[list[int]]` "
+                    f"Implement a Python repository helper (stream #{tag}) `chunk_records(records: list[int]) -> list[list[int]]` "
                     f"that splits `records` into fixed batches of size `{chunk}` for streaming inference."
                 )
                 code = f"def chunk_records(records: list[int]) -> list[list[int]]:\n    return [records[i:i+{chunk}] for i in range(0, len(records), {chunk})]\n"
@@ -732,16 +736,31 @@ def generate_ultimate_corpus(
 
     for dom, rows in raw_by_dom.items():
         clean = []
+        seen_prompts: set[str] = set()
         for r in rows:
             if is_contaminated(r["prompt"], decontam):
                 summary["contaminated_dropped"] += 1
                 continue
+            p_norm = " ".join(str(r["prompt"]).split())
+            if p_norm in seen_prompts:
+                continue
+            seen_prompts.add(p_norm)
             clean.append(r)
         perm = rng.permutation(len(clean)).tolist()
         clean = [clean[i] for i in perm]
-        tr = clean[:per_domain_train]
-        va = clean[per_domain_train : per_domain_train + per_domain_val]
-        gr = clean[per_domain_train + per_domain_val : per_domain_train + per_domain_val + per_domain_grpo]
+        n_clean = len(clean)
+        # Partition disjointly so train/val/grpo NEVER share duplicate prompts
+        if n_clean >= per_domain_train + per_domain_val + per_domain_grpo:
+            tr = clean[:per_domain_train]
+            va = clean[per_domain_train : per_domain_train + per_domain_val]
+            gr = clean[per_domain_train + per_domain_val : per_domain_train + per_domain_val + per_domain_grpo]
+        else:
+            n_va = min(per_domain_val, max(1, n_clean // 8))
+            n_gr = min(per_domain_grpo, max(1, n_clean // 8))
+            n_tr = max(0, n_clean - n_va - n_gr)
+            tr = clean[:n_tr]
+            va = clean[n_tr : n_tr + n_va]
+            gr = clean[n_tr + n_va : n_tr + n_va + n_gr]
 
         for split_name, split_rows in (("train", tr), ("val", va), ("grpo", gr)):
             fp = out_dir / f"{dom}_{split_name}.jsonl"
@@ -787,17 +806,50 @@ def verify_ultimate_task(task: dict[str, Any], response_text: str) -> float:
         return 0.0
 
     if kind == "code_exec":
+        import subprocess  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
         m = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
         code = m.group(1) if m else text
         tests = str(task.get("tests") or "")
-        # Strict minimal safe-builtin namespace for deterministic unit test execution
-        ns: dict[str, Any] = {}
+        # Run untrusted candidate code in an isolated child process with explicit safe builtins
+        # and a hard 3-second timeout so infinite loops or SystemExit can NEVER hang/kill GRPO!
+        runner = (
+            "import json, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "_SAFE_MODS = {'math', 'bisect', 'collections', 'itertools', 'functools', 'heapq', 're', 'json', 'fractions', 'decimal', 'typing', 'dataclasses'}\n"
+            "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
+            "    root = str(name).split('.')[0]\n"
+            "    if root not in _SAFE_MODS:\n"
+            "        raise ImportError(f'disallowed module: {name}')\n"
+            "    return __import__(name, globals, locals, fromlist, level)\n"
+            "import builtins as _b\n"
+            "_ALLOW = ('abs','all','any','bin','bool','bytearray','bytes','callable','chr','complex','dict','divmod','enumerate','filter','float','format','frozenset','getattr','hasattr','hash','hex','id','int','isinstance','issubclass','iter','len','list','map','max','min','next','object','oct','ord','pow','print','range','repr','reversed','round','set','slice','sorted','str','sum','tuple','type','zip','Exception','ValueError','TypeError','KeyError','IndexError','ZeroDivisionError','AssertionError','RuntimeError','StopIteration','NotImplementedError','__build_class__')\n"
+            "safe_bi = {k: getattr(_b, k) for k in _ALLOW if hasattr(_b, k)}\n"
+            "safe_bi['__import__'] = _safe_import\n"
+            "ns = {'__builtins__': safe_bi, '__name__': '__sandbox__'}\n"
+            "try:\n"
+            "    exec(compile(payload['code'], '<candidate>', 'exec'), ns, ns)\n"
+            "    exec(compile(payload['tests'], '<tests>', 'exec'), ns, ns)\n"
+            "except AssertionError:\n"
+            "    sys.exit(2)\n"
+            "except BaseException:\n"
+            "    sys.exit(3)\n"
+            "sys.exit(0)\n"
+        )
         try:
-            exec(compile(code, "<candidate>", "exec"), ns, ns)
-            exec(compile(tests, "<tests>", "exec"), ns, ns)
-            return 1.0
-        except AssertionError:
-            return 0.0
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", runner],
+                input=json.dumps({"code": code, "tests": tests}),
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            if proc.returncode == 0:
+                return 1.0
+            if proc.returncode == 2:
+                return 0.0
+            return -0.5
         except Exception:
             return -0.5
 

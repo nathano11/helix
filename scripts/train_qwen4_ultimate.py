@@ -75,6 +75,9 @@ def _discover_qwen4_moe_structure(model: nn.Module) -> dict[str, Any]:
 
     for full_name, mod in model.named_modules():
         if isinstance(mod, nn.Linear) and full_name.endswith(".mlp.gate"):
+            # Skip auxiliary Multi-Token Prediction (mtp.*) and vision tower gates so they NEVER overwrite layer 0!
+            if full_name.startswith("mtp.") or ".mtp." in full_name or ".visual." in full_name:
+                continue
             # Extract layer index from `.layers.<L>.mlp.gate`
             parts = full_name.split(".")
             l_idx = len(gates)
@@ -82,17 +85,19 @@ def _discover_qwen4_moe_structure(model: nn.Module) -> dict[str, Any]:
                 if tok == "layers" and i + 1 < len(parts) and parts[i + 1].isdigit():
                     l_idx = int(parts[i + 1])
                     break
+            if l_idx in gates:
+                continue
             parent_name, attr = full_name.rsplit(".", 1)
             gates[l_idx] = (full_name, model.get_submodule(parent_name), attr, mod)
 
     for pname, param in model.named_parameters():
-        if param.ndim == 3 and ".mlp.experts." in pname:
+        if param.ndim == 3 and ".mlp.experts." in pname and not pname.startswith("mtp.") and ".mtp." not in pname:
             fused_3d[pname] = param
 
     num_experts = next(iter(gates.values()))[3].out_features if gates else 0
     return {
         "is_moe": bool(gates),
-        "num_moe_layers": len(gates),
+        "num_moe_layers": (max(gates) + 1) if gates else 0,
         "num_experts": int(num_experts),
         "gates": gates,
         "fused_3d_params": fused_3d,
@@ -127,6 +132,8 @@ def _load_backbone(model_id: str, *, device_map: str = "auto", bf16: bool = True
             model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         except TypeError:
             model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
     return model, tok
 
 
@@ -299,6 +306,8 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
                     model, tok, wrapped, sub_gr, verify_ultimate_task,
                     group_size=args.grpo_group, lr=args.grpo_lr,
                     max_new_tokens=args.grpo_max_tokens,
+                    nullspace_projector=nullspace_proj,
+                    optimizer=str(getattr(args, "optimizer", "adamw")),
                     log_fn=lambda msg: print(f"[{dom}] {msg}", flush=True),
                 )
 

@@ -175,21 +175,32 @@ def _load_episode_priors(state_dir) -> dict:
 
 
 def _save_episode_priors(state_dir, buckets: dict) -> None:
-    """Persist bounded episode priors; the least-won entries drop first."""
-    total = sum(len(counts) for counts in buckets.values())
-    while total > EPISODE_PRIORS_MAX_ENTRIES:
-        worst_key, worst_name, worst_count = None, None, None
-        for key, counts in buckets.items():
-            for name, count in counts.items():
-                if worst_count is None or (count, name) < (worst_count, worst_name):
-                    worst_key, worst_name, worst_count = key, name, count
-        del buckets[worst_key][worst_name]
-        if not buckets[worst_key]:
-            del buckets[worst_key]
-        total -= 1
+    """Persist bounded episode priors atomically; the least-won entries drop first."""
+    import heapq  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    import tempfile  # noqa: PLC0415
+
+    flat = [(count, name, key) for key, counts in buckets.items() for name, count in counts.items()]
+    if len(flat) > EPISODE_PRIORS_MAX_ENTRIES:
+        keep = heapq.nlargest(EPISODE_PRIORS_MAX_ENTRIES, flat)
+        trimmed: dict[str, dict[str, int]] = {}
+        for count, name, key in keep:
+            trimmed.setdefault(key, {})[name] = count
+        buckets = trimmed
     payload = {"version": EPISODE_PRIORS_VERSION, "buckets": buckets}
-    (Path(state_dir) / "episode-priors.json").write_text(
-        json.dumps(payload, sort_keys=True), encoding="utf-8")
+    dst = Path(state_dir) / "episode-priors.json"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
 
 
 def _offspring_dna(parent_dna, rng, strategy_count, child_statuses=(), prefer=()):
@@ -521,12 +532,17 @@ class OrganismRunner:
                 if status != "budget_exhausted":
                     consolidate(max(0, state["next_generation"] - 1), replay=True)
 
+            parallel_used = False
             for generation in range(state["next_generation"], generations):
                 if status == "budget_exhausted" or remaining_ms() <= 1:
                     status = "budget_exhausted"
                     break
-                # Snapshot permits rollback of a partially evaluated generation.
+                # Snapshot permits rollback without O(G^2*N) deep-copying of historical events!
+                prev_events_len = len(state["events"])
+                saved_events = state["events"]
+                state["events"] = []
                 previous = copy.deepcopy(state)
+                state["events"] = saved_events
                 previous_rng = rng.getstate()
                 previous_fresh = set(fresh)
                 if generation == 0:
@@ -615,7 +631,6 @@ class OrganismRunner:
                     dispatchable.append(node)
                 if generation == 0 and dispatchable:
                     state["baseline_id"] = dispatchable[0]["id"]
-                parallel_used = False
                 if workers > 1 and len(dispatchable) >= 2 and remaining_ms() >= per_node_ms + 1:
                     try:
                         import concurrent.futures
@@ -623,22 +638,21 @@ class OrganismRunner:
                             max_workers=min(workers, len(dispatchable)),
                             initializer=_pool_initializer, initargs=(arms._RECEIPT_KEY,))
                     except (ImportError, OSError, RuntimeError, ValueError):
-                        # Confined runtimes may not permit process pools; the
-                        # serial path produces identical receipts.
                         pool = None
                     if pool is not None:
                         measured = time.perf_counter()
                         strategies = [node["strategy"] for node in dispatchable]
                         try:
                             from concurrent.futures.process import BrokenProcessPool
-                            with pool:
-                                futures = [pool.submit(_dispatch_for_pool, effective_job, strategy)
-                                           for strategy in strategies]
-                                receipts = [future.result() for future in futures]
-                        except (BrokenProcessPool, TimeoutError) as exc:
-                            # A worker can only crash when the embedding entry
-                            # point is unguarded (spawn re-imports it). Fall back
-                            # to the serial path; receipts are identical.
+                            futures = [pool.submit(_dispatch_for_pool, effective_job, strategy)
+                                       for strategy in strategies]
+                            receipts = []
+                            for future in futures:
+                                rem_s = max(0.001, remaining_ms() / 1000.0)
+                                receipts.append(future.result(timeout=rem_s))
+                            pool.shutdown(wait=True)
+                        except (BrokenProcessPool, TimeoutError, concurrent.futures.TimeoutError) as exc:
+                            pool.shutdown(wait=False, cancel_futures=True)
                             receipts = None
                             parallel_fallback_reason = str(exc)
                         if receipts is not None:
@@ -666,6 +680,7 @@ class OrganismRunner:
                     # incomplete generation is not committed as reusable evidence.
                     for key in ("dispatch_calls", "solver_evaluations", "verification_evaluations", "baseline_evaluations", "authentication_rechecks"):
                         previous[key] = state[key]
+                    previous["events"] = state["events"][:prev_events_len]
                     state = previous
                     rng.setstate(previous_rng)
                     fresh = previous_fresh

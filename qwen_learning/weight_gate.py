@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -35,6 +36,7 @@ MAX_VERIFY_JOBS = 8
 MAX_HISTORY = 32
 POLICY_FILE = "combo-policy.json"
 PREVIOUS_FILE = "combo-policy.json.prev"
+_GATE_LOCK = threading.Lock()
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -43,6 +45,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -84,6 +88,8 @@ def _weights_equal(left, right) -> bool:
 def _verification_failure(job) -> str:
     """Run one caller-supplied verification job through the normal verified
     dispatch; return '' on success or the honest rejection reason."""
+    if not isinstance(job, dict):
+        return "verification job must be an object"
     from . import arms
     dispatch_job = {key: value for key, value in job.items() if key != "strategy"}
     try:
@@ -142,35 +148,51 @@ def propose_weight_update(policy: dict, layer: str, delta: float,
     state = Path(state_dir)
     path = state / POLICY_FILE
     previous = state / PREVIOUS_FILE
-    if path.is_file():
+    with _GATE_LOCK:
+        if path.is_file():
+            try:
+                base_text = path.read_text(encoding="utf-8")
+                base = json.loads(base_text)
+            except (ValueError, OSError):
+                return {"accepted": False, "reason": "combo policy file is unreadable"}
+            if not isinstance(base, dict) or not _weights_equal(base.get("weights"), weights):
+                return {"accepted": False,
+                        "reason": "combo policy changed on disk since the proposal was built"}
+            # Enforce decision invariance against the AUTHORITATIVE on-disk layers, never trusting caller-only policy!
+            disk_changed = _changed_buckets(base, proposed_weights)
+            if disk_changed:
+                return {"accepted": False,
+                        "reason": "proposal would change verified on-disk strategy orderings",
+                        "changed_buckets": disk_changed[:MAX_VERIFY_JOBS],
+                        "decision_invariant": False}
+            base = json.loads(json.dumps(base))
+        else:
+            base = json.loads(json.dumps(policy))
+            base.setdefault("version", "combo-v2")
+            base.setdefault("hits", {})
+            base.setdefault("layers", {})
+            base_text = _dumps(base)
+        history = base.get("weight_history")
+        history = list(history) if isinstance(history, list) else []
+        history.append({"at": round(time.time()), "layer": layer,
+                        "delta": float(delta), "before": current,
+                        "after": float(proposed["weights"][layer])})
+        base["weights"] = dict(proposed["weights"])
+        base["weight_history"] = history[-MAX_HISTORY:]
+        old_prev_text = previous.read_text(encoding="utf-8") if previous.is_file() else None
         try:
-            base_text = path.read_text(encoding="utf-8")
-            base = json.loads(base_text)
-        except (ValueError, OSError):
-            return {"accepted": False, "reason": "combo policy file is unreadable"}
-        if not isinstance(base, dict) or not _weights_equal(base.get("weights"), weights):
+            _atomic_write_text(previous, base_text)
+            try:
+                _atomic_write(path, base)
+            except OSError:
+                if old_prev_text is not None:
+                    _atomic_write_text(previous, old_prev_text)
+                else:
+                    previous.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
             return {"accepted": False,
-                    "reason": "combo policy changed on disk since the proposal was built"}
-        base = json.loads(json.dumps(base))
-    else:
-        base = json.loads(json.dumps(policy))
-        base.setdefault("version", "combo-v2")
-        base.setdefault("hits", {})
-        base.setdefault("layers", {})
-        base_text = _dumps(base)
-    history = base.get("weight_history")
-    history = list(history) if isinstance(history, list) else []
-    history.append({"at": round(time.time()), "layer": layer,
-                    "delta": float(delta), "before": current,
-                    "after": float(proposed["weights"][layer])})
-    base["weights"] = dict(proposed["weights"])
-    base["weight_history"] = history[-MAX_HISTORY:]
-    try:
-        _atomic_write_text(previous, base_text)
-        _atomic_write(path, base)
-    except OSError as exc:
-        return {"accepted": False,
-                "reason": "policy could not be persisted: " + str(exc)[:120]}
+                    "reason": "policy could not be persisted: " + str(exc)[:120]}
     try:
         from .audit import append_audit
         append_audit(state, "weight_update_accepted",
@@ -193,26 +215,28 @@ def rollback_weights(state_dir) -> dict:
     state = Path(state_dir)
     path = state / POLICY_FILE
     previous = state / PREVIOUS_FILE
-    if not previous.is_file():
-        return {"rolled_back": False, "reason": "no previous weight policy"}
-    try:
-        before = (json.loads(path.read_text(encoding="utf-8"))
-                  if path.is_file() else None)
-        restored = json.loads(previous.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        return {"rolled_back": False, "reason": "weight policy files are unreadable"}
-    if not isinstance(restored, dict) or not isinstance(restored.get("weights"), dict):
-        return {"rolled_back": False,
-                "reason": "previous weight policy failed validation"}
-    try:
-        if isinstance(before, dict):
-            _atomic_write(previous, before)
-        else:
-            previous.unlink(missing_ok=True)
-        _atomic_write(path, restored)
-    except OSError as exc:
-        return {"rolled_back": False,
-                "reason": "rollback could not be persisted: " + str(exc)[:120]}
+    with _GATE_LOCK:
+        if not previous.is_file():
+            return {"rolled_back": False, "reason": "no previous weight policy"}
+        try:
+            before = (json.loads(path.read_text(encoding="utf-8"))
+                      if path.is_file() else None)
+            restored = json.loads(previous.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return {"rolled_back": False, "reason": "weight policy files are unreadable"}
+        if not isinstance(restored, dict) or not isinstance(restored.get("weights"), dict):
+            return {"rolled_back": False,
+                    "reason": "previous weight policy failed validation"}
+        try:
+            # Write primary policy FIRST so rollback snapshot is never destroyed on primary failure
+            _atomic_write(path, restored)
+            if isinstance(before, dict):
+                _atomic_write(previous, before)
+            else:
+                previous.unlink(missing_ok=True)
+        except OSError as exc:
+            return {"rolled_back": False,
+                    "reason": "rollback could not be persisted: " + str(exc)[:120]}
     try:
         from .audit import append_audit
         append_audit(state, "weight_update_rolled_back",

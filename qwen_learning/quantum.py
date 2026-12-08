@@ -96,49 +96,53 @@ def lattice_attack_sis(A, t, q: int) -> dict:
     except ImportError:
         return {"failed": True, "reason": "pinned LLL unavailable"}
 
-    # SIS embedding with the target (Kannan): rows
-    #   [q * I_m | 0_n | 0]      (m rows)
-    #   [A columns | I_n | 0]    (n rows)
-    #   [t        | 0_n | M]     (target row, scaled)
-    # A short vector (t - A e + q y, -e, +-M) exposes e; the exact modular
-    # re-check below decides which candidates are real solutions.
-    scale = max(q, 1)
+    # Kannan SIS embedding with large modular-residual penalty W so short vectors
+    # MUST satisfy A*e == t (mod q) (residual == 0) instead of trading off residual vs target:
+    #   [W * q * I_m | 0_n | 0]      (m rows)
+    #   [W * A^T     | I_n | 0]      (n rows)
+    #   [W * t       | 0_n | scale]  (target row when t != 0)
+    penalty = max(q * q, 1024)
+    homogeneous = all((v % q) == 0 for v in t)
+    scale = max(1, int(round(math.sqrt(n))))
+    dim_cols = m + n if homogeneous else m + n + 1
     basis = []
     for row in range(m):
-        vector = [0] * (m + n + 1)
-        vector[row] = q
+        vector = [0] * dim_cols
+        vector[row] = penalty * q
         basis.append(vector)
     for col in range(n):
-        vector = [0] * (m + n + 1)
+        vector = [0] * dim_cols
         for row in range(m):
-            vector[row] = A[row][col] % q
+            vector[row] = penalty * (A[row][col] % q)
         vector[m + col] = 1
         basis.append(vector)
-    vector = [0] * (m + n + 1)
-    for row in range(m):
-        vector[row] = t[row] % q
-    vector[m + n] = scale
-    basis.append(vector)
+    if not homogeneous:
+        vector = [0] * dim_cols
+        for row in range(m):
+            vector[row] = penalty * (t[row] % q)
+        vector[m + n] = scale
+        basis.append(vector)
     reduced = _lll_fn(basis)
-    # Candidates: the middle block of every reduced vector whose last
-    # coordinate is +-M, tried under both signs.
+    # Candidates: exact zero-residual rows (and +-scale target marker for inhomogeneous SIS)
     candidates = []
     for vector in reduced[:min(len(reduced), 64)]:
-        if vector[m + n] == scale or vector[m + n] == -scale:
+        if not homogeneous and vector[m + n] in (scale, -scale):
             for sign in (1, -1):
                 e = [sign * int(vector[m + col]) for col in range(n)]
-                if any(e):
+                if any(e) and e not in candidates:
                     candidates.append(e)
-        # Fallback: the plain middle block of every reduced vector; the
-        # exact modular re-check below is the only thing that ever accepts.
         e = [int(vector[m + col]) for col in range(n)]
         if any(e) and e not in candidates:
             candidates.append(e)
-    for e in candidates:
-        if all(sum(A[row][col] * e[col] for col in range(n)) % q == t[row] % q
-               for row in range(m)):
-            return {"solved": True, "e": e, "norm": round(math.sqrt(sum(x * x for x in e)), 3),
-                    "verified": True, "note": "exact modular re-check passed; shortness is whatever LLL returned"}
+    # Prefer shortest verified solution among reduced basis candidates
+    valid = [
+        e for e in candidates
+        if all(sum(A[row][col] * e[col] for col in range(n)) % q == t[row] % q for row in range(m))
+    ]
+    if valid:
+        best_e = min(valid, key=lambda v: sum(x * x for x in v))
+        return {"solved": True, "e": best_e, "norm": round(math.sqrt(sum(x * x for x in best_e)), 3),
+                "verified": True, "note": "exact modular re-check passed; shortness is whatever LLL returned"}
     return {"solved": False, "note": "LLL found no vector satisfying A e == t (mod q) at this size"}
 
 

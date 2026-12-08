@@ -661,20 +661,39 @@ def _issue_session_locked(state, name, now, ttl):
     return token, expires_at
 
 
+def has_accounts(state_dir=None) -> bool:
+    """Fail-closed locked check for whether any account exists in users.json.
+
+    Returns False ONLY when users.json does not exist or parses cleanly as an
+    empty account list. If users.json exists but is corrupt or transiently
+    unreadable, returns True so auth callers fail closed instead of granting
+    legacy operator privileges!
+    """
+    state = _state(state_dir)
+    with _LOCK:
+        path = _users_path(state)
+        if not path.exists():
+            return False
+        raw = _read_json(path)
+        if not isinstance(raw, dict):
+            return True  # corrupt/unreadable existing store -> fail closed!
+        accounts = raw.get("users")
+        if not isinstance(accounts, list):
+            return True
+        return len(accounts) > 0
+
+
 def login(name, password, *, state_dir=None, ttl=None, remote=None):
     """Check a password and issue a session token.
 
-    Returns {"ok": True, "user", "role", "token", "expires_at"} on success and
-    {"ok": False, "error": "invalid name or password"} on any bad credential.
-    A corrupt account store is reported honestly as ok False, never raised;
-    the generic credential error is identical for unknown names and bad
-    passwords, and an unknown name still spends one PBKDF2 run.
-
-    Every attempt appends one capped login-audit event carrying the name, time
-    and remote address only - never the password, a hash or the token."""
+    Runs PBKDF2 OUTSIDE _LOCK (preventing auth-stall DoS on verify_session) and
+    spends EXACTLY ONE PBKDF2 computation whether the username exists or not
+    (eliminating the 2x PBKDF2 username timing oracle!)."""
     state = _state(state_dir)
     ttl = SESSION_TTL_SECONDS if ttl is None else _clamp_ttl(ttl)
     now = _now()
+    wanted = _valid_name(name)
+    stored_hash = None
     with _LOCK:
         try:
             users = _strict_accounts(state)
@@ -682,16 +701,35 @@ def login(name, password, *, state_dir=None, ttl=None, remote=None):
             _record_login_event(state, "login_failed", name, remote=remote, now=now)
             return {"ok": False, "error": "the local account store is corrupt; "
                                            "recreate the bootstrap operator"}
-        wanted = _valid_name(name)
-        target = None
         if wanted is not None:
-            target = next((row for row in users if row["name"] == wanted), None)
-        if target is None or not _verify_password(password, target["password"]):
-            _burn_password(password)
-            _record_login_event(state, "login_failed", wanted or name,
-                                remote=remote, now=now)
-            if wanted is not None:
-                _audit(state, "user_login_failed", {"name": wanted})
+            found = next((row for row in users if row["name"] == wanted), None)
+            if found is not None:
+                stored_hash = found.get("password")
+
+    # Run EXACTLY ONE PBKDF2 outside _LOCK: _verify_password if found else _burn_password
+    if stored_hash is not None:
+        ok_pw = _verify_password(password, stored_hash)
+    else:
+        _burn_password(password)
+        ok_pw = False
+
+    if not ok_pw:
+        _record_login_event(state, "login_failed", wanted or name,
+                            remote=remote, now=now)
+        if wanted is not None:
+            _audit(state, "user_login_failed", {"name": wanted})
+        return {"ok": False, "error": "invalid name or password"}
+
+    with _LOCK:
+        try:
+            users = _strict_accounts(state)
+        except ValueError:
+            _record_login_event(state, "login_failed", name, remote=remote, now=now)
+            return {"ok": False, "error": "the local account store is corrupt; "
+                                           "recreate the bootstrap operator"}
+        target = next((row for row in users if row["name"] == wanted), None)
+        if target is None or target.get("password") != stored_hash:
+            _record_login_event(state, "login_failed", wanted or name, remote=remote, now=now)
             return {"ok": False, "error": "invalid name or password"}
         target["last_login"] = round(now)
         _save_accounts(state, users)
@@ -1283,7 +1321,7 @@ def append_turn(state_dir, user, role, content, *, chat_id=None, meta=None, crea
             overflow = len(chat["turns"]) - MAX_TURNS_PER_CHAT
             chat["turns"] = chat["turns"][overflow:]
             chat["dropped_turns"] = int(chat.get("dropped_turns") or 0) + overflow
-        if not chat.get("title"):
+        if not chat.get("title") or chat.get("title") == "New chat":
             chat["title"] = _derive_title(chat["turns"])
         chat["updated_at"] = now
         _save_chat(path, chat)

@@ -498,25 +498,29 @@ def gf2_sparse_nullspace(row_sparse_cols: list[list[int]], *, max_deps: int = 64
         raise FrontierUnavailable("provider Block Lanczos reports no OpenCL GPU")
     deps, info = result
     deps = [int(mask) for mask in deps]
-    verified = True
-    for mask in deps:
-        parity: set[int] = set()
-        remaining = mask
-        while remaining:
-            lsb = remaining & -remaining
-            index = lsb.bit_length() - 1
-            if index >= len(rows):
+    verified = bool(deps) and len(set(deps)) == len(deps)
+    if verified:
+        for mask in deps:
+            if mask <= 0 or mask.bit_length() > len(rows):
                 verified = False
                 break
-            for col in rows[index]:
-                if col in parity:
-                    parity.remove(col)
-                else:
-                    parity.add(col)
-            remaining ^= lsb
-        if parity:
-            verified = False
-            break
+            parity: set[int] = set()
+            remaining = mask
+            while remaining:
+                lsb = remaining & -remaining
+                index = lsb.bit_length() - 1
+                if index >= len(rows):
+                    verified = False
+                    break
+                for col in rows[index]:
+                    if col in parity:
+                        parity.remove(col)
+                    else:
+                        parity.add(col)
+                remaining ^= lsb
+            if not verified or parity:
+                verified = False
+                break
     return {"engine": "homonculus:gpu_block_lanczos",
             "rows": len(rows), "cols": max((max(row) + 1 for row in rows if row), default=0),
             "dependencies": len(deps), "max_deps": max_deps,

@@ -377,12 +377,17 @@ def save_dora_adapter(
     int2_info: dict[str, Any] | None = None
     if also_export_int2:
         try:
-            from .neural_compress import compress_safetensors_file  # noqa: PLC0415
+            from .neural_compress import convert_safetensors  # noqa: PLC0415
             int2_path = out_p / "adapter_dora_int2.safetensors"
-            int2_info = compress_safetensors_file(bf16_path, int2_path, mode="int2", group_size=64)
+            int2_info = convert_safetensors(bf16_path, int2_path, profile="int2_group", group_size=64)
         except Exception as exc:
             int2_info = {"error": str(exc)[:160]}
 
+    int2_bytes = (
+        int2_info.get("output_file_bytes", int2_info.get("out_bytes"))
+        if isinstance(int2_info, dict)
+        else None
+    )
     cfg = {
         "schema": "helix.ultimate_dora.v1",
         "expert_name": expert_name,
@@ -395,7 +400,7 @@ def save_dora_adapter(
         "pure_additive": any(m.pure_additive for m in wrapped.values()),
         "modules": sorted(wrapped.keys()),
         "bf16_bytes": bf16_path.stat().st_size,
-        "int2_bytes": int2_info.get("out_bytes") if isinstance(int2_info, dict) else None,
+        "int2_bytes": int2_bytes,
         "metadata": metadata or {},
     }
     (out_p / "adapter_config.json").write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -403,7 +408,7 @@ def save_dora_adapter(
         "adapter_dir": str(out_p),
         "bf16_path": str(bf16_path),
         "bf16_mb": round(bf16_path.stat().st_size / (1024 * 1024), 3),
-        "int2_mb": round(int2_info["out_bytes"] / (1024 * 1024), 3) if isinstance(int2_info, dict) and "out_bytes" in int2_info else None,
+        "int2_mb": round(int2_bytes / (1024 * 1024), 3) if isinstance(int2_bytes, int) else None,
         "adapted_layers": len(wrapped),
     }
 

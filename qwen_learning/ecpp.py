@@ -89,7 +89,7 @@ def measure_discriminant_order(samples: list[int], budget_factory=None) -> dict:
                     continue
                 if (r0 + 3) % 2:
                     r0 = value - r0
-                solution = cornacchia(4 * value, 3, r0)
+                solution = cornacchia_4n(value, 3, r0)
                 if solution is None:
                     continue
                 a_value, _b_value = solution
@@ -103,7 +103,7 @@ def measure_discriminant_order(samples: list[int], budget_factory=None) -> dict:
                     continue
                 if (r0 - d) % 2:
                     r0 = value - r0
-                solution = cornacchia(4 * value, abs(d), r0)
+                solution = cornacchia_4n(value, abs(d), r0)
                 if solution is None:
                     continue
                 a_value, _b_value = solution
@@ -127,12 +127,34 @@ def measure_discriminant_order(samples: list[int], budget_factory=None) -> dict:
 
 def cornacchia(m: int, d: int, r0: int) -> tuple[int, int] | None:
     """Solve x^2 + d y^2 = m given r0^2 == -d (mod m); standard walk."""
+    limit = math.isqrt(m)
     r, r_prev = r0 % m, m
-    while r * r >= m:
+    while r > limit and r > 0:
         r, r_prev = r_prev % r, r
     if (m - r * r) % d:
         return None
     y2 = (m - r * r) // d
+    y = math.isqrt(y2)
+    if y * y != y2:
+        return None
+    return r, y
+
+
+def cornacchia_4n(n: int, d: int, r0: int) -> tuple[int, int] | None:
+    """Modified Cornacchia (Cohen Alg. 1.5.3): solve x^2 + d y^2 = 4*n starting at r_prev = 2*n."""
+    two_n = 2 * n
+    four_n = 4 * n
+    limit = math.isqrt(four_n)
+    r_prev = two_n
+    r = r0 % two_n
+    if r < n:
+        r = two_n - r
+    while r > limit and r > 0:
+        r, r_prev = r_prev % r, r
+    rem = four_n - r * r
+    if rem < 0 or rem % d:
+        return None
+    y2 = rem // d
     y = math.isqrt(y2)
     if y * y != y2:
         return None
@@ -166,14 +188,15 @@ def _point(n: int, a_coef: int, b_coef: int, budget, start_x: int = 1):
     fails (non-residues); every sqrt and inverse is one bounded step."""
     for x in range(start_x, start_x + 256):
         budget.tick()
-        rhs = (x * x * x + a_coef * x + b_coef) % n
+        xm = x % n
+        rhs = (xm * xm * xm + a_coef * xm + b_coef) % n
         try:
             y = tonelli(rhs, n)
         except ValueError:
             continue
-        if (y * y) % n != rhs % n:
+        if (y * y) % n != rhs:
             continue
-        return (x, y)
+        return (xm, y % n)
     return None
 
 
@@ -183,12 +206,14 @@ def _ec_add(p1, p2, a_coef, n):
         return p2
     if p2 is None:
         return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2 and (y1 + y2) % n == 0:
-        return None
+    x1, y1 = p1[0] % n, p1[1] % n
+    x2, y2 = p2[0] % n, p2[1] % n
     if x1 == x2:
-        slope = (3 * x1 * x1 + a_coef) * pow(2 * y1, -1, n) % n
+        if (y1 + y2) % n == 0:
+            return None
+        if y1 != y2:
+            raise ValueError("non-unit y difference on equal x (composite modulus)")
+        slope = (3 * x1 * x1 + a_coef) * pow((2 * y1) % n, -1, n) % n
     else:
         slope = (y2 - y1) * pow((x2 - x1) % n, -1, n) % n
     x3 = (slope * slope - x1 - x2) % n
@@ -265,7 +290,19 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
     from . import arms
     if n < 2:
         return False
-    bound = lower_q if lower_q > 1 else (math.isqrt(math.isqrt(n)) + 1) ** 2
+    if n in (2, 3):
+        return True
+    if n % 2 == 0 or n % 3 == 0:
+        return False
+    r2 = math.isqrt(n)
+    if r2 * r2 == n:
+        return False
+    # Exact Goldwasser-Kilian ceiling 4th-root soundness bound: q > (ceil(n^(1/4)) + 1)^2
+    r4 = math.isqrt(math.isqrt(n))
+    if r4 ** 4 < n:
+        r4 += 1
+    gk_bound = (r4 + 1) ** 2
+    bound = max(int(lower_q), gk_bound)
     nr = _quadratic_nonresidue(n, budget)
     nr2 = (nr * nr) % n if nr is not None else 4 % n
     nr3 = (nr2 * nr) % n if nr is not None else 8 % n
@@ -298,9 +335,7 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
                 continue
             if (r0 - d) % 2:
                 r0 = n - r0
-            solution = cornacchia(4 * n, abs(d), r0)
-            if solution is None:
-                solution = cornacchia(4 * n, abs(d), 2 * n - r0)
+            solution = cornacchia_4n(n, abs(d), r0)
             if solution is None:
                 continue
             a_value, b_value = solution
@@ -385,23 +420,32 @@ def ecpp_certify(n: int, budget, *, lower_q: int = 1) -> bool | None:
                 curves.append((a_coef * nr2 % n, b_coef * nr3 % n))
             options = [(a_t, b_t, m_c, q_c) for m_c, q_c in valid_orders for a_t, b_t in curves]
         for a_t, b_t, m_candidate, q in options:
-            for start_x in range(1, 40):
-                point = _point(n, a_t, b_t, budget, start_x=start_x)
+            # Verify curve non-singularity mod n before EC arithmetic: gcd(4 a^3 + 27 b^2, n) == 1
+            disc_g = math.gcd((4 * pow(a_t, 3, n) + 27 * pow(b_t, 2, n)) % n, n)
+            if 1 < disc_g < n:
+                return False
+            if disc_g == n:
+                continue
+            cur_x = 1
+            for _attempt in range(39):
+                point = _point(n, a_t, b_t, budget, start_x=cur_x)
                 if point is None:
-                    continue
+                    break
+                cur_x = point[0] + 1
                 try:
                     budget.tick()
-                    multiple = _ec_mul(point, m_candidate, a_t, n, budget)
-                    if multiple is not None:
-                        # order does not divide m: wrong curve twist for this order
-                        break
-                    budget.tick()
                     witness = _ec_mul(point, m_candidate // q, a_t, n, budget)
+                    if witness is None:
+                        continue
+                    budget.tick()
+                    check_zero = _ec_mul(witness, q, a_t, n, budget)
                 except (ValueError, ZeroDivisionError):
                     # a non-invertible denominator exposes a factor
                     return False
-                if witness is not None:
-                    # a point of exact order q: q * witness = O, q prime
-                    # and q > (N^(1/4)+1)^2 - Goldwasser-Kilian proof
+                if check_zero is None:
+                    # Exact Goldwasser-Kilian proof: witness != O, q * witness == O,
+                    # q prime and q > (n^(1/4) + 1)^2, and gcd(4 a^3 + 27 b^2, n) == 1.
                     return True
+                # Order does not divide m_candidate: wrong twist for this order
+                break
     return None

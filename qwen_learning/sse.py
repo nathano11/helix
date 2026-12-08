@@ -20,13 +20,18 @@ HEARTBEAT_EVERY = 8  # chunks between heartbeat comments
 def format_sse(id: str | None = None, event: str | None = None,
                data: str = "") -> str:
     """One SSE frame; data may contain newlines (each line gets the
-    data: prefix)."""
+    data: prefix). Rejects CR/LF/NUL in id/event and normalizes CR in data."""
     lines = []
     if id is not None:
+        if any(ch in id for ch in ("\r", "\n", "\x00")):
+            raise ValueError("SSE id must not contain CR, LF, or NUL")
         lines.append(f"id: {id}")
     if event is not None:
+        if any(ch in event for ch in ("\r", "\n", "\x00")):
+            raise ValueError("SSE event must not contain CR, LF, or NUL")
         lines.append(f"event: {event}")
-    for line in data.split("\n"):
+    normalized = str(data).replace("\r\n", "\n").replace("\r", "\n")
+    for line in normalized.split("\n"):
         lines.append(f"data: {line}")
     return "\n".join(lines) + "\n\n"
 

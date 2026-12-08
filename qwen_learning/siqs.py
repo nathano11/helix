@@ -149,6 +149,8 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
     polynomials' a-parity bits. Budget-bounded: every stored partial and
     every combination is one bounded step, and the partial store is capped.
     """
+    if n < 4:
+        return None
     if n % 2 == 0:
         return 2
     r = isqrt(n)
@@ -225,11 +227,9 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             logs = np.zeros(size, dtype=np.int64)
             seed_count = 0
             for _i, p, rp, quant, ainv in active:
-                for sgn in (1, -1):
+                for sgn in ((1,) if (p == 2 or rp == 0) else (1, -1)):
                     x0 = ((-b + sgn * rp) * ainv) % p
-                    if x0 > M:
-                        x0 -= p
-                    start = x0 + M
+                    start = (x0 + M) % p
                     if 0 <= start < size:
                         logs[start::p] += quant
                         seed_count += 1
@@ -237,11 +237,9 @@ def siqs(n: int, B: int = 4000, M: int = 1 << 16, max_a: int = 400, tick=None,
             if double_lp and lp_active:
                 lp_hits = np.zeros(size, dtype=bool)
                 for p, rp, ainv in lp_active:
-                    for sgn in (1, -1):
+                    for sgn in ((1,) if (p == 2 or rp == 0) else (1, -1)):
                         x0 = ((-b + sgn * rp) * ainv) % p
-                        if x0 > M:
-                            x0 -= p
-                        start = x0 + M
+                        start = (x0 + M) % p
                         if 0 <= start < size:
                             lp_hits[start::p] = True
             value_log = int(round((log2(a) + 2.0 * log2(M) - threshold) * LOG_SCALE))

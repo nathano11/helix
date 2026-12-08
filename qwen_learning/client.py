@@ -242,7 +242,12 @@ class LocalClient:
         """True when all advertised llama-server slots are processing; False if any is free; None when unavailable."""
         try:
             slots = self.request("/slots", timeout=SLOTS_PROBE_SECONDS)
-        except Exception:  # noqa: BLE001 - the endpoint is optional and may be disabled
+        except Exception as exc:  # noqa: BLE001 - the endpoint is optional and may be disabled
+            if isinstance(exc, HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             return None
         if not isinstance(slots, list):
             return None

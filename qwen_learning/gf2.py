@@ -19,10 +19,11 @@ def dependency_masks(rows, tick=None):
             tick()
         if len(row) != width:
             raise ValueError("GF(2) rows must have equal width")
-        # Relation constructors supply 0/1 integers. bytes(list) is a
-        # single C pass; packbits folds eight columns into each byte.
-        bits = (np.frombuffer(bytes(row), dtype=np.uint8)
-                if isinstance(row, (list, tuple)) else row)
+        # Mask to parity bits so any integer entry (including even >= 2) maps to v & 1.
+        if isinstance(row, (list, tuple)):
+            bits = np.frombuffer(bytes(v & 1 for v in row), dtype=np.uint8)
+        else:
+            bits = np.asarray(row, dtype=np.uint8) & 1
         value = int.from_bytes(np.packbits(bits, bitorder="little"), "little")
         selector = 1 << index
         while value:

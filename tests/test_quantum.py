@@ -186,13 +186,13 @@ class QuantumChatCommandTests(unittest.TestCase):
         A = [[1, 0], [0, 1]]
         t = [1, 1]  # solvable trivially by e=[1,1]... use an unsolvable row instead
         A2 = [[2, 4], [4, 2]]  # over q=7 the image is full, still solvable
-        report = lattice_attack_sis(A, [6, 1], q)
-        if report.get("solved"):
-            e = report["e"]
-            self.assertTrue(all(sum(A[r][c] * e[c] for c in range(2)) % q == t[r]
-                                for r in range(2)))
-        else:
-            self.assertIn("note", report)
+        target = [6, 1]
+        report = lattice_attack_sis(A, target, q)
+        self.assertTrue(report.get("solved"))
+        e = report["e"]
+        self.assertTrue(all(sum(A[r][c] * e[c] for c in range(2)) % q == target[r]
+                            for r in range(2)))
+        self.assertIn("note", report)
 
 if __name__ == "__main__":
     unittest.main()

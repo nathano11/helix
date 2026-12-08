@@ -61,16 +61,38 @@ echo "=== [5/6] Sign-Resolved TIES-Merge -> Standalone Qwen4-35B-A3B-HELIX-Ultim
   --ties-density 0.45 \
   --ties-scale 1.0
 
-echo "=== [6/6] Optional GGUF + imatrix Export for llama.cpp / Docker Serving ==="
+echo "=== [6/6] Optional imatrix GGUF + Vision mmproj Export for llama.cpp / 1M Docker Serving ==="
 MERGED_DIR="state/release/${RUN_NAME}-merged"
 if [[ -d "${LLAMA_CPP_DIR:-$HOME/llama.cpp}" ]]; then
   LLAMA="${LLAMA_CPP_DIR:-$HOME/llama.cpp}"
   "$PYTHON_BIN" "$LLAMA/convert_hf_to_gguf.py" "$MERGED_DIR" \
     --outfile "${MERGED_DIR}/${RUN_NAME}-BF16.gguf" --outtype bf16
-  "$LLAMA/build/bin/llama-quantize" \
+  # Export Vision Tower mmproj GGUF so llama-server serves native Qwen4 Vision + Video!
+  "$PYTHON_BIN" "$LLAMA/convert_hf_to_gguf.py" "$MERGED_DIR" \
+    --mmproj --outfile "${MERGED_DIR}/${RUN_NAME}-mmproj-BF16.gguf" --outtype bf16 || true
+  # Build activation-weighted imatrix calibration text from decontaminated val corpus (0% test leak!)
+  CAL_TXT="${MERGED_DIR}/imatrix_calib.txt"
+  "$PYTHON_BIN" -c "
+import json, pathlib
+out = []
+for p in sorted(pathlib.Path('state/ultimate-corpus').glob('*_val.jsonl')):
+    for line in p.read_text(encoding='utf-8').splitlines():
+        if line.strip():
+            o = json.loads(line)
+            out.append(o.get('prompt','') + '\n' + o.get('completion',''))
+pathlib.Path('${CAL_TXT}').write_text('\n\n'.join(out), encoding='utf-8')
+"
+  IMATRIX_ARG=()
+  if [[ -x "$LLAMA/build/bin/llama-imatrix" && -s "$CAL_TXT" ]]; then
+    "$LLAMA/build/bin/llama-imatrix" \
+      -m "${MERGED_DIR}/${RUN_NAME}-BF16.gguf" -f "$CAL_TXT" \
+      -o "${MERGED_DIR}/${RUN_NAME}.imatrix" --chunks 32 -ngl 999 || true
+    [[ -s "${MERGED_DIR}/${RUN_NAME}.imatrix" ]] && IMATRIX_ARG=(--imatrix "${MERGED_DIR}/${RUN_NAME}.imatrix")
+  fi
+  "$LLAMA/build/bin/llama-quantize" "${IMATRIX_ARG[@]}" \
     "${MERGED_DIR}/${RUN_NAME}-BF16.gguf" \
     "${MERGED_DIR}/${RUN_NAME}-Q4_K_M.gguf" Q4_K_M
-  echo "GGUF ready: ${MERGED_DIR}/${RUN_NAME}-Q4_K_M.gguf"
+  echo "imatrix GGUF ready: ${MERGED_DIR}/${RUN_NAME}-Q4_K_M.gguf"
 else
-  echo "Merged HF weights ready at: $MERGED_DIR (set LLAMA_CPP_DIR to auto-convert to GGUF)"
+  echo "Merged HF weights ready at: $MERGED_DIR (set LLAMA_CPP_DIR to auto-convert to imatrix GGUF + mmproj)"
 fi

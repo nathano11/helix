@@ -69,6 +69,13 @@ def surgeon_status() -> dict[str, Any]:
     """Report honest availability of Round 28 64 KB int2 Neural Sieve Surgeon (abstains cleanly on Spark)."""
     nss, gnfs_mod, err = _load_surgeon_provider()
     available = nss is not None and gnfs_mod is not None
+    has_bernstein = False
+    if available:
+        try:
+            import homonculus.helix_math_bridge as hmb  # noqa: PLC0415
+            has_bernstein = any("bernstein" in n.lower() or "fast_ecpp" in n.lower() for n in dir(hmb))
+        except Exception:
+            has_bernstein = False
     return {
         "available": available,
         "provider_root": str(_provider_root()),
@@ -84,9 +91,7 @@ def surgeon_status() -> dict[str, Any]:
             "round29_non_monic_kleinjung": bool(
                 available and any("kleinjung" in n.lower() or "non_monic" in n.lower() for n in dir(gnfs_mod))
             ),
-            "round29_fast_ecpp_bernstein": bool(
-                available and any("fast_ecpp" in n.lower() or "bernstein" in n.lower() for n in dir(nss))
-            ),
+            "round29_fast_ecpp_bernstein": bool(has_bernstein),
         },
         "error": err,
     }

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -185,9 +186,13 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         for dom in domains:
             probe_rows = _load_jsonl(corpus_dir / f"{dom}_val.jsonl")[:8]
             for r in probe_rows:
-                ids = tok(r["prompt"], return_tensors="pt", truncation=True, max_length=256)["input_ids"].to(dev)
+                full_text = f"{r['prompt']}\n{r.get('completion', '')}"
+                ids = tok(full_text, return_tensors="pt", truncation=True, max_length=256)["input_ids"].to(dev)
                 with torch.no_grad():
-                    _ = model(input_ids=ids, use_cache=False)
+                    out_p = model(input_ids=ids, labels=ids, use_cache=False)
+                # Real NLL-derived credit: lower perplexity on ground-truth answer -> higher reward!
+                nll = float(out_p.loss.detach().float().item()) if getattr(out_p, "loss", None) is not None else 2.0
+                credit_r = float(math.exp(-min(10.0, max(0.0, nll)) / 3.0))
                 l_probs = {}
                 for l_idx, rs in router_surgeons.items():
                     if rs.last_logits is not None:
@@ -195,7 +200,9 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
                         l_probs[l_idx] = p.reshape(-1, rs.num_experts).mean(dim=0)
                     if rs.last_hidden is not None:
                         layer_hiddens[dom][l_idx].append(rs.last_hidden.reshape(-1, rs.hidden_size)[:16].detach().cpu())
-                profiler.record_episode(dom, 1.0, l_probs)
+                    rs.last_logits = None
+                    rs.last_hidden = None
+                profiler.record_episode(dom, credit_r, l_probs)
         for rs in router_surgeons.values():
             rs.capture_telemetry = False
             rs.enabled = True
@@ -216,7 +223,7 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
         gr_rows = _load_jsonl(corpus_dir / f"{dom}_grpo.jsonl")
 
         # Fresh DoRA+rsLoRA injection on attention + DeltaNet + MLP/shared_expert (+ visual.merger for omni)
-        strip_dora_wrappers(model, merge=False)
+        strip_dora_wrappers(model, merge=False, preserve_router_gates=True)
         wrapped = inject_ultimate_dora(
             model,
             preset=spec["preset"],
@@ -224,10 +231,13 @@ def stage_train_all(args: argparse.Namespace) -> dict[str, Any]:
             alpha=args.alpha,
             dropout=spec["dropout"],
         )
-        # Re-enable router DoRAs + apply Closed-Form Ridge+SVD Router Init BEFORE step 0!
+        # Re-enable router DoRA grads (inject_ultimate_dora freezes all base params) + Closed-Form Ridge+SVD init!
         closed_form_layers = 0
         for l_idx, rs in router_surgeons.items():
             rs.dora.reset_to_identity_()
+            rs.dora.lora_A.requires_grad_(True)
+            rs.dora.lora_B.requires_grad_(True)
+            rs.dora.magnitude.requires_grad_(True)
             rs.enabled = True
             if dom in domain_steering and dom in layer_hiddens and layer_hiddens[dom].get(l_idx):
                 h_cat = torch.cat(layer_hiddens[dom][l_idx], dim=0)

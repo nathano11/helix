@@ -711,7 +711,14 @@ def train_qwen4_moe_grpo(
 
     def _sync_dual_biases() -> None:
         for l_idx, rs in router_surgeons.items():
-            rs.active_dual_bias = balancer.bias_tensor(l_idx, device=device, dtype=torch.float32)
+            rs_dev = rs.dora.base.weight.device
+            rs.active_dual_bias = balancer.bias_tensor(l_idx, device=rs_dev, dtype=torch.float32)
+
+    def _clear_router_buffers() -> None:
+        """Drop retained router logit/hidden tensor refs after every pass (prevents VRAM graph leaks!)."""
+        for rs in router_surgeons.values():
+            rs.last_logits = None
+            rs.last_hidden = None
 
     def _collect_router_probs(prompt_len: int) -> dict[int, torch.Tensor]:
         out_p: dict[int, torch.Tensor] = {}
@@ -723,6 +730,8 @@ def train_qwen4_moe_grpo(
                 elif lg.ndim == 2 and lg.shape[0] > prompt_len:
                     lg = lg[max(0, prompt_len - 1) :, :]
                 out_p[l_idx] = F.softmax(lg.float(), dim=-1)
+                rs.last_logits = None
+                rs.last_hidden = None
         return out_p
 
     t0 = time.perf_counter()
@@ -825,17 +834,19 @@ def train_qwen4_moe_grpo(
             for l_idx, p_cur in cur_rp.items():
                 k_eff = min(int(top_k), int(p_cur.shape[-1]))
                 top_vals, top_idx = torch.topk(p_cur, k=k_eff, dim=-1)
-                layer_topk_batch[l_idx].append(top_idx.detach())
+                layer_topk_batch[l_idx].append(top_idx.detach().cpu())
+                adv_l = adv_t.to(device=p_cur.device)
                 # Log-mass assigned to selected Top-K experts: reinforce on A_i > 0, discourage on A_i < 0!
                 topk_log_mass = torch.log(top_vals.sum(dim=-1).clamp_min(1e-6))
-                pg_route = -(adv_t * topk_log_mass).mean()
+                pg_route = -(adv_l * topk_log_mass).mean()
                 p_ref = ref_rp.get(l_idx)
                 if p_ref is not None and p_ref.shape == p_cur.shape:
-                    kl_r = (p_cur * (torch.log(p_cur.clamp_min(1e-7)) - torch.log(p_ref.clamp_min(1e-7)))).sum(dim=-1).mean()
+                    p_ref_d = p_ref.to(device=p_cur.device)
+                    kl_r = (p_cur * (torch.log(p_cur.clamp_min(1e-7)) - torch.log(p_ref_d.clamp_min(1e-7)))).sum(dim=-1).mean()
                     r_kl_sum += float(kl_r.detach().item())
                 else:
-                    kl_r = torch.tensor(0.0, dtype=torch.float32, device=device)
-                r_loss = r_loss + router_pg_weight * pg_route + router_kl_beta * kl_r
+                    kl_r = torch.tensor(0.0, dtype=torch.float32, device=p_cur.device)
+                r_loss = r_loss + (router_pg_weight * pg_route + router_kl_beta * kl_r).to(device=device)
                 n_rl += 1
             if n_rl > 0:
                 r_loss = r_loss / float(n_rl)
@@ -843,6 +854,7 @@ def train_qwen4_moe_grpo(
 
             total_loss = (pg_tok + kl_beta * kl_tok + r_loss) / float(len(seqs))
             total_loss.backward()
+            _clear_router_buffers()
 
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
         opt.step()

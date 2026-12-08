@@ -161,6 +161,32 @@ class TestMoERouterSurgeon(unittest.TestCase):
         y_merged = lin(x).detach()
         self.assertLess(float((y_dora - y_merged).abs().max().item()), 1e-5)
 
+    def test_exact_rank_r_dora_norm_identity_and_router_preservation(self) -> None:
+        torch.manual_seed(51)
+        lin = nn.Linear(64, 48, bias=False)
+        dora = DoRArsLoRALinear(lin, rank=8, alpha=16.0, dropout=0.0)
+        with torch.no_grad():
+            dora.lora_B.normal_(0.0, 0.25)
+        # Verify rank-r algebraic norm identity matches dense ||W_0 + s * B @ A||_2 to < 1e-5!
+        fast_norm = dora._detached_directional_norm(dora.scaling)
+        dense_norm = torch.linalg.vector_norm(
+            lin.weight.detach().float() + dora.scaling * (dora.lora_B.detach() @ dora.lora_A.detach()),
+            ord=2,
+            dim=1,
+        )
+        self.assertLess(float((fast_norm - dense_norm).abs().max().item()), 1e-5)
+        # Second call with unchanged versions must hit the zero-FLOP _version cache!
+        self.assertIs(dora._detached_directional_norm(dora.scaling), fast_norm)
+
+        # Verify strip_dora_wrappers preserves MoERouterGateSurgeon.dora intact!
+        model = _TinyQwen4MoeLM(vocab=32, d=32, n_exp=16, top_k=4)
+        rs = MoERouterGateSurgeon(model.layers[0].mlp.gate, layer_idx=0, rank=4, alpha=8.0)
+        model.layers[0].mlp.gate = rs
+        inject_ultimate_dora(model, preset="language_fast", rank=4, alpha=8.0, dropout=0.0)
+        strip_dora_wrappers(model, merge=False, preserve_router_gates=True)
+        self.assertIsInstance(model.layers[0].mlp.gate, MoERouterGateSurgeon)
+        self.assertIsInstance(model.layers[0].mlp.gate.dora, DoRArsLoRALinear)
+
     def test_attribution_profiler_discovers_heroes_and_saboteurs_with_spectral_diversity(self) -> None:
         rng = np.random.default_rng(123)
         n_layers, n_exp = 2, 32
@@ -295,6 +321,10 @@ class TestMoERouterSurgeon(unittest.TestCase):
         self.assertEqual(rep["total_rollouts"], 8)
         self.assertGreaterEqual(rep["policy_updates"], 1)
         self.assertGreaterEqual(rep["mean_router_kl"], 0.0)
+        # Zero VRAM autograd graph leaks: router telemetry buffers must be cleared after GRPO!
+        for rs in router_surgeons.values():
+            self.assertIsNone(rs.last_logits)
+            self.assertIsNone(rs.last_hidden)
 
         # Also test saving DoRA adapter + TIES-merging + 64KB PromptRouterSteeringSurgeon + Zero-Leakage Corpus!
         with tempfile.TemporaryDirectory() as td:

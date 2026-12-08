@@ -133,8 +133,9 @@ class DoRArsLoRALinear(nn.Module):
 
         with torch.no_grad():
             w_f32 = base.weight.detach().float()
-            base_norm = torch.linalg.vector_norm(w_f32, ord=2, dim=1).clamp_min(1e-6)
-            self.magnitude = nn.Parameter(base_norm.clone())
+            base_norm_sq = torch.sum(w_f32 * w_f32, dim=1).clamp_min(1e-12)
+            self.register_buffer("_w0_norm_sq", base_norm_sq, persistent=False)
+            self.magnitude = nn.Parameter(torch.sqrt(base_norm_sq).clone())
             if svd_init and min(self.out_features, self.in_features) <= 4096:
                 # Optional randomized SVD alignment along top right singular vectors of W_0
                 try:
@@ -144,15 +145,35 @@ class DoRArsLoRALinear(nn.Module):
                     nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
             else:
                 nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
+        self._norm_cache_key: tuple[int, int, float] | None = None
+        self._norm_cache_val: torch.Tensor | None = None
 
     @torch.no_grad()
     def _detached_directional_norm(self, eff_scale: float) -> torch.Tensor:
-        w0 = self.base.weight.detach().float()
+        """Exact rank-r algebraic row norm ||W_0 + s * B @ A||_2 with ZERO (out, in) materialization!
+
+        Identity: ||w0_j + s b_j A||^2 = ||w0_j||^2 + 2s <b_j, (A W0^T)_j> + s^2 <b_j, b_j (A A^T)>.
+        Also caches by tensor _version so autoregressive generation & grad-accum cost 0 FLOPs!
+        """
+        key = (self.lora_A._version, self.lora_B._version, float(eff_scale))
+        if self._norm_cache_key == key and self._norm_cache_val is not None:
+            return self._norm_cache_val
         if eff_scale == 0.0:
-            return torch.linalg.vector_norm(w0, ord=2, dim=1).clamp_min(1e-6)
-        # Fast exact row norm ||W_0 + s * B @ A||_2 without autograd graph overhead
-        dw = (self.lora_B.detach() @ self.lora_A.detach()) * eff_scale
-        return torch.linalg.vector_norm(w0 + dw, ord=2, dim=1).clamp_min(1e-6)
+            val = torch.sqrt(self._w0_norm_sq).clamp_min(1e-6)
+        else:
+            a = self.lora_A.detach()                                # (r, in)
+            b = self.lora_B.detach()                                # (out, r)
+            w0 = self.base.weight.detach()
+            # (r, in) @ (in, out) -> (r, out) in base dtype -> fp32 (180x less memory than (out, in)!)
+            aw0t = F.linear(a.to(dtype=w0.dtype), w0).float()       # (r, out)
+            cross = 2.0 * float(eff_scale) * torch.sum(b * aw0t.T, dim=1)
+            gram_a = a @ a.T                                        # (r, r) tiny!
+            quad = (float(eff_scale) ** 2) * torch.sum((b @ gram_a) * b, dim=1)
+            norm_sq = (self._w0_norm_sq.to(device=b.device) + cross + quad).clamp_min(1e-12)
+            val = torch.sqrt(norm_sq).clamp_min(1e-6)
+        self._norm_cache_key = key
+        self._norm_cache_val = val
+        return val
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
@@ -259,14 +280,18 @@ def inject_ultimate_dora(
     return wrapped
 
 
-def strip_dora_wrappers(model: nn.Module, *, merge: bool = False) -> int:
-    """Unwrap all DoRArsLoRALinear modules back to plain nn.Linear (optionally merging first)."""
+def strip_dora_wrappers(model: nn.Module, *, merge: bool = False, preserve_router_gates: bool = True) -> int:
+    """Unwrap DoRArsLoRALinear modules back to plain nn.Linear (preserving MoERouterGateSurgeon.dora by default!)."""
     found: list[tuple[nn.Module, str, DoRArsLoRALinear]] = []
     for full_name, mod in model.named_modules():
         if isinstance(mod, DoRArsLoRALinear):
             parts = full_name.rsplit(".", 1)
             parent = model.get_submodule(parts[0]) if len(parts) == 2 else model
-            found.append((parent, parts[-1], mod))
+            attr = parts[-1]
+            # Never unwrap the internal `.dora` owned by a MoERouterGateSurgeon!
+            if preserve_router_gates and attr == "dora" and type(parent).__name__ == "MoERouterGateSurgeon":
+                continue
+            found.append((parent, attr, mod))
     for parent, attr, mod in found:
         if merge:
             mod.merge_into_base_()
@@ -422,9 +447,10 @@ def train_dora_sft(
         if len(f_ids) <= len(p_ids) + 1:
             return None
         labels = [-100] * len(p_ids) + f_ids[len(p_ids) :]
+        # Keep dataset tensors on CPU (0 idle GPU VRAM for large corpora); move per microbatch!
         return (
-            torch.tensor([f_ids], dtype=torch.long, device=device),
-            torch.tensor([labels], dtype=torch.long, device=device),
+            torch.tensor([f_ids], dtype=torch.long),
+            torch.tensor([labels], dtype=torch.long),
         )
 
     encoded_train = [pair for ex in train_examples if (pair := _encode_pair(ex)) is not None]
@@ -438,8 +464,12 @@ def train_dora_sft(
             return float("nan")
         model.eval()
         tot = 0.0
-        for inp, lab in pairs:
-            out = model(input_ids=inp, labels=lab, use_cache=False)
+        for inp_c, lab_c in pairs:
+            out = model(
+                input_ids=inp_c.to(device, non_blocking=True),
+                labels=lab_c.to(device, non_blocking=True),
+                use_cache=False,
+            )
             tot += float(out.loss.detach().float().item())
         return tot / len(pairs)
 
@@ -464,8 +494,12 @@ def train_dora_sft(
         order = rng.permutation(len(encoded_train)).tolist()
         ep_loss = 0.0
         for idx_i, s_idx in enumerate(order):
-            inp, lab = encoded_train[s_idx]
-            out = model(input_ids=inp, labels=lab, use_cache=False)
+            inp_c, lab_c = encoded_train[s_idx]
+            out = model(
+                input_ids=inp_c.to(device, non_blocking=True),
+                labels=lab_c.to(device, non_blocking=True),
+                use_cache=False,
+            )
             loss = out.loss / float(grad_accum)
             loss.backward()
             ep_loss += float(out.loss.detach().float().item())

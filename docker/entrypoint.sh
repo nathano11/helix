@@ -12,6 +12,11 @@ case "$MODE" in
     exec python3 -m qwen_learning.service --host 0.0.0.0 --port "${HELIX_PORT:-8092}" "$@"
     ;;
 
+  omni-gateway)
+    echo "[helix-ultimate] Starting HELIX Spark-Omni Multimodal Gateway on :${OMNI_PORT:-8093}"
+    exec python3 -c "from qwen_learning.omni_harness import serve_omni_gateway; serve_omni_gateway('0.0.0.0', ${OMNI_PORT:-8093}, '${HELIX_STATE_DIR:-/workspace/helix/state}')"
+    ;;
+
   train)
     echo "[helix-ultimate] Launching Qwen4-35B-A3B Ultimate MoE Router Surgery + GRPO + TIES-Merge"
     exec bash /workspace/helix/scripts/spark_qwen4_ultimate.sh "$@"

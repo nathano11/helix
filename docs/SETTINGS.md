@@ -170,6 +170,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | vision_source_url | HELIX_VISION_SOURCE_URL | str | http://127.0.0.1:18050/snapshot | endpoint | yes | camera snapshot URL for harness_observe (local/LAN plain http only) |
 | upstream_url | HELIX_UPSTREAM_URL | str | (empty) | endpoint | yes | Optional upstream OpenAI-compatible URL (omni_harness). |
 | piper_url | HELIX_PIPER_URL | str | (empty) | endpoint | yes | Optional Piper TTS daemon URL (omni_harness). |
+| whisper_url | HELIX_WHISPER_URL | str | (empty) | endpoint | yes | Optional local Whisper STT server URL (omni_harness). |
 | voice_stt_url | HELIX_VOICE_STT_URL | str | http://192.168.68.68:18030/transcribe | endpoint | yes | speech-to-text endpoint: raw audio in, JSON text out |
 | voice_tts_cmd | HELIX_VOICE_TTS_CMD | str | espeak-ng --stdin --stdout -w - | feature | yes | text-to-speech command: text on stdin, wav bytes on stdout |
 | webhook_urls | HELIX_WEBHOOK_URLS | str | (empty) | endpoint | yes | comma-separated http(s) URLs notified on receipts, goals and startup |

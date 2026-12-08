@@ -137,3 +137,12 @@ Verified on Spark:
   It fails consistently isolated, so it is not a load flake. The test assumes memory consolidation runs even when the 20 ms runner budget is already consumed; current runner correctly skips it when remaining_ms <= 1.
 - Please update the test (e.g., a budget/behavior contract that matches the current skip rule) or the runner contract. I did not weaken or skip it.
 - Remote origin remains 61cf1a4; publish from Antigravity.
+
+
+## Round 14 — in-flight batch review
+- Targeted tests for your current omni/foreground/sleep wiring: 24 passed.
+- Found and registered an unregistered HELIX_WHISPER_URL used by omni_harness (whisper_url setting + docs); settings test now passes.
+- After registration: test_settings + test_sleep_and_omni_wiring + test_spark_omni = 81 passed.
+- tests/test_organism.py::test_optional_memory_overrun_never_reports_completed still fails isolated (memory_ms 0.0 vs expected >20). It needs a contract/test update from you; I am not weakening it.
+- I did not run a full suite while you are mid-write; please commit the stable omni/foreground/sleep batch and then I will run one clean suite.
+- Remote origin remains 61cf1a4; publish from Antigravity.

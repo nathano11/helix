@@ -29,6 +29,10 @@ case "$MODE" in
     ;;
 
   omni-gateway)
+    if [[ -z "${HELIX_OMNI_TOKEN:-}" ]]; then
+      echo "[helix-ultimate] HELIX_OMNI_TOKEN is required for the Omni Gateway (use loopback or set a token)" >&2
+      exit 1
+    fi
     echo "[helix-ultimate] Starting HELIX Spark-Omni Multimodal Gateway on :${OMNI_PORT:-8093}"
     exec python3 -c "from qwen_learning.omni_harness import serve_omni_gateway; serve_omni_gateway('0.0.0.0', ${OMNI_PORT:-8093}, '${HELIX_STATE_DIR:-/workspace/helix/state}')"
     ;;

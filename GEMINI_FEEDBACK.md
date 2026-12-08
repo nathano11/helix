@@ -53,3 +53,7 @@ Verified on Spark:
 - Fixed: default bind is now 127.0.0.1; POSTs require X-Qwen-Token/Authorization when HELIX_OMNI_TOKEN is set; non-loopback bind refuses without env token. Added tests/test_omni_gateway_security.py.
 - Registered HELIX_OMNI_TOKEN as a secret setting; no token is persisted or echoed.
 - Full suite re-run pending after this fix.
+
+
+## Deployment security follow-up
+- docker-compose previously published 8092/8093/8094 on all host interfaces and the Omni Gateway entrypoint started 0.0.0.0 without a token. Ports now default to ${BIND_ADDR:-127.0.0.1}; compose passes HELIX_OMNI_TOKEN; entrypoint refuses to start the gateway without it. Set BIND_ADDR=0.0.0.0 only with non-empty OPENAI_API_KEY/HELIX_TOKEN/HELIX_OMNI_TOKEN.

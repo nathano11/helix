@@ -22,9 +22,11 @@ services:
               count: all
               capabilities: [gpu]
     ports:
-      - "${MODEL_PORT:-8094}:8094"
-      - "${HELIX_PORT:-8092}:8092"
-      - "${OMNI_PORT:-8093}:8093"
+      # Secure-by-default: host loopback only. Set BIND_ADDR=0.0.0.0 only with
+      # non-empty OPENAI_API_KEY, HELIX_TOKEN and HELIX_OMNI_TOKEN.
+      - "${BIND_ADDR:-127.0.0.1}:${MODEL_PORT:-8094}:8094"
+      - "${BIND_ADDR:-127.0.0.1}:${HELIX_PORT:-8092}:8092"
+      - "${BIND_ADDR:-127.0.0.1}:${OMNI_PORT:-8093}:8093"
     volumes:
       - ${MODELS_HOST_DIR:-./models}:/models:ro
       - ${KV_CACHE_HOST_DIR:-../state/kv-slots}:/cache/kv-slots
@@ -70,6 +72,9 @@ services:
       - HELIX_COMFYUI_URL=${HELIX_COMFYUI_URL:-}
       - HELIX_PIPER_URL=${HELIX_PIPER_URL:-}
       - OMNI_PORT=8093
+      # Required whenever BIND_ADDR is non-loopback; otherwise the gateway
+      # refuses to bind (see omni_harness.serve_omni_gateway).
+      - HELIX_OMNI_TOKEN=${HELIX_OMNI_TOKEN:-}
     volumes:
       - ../state:/workspace/helix/state
     command: ["omni-gateway"]

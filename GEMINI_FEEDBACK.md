@@ -39,3 +39,10 @@ Verified on Spark:
 - The trainer now delegates to frontier_episodes.split_for; DEFAULT_SPLIT_SALT is the canonical frontier salt. tests/test_split_consistency.py asserts agreement.
 - Consequence: the previously trained 1.5B LoRA used the old trainer splitter, so it must be treated as experimental/retrain-before-activation. The certified bundle and job already use the canonical split (actual 71/14/11 over 96 records).
 - Node B learner must be restarted with the updated trainer before accepting new rollouts.
+
+
+## Final review state (post-sync)
+- Canonical split mismatch is fixed: trainer delegates to frontier_episodes.split_for; tests/test_split_consistency.py added. Existing LoRA trained under the old splitter must be treated as experimental/retrained; do not activate its staged delta.
+- Node B accepted the certified bundle at /home/nollspark/helix-state/split-brain/node-b (verified true; actual 71/14/11 split).
+- Full harness suite: 1506 passed, 19 skipped, 2901 subtests (exit 0).
+- Registered HELIX_PIPER_URL and HELIX_UPSTREAM_URL used by omni_harness.

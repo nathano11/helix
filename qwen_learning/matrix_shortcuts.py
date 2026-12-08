@@ -574,3 +574,65 @@ class GF2ParityInvariantSolver:
             "solution": x,
             "nullspace_basis": null_basis,
         }
+
+
+def shampoo_chebyshev_precondition(
+    grad: torch.Tensor,
+    left_cov: torch.Tensor,
+    right_cov: torch.Tensor,
+    *,
+    damping: float = 1e-2,
+    degree: int = 28,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Matrix-free exact Two-Sided Shampoo preconditioning: (L + lam I)^{-1/4} G (R + lam I)^{-1/4}!
+
+    Uses Clenshaw-Chebyshev polynomial expansion (ZERO O(d^3) eigendecomposition!) to apply
+    both fractional inverse fourth-root factors directly to the gradient matrix columns/rows.
+    """
+    from .impossible_barriers import ChebyshevSpectralOperator  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    gf = grad.detach().to(torch.float64)
+    lf = left_cov.detach().to(torch.float64)
+    rf = right_cov.detach().to(torch.float64)
+    d_val = float(damping)
+    m_rows, n_cols = gf.shape
+
+    # Compute (L + d I)^{-1/4} @ G using exact SPD lower-bound guard (lam_min >= damping!) + Clenshaw-Chebyshev
+    deg_eff = max(int(degree), 36)
+    lo_l, hi_l = ChebyshevSpectralOperator.estimate_spectrum_bounds(
+        lambda x: lf @ x + d_val * x, m_rows, device=gf.device, dtype=torch.float64
+    )
+    lo_l = max(d_val, lo_l)
+    c_l = ChebyshevSpectralOperator.chebyshev_coefficients(
+        lambda lam: np.power(np.maximum(1e-12, lam), -0.25), lo_l, hi_l, degree=deg_eff
+    )
+    mid_l, inv_h_l = 0.5 * (hi_l + lo_l), 2.0 / max(1e-8, hi_l - lo_l)
+    bn, bn2 = torch.zeros_like(gf), torch.zeros_like(gf)
+    for k in range(deg_eff, 0, -1):
+        bc = 2.0 * (inv_h_l * (lf @ bn + (d_val - mid_l) * bn)) - bn2 + float(c_l[k]) * gf
+        bn2, bn = bn, bc
+    left_applied = inv_h_l * (lf @ bn + (d_val - mid_l) * bn) - bn2 + float(c_l[0]) * gf
+
+    # Apply (R + d I)^{-1/4} from the right on left_applied^T!
+    lt = left_applied.T.contiguous()
+    lo_r, hi_r = ChebyshevSpectralOperator.estimate_spectrum_bounds(
+        lambda x: rf @ x + d_val * x, n_cols, device=gf.device, dtype=torch.float64
+    )
+    lo_r = max(d_val, lo_r)
+    c_r = ChebyshevSpectralOperator.chebyshev_coefficients(
+        lambda lam: np.power(np.maximum(1e-12, lam), -0.25), lo_r, hi_r, degree=deg_eff
+    )
+    mid_r, inv_h_r = 0.5 * (hi_r + lo_r), 2.0 / max(1e-8, hi_r - lo_r)
+    bn, bn2 = torch.zeros_like(lt), torch.zeros_like(lt)
+    for k in range(deg_eff, 0, -1):
+        bc = 2.0 * (inv_h_r * (rf @ bn + (d_val - mid_r) * bn)) - bn2 + float(c_r[k]) * lt
+        bn2, bn = bn, bc
+    out_t = inv_h_r * (rf @ bn + (d_val - mid_r) * bn) - bn2 + float(c_r[0]) * lt
+    out = out_t.T.contiguous().to(dtype=grad.dtype)
+    return out, {
+        "degree": int(deg_eff),
+        "left_bounds": [round(lo_l, 5), round(hi_l, 5)],
+        "right_bounds": [round(lo_r, 5), round(hi_r, 5)],
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }

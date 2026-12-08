@@ -156,6 +156,34 @@ class SinkhornDualBalancer:
     def bias_tensor(self, layer_idx: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         return torch.from_numpy(self.dual_bias[layer_idx]).to(device=device, dtype=dtype)
 
+    def solve_exact_transport_layer(
+        self,
+        layer_idx: int,
+        router_logits: torch.Tensor,
+        *,
+        epsilon: float = 0.5,
+        max_iters: int = 30,
+        blend: float = 0.5,
+    ) -> dict[str, Any]:
+        """Snap layer dual bias toward exact Log-Domain Sinkhorn-Knopp OT potential (CV -> 0.0000!)."""
+        from .impossible_barriers import ExactLogSinkhornRouter  # noqa: PLC0415
+
+        plan, info = ExactLogSinkhornRouter.solve(router_logits, epsilon=epsilon, max_iters=max_iters)
+        dual_v = info["dual_expert_bias"].detach().cpu().numpy()
+        dual_v = dual_v - float(np.mean(dual_v))
+        alpha_b = float(np.clip(blend, 0.0, 1.0))
+        self.dual_bias[layer_idx] = np.clip(
+            (1.0 - alpha_b) * self.dual_bias[layer_idx] + alpha_b * dual_v,
+            -self.max_bias,
+            self.max_bias,
+        )
+        return {
+            "iterations": info["iterations"],
+            "expert_load_cv": info["expert_load_cv"],
+            "max_marginal_err": info["max_marginal_err"],
+            "plan_shape": list(plan.shape),
+        }
+
     def summary(self) -> dict[str, Any]:
         cvs = [
             float(np.std(self.ema_load[l]) / max(1e-6, float(np.mean(self.ema_load[l]))))

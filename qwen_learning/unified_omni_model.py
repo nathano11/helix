@@ -70,6 +70,7 @@ _TOKENIZER_FILE_CANDIDATES = (
     "vocab.json",
     "merges.txt",
     "tokenizer.model",
+    "tiktoken.model",
     "chat_template.jinja",
 )
 
@@ -965,24 +966,72 @@ class UnifiedOmniBrainModel(nn.Module):
             return self.backbone.get_input_embeddings()(input_ids)
         return self.backbone.embed_tokens(input_ids)
 
+    def _build_ple_input_ids(
+        self,
+        *,
+        total_len: int,
+        batch_size: int,
+        device: torch.device,
+        input_ids: torch.Tensor | None,
+        spans: dict[str, tuple[int, int]],
+    ) -> torch.Tensor | None:
+        """Build `ple_input_ids` `(B, total_len)` for Qwen4 PLE models (`ple_layer_ids`).
+
+        Qwen4's `Qwen4MoeTextModel.forward` falls back to `self.reverse_embedding(inputs_embeds)`
+        (allocating `[B, T, vocab_size, d_model]` -> OOM + RuntimeError on sensory tokens!) whenever
+        `ple_layer_ids` is non-empty and both `input_ids` and `ple_input_ids` are None. Filling
+        sensory prefix slots with `eos_token_id` (treated as a segment boundary by Qwen4 PLE n-grams)
+        and text slots with the real `input_ids` avoids `reverse_embedding` cleanly with zero extra RAM.
+        """
+        bb_cfg = getattr(self.backbone, "config", None)
+        ple_ids = getattr(bb_cfg, "ple_layer_ids", None)
+        if not ple_ids:
+            text_cfg = getattr(bb_cfg, "text_config", None)
+            ple_ids = getattr(text_cfg, "ple_layer_ids", None)
+        if not ple_ids:
+            return None
+        raw_eos = getattr(bb_cfg, "eos_token_id", None)
+        if raw_eos is None:
+            raw_eos = getattr(getattr(bb_cfg, "text_config", None), "eos_token_id", None)
+        if isinstance(raw_eos, (list, tuple)) and raw_eos:
+            eos_id = int(raw_eos[0])
+        elif raw_eos is not None:
+            eos_id = int(raw_eos)
+        else:
+            eos_id = 0
+        ple = torch.full((int(batch_size), int(total_len)), eos_id, dtype=torch.long, device=device)
+        if input_ids is not None and "text" in spans:
+            t_s, t_e = spans["text"]
+            t_len = min(int(t_e - t_s), int(input_ids.shape[1]))
+            if t_len > 0:
+                ple[:, t_s : t_s + t_len] = input_ids[:, :t_len].to(device=device, dtype=torch.long)
+        return ple
+
     def _backbone_forward_embeds(
         self,
         inputs_embeds: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        ple_input_ids: torch.Tensor | None = None,
+        compute_logits: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Run ONE unified forward pass through the shared Prefrontal backbone, returning (hidden, logits, loss)."""
         b_dtype = next(self.backbone.parameters()).dtype
         emb = inputs_embeds.to(dtype=b_dtype)
         # HuggingFace CausalLM path (Qwen2.5 / Qwen4-35B-A3B / Llama / etc.)
         if hasattr(self.backbone, "model") and hasattr(self.backbone, "lm_head"):
-            core = self.backbone.model(
-                inputs_embeds=emb,
-                attention_mask=attention_mask,
-                use_cache=False,
-                return_dict=True,
-            )
+            model_kwargs: dict[str, Any] = {
+                "inputs_embeds": emb,
+                "attention_mask": attention_mask,
+                "use_cache": False,
+                "return_dict": True,
+            }
+            if ple_input_ids is not None:
+                model_kwargs["ple_input_ids"] = ple_input_ids.to(device=emb.device, dtype=torch.long)
+            core = self.backbone.model(**model_kwargs)
             hidden = core.last_hidden_state
+            if not compute_logits and labels is None:
+                return hidden, None, None
             logits = self.backbone.lm_head(hidden)
             loss = None
             if labels is not None:
@@ -995,7 +1044,15 @@ class UnifiedOmniBrainModel(nn.Module):
                 )
             return hidden, logits, loss
         # Lightweight test/custom transformer path
-        out = self.backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=labels)
+        if ple_input_ids is not None:
+            out = self.backbone(
+                inputs_embeds=emb,
+                attention_mask=attention_mask,
+                labels=labels,
+                ple_input_ids=ple_input_ids.to(device=emb.device, dtype=torch.long),
+            )
+        else:
+            out = self.backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=labels)
         return out["hidden_states"], out["logits"], out.get("loss")
 
     def _build_unified_inputs_with_aux(
@@ -1101,6 +1158,15 @@ class UnifiedOmniBrainModel(nn.Module):
 
         fused = torch.cat(segments, dim=1)
         attn_mask = torch.ones((b_sz, int(fused.shape[1])), dtype=torch.long, device=dev)
+        ple_ids = self._build_ple_input_ids(
+            total_len=int(fused.shape[1]),
+            batch_size=b_sz,
+            device=dev,
+            input_ids=input_ids,
+            spans=spans,
+        )
+        if ple_ids is not None:
+            aux["ple_input_ids"] = ple_ids
         fused_labels = None
         if labels is not None:
             if prefix_len > 0:
@@ -1153,6 +1219,7 @@ class UnifiedOmniBrainModel(nn.Module):
         number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         decode_modalities: bool = True,
+        compute_logits: bool = True,
         apply_wild_cortex: bool = False,
         wild_skill: str | None = None,
         phase_hint: torch.Tensor | None = None,
@@ -1170,7 +1237,13 @@ class UnifiedOmniBrainModel(nn.Module):
             number_features=number_features,
             labels=labels,
         )
-        hidden, lm_logits, lm_loss = self._backbone_forward_embeds(fused_emb, attn_mask, fused_labels)
+        hidden, lm_logits, lm_loss = self._backbone_forward_embeds(
+            fused_emb,
+            attn_mask,
+            fused_labels,
+            ple_input_ids=aux.get("ple_input_ids"),
+            compute_logits=compute_logits,
+        )
         h_f32 = hidden.float()
         h_pool = h_f32.mean(dim=1)
 
@@ -1248,6 +1321,7 @@ class UnifiedOmniBrainModel(nn.Module):
             input_ids=input_ids.to(dev) if input_ids is not None else None,
             number_features=nf,
             decode_modalities=False,
+            compute_logits=False,
             apply_wild_cortex=True,
             wild_skill="math",
         )
@@ -1547,7 +1621,9 @@ class UnifiedOmniBrainModel(nn.Module):
             audio_pcm=pcm_mono,
             music_pcm=pcm_music,
         )
-        hidden, _logits, _ = self._backbone_forward_embeds(fused, attn_mask, None)
+        hidden, _logits, _ = self._backbone_forward_embeds(
+            fused, attn_mask, None, ple_input_ids=aux.get("ple_input_ids"), compute_logits=False
+        )
         h_f32 = hidden.float()
         h_pool = h_f32.mean(dim=1)
         route = self.cortex.route(h_pool)
@@ -1671,7 +1747,7 @@ class UnifiedOmniBrainModel(nn.Module):
         else:
             text_in = prompt
         ids = tokenizer(text_in, return_tensors="pt", add_special_tokens=False).input_ids.to(dev)
-        fused_emb, attn_mask, _lbl, spans = self.build_unified_inputs(
+        fused_emb, attn_mask, _lbl, spans, aux = self._build_unified_inputs_with_aux(
             input_ids=ids,
             rgb_images=rgb_images.to(dev) if rgb_images is not None else None,
             video_frames=video_frames.to(dev) if video_frames is not None else None,
@@ -1680,8 +1756,11 @@ class UnifiedOmniBrainModel(nn.Module):
             music_pcm=music_pcm.to(dev) if music_pcm is not None else None,
             spatial_3d=spatial_3d.to(dev) if spatial_3d is not None else None,
         )
+        ple_ids = aux.get("ple_input_ids")
         # 1. Unified sensory+text forward pass for routing & native media decoding
-        h_prefill, _logits, _ = self._backbone_forward_embeds(fused_emb, attn_mask, None)
+        h_prefill, _logits, _ = self._backbone_forward_embeds(
+            fused_emb, attn_mask, None, ple_input_ids=ple_ids, compute_logits=False
+        )
         h_pool = h_prefill.float().mean(dim=1)
         route = self.cortex.route(h_pool)
         lobe_idx = int(route["lobe_logits"][0].argmax().item())
@@ -1708,7 +1787,19 @@ class UnifiedOmniBrainModel(nn.Module):
             gen_kwargs["temperature"] = None
             gen_kwargs["top_p"] = None
             gen_kwargs["top_k"] = None
-        gen_ids = self.backbone.generate(**gen_kwargs)
+        if ple_ids is not None:
+            gen_ids = self._generate_with_ple(
+                fused_emb=fused_emb.to(dtype=b_dtype),
+                attention_mask=attn_mask,
+                ple_input_ids=ple_ids.to(device=dev, dtype=torch.long),
+                max_new_tokens=int(eff_max_new),
+                do_sample=sample_flag,
+                temperature=gen_kwargs.get("temperature"),
+                top_p=gen_kwargs.get("top_p"),
+                eos_token_id=tokenizer.eos_token_id,
+            )
+        else:
+            gen_ids = self.backbone.generate(**gen_kwargs)
         text_out = tokenizer.decode(gen_ids[0], skip_special_tokens=True).strip()
         eff_oc = oc if oc is not None else OmniGenerationControls()
         rgb_out = self.imagine_to_rgb(
@@ -1754,6 +1845,94 @@ class UnifiedOmniBrainModel(nn.Module):
             out_dict["omni_controls_applied"] = media_pack["controls_applied"]
         return out_dict
 
+    @torch.no_grad()
+    def _generate_with_ple(
+        self,
+        *,
+        fused_emb: torch.Tensor,
+        attention_mask: torch.Tensor,
+        ple_input_ids: torch.Tensor,
+        max_new_tokens: int,
+        do_sample: bool,
+        temperature: float | None,
+        top_p: float | None,
+        eos_token_id: int | list[int] | tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """PLE-safe prefill + autoregressive decode loop for Qwen4-35B-A3B.
+
+        Stock `GenerationMixin.generate(inputs_embeds=..., ple_input_ids=...)` keeps forwarding
+        the full-length `ple_input_ids` on single-token decode steps. Prefilling once with
+        `inputs_embeds + ple_input_ids` and stepping with `input_ids=(1, 1)` + cache avoids
+        both `reverse_embedding` OOM and decode-step PLE length mismatches.
+        """
+        import inspect as _inspect  # noqa: PLC0415
+
+        dev = fused_emb.device
+        eos_set: set[int] = set()
+        if isinstance(eos_token_id, (list, tuple)):
+            eos_set = {int(x) for x in eos_token_id if x is not None}
+        elif eos_token_id is not None:
+            eos_set = {int(eos_token_id)}
+        if max_new_tokens <= 0:
+            return torch.empty((1, 0), dtype=torch.long, device=dev)
+
+        fwd_params = set(_inspect.signature(self.backbone.forward).parameters.keys())
+        cache_arg = "past_key_values" if "past_key_values" in fwd_params else ("cache" if "cache" in fwd_params else "past_key_values")
+
+        def _pick_token(logits_1d: torch.Tensor) -> int:
+            if not do_sample:
+                return int(torch.argmax(logits_1d).item())
+            scaled = logits_1d / max(1e-3, float(temperature or 0.6))
+            if top_p is not None and 0.0 < float(top_p) < 1.0:
+                sorted_lg, sorted_idx = torch.sort(scaled, descending=True)
+                cum_p = torch.cumsum(torch.softmax(sorted_lg, dim=-1), dim=-1)
+                drop = cum_p > float(top_p)
+                drop[0] = False
+                sorted_lg = sorted_lg.masked_fill(drop, float("-inf"))
+                probs = torch.softmax(sorted_lg, dim=-1)
+                sampled = int(torch.multinomial(probs, num_samples=1).item())
+                return int(sorted_idx[sampled].item())
+            probs = torch.softmax(scaled, dim=-1)
+            return int(torch.multinomial(probs, num_samples=1).item())
+
+        out = self.backbone(
+            inputs_embeds=fused_emb,
+            attention_mask=attention_mask,
+            ple_input_ids=ple_input_ids,
+            use_cache=True,
+            return_dict=True,
+        )
+        logits_0 = out["logits"] if isinstance(out, dict) else out.logits
+        past = (out.get("past_key_values") or out.get("cache")) if isinstance(out, dict) else (
+            getattr(out, "past_key_values", None) or getattr(out, "cache", None)
+        )
+        cur_mask = attention_mask
+        generated: list[int] = []
+        tok_id = _pick_token(logits_0[0, -1].float())
+        generated.append(tok_id)
+
+        for _ in range(max_new_tokens - 1):
+            if tok_id in eos_set:
+                break
+            next_ids = torch.tensor([[tok_id]], dtype=torch.long, device=dev)
+            cur_mask = torch.cat([cur_mask, torch.ones((1, 1), dtype=cur_mask.dtype, device=dev)], dim=1)
+            step_kw: dict[str, Any] = {
+                "input_ids": next_ids,
+                "attention_mask": cur_mask,
+                "use_cache": True,
+                "return_dict": True,
+            }
+            if past is not None:
+                step_kw[cache_arg] = past
+            out = self.backbone(**step_kw)
+            logits_s = out["logits"] if isinstance(out, dict) else out.logits
+            past = (out.get("past_key_values") or out.get("cache")) if isinstance(out, dict) else (
+                getattr(out, "past_key_values", None) or getattr(out, "cache", None)
+            )
+            tok_id = _pick_token(logits_s[0, -1].float())
+            generated.append(tok_id)
+        return torch.tensor([generated], dtype=torch.long, device=dev)
+
     def init_4m_cache(self, device: torch.device | str | None = None) -> Blackwell4MHadamardCache:
         """Initialize or reset the built-in 4,194,304-token Hadamard K4/V2 + XNOR-POPCNT cache."""
         return self.context_4m.reset_cache(device=device)
@@ -1782,6 +1961,7 @@ class UnifiedOmniBrainModel(nn.Module):
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
             decode_modalities=False,
+            compute_logits=False,
         )
         info = self.context_4m.append_hidden(out["hidden_states"], start_pos=start_pos)
         info["modality_spans"] = out["modality_spans"]
@@ -1813,6 +1993,7 @@ class UnifiedOmniBrainModel(nn.Module):
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
             decode_modalities=False,
+            compute_logits=False,
         )
         enriched, tel = self.context_4m.attend_hidden(
             out["hidden_states"],
@@ -2047,7 +2228,20 @@ class UnifiedOmniBrainModel(nn.Module):
             rvq_vocab=int(cfg_raw.get("rvq_vocab", 256)),
             enable_wild_cortex=bool(cfg_raw.get("enable_wild_cortex", True)),
         )
-        model = cls(backbone, cfg).to(device)
+        model = cls(backbone, cfg)
+        target_dev = torch.device(device)
+        bb_params = list(backbone.parameters())
+        if bb_params and bb_params[0].device == target_dev:
+            # Avoid walking 100+ GiB live backbones (e.g. Qwen4-35B-A3B on GB10) when already on target_dev!
+            for c_name, c_mod in model.named_children():
+                if c_name != "backbone":
+                    c_mod.to(target_dev)
+            for _pn, p_val in model.named_parameters(recurse=False):
+                p_val.data = p_val.data.to(target_dev)
+            for _bn, b_val in model.named_buffers(recurse=False):
+                b_val.data = b_val.data.to(target_dev)
+        else:
+            model = model.to(target_dev)
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"

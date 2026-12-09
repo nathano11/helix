@@ -16,11 +16,13 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -950,9 +952,9 @@ def train_unified_omni_joint(
             zt = BatchedMultimodalVectorizer.forward_omni_batched(
                 omni, batch_ev, include_vision=False, include_audio=False, include_spatial=False, include_labels=False, decode_modalities=False
             )["joint_embed"]
-            zv = omni.forward_omni(rgb_images=batch_ev.rgb_images, decode_modalities=False)["joint_embed"]
-            za = omni.forward_omni(audio_mel=batch_ev.audio_mel, decode_modalities=False)["joint_embed"]
-            zg = omni.forward_omni(spatial_3d=batch_ev.spatial_3d, decode_modalities=False)["joint_embed"]
+            zv = omni.forward_omni(rgb_images=batch_ev.rgb_images, decode_modalities=False, compute_logits=False)["joint_embed"]
+            za = omni.forward_omni(audio_mel=batch_ev.audio_mel, decode_modalities=False, compute_logits=False)["joint_embed"]
+            zg = omni.forward_omni(spatial_3d=batch_ev.spatial_3d, decode_modalities=False, compute_logits=False)["joint_embed"]
             n_ev = len(items)
             gt = torch.arange(n_ev, device=device)
             r1_tv = float(((zt @ zv.T).argmax(-1) == gt).float().mean().item())
@@ -1063,9 +1065,9 @@ def train_unified_omni_joint(
             )
             zt_m = out_txt["joint_embed"]
             h_txt_pool = out_txt["pooled_hidden"]
-            zv_m = omni.forward_omni(rgb_images=batch.rgb_images, decode_modalities=False)["joint_embed"]
-            za_m = omni.forward_omni(audio_mel=batch.audio_mel, decode_modalities=False)["joint_embed"]
-            zg_m = omni.forward_omni(spatial_3d=batch.spatial_3d, decode_modalities=False)["joint_embed"]
+            zv_m = omni.forward_omni(rgb_images=batch.rgb_images, decode_modalities=False, compute_logits=False)["joint_embed"]
+            za_m = omni.forward_omni(audio_mel=batch.audio_mel, decode_modalities=False, compute_logits=False)["joint_embed"]
+            zg_m = omni.forward_omni(spatial_3d=batch.spatial_3d, decode_modalities=False, compute_logits=False)["joint_embed"]
             loss_nce = (
                 symmetric_infonce_loss(zt_m, zv_m, omni.logit_scale)
                 + symmetric_infonce_loss(zt_m, za_m, omni.logit_scale)
@@ -1287,11 +1289,11 @@ def train_4m_context_bridge(
                 mel = it["mel"].unsqueeze(0).to(device)
                 geo = it["geo"].unsqueeze(0).to(device)
                 h_mm = omni.forward_omni(
-                    input_ids=ids, rgb_images=rgb, audio_mel=mel, spatial_3d=geo, decode_modalities=False
+                    input_ids=ids, rgb_images=rgb, audio_mel=mel, spatial_3d=geo, decode_modalities=False, compute_logits=False
                 )["pooled_hidden"][0].detach()  # (D,)
                 # Query cue: Vision+Audio sensory cue WITHOUT text (forces genuine cross-modal 4M recall!)
                 h_cue = omni.forward_omni(
-                    rgb_images=rgb, audio_mel=mel, decode_modalities=False
+                    rgb_images=rgb, audio_mel=mel, decode_modalities=False, compute_logits=False
                 )["pooled_hidden"][0].detach()  # (D,)
                 dst.append({
                     "cid": it["cid"],
@@ -1434,6 +1436,30 @@ def _resolve_backbone_dtype(dtype_name: str, device: torch.device) -> torch.dtyp
     return torch.bfloat16 if device.type == "cuda" else torch.float32
 
 
+def _should_trust_remote_code(model_ref: str, explicit_flag: bool = False) -> bool:
+    """Enable `trust_remote_code` when explicitly requested or when a local dir ships custom tokenizer/model `.py`."""
+    if explicit_flag:
+        return True
+    p = Path(model_ref)
+    if not p.is_dir():
+        return False
+    for pattern in ("tokenization_*.py", "encoding_*.py", "modeling_*.py", "configuration_*.py"):
+        if any(p.glob(pattern)):
+            return True
+    return False
+
+
+def _has_ngram_embedding_shards(ckpt_dir: Path) -> bool:
+    idx_p = ckpt_dir / "model.safetensors.index.json"
+    if not idx_p.is_file():
+        return False
+    try:
+        wmap = json.loads(idx_p.read_text(encoding="utf-8")).get("weight_map", {}) or {}
+        return any("ngram_embedding.shard_" in str(k) for k in wmap)
+    except Exception:
+        return False
+
+
 def _load_backbone_direct(
     auto_model_cls: Any,
     model_ref: str,
@@ -1441,20 +1467,52 @@ def _load_backbone_direct(
     local_only: bool,
     dtype: torch.dtype,
     device: torch.device,
+    trust_remote_code: bool = False,
 ) -> nn.Module:
-    """Stream HF CausalLM shards directly onto `device` to avoid 2x CPU+GPU doubling on GB10 unified RAM."""
+    """Stream HF CausalLM shards directly onto `device` to avoid 2x CPU+GPU doubling on GB10 unified RAM.
+
+    For local sharded checkpoints on CUDA (especially Qwen4-35B-A3B-HF's 38.15 GiB 128-shard PLE
+    n-gram embedding), installs `scripts/ngram_loader.py` (`backend="pread"`, allocator warmup off,
+    in-place CUDA shard fusion) and cryptographically verifies fused shards via `verify_fused`.
+    """
     kwargs: dict[str, Any] = {
         "local_files_only": bool(local_only),
         "dtype": dtype,
         "low_cpu_mem_usage": True,
     }
+    if trust_remote_code:
+        kwargs["trust_remote_code"] = True
+
     if device.type == "cuda":
         dev_idx = 0 if device.index is None else int(device.index)
+        dev_str = f"cuda:{dev_idx}"
+        ckpt_dir = Path(model_ref) if Path(model_ref).is_dir() else None
+        has_index = bool(ckpt_dir is not None and (ckpt_dir / "model.safetensors.index.json").is_file())
+        has_ngram = bool(ckpt_dir is not None and _has_ngram_embedding_shards(ckpt_dir))
+
+        ngram_mod = None
+        if has_index:
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            try:
+                import ngram_loader as _ngram_loader  # noqa: PLC0415
+
+                ngram_mod = _ngram_loader
+            except ImportError:
+                ngram_mod = None
+
         try:
             import accelerate  # noqa: F401, PLC0415
 
-            kwargs["device_map"] = {"": dev_idx}
-            bb = auto_model_cls.from_pretrained(model_ref, **kwargs)
+            kwargs["device_map"] = {"": dev_str if ngram_mod is not None else dev_idx}
+            if ngram_mod is not None and ckpt_dir is not None:
+                with ngram_mod.install(dev_str, checkpoint_dir=ckpt_dir, safetensors_backend="pread"):
+                    bb = auto_model_cls.from_pretrained(model_ref, **kwargs)
+                if has_ngram and hasattr(ngram_mod, "verify_fused"):
+                    ngram_mod.verify_fused(bb, ckpt_dir)
+            else:
+                bb = auto_model_cls.from_pretrained(model_ref, **kwargs)
             try:
                 from accelerate.hooks import remove_hook_from_module  # noqa: PLC0415
 
@@ -1474,10 +1532,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", default="state/release/helix-unified-omni-1.5b")
     parser.add_argument("--backbone-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Backbone weight precision (auto=bf16 on CUDA, fp32 on CPU)")
     parser.add_argument("--ce-chunk-size", type=int, default=256, help="Chunk size for ChunkedVocabCrossEntropy (saves GBs on 152k-248k Qwen vocabs)")
-    parser.add_argument("--omni-batch-size", type=int, default=0, help="Concepts per joint step (0 = all 12 concepts; set 4-6 if memory is tight)")
+    parser.add_argument("--omni-batch-size", type=int, default=0, help="Concepts per joint step (0 = all 12 concepts; set 2-6 on 103 GiB Qwen4-35B-A3B)")
     parser.add_argument("--bridge-4m-steps", type=int, default=120, help="Needle-in-4M bridge training steps")
     parser.add_argument("--export-full-backbone", choices=("auto", "always", "never"), default="auto", help="Whether to pack backbone weights alongside cortical weights (auto: <=2.5B)")
     parser.add_argument("--grad-checkpoint-backbone", action="store_true", help="Enable non-reentrant gradient checkpointing on frozen large (14B/35B) backbones")
+    parser.add_argument("--trust-remote-code", action="store_true", help="Pass trust_remote_code=True to AutoTokenizer/AutoModel (auto-enabled for local custom tokenizer .py dirs)")
     parser.add_argument("--allow-hub-download", action="store_true", help="Allow HuggingFace Hub downloads when --backbone-dir is a repo ID")
     parser.add_argument("--skip-backbone-sft", action="store_true")
     parser.add_argument("--reuse-trained-backbone", action="store_true")
@@ -1536,8 +1595,12 @@ def main() -> int:
             if meta_p.exists():
                 gnfs_v2_peak = json.loads(meta_p.read_text(encoding="utf-8"))
 
-    print(f"[2/5] Loading Prefrontal Backbone {model_label} (dtype={bb_dtype}) on {dev_name}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_ref, local_files_only=local_only)
+    trust_rc = _should_trust_remote_code(model_ref, bool(args.trust_remote_code))
+    print(f"[2/5] Loading Prefrontal Backbone {model_label} (dtype={bb_dtype}, trust_remote_code={trust_rc}) on {dev_name}...", flush=True)
+    tok_kw: dict[str, Any] = {"local_files_only": local_only}
+    if trust_rc:
+        tok_kw["trust_remote_code"] = True
+    tokenizer = AutoTokenizer.from_pretrained(model_ref, **tok_kw)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     backbone = _load_backbone_direct(
@@ -1546,8 +1609,12 @@ def main() -> int:
         local_only=local_only,
         dtype=bb_dtype,
         device=dev,
+        trust_remote_code=trust_rc,
     )
     backbone.eval()
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
     if args.grad_checkpoint_backbone and hasattr(backbone, "gradient_checkpointing_enable"):
         try:
             backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -1744,7 +1811,14 @@ def main() -> int:
         d_model=d_model,
         max_context_tokens=4_194_304,
     )
-    omni = UnifiedOmniBrainModel(backbone, cfg).to(dev)
+    omni = UnifiedOmniBrainModel(backbone, cfg)
+    for c_name, c_mod in omni.named_children():
+        if c_name != "backbone":
+            c_mod.to(dev)
+    for _pn, p_val in omni.named_parameters(recurse=False):
+        p_val.data = p_val.data.to(dev)
+    for _bn, b_val in omni.named_buffers(recurse=False):
+        b_val.data = b_val.data.to(dev)
     out_dir = Path(args.out_dir).expanduser()
 
     if args.attach_4m_existing and (out_dir / "omni_cortical_modules_bf16.safetensors").is_file():
@@ -1779,9 +1853,17 @@ def main() -> int:
             batch_size=max(0, int(args.omni_batch_size)),
         )
 
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+
     # Train Native4MContextModule on live 4,194,304-position Needle-in-4M Multimodal Retrieval!
     bridge_4m_rep = train_4m_context_bridge(omni, tokenizer, steps=max(1, int(args.bridge_4m_steps)), lr=1.5e-3, device=dev)
     print(f"  [4m-bridge] frozen_eval: {bridge_4m_rep['frozen_eval_before']} -> {bridge_4m_rep['frozen_eval_after']}", flush=True)
+
+    gc.collect()
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
 
     bb_param_count = int(sum(p.numel() for p in backbone.parameters()))
     if args.export_full_backbone == "always":
@@ -1796,6 +1878,14 @@ def main() -> int:
         include_full_backbone=include_full,
         export_nvfp4_cortical=True,
     )
+    # Preserve custom local tokenizer assets (e.g., Qwen4 tiktoken.model + tokenization_qwen4.py + encoding_qwen4.py)
+    src_model_dir = Path(model_ref)
+    if src_model_dir.is_dir():
+        for pat in ("tokenization_*.py", "encoding_*.py", "tiktoken.model"):
+            for asset in src_model_dir.glob(pat):
+                dst_asset = out_dir / asset.name
+                if asset.is_file() and not dst_asset.exists():
+                    shutil.copy2(asset, dst_asset)
 
     # Disable training gradient checkpointing before KV-cached inference verification!
     if hasattr(backbone, "gradient_checkpointing_disable"):
@@ -1904,8 +1994,8 @@ def main() -> int:
     reloaded.eval()
     with torch.no_grad():
         ids_chk = tokenizer("Verify single unified omni checkpoint.", return_tensors="pt").input_ids.to(dev)
-        o1 = omni.forward_omni(input_ids=ids_chk, rgb_images=sample_rgb.to(dev), decode_modalities=False)
-        o2 = reloaded.forward_omni(input_ids=ids_chk, rgb_images=sample_rgb.to(dev), decode_modalities=False)
+        o1 = omni.forward_omni(input_ids=ids_chk, rgb_images=sample_rgb.to(dev), decode_modalities=False, compute_logits=False)
+        o2 = reloaded.forward_omni(input_ids=ids_chk, rgb_images=sample_rgb.to(dev), decode_modalities=False, compute_logits=False)
         reload_cos = float(F.cosine_similarity(o1["joint_embed"].reshape(-1), o2["joint_embed"].reshape(-1), dim=0).item())
 
     nat_media = gen_res.get("native_media") or {}

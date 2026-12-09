@@ -1291,6 +1291,7 @@ class BatchedMultimodalVectorizer:
         attention_mask: torch.Tensor,
         labels: torch.Tensor | None,
         *,
+        ple_input_ids: torch.Tensor | None = None,
         use_chunked_ce: bool = True,
         ce_chunk_size: int = 256,
         lm_loss_mode: str = "per_token",
@@ -1302,17 +1303,28 @@ class BatchedMultimodalVectorizer:
 
         # Path A: HuggingFace CausalLM (`backbone.model` + `backbone.lm_head`)
         if hasattr(backbone, "model") and hasattr(backbone, "lm_head"):
-            core = backbone.model(
-                inputs_embeds=emb,
-                attention_mask=attention_mask,
-                use_cache=False,
-                return_dict=True,
-            )
+            model_kw: dict[str, Any] = {
+                "inputs_embeds": emb,
+                "attention_mask": attention_mask,
+                "use_cache": False,
+                "return_dict": True,
+            }
+            if ple_input_ids is not None:
+                model_kw["ple_input_ids"] = ple_input_ids.to(device=emb.device, dtype=torch.long)
+            core = backbone.model(**model_kw)
             hidden = core.last_hidden_state
             lm_head = backbone.lm_head
         else:
             # Path B: Lightweight/custom transformer returning dict{"hidden_states", ...}
-            out = backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=None)
+            if ple_input_ids is not None:
+                out = backbone(
+                    inputs_embeds=emb,
+                    attention_mask=attention_mask,
+                    labels=None,
+                    ple_input_ids=ple_input_ids.to(device=emb.device, dtype=torch.long),
+                )
+            else:
+                out = backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=None)
             hidden = out["hidden_states"]
             lm_head = getattr(backbone, "lm_head", None)
 
@@ -1400,6 +1412,7 @@ class BatchedMultimodalVectorizer:
             fused_emb,
             attn_mask,
             fused_labels,
+            ple_input_ids=aux.get("ple_input_ids"),
             use_chunked_ce=use_chunked_ce,
             ce_chunk_size=ce_chunk_size,
             lm_loss_mode=lm_loss_mode,

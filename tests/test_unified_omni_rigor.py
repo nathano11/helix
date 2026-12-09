@@ -787,3 +787,240 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
         assert b4m["frozen_eval_after"]["query_position"] == 4_194_300
 
 
+def test_qwen4_ple_input_ids_no_reverse_embedding_and_ngram_loader_wiring() -> None:
+    """Lock in Qwen4-35B-A3B-HF PLE safety: `ple_input_ids` MUST always accompany `inputs_embeds`
+    (never triggering OOM `reverse_embedding`), `generate_omni` MUST use PLE-safe prefill+step loop,
+    and `_load_backbone_direct` MUST install `ngram_loader` (`pread`) + `verify_fused` on sharded CUDA dirs!"""
+    import importlib.util
+    import types as _types
+    from qwen_learning.blackwell_trainer_turbo import BatchedMultimodalVectorizer, pad_multimodal_batch
+
+    class _MockQwen4Config:
+        hidden_size = 128
+        vocab_size = 256
+        ple_layer_ids = [2]
+        eos_token_id = 250  # stands in for Qwen4's 248044 EOS segment boundary!
+
+    class _MockQwen4Core(torch.nn.Module):
+        def __init__(self, d_model: int = 128, vocab_size: int = 256) -> None:
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(vocab_size, d_model)
+            self.proj = torch.nn.Linear(d_model, d_model)
+            self.seen_ple: list[torch.Tensor] = []
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            attention_mask=None,
+            ple_input_ids=None,
+            use_cache=False,
+            return_dict=True,
+            past_key_values=None,
+        ):
+            if input_ids is None and ple_input_ids is None:
+                raise RuntimeError("Qwen4 reverse_embedding OOM triggered: ple_input_ids missing!")
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+                ple_eff = input_ids
+            else:
+                assert ple_input_ids is not None
+                assert tuple(ple_input_ids.shape) == tuple(inputs_embeds.shape[:2])
+                ple_eff = ple_input_ids
+                self.seen_ple.append(ple_input_ids.detach().cpu())
+            h = torch.tanh(self.proj(inputs_embeds))
+            return _types.SimpleNamespace(
+                last_hidden_state=h,
+                past_key_values=("kv", int(ple_eff.shape[1])),
+            )
+
+    class _MockQwen4CausalLM(torch.nn.Module):
+        def __init__(self, d_model: int = 128, vocab_size: int = 256) -> None:
+            super().__init__()
+            self.config = _MockQwen4Config()
+            self.model = _MockQwen4Core(d_model=d_model, vocab_size=vocab_size)
+            self.lm_head = torch.nn.Linear(d_model, vocab_size, bias=False)
+            self.decode_step_calls: list[tuple[bool, bool, tuple[int, ...] | None]] = []
+
+        def get_input_embeddings(self):
+            return self.model.embed_tokens
+
+        def forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            attention_mask=None,
+            ple_input_ids=None,
+            use_cache=False,
+            return_dict=True,
+            past_key_values=None,
+        ):
+            self.decode_step_calls.append((
+                inputs_embeds is not None,
+                ple_input_ids is not None,
+                tuple(input_ids.shape) if input_ids is not None else None,
+            ))
+            core = self.model(
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                ple_input_ids=ple_input_ids,
+                use_cache=use_cache,
+                return_dict=return_dict,
+                past_key_values=past_key_values,
+            )
+            lg = self.lm_head(core.last_hidden_state)
+            lg[..., 250] = -1e9  # prevent random EOS termination on step 0
+            return _types.SimpleNamespace(
+                logits=lg,
+                past_key_values=core.past_key_values,
+            )
+
+        def generate(self, **kwargs):
+            raise AssertionError("Stock backbone.generate() MUST NOT be used on Qwen4 PLE backbones!")
+
+    bb = _MockQwen4CausalLM(d_model=128, vocab_size=256)
+    tok = _TinyTokenizer()
+    tok.eos_token_id = 250
+    cfg = UnifiedOmniConfig(
+        backbone_name_or_path="unsloth/Qwen4-35B-A3B",
+        backbone_model_name="unsloth/Qwen4-35B-A3B",
+        backbone_revision="test",
+        d_model=128,
+        image_size=32,
+        patch_size=16,
+        video_default_frames=4,
+        audio_out_frames=16,
+        music_out_frames=24,
+        spatial_num_points=16,
+    )
+    omni = UnifiedOmniBrainModel(bb, cfg)
+    omni.eval()
+
+    ids = torch.tensor([[5, 11, 19, 29]], dtype=torch.long)
+    rgb = torch.rand(1, 3, 32, 32)
+    mel = torch.randn(1, 16, 80)
+    geo = torch.randn(1, 16, 6)
+
+    # 1. `forward_omni` with `compute_logits=False` skips lm_head AND populates exact PLE EOS-prefix + real text IDs!
+    with torch.no_grad():
+        o = omni.forward_omni(
+            input_ids=ids, rgb_images=rgb, audio_mel=mel, spatial_3d=geo, decode_modalities=False, compute_logits=False
+        )
+    assert o["lm_logits"] is None
+    assert bb.model.seen_ple, "Expected ple_input_ids to be forwarded to Qwen4 model!"
+    ple0 = bb.model.seen_ple[-1]
+    t_s, t_e = o["modality_spans"]["text"]
+    assert (ple0[:, :t_s] == 250).all(), "Sensory prefix slots MUST carry Qwen4 EOS boundary token!"
+    assert torch.equal(ple0[:, t_s:t_e], ids), "Text slots MUST carry exact text input_ids!"
+
+    # 2. `perceive_media`, `perceive_math_integer`, `remember_in_4m_context`, `attend_4m_context` all pass PLE cleanly!
+    with torch.no_grad():
+        pm = omni.perceive_media(video_frames=torch.rand(1, 4, 3, 32, 32), audio_pcm=torch.randn(1, 2, 3200) * 0.2)
+        assert pm["ok"] is True
+        p8192 = omni.perceive_math_integer((1 << 8191) + 22628 * 3 + 1, input_ids=ids)
+        assert torch.isfinite(p8192["pooled_hidden"]).all()
+        omni.init_4m_cache()
+        _ = omni.remember_in_4m_context(input_ids=ids, rgb_images=rgb, start_pos=0)
+        att = omni.attend_4m_context(input_ids=ids, rgb_images=rgb, position=4_194_300, tile_size=16)
+        assert torch.isfinite(att["enriched_hidden"]).all()
+
+    # 3. `BatchedMultimodalVectorizer.forward_omni_batched` forwards `ple_input_ids` cleanly with ChunkedVocabCE!
+    item = {
+        "input_ids": ids[0],
+        "labels": torch.tensor([-100, -100, 19, 29], dtype=torch.long),
+        "rgb": rgb[0],
+        "mel": mel[0],
+        "geo": geo[0],
+        "lobe_idx": 0,
+        "arm_idx": 0,
+        "ctrl": [0.5, 0.4, 0.6, 0.5],
+    }
+    batch = pad_multimodal_batch([item, item], pad_token_id=250)
+    with torch.no_grad():
+        bo = BatchedMultimodalVectorizer.forward_omni_batched(omni, batch, decode_modalities=False, use_chunked_ce=True)
+    assert bo["lm_loss"] is not None and torch.isfinite(bo["lm_loss"]).all()
+
+    # 4. `generate_omni` uses `_generate_with_ple` (prefill with inputs_embeds+ple_input_ids, step 1+ with input_ids (1,1))!
+    bb.decode_step_calls.clear()
+    gen = omni.generate_omni(tok, "Qwen4 PLE test", rgb_images=rgb, max_new_tokens=4)
+    assert len(bb.decode_step_calls) >= 2
+    assert bb.decode_step_calls[0] == (True, True, None)  # prefill: inputs_embeds + ple_input_ids
+    assert bb.decode_step_calls[1] == (False, False, (1, 1))  # decode step: pure input_ids (1, 1)
+    assert isinstance(gen["text"], str)
+
+    # 5. Trainer `_should_trust_remote_code` & `_load_backbone_direct` `ngram_loader` (`pread`) + `verify_fused` wiring!
+    spec = importlib.util.spec_from_file_location(
+        "train_unified_omni_rtx5090_q4", REPO_ROOT / "scripts" / "train_unified_omni_rtx5090.py"
+    )
+    assert spec is not None and spec.loader is not None
+    trainer_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trainer_mod)
+
+    with tempfile.TemporaryDirectory() as td:
+        q4_dir = Path(td) / "Qwen4-35B-A3B-HF"
+        q4_dir.mkdir()
+        assert trainer_mod._should_trust_remote_code(str(q4_dir), False) is False
+        (q4_dir / "tokenization_qwen4.py").write_text("# mock tokenizer\n", encoding="utf-8")
+        assert trainer_mod._should_trust_remote_code(str(q4_dir), False) is True
+        (q4_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "s0.safetensors"}}),
+            encoding="utf-8",
+        )
+
+        events: list[tuple[str, Any]] = []
+
+        class _Ctx:
+            def __enter__(self):
+                events.append(("enter", True))
+                return self
+
+            def __exit__(self, *a):
+                events.append(("exit", True))
+                return False
+
+        fake_ngram = _types.ModuleType("ngram_loader")
+        fake_ngram.install = lambda dev_s, checkpoint_dir=None, safetensors_backend="pread": (
+            events.append(("install", (dev_s, str(checkpoint_dir), safetensors_backend))) or _Ctx()
+        )
+        fake_ngram.verify_fused = lambda m, d: events.append(("verify_fused", str(d))) or True
+        fake_acc = _types.ModuleType("accelerate")
+        fake_hooks = _types.ModuleType("accelerate.hooks")
+        fake_hooks.remove_hook_from_module = lambda m, recurse=True: events.append(("remove_hook", bool(recurse)))
+
+        class _FakeAutoModelQ4:
+            last_kwargs: dict = {}
+
+            @classmethod
+            def from_pretrained(cls, ref, **kw):
+                cls.last_kwargs = dict(kw)
+                events.append(("from_pretrained", ref))
+                return torch.nn.Linear(4, 4)
+
+        saved = {k: sys.modules.get(k) for k in ("ngram_loader", "accelerate", "accelerate.hooks")}
+        sys.modules["ngram_loader"] = fake_ngram
+        sys.modules["accelerate"] = fake_acc
+        sys.modules["accelerate.hooks"] = fake_hooks
+        try:
+            _ = trainer_mod._load_backbone_direct(
+                _FakeAutoModelQ4,
+                str(q4_dir),
+                local_only=True,
+                dtype=torch.bfloat16,
+                device=torch.device("cuda:0"),
+                trust_remote_code=True,
+            )
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        assert _FakeAutoModelQ4.last_kwargs["device_map"] == {"": "cuda:0"}
+        assert _FakeAutoModelQ4.last_kwargs["trust_remote_code"] is True
+        assert [e[0] for e in events] == ["install", "enter", "from_pretrained", "exit", "verify_fused", "remove_hook"]
+        assert events[0][1] == ("cuda:0", str(q4_dir), "pread")
+
+
+

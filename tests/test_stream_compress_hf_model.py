@@ -16,6 +16,11 @@ from qwen_learning.adaptive_moe_efficiency import (
     EntropyAdaptiveMoERouter,
     _cosine_flat,
 )
+from qwen_learning.cross_expert_motif_compressor import make_synthetic_correlated_moe_layer
+from qwen_learning.leech24_tans_codec import (
+    decode_leech24_points_from_tans,
+    is_valid_leech24_point,
+)
 from scripts import stream_compress_hf_model as scm
 
 
@@ -787,4 +792,411 @@ def test_10_dry_run_budget_e8_deepseek_671b_fits_spark_and_preset_all_matrix(
     assert ds_one["cold_scheme"] == "e8_1bit+shared_basis"
     assert ds_one["warm_codec"] == "e8_1p6bit"
     assert ds_one["compressed_total_gib"] < 110.0
+
+
+def _make_correlated_128e_omni_hf_checkpoint(
+    model_dir: Path,
+    *,
+    e_cnt: int = 128,
+    d_model: int = 128,
+    h_inter: int = 64,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Build a 128-expert correlated MoE HF checkpoint (fused 3D) + auxiliary Omni cortical keys."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator().manual_seed(seed)
+
+    cfg = {
+        "model_type": "kimi_k3_pro",
+        "architectures": ["DeepseekV3ForCausalLM"],
+        "num_hidden_layers": 1,
+        "hidden_size": d_model,
+        "intermediate_size": h_inter,
+        "moe_intermediate_size": h_inter,
+        "n_routed_experts": e_cnt,
+        "num_experts_per_tok": 8,
+        "vocab_size": 64,
+        "first_k_dense_replace": 0,
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    w_up, x_act = make_synthetic_correlated_moe_layer(
+        num_experts=e_cnt,
+        out_features=h_inter,
+        in_features=d_model,
+        num_tokens=64,
+        shared_rank=4,
+        motif_dim=16,
+        seed=seed,
+    )
+    w_gt, _ = make_synthetic_correlated_moe_layer(
+        num_experts=e_cnt,
+        out_features=h_inter,
+        in_features=d_model,
+        num_tokens=64,
+        shared_rank=4,
+        motif_dim=16,
+        seed=seed + 101,
+    )
+    w_dn, _ = make_synthetic_correlated_moe_layer(
+        num_experts=e_cnt,
+        out_features=d_model,
+        in_features=h_inter,
+        num_tokens=64,
+        shared_rank=4,
+        motif_dim=16,
+        seed=seed + 202,
+    )
+    w_up_bf16 = w_up.to(torch.bfloat16).contiguous()
+    w_gt_bf16 = w_gt.to(torch.bfloat16).contiguous()
+    w_dn_bf16 = w_dn.to(torch.bfloat16).contiguous()
+    router_gate = (torch.randn((e_cnt, d_model), generator=g) * 0.25).to(torch.bfloat16)
+
+    prefix = "model.layers.0"
+    tensors = {
+        "model.embed_tokens.weight": (
+            torch.randn((64, 12), generator=g) @ torch.randn((12, d_model), generator=g) * 0.08
+        ).to(torch.bfloat16),
+        "model.norm.weight": torch.ones((d_model,), dtype=torch.bfloat16),
+        "omni_cortex.vision_proj.weight": (
+            torch.randn((32, 8), generator=g) @ torch.randn((8, d_model), generator=g) * 0.05
+        ).to(torch.bfloat16),
+        "voice_identity.speaker_emb.weight": (
+            torch.randn((16, 8), generator=g) @ torch.randn((8, d_model), generator=g) * 0.05
+        ).to(torch.bfloat16),
+        f"{prefix}.input_layernorm.weight": torch.ones((d_model,), dtype=torch.bfloat16),
+        f"{prefix}.mlp.gate.weight": router_gate,
+        f"{prefix}.mlp.experts.gate_up_proj": torch.cat((w_gt_bf16, w_up_bf16), dim=1).contiguous(),
+        f"{prefix}.mlp.experts.down_proj": w_dn_bf16,
+    }
+    save_file(tensors, str(model_dir / "model.safetensors"))
+    return {
+        "config": cfg,
+        "router_gate": router_gate,
+        "experts_up": w_up_bf16,
+        "experts_gate": w_gt_bf16,
+        "experts_down": w_dn_bf16,
+        "x_act": x_act,
+    }
+
+
+def _assert_bit_exact_re_serialization(
+    reloaded: scm.HybridE8CompressedMoELayer,
+    passthrough: dict[str, torch.Tensor],
+    spec: dict[str, Any],
+    tmp_dir: Path,
+    *,
+    x_test: torch.Tensor,
+    top_k: int = 8,
+    expected_dispatch_key: str,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Re-serialize reloaded layer into a second `.safetensors` shard and prove 0.0-diff bit-exact reload."""
+    t_out, spec_out = scm.serialize_compressed_layer(
+        reloaded,
+        layer_prefix=str(spec["layer_prefix"]),
+        router_key=str(spec.get("router_key") or ""),
+        passthrough_tensors=passthrough,
+        layer_kind=str(spec.get("layer_kind", "moe")),
+    )
+    shard2 = tmp_dir / "roundtrip_verify.safetensors"
+    scm._atomic_save_safetensors(
+        shard2,
+        t_out,
+        metadata={
+            "format": scm.INDEX_FORMAT,
+            "helix_layer_spec": json.dumps(spec_out, separators=(",", ":"), ensure_ascii=False),
+        },
+    )
+    reloaded2, _, _ = scm.load_compressed_layer_from_shard(shard2)
+    assert isinstance(reloaded2, scm.HybridE8CompressedMoELayer)
+
+    for eid in reloaded.cold_expert_ids[:4]:
+        u1, d1, g1 = reloaded.reconstruct_expert_mats(eid)
+        u2, d2, g2 = reloaded2.reconstruct_expert_mats(eid)
+        assert float((u1 - u2).abs().max().item()) == 0.0
+        assert float((d1 - d2).abs().max().item()) == 0.0
+        if g1 is not None:
+            assert g2 is not None and float((g1 - g2).abs().max().item()) == 0.0
+
+    y1, meta1 = reloaded.forward_moe(x_test, router=None, top_k=top_k)
+    y2, _ = reloaded2.forward_moe(x_test, router=None, top_k=top_k)
+    assert float((y1 - y2).abs().max().item()) == 0.0
+    assert meta1["kernel_dispatch"][expected_dispatch_key] > 0
+    return y1, meta1
+
+
+def test_11_wave6_kimi_k2_1t_and_kimi_k3_1_pro_dry_run_budgets_and_modes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 6 Wall #1: Kimi-K2-1T (1.03T) & Kimi-K3-1-Pro (2.94T, 896E) fit 128 GB Spark in < 8 GiB RAM."""
+    rc_k2 = scm.main([
+        "--dry-run-budget", "--preset", "kimi-k2-1t", "--stack-all", "--compress-mode", "llm", "--json",
+    ])
+    assert rc_k2 == 0
+    b_k2 = json.loads(capsys.readouterr().out)
+    assert 1000.0 <= b_k2["total_params_b"] <= 1060.0
+    assert b_k2["num_experts"] == 384
+    assert b_k2["stack_all"] is True
+    assert b_k2["unified_codec"] == "cross_expert_motif"
+    assert b_k2["compress_mode"] == "llm"
+    assert b_k2["omni_cortex_gib"] == 0.0
+    assert b_k2["kv_codec_recommended"] == "e8_kv_phi_shell"
+    assert 20.0 <= b_k2["compressed_total_gib"] <= 32.0
+    assert b_k2["streaming_fits_under_8gb"] is True
+    assert b_k2["estimated_streaming_peak_ram_gib"] < 8.0
+    assert b_k2["spark_fits_128gb_resident"] is True
+
+    rc_k3_llm = scm.main([
+        "--dry-run-budget", "--preset", "kimi-k3-1-pro", "--stack-all", "--compress-mode", "llm", "--json",
+    ])
+    assert rc_k3_llm == 0
+    b_k3_llm = json.loads(capsys.readouterr().out)
+    assert 2900.0 <= b_k3_llm["total_params_b"] <= 3000.0
+    assert b_k3_llm["num_experts"] == 896
+    assert 58.0 <= b_k3_llm["compressed_total_gib"] <= 70.0
+    assert b_k3_llm["compression_vs_bf16_x"] >= 75.0
+    assert b_k3_llm["streaming_fits_under_8gb"] is True
+    assert b_k3_llm["estimated_streaming_peak_ram_gib"] < 8.0
+    assert b_k3_llm["spark_fits_128gb_resident"] is True
+    assert b_k3_llm["spark_free_headroom_gib"] > 55.0
+
+    rc_k3_omni = scm.main([
+        "--dry-run-budget", "--preset", "kimi-k3-1-pro", "--stack-all", "--compress-mode", "omni", "--json",
+    ])
+    assert rc_k3_omni == 0
+    b_k3_omni = json.loads(capsys.readouterr().out)
+    assert b_k3_omni["compress_mode"] == "omni"
+    assert b_k3_omni["omni_cortex_gib"] == pytest.approx(0.18, abs=0.01)
+    assert b_k3_omni["compressed_total_gib"] - b_k3_llm["compressed_total_gib"] == pytest.approx(0.18, abs=0.02)
+    assert b_k3_omni["spark_fits_128gb_resident"] is True
+    assert b_k3_omni["streaming_fits_under_8gb"] is True
+
+    # Formatted table output includes mode, Omni Cortex delta, and < 8 GiB badge
+    rc_txt = scm.main([
+        "--dry-run-budget", "--preset", "kimi-k3-1-pro", "--stack-all", "--compress-mode", "omni",
+    ])
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "kimi-k3-1-pro" in txt
+    assert "OK < 8 GiB" in txt
+    assert "Omni Cortex=+0.18 GiB" in txt
+    assert "e8_kv_phi_shell" in txt
+
+    # `--preset all` matrix includes all 13 rows spanning Qwen4-35B -> Kimi-K3-1-Pro (2.94T)
+    rc_all = scm.main(["--dry-run-budget", "--preset", "all", "--json"])
+    assert rc_all == 0
+    rows = json.loads(capsys.readouterr().out)["rows"]
+    assert len(rows) >= 13
+    k3_rows = [r for r in rows if r["model_name"] == "kimi-k3-1-pro"]
+    assert len(k3_rows) >= 2
+    assert {r["compress_mode"] for r in k3_rows} == {"llm", "omni"}
+    assert all(r["spark_fits_128gb_resident"] and r["streaming_fits_under_8gb"] for r in k3_rows)
+
+
+def test_12_wave6_frontier_codecs_e8_tans_ldlq_and_leech24_tans_roundtrip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 6 Wall #1: `--codec e8_tans_ldlq` (>= 0.990) & `--codec leech24_tans` (100% valid Lambda_24) round-trip."""
+    src = tmp_path / "src_frontier"
+    built = _make_sharded_per_expert_hf_checkpoint(
+        src, n_moe_layers=1, include_dense_prefix=False, e_cnt=16, d_model=48, h_inter=48, seed=2026,
+    )
+    g = torch.Generator().manual_seed(42)
+    x_test = torch.randn((16, 48), generator=g)
+    ref0 = built["layer_refs"][0]
+    logits = F.linear(x_test, ref0["router_gate"].float())
+    probs = F.softmax(logits, dim=-1)
+    sv, si = torch.topk(probs, k=8, dim=-1, sorted=True)
+    sw = sv / sv.sum(dim=-1, keepdim=True)
+    y_dense = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_test, si, sw, ref0["experts_up"], ref0["experts_down"], experts_gate=ref0["experts_gate"],
+    )
+
+    # A. `--codec e8_tans_ldlq`: Shared-Basis + Block-8 Hessian LDLQ E8 + 32-way tANS (cos >= 0.990!)
+    dst_tans = tmp_path / "dst_e8_tans_ldlq"
+    rc_tans = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_tans),
+        "--codec", "e8_tans_ldlq",
+        "--top-m-hero", "2",
+        "--top-m-warm", "2",
+        "--cold-shared-rank", "8",
+        "--min-hero-cosine", "0.9990",
+        "--min-cold-cosine", "0.990",
+        "--min-layer-output-cosine", "0.990",
+        "--json",
+    ])
+    assert rc_tans == 0
+    m_tans = json.loads(capsys.readouterr().out)
+    assert m_tans["unified_codec"] == "e8_tans_ldlq"
+    assert m_tans["cold_codec"] == "e8_tans_ldlq"
+    assert m_tans["min_layer_output_cosine"] >= 0.990
+    assert m_tans["layers"][0]["cold_min_cosine"] >= 0.990
+    assert scm.verify_compressed_checkpoint(dst_tans)["ok"] is True
+
+    rel_tans, pt_tans, spec_tans = scm.load_compressed_layer_from_shard(dst_tans / "model-00001-of-00002.safetensors")
+    assert isinstance(rel_tans, scm.HybridE8CompressedMoELayer)
+    assert spec_tans["cold_up"]["kind"] == "cold_shared_basis_e8_tans_ldlq"
+    assert spec_tans["cold_down"]["kind"] == "cold_shared_basis_e8_tans_ldlq"
+    assert spec_tans["cold_gate"]["kind"] == "cold_shared_basis_e8_tans_ldlq"
+    y_tans, _ = _assert_bit_exact_re_serialization(
+        rel_tans, pt_tans, spec_tans, tmp_path / "rt_tans",
+        x_test=x_test, top_k=8, expected_dispatch_key="e8_tans_ldlq",
+    )
+    assert _cosine_flat(y_tans, y_dense) >= 0.990
+
+    # B. `--codec leech24_tans`: Shared-Basis + exact 24-D Conway-Sloane Lambda_24 + SO(24) + 32-way tANS
+    dst_l24 = tmp_path / "dst_leech24_tans"
+    rc_l24 = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_l24),
+        "--codec", "leech24_tans",
+        "--top-m-hero", "2",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "8",
+        "--min-hero-cosine", "0.9990",
+        "--min-cold-cosine", "0.950",
+        "--min-layer-output-cosine", "0.960",
+        "--json",
+    ])
+    assert rc_l24 == 0
+    m_l24 = json.loads(capsys.readouterr().out)
+    assert m_l24["unified_codec"] == "leech24_tans"
+    assert m_l24["cold_codec"] == "leech24_tans"
+    assert m_l24["min_layer_output_cosine"] >= 0.960
+    assert scm.verify_compressed_checkpoint(dst_l24)["ok"] is True
+
+    rel_l24, pt_l24, spec_l24 = scm.load_compressed_layer_from_shard(dst_l24 / "model-00001-of-00002.safetensors")
+    assert isinstance(rel_l24, scm.HybridE8CompressedMoELayer)
+    assert spec_l24["cold_up"]["kind"] == "cold_shared_basis_leech24_tans"
+    assert isinstance(rel_l24.cold_e8_up, scm.PackedColdLeech24MoEGroup)
+
+    # Verify 100% valid Conway-Sloane Lambda_24 points on reloaded experts!
+    for eid in sorted(rel_l24.cold_e8_up.experts.keys())[:4]:
+        pts, _ = decode_leech24_points_from_tans(rel_l24.cold_e8_up.experts[eid].residual_leech24)
+        assert bool(is_valid_leech24_point(pts.reshape(-1, 24)).all().item())
+
+    y_l24, _ = _assert_bit_exact_re_serialization(
+        rel_l24, pt_l24, spec_l24, tmp_path / "rt_l24",
+        x_test=x_test, top_k=8, expected_dispatch_key="leech24_tans",
+    )
+    assert _cosine_flat(y_l24, y_dense) >= 0.960
+
+
+def test_13_wave6_cross_expert_motif_stack_all_sub_0p30_bpw_and_llm_vs_omni_modes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 6 Wall #1: `--stack-all` hits <= 0.30 b/w & >= 0.960 cos, isolates llm vs omni, and fails closed."""
+    src = tmp_path / "src_256e_omni"
+    built = _make_correlated_128e_omni_hf_checkpoint(src, e_cnt=256, d_model=128, h_inter=128, seed=2026)
+
+    x_test = built["x_act"][:16].float()
+    logits = F.linear(x_test, built["router_gate"].float())
+    probs = F.softmax(logits, dim=-1)
+    sv, si = torch.topk(probs, k=8, dim=-1, sorted=True)
+    sw = sv / sv.sum(dim=-1, keepdim=True)
+    y_dense = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_test, si, sw, built["experts_up"], built["experts_down"], experts_gate=built["experts_gate"],
+    )
+
+    # A. Pure LLM Release (`--stack-all --compress-mode llm`): <= 0.30 b/w, >= 0.960 cos, strips omni_cortex.*
+    dst_llm = tmp_path / "dst_stack_all_llm"
+    rc_llm = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_llm),
+        "--stack-all",
+        "--compress-mode", "llm",
+        "--top-m-hero", "0",
+        "--top-m-warm", "0",
+        "--max-cold-bpw", "0.30",
+        "--min-cold-cosine", "0.960",
+        "--min-layer-output-cosine", "0.960",
+        "--json",
+    ])
+    assert rc_llm == 0
+    m_llm = json.loads(capsys.readouterr().out)
+    assert m_llm["stack_all"] is True
+    assert m_llm["unified_codec"] == "cross_expert_motif"
+    assert m_llm["cold_codec"] == "cross_expert_motif"
+    assert m_llm["compress_mode"] == "llm"
+    assert m_llm["omni_release_ready"] is False
+    assert m_llm["mean_cold_bits_per_weight"] <= 0.30
+    assert m_llm["layers"][0]["cold_min_cosine"] >= 0.960
+    assert m_llm["min_layer_output_cosine"] >= 0.960
+    assert m_llm["peak_ram_gib"] < 8.0
+    assert m_llm["stripped_omni_keys"] == ["omni_cortex.vision_proj.weight", "voice_identity.speaker_emb.weight"]
+    assert m_llm["preserved_omni_keys"] == []
+    assert scm.verify_compressed_checkpoint(dst_llm)["ok"] is True
+
+    idx_llm = json.loads((dst_llm / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert not any(k.startswith("omni_cortex.") or k.startswith("voice_identity.") for k in idx_llm["weight_map"])
+
+    rel_m, pt_m, spec_m = scm.load_compressed_layer_from_shard(dst_llm / "model-00001-of-00002.safetensors")
+    assert isinstance(rel_m, scm.HybridE8CompressedMoELayer)
+    assert spec_m["cold_up"]["kind"] == "cold_cross_expert_motif"
+    assert spec_m["cold_down"]["kind"] == "cold_cross_expert_motif"
+    assert spec_m["cold_gate"]["kind"] == "cold_cross_expert_motif"
+    y_m, _ = _assert_bit_exact_re_serialization(
+        rel_m, pt_m, spec_m, tmp_path / "rt_motif",
+        x_test=x_test, top_k=8, expected_dispatch_key="cross_expert_motif",
+    )
+    assert _cosine_flat(y_m, y_dense) >= 0.960
+
+    # B. Full Omni Release (`--stack-all --compress-mode omni`): preserves omni_cortex.* + stamps omni_release_ready
+    dst_omni = tmp_path / "dst_stack_all_omni"
+    rc_omni = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_omni),
+        "--stack-all",
+        "--compress-mode", "omni",
+        "--top-m-hero", "0",
+        "--top-m-warm", "0",
+        "--max-cold-bpw", "0.30",
+        "--json",
+    ])
+    assert rc_omni == 0
+    m_omni = json.loads(capsys.readouterr().out)
+    assert m_omni["compress_mode"] == "omni"
+    assert m_omni["omni_release_ready"] is True
+    assert m_omni["kv_codec_recommended"] == "e8_kv_phi_shell"
+    assert m_omni["stripped_omni_keys"] == []
+    assert m_omni["preserved_omni_keys"] == ["omni_cortex.vision_proj.weight", "voice_identity.speaker_emb.weight"]
+    assert scm.verify_compressed_checkpoint(dst_omni)["ok"] is True
+
+    idx_omni = json.loads((dst_omni / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    assert any(k.startswith("omni_cortex.vision_proj.weight") for k in idx_omni["weight_map"])
+    assert any(k.startswith("voice_identity.speaker_emb.weight") for k in idx_omni["weight_map"])
+    cfg_omni = json.loads((dst_omni / "config.json").read_text(encoding="utf-8"))
+    assert cfg_omni["helix_moe_compression"]["omni_release_ready"] is True
+    assert cfg_omni["helix_moe_compression"]["compress_mode"] == "omni"
+
+    # C. Fail-closed `--max-cold-bpw` breach writes ZERO shards/manifests & exits 2
+    dst_fail_bpw = tmp_path / "dst_fail_bpw"
+    rc_fail = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_fail_bpw),
+        "--stack-all",
+        "--top-m-hero", "0",
+        "--top-m-warm", "0",
+        "--max-cold-bpw", "0.05",
+    ])
+    assert rc_fail == 2
+    assert list(dst_fail_bpw.glob("*.safetensors")) == []
+    assert not (dst_fail_bpw / "helix_compression_manifest.json").exists()
+
+    # D. `--resume` rejects `llm <-> omni` mode drift and `--codec` drift fail-closed!
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src, dst_llm,
+            stack_all=True, compress_mode="omni", top_m_hero=0, top_m_warm=0,
+            max_cold_bpw=0.30, min_cold_cosine=0.960, min_layer_output_cosine=0.960,
+            resume=True, verbose=False,
+        )
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src, dst_llm,
+            codec="e8_tans_ldlq", compress_mode="llm", top_m_hero=0, top_m_warm=0,
+            resume=True, verbose=False,
+        )
+
 

@@ -593,25 +593,59 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
         )
         assert any(s["source"] == "disk_media" for s in media_loaded["audio"])
         assert any(s["source"] == "disk_media" for s in media_loaded["video"])
+        # Strict disjointness & both-split coverage even with only 1 WAV + 1 GIF on disk!
+        for mod_k in ("audio", "video"):
+            tr_k = {f"{s['source']}:{s['name']}" for s in media_loaded[mod_k] if s["split"] == "train"}
+            ev_k = {f"{s['source']}:{s['name']}" for s in media_loaded[mod_k] if s["split"] == "frozen_eval"}
+            assert tr_k and ev_k, f"{mod_k} missing train or frozen_eval split coverage"
+            assert tr_k.isdisjoint(ev_k), f"{mod_k} train/frozen_eval overlap detected"
 
         math_loaded = trainer_mod.load_verified_math_synesthesia_episodes(state_dir=st_dir, max_items=36)
         assert any(m["source"] == "frontier-episodes.jsonl" for m in math_loaded)
+        m_tr_n = {int(m["n"]) for m in math_loaded if m["split"] == "train"}
+        m_ev_n = {int(m["n"]) for m in math_loaded if m["split"] == "frozen_eval"}
+        assert m_tr_n and m_ev_n and m_tr_n.isdisjoint(m_ev_n)
 
-        rep = trainer_mod.train_unified_omni_joint(
-            model,
-            tok,
-            steps=6,
-            lr=3e-3,
-            device=torch.device("cpu"),
-            use_turbo=True,
-            use_wild_brain=True,
-            media_dir=media_dir,
-            state_dir=st_dir,
-        )
+        # Spy on `pad_multimodal_batch` to prove ZERO `frozen_eval` items are touched between before_eval and after_eval!
+        observed_splits: list[set[str]] = []
+        orig_pad = trainer_mod.pad_multimodal_batch
+
+        def _spy_pad(items, *args, **kwargs):
+            observed_splits.append({str(it.get("split")) for it in items})
+            return orig_pad(items, *args, **kwargs)
+
+        trainer_mod.pad_multimodal_batch = _spy_pad
+        try:
+            rep = trainer_mod.train_unified_omni_joint(
+                model,
+                tok,
+                steps=6,
+                lr=3e-3,
+                device=torch.device("cpu"),
+                use_turbo=True,
+                use_wild_brain=True,
+                media_dir=media_dir,
+                state_dir=st_dir,
+            )
+        finally:
+            trainer_mod.pad_multimodal_batch = orig_pad
+
+        # First call = before_eval (`frozen_eval`), last call = after_eval (`frozen_eval`),
+        # EVERY intermediate call (training steps + sleep crystallization anchor & wake) MUST be strictly `train`!
+        assert len(observed_splits) >= 10
+        assert observed_splits[0] == {"frozen_eval"}
+        assert observed_splits[-1] == {"frozen_eval"}
+        for mid_sp in observed_splits[1:-1]:
+            assert mid_sp == {"train"}, f"frozen_eval leaked into training/sleep step: {mid_sp}"
+
         assert rep["use_turbo"] is True and rep["use_wild_brain"] is True
+        assert rep["strict_disjoint_splits"] is True
+        for k_cnt in ("video_train", "video_frozen_eval", "audio_train", "audio_frozen_eval", "math_train", "math_frozen_eval"):
+            assert rep["split_counts"][k_cnt] > 0, f"split_counts[{k_cnt}] should be > 0"
         assert rep["turbo_optimizer"]["muon_params"] > 0
         assert rep["turbo_optimizer"]["state_memory_savings_pct"] > 0.0
         assert len(rep["homoscedastic_precision_weights"]) == 10
+        assert rep["sleep_dendritic_crystallization"]["anchor_source"] == "train_only_no_frozen_eval"
         assert rep["sleep_dendritic_crystallization"]["crystallized_episodes"] == 1.0
         assert rep["sleep_dendritic_crystallization"]["measured_anchor_drift"] < 1e-4
         ev_after = rep["frozen_eval_after"]
@@ -623,4 +657,29 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
             "music_perception_bpm_mae",
         ):
             assert key in ev_after and ev_after[key] is not None
+
+        # Negative control for P2: when loaders return ONLY `train` rows (0 `frozen_eval`),
+        # trainer MUST NOT fall back to `train` for eval — must honestly report `None`!
+        orig_media_loader = trainer_mod.load_real_media_distillation_samples
+        orig_math_loader = trainer_mod.load_verified_math_synesthesia_episodes
+        trainer_mod.load_real_media_distillation_samples = lambda **kw: {
+            "video": [s for s in media_loaded["video"] if s["split"] == "train"][:2],
+            "audio": [s for s in media_loaded["audio"] if s["split"] == "train"][:2],
+        }
+        trainer_mod.load_verified_math_synesthesia_episodes = lambda **kw: [
+            m for m in math_loaded if m["split"] == "train"
+        ][:4]
+        try:
+            rep_no_ev = trainer_mod.train_unified_omni_joint(
+                model, tok, steps=1, lr=1e-3, device=torch.device("cpu"), use_turbo=True, use_wild_brain=True
+            )
+        finally:
+            trainer_mod.load_real_media_distillation_samples = orig_media_loader
+            trainer_mod.load_verified_math_synesthesia_episodes = orig_math_loader
+        assert rep_no_ev["split_counts"]["video_frozen_eval"] == 0
+        assert rep_no_ev["split_counts"]["audio_frozen_eval"] == 0
+        assert rep_no_ev["split_counts"]["math_frozen_eval"] == 0
+        assert rep_no_ev["frozen_eval_after"]["video_perception_dyn_mae"] is None
+        assert rep_no_ev["frozen_eval_after"]["music_perception_bpm_mae"] is None
+        assert rep_no_ev["frozen_eval_after"]["math_synesthesia_arm_acc"] is None
 

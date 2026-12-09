@@ -549,15 +549,23 @@ def load_real_media_distillation_samples(
 
     video_samples: list[dict[str, Any]] = []
     audio_samples: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
     target_pcm_len = int(round(audio_sr * audio_seconds))
 
+    def _split_for_media(source_tag: str, fname: str) -> tuple[str, str]:
+        sample_key = f"{source_tag}:{fname}"
+        key_int = int.from_bytes(hashlib.sha256(sample_key.encode("utf-8")).digest()[:8], "big") + 2
+        return sample_key, assign_split(key_int)
+
     def _ingest_one(raw_bytes: bytes, fname: str, source_tag: str) -> None:
+        sample_key, split = _split_for_media(source_tag, fname)
+        if sample_key in seen_keys:
+            return
         try:
             res = ingest_media_bytes(raw_bytes, filename=fname, max_frames=max_frames, transcribe=False)
         except Exception:
             return
-        key_int = int.from_bytes(hashlib.sha256(f"{source_tag}:{fname}".encode("utf-8")).digest()[:8], "big") + 2
-        split = "frozen_eval" if assign_split(key_int) == "frozen_eval" else "train"
+        seen_keys.add(sample_key)
         vid_info = res.get("video")
         if isinstance(vid_info, dict) and vid_info.get("keyframes"):
             frs = []
@@ -631,34 +639,64 @@ def load_real_media_distillation_samples(
             cand_files = sorted(p for p in m_root.rglob("*") if p.is_file() and p.suffix.lower() in exts)[:max_items]
             for fp in cand_files:
                 try:
-                    _ingest_one(fp.read_bytes(), fp.name, "disk_media")
+                    rel_name = fp.relative_to(m_root).as_posix()
+                    _ingest_one(fp.read_bytes(), rel_name, "disk_media")
                 except OSError:
                     continue
 
-    # Bootstrap with deterministic real WAV & animated GIF containers when disk media is absent/sparse
-    if len(audio_samples) < 4:
-        specs_a = (
-            ("boot_amin_120.wav", 120.0, (220.0, 261.63, 329.63), (220.0, 329.63, 440.0)),
-            ("boot_cmaj_96.wav", 96.0, (261.63, 329.63, 392.00), (261.63, 392.00, 523.25)),
-            ("boot_dmin_140.wav", 140.0, (293.66, 349.23, 440.00), (293.66, 440.00, 587.33)),
-            ("boot_gmaj_108.wav", 108.0, (196.00, 246.94, 293.66), (196.00, 293.66, 392.00)),
-            ("boot_emin_128.wav", 128.0, (329.63, 392.00, 493.88), (329.63, 493.88, 659.25)),
-            ("boot_fmaj_88.wav", 88.0, (174.61, 220.00, 261.63), (174.61, 261.63, 349.23)),
-        )
-        for fn, bpm_s, fl, fr in specs_a:
-            _ingest_one(_synth_bootstrap_wav_bytes(bpm_s, fl, fr, sr=audio_sr, dur_s=max(1.2, audio_seconds)), fn, "bootstrap_wav")
+    # Bootstrap with deterministic real WAV & animated GIF containers when disk media lacks either
+    # canonical `train` or `frozen_eval` split coverage — strictly obeying `assign_split` with ZERO fallback!
+    specs_a = (
+        ("amin_120", 120.0, (220.0, 261.63, 329.63), (220.0, 329.63, 440.0)),
+        ("cmaj_96", 96.0, (261.63, 329.63, 392.00), (261.63, 392.00, 523.25)),
+        ("dmin_140", 140.0, (293.66, 349.23, 440.00), (293.66, 440.00, 587.33)),
+        ("gmaj_108", 108.0, (196.00, 246.94, 293.66), (196.00, 293.66, 392.00)),
+        ("emin_128", 128.0, (329.63, 392.00, 493.88), (329.63, 493.88, 659.25)),
+        ("fmaj_88", 88.0, (174.61, 220.00, 261.63), (174.61, 261.63, 349.23)),
+    )
+    a_tr = sum(1 for s in audio_samples if s["split"] == "train")
+    a_ev = sum(1 for s in audio_samples if s["split"] == "frozen_eval")
+    for idx in range(128):
+        if a_tr >= 4 and a_ev >= 2:
+            break
+        tag, bpm_s, fl, fr = specs_a[idx % len(specs_a)]
+        fn = f"boot_{tag}_{idx:02d}.wav"
+        _, sp = _split_for_media("bootstrap_wav", fn)
+        if not ((sp == "train" and a_tr < 4) or (sp == "frozen_eval" and a_ev < 2)):
+            continue
+        before_n = len(audio_samples)
+        _ingest_one(_synth_bootstrap_wav_bytes(bpm_s, fl, fr, sr=audio_sr, dur_s=max(1.2, audio_seconds)), fn, "bootstrap_wav")
+        if len(audio_samples) > before_n:
+            if sp == "train":
+                a_tr += 1
+            elif sp == "frozen_eval":
+                a_ev += 1
 
-    if len(video_samples) < 4:
-        specs_v = (
-            ("boot_slow_amber.gif", 3, (240, 180, 40)),
-            ("boot_mid_cyan.gif", 7, (40, 210, 235)),
-            ("boot_fast_crimson.gif", 12, (235, 65, 80)),
-            ("boot_fast_emerald.gif", 10, (50, 220, 110)),
-            ("boot_slow_violet.gif", 4, (175, 85, 240)),
-            ("boot_mid_gold.gif", 8, (245, 220, 70)),
-        )
-        for fn, spd, col in specs_v:
-            _ingest_one(_synth_bootstrap_gif_bytes(spd, col, width=image_size, height=image_size, n_frames=max_frames), fn, "bootstrap_gif")
+    specs_v = (
+        ("slow_amber", 3, (240, 180, 40)),
+        ("mid_cyan", 7, (40, 210, 235)),
+        ("fast_crimson", 12, (235, 65, 80)),
+        ("fast_emerald", 10, (50, 220, 110)),
+        ("slow_violet", 4, (175, 85, 240)),
+        ("mid_gold", 8, (245, 220, 70)),
+    )
+    v_tr = sum(1 for s in video_samples if s["split"] == "train")
+    v_ev = sum(1 for s in video_samples if s["split"] == "frozen_eval")
+    for idx in range(128):
+        if v_tr >= 4 and v_ev >= 2:
+            break
+        tag, spd, col = specs_v[idx % len(specs_v)]
+        fn = f"boot_{tag}_{idx:02d}.gif"
+        _, sp = _split_for_media("bootstrap_gif", fn)
+        if not ((sp == "train" and v_tr < 4) or (sp == "frozen_eval" and v_ev < 2)):
+            continue
+        before_n = len(video_samples)
+        _ingest_one(_synth_bootstrap_gif_bytes(spd, col, width=image_size, height=image_size, n_frames=max_frames), fn, "bootstrap_gif")
+        if len(video_samples) > before_n:
+            if sp == "train":
+                v_tr += 1
+            elif sp == "frozen_eval":
+                v_ev += 1
 
     return {"video": video_samples, "audio": audio_samples}
 
@@ -710,7 +748,7 @@ def load_verified_math_synesthesia_episodes(
                     rows.append({
                         "n": n_val,
                         "source": fp.name,
-                        "split": "frozen_eval" if assign_split(n_val) == "frozen_eval" else "train",
+                        "split": assign_split(n_val),
                         "features": torch.from_numpy(extract_number_synesthesia_features(n_val)),
                         "arm_idx": int(arm_idx),
                         "log_runtime": float(math.log1p(max(0.0, el_s))),
@@ -720,32 +758,49 @@ def load_verified_math_synesthesia_episodes(
             except Exception:
                 continue
 
-    # Ensure balanced coverage across all 6 Round-31 math arms with deterministic verified challenges
-    need_per_arm = max(4, (max_items - len(rows)) // len(MATH_TRIAGE_ARMS))
-    mersenne_exps = (61, 89, 107, 127, 131, 137, 139, 149, 151, 157, 163, 167)
+    # Ensure balanced coverage across all 6 Round-31 math arms with canonical `assign_split(n)`
+    # guaranteeing strictly disjoint non-empty `train` and `frozen_eval` splits!
+    mersenne_exps = (
+        61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113, 127,
+        131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191,
+        193, 197, 199, 211, 223, 227, 229, 233, 239, 241,
+    )
     small_p = (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41)
-    for i in range(min(need_per_arm, len(mersenne_exps))):
+    min_tr = max(12, int(max_items * 0.5))
+    min_ev = 6
+    m_tr = sum(1 for r in rows if r["split"] == "train")
+    m_ev = sum(1 for r in rows if r["split"] == "frozen_eval")
+    for i in range(len(mersenne_exps)):
+        if m_tr >= min_tr and m_ev >= min_ev and len(rows) >= max_items:
+            break
         p = mersenne_exps[i]
         cand_list = [
             ((1 << p) - 1, 0, math.log1p(0.01 * (p / 100.0))),
-            (_sha256_prime(f"r31_ecpp_{i}", 120 + i * 14), 1, math.log1p(0.05 * (((120 + i * 14) / 128.0) ** 3))),
-            (_sha256_prime(f"r31_ecm_s_{i}", 24 + (i % 8)) * _sha256_prime(f"r31_ecm_b_{i}", 420 + i * 10), 2, math.log1p(0.25 + 0.1 * (i % 8))),
-            (_sha256_prime(f"r31_siqs_p_{i}", 60 + i * 2) * _sha256_prime(f"r31_siqs_q_{i}", 60 + i * 2), 3, math.log1p(0.4 * math.exp(0.05 * (i * 4)))),
-            (_sha256_prime(f"r31_gnfs_p_{i}", 104 + i * 3) * _sha256_prime(f"r31_gnfs_q_{i}", 104 + i * 3), 4, math.log1p(50.0 * math.exp(0.04 * (i * 6)))),
-            (small_p[i % len(small_p)] * _sha256_prime(f"r31_sm_{i}", 120 + i * 14), 5, math.log1p(0.0005)),
+            (_sha256_prime(f"r31_ecpp_{i}", 120 + (i % 12) * 14), 1, math.log1p(0.05 * (((120 + (i % 12) * 14) / 128.0) ** 3))),
+            (_sha256_prime(f"r31_ecm_s_{i}", 24 + (i % 8)) * _sha256_prime(f"r31_ecm_b_{i}", 420 + (i % 12) * 10), 2, math.log1p(0.25 + 0.1 * (i % 8))),
+            (_sha256_prime(f"r31_siqs_p_{i}", 60 + (i % 12) * 2) * _sha256_prime(f"r31_siqs_q_{i}", 60 + (i % 12) * 2), 3, math.log1p(0.4 * math.exp(0.05 * ((i % 12) * 4)))),
+            (_sha256_prime(f"r31_gnfs_p_{i}", 104 + (i % 12) * 3) * _sha256_prime(f"r31_gnfs_q_{i}", 104 + (i % 12) * 3), 4, math.log1p(50.0 * math.exp(0.04 * ((i % 12) * 6)))),
+            (small_p[i % len(small_p)] * _sha256_prime(f"r31_sm_{i}", 120 + (i % 12) * 14), 5, math.log1p(0.0005)),
         ]
         for n_val, a_idx, l_rt in cand_list:
             if n_val in seen_n:
+                continue
+            sp = assign_split(n_val)
+            if len(rows) >= max_items and not ((sp == "train" and m_tr < min_tr) or (sp == "frozen_eval" and m_ev < min_ev)):
                 continue
             seen_n.add(n_val)
             rows.append({
                 "n": n_val,
                 "source": "round31_canonical",
-                "split": "frozen_eval" if (i % 4 == 3) else "train",
+                "split": sp,
                 "features": torch.from_numpy(extract_number_synesthesia_features(n_val)),
                 "arm_idx": int(a_idx),
                 "log_runtime": float(l_rt),
             })
+            if sp == "train":
+                m_tr += 1
+            elif sp == "frozen_eval":
+                m_ev += 1
     return rows
 
 
@@ -792,21 +847,36 @@ def train_unified_omni_joint(
     eval_items = [d for d in data if d["split"] == "frozen_eval"]
     pad_id = int(getattr(tokenizer, "pad_token_id", None) or getattr(tokenizer, "eos_token_id", None) or 0)
 
-    # Real local media + Round-31 math synesthesia datasets!
+    # Real local media + Round-31 math synesthesia datasets (STRICTLY disjoint train vs frozen_eval — ZERO cross-split fallback!)
     real_media = load_real_media_distillation_samples(
         media_dir=media_dir,
         image_size=omni.cfg.image_size,
         max_frames=min(6, omni.cfg.video_default_frames),
         audio_sr=omni.cfg.audio_sample_rate,
     )
-    vid_tr = [s for s in real_media["video"] if s["split"] == "train"] or real_media["video"]
-    vid_ev = [s for s in real_media["video"] if s["split"] == "frozen_eval"] or real_media["video"][-2:]
-    aud_tr = [s for s in real_media["audio"] if s["split"] == "train"] or real_media["audio"]
-    aud_ev = [s for s in real_media["audio"] if s["split"] == "frozen_eval"] or real_media["audio"][-2:]
+    vid_tr = [s for s in real_media["video"] if s["split"] == "train"]
+    vid_ev = [s for s in real_media["video"] if s["split"] == "frozen_eval"]
+    aud_tr = [s for s in real_media["audio"] if s["split"] == "train"]
+    aud_ev = [s for s in real_media["audio"] if s["split"] == "frozen_eval"]
 
     math_eps = load_verified_math_synesthesia_episodes(state_dir=state_dir, max_items=60)
-    math_tr = [m for m in math_eps if m["split"] == "train"] or math_eps
-    math_ev = [m for m in math_eps if m["split"] == "frozen_eval"] or math_eps[-6:]
+    math_tr = [m for m in math_eps if m["split"] == "train"]
+    math_ev = [m for m in math_eps if m["split"] == "frozen_eval"]
+
+    if not {f"{d['cid']}:{d['prompt']}" for d in train_items}.isdisjoint(
+        {f"{d['cid']}:{d['prompt']}" for d in eval_items}
+    ):
+        raise RuntimeError("Paired multimodal train/frozen_eval split leakage detected")
+    if not {f"{s['source']}:{s['name']}" for s in vid_tr}.isdisjoint(
+        {f"{s['source']}:{s['name']}" for s in vid_ev}
+    ):
+        raise RuntimeError("Video train/frozen_eval split leakage detected")
+    if not {f"{s['source']}:{s['name']}" for s in aud_tr}.isdisjoint(
+        {f"{s['source']}:{s['name']}" for s in aud_ev}
+    ):
+        raise RuntimeError("Audio train/frozen_eval split leakage detected")
+    if not {int(m["n"]) for m in math_tr}.isdisjoint({int(m["n"]) for m in math_ev}):
+        raise RuntimeError("Math synesthesia train/frozen_eval split leakage detected")
 
     if use_turbo:
         opt: torch.optim.Optimizer = BlackwellMuonAdamWHybrid.from_module(
@@ -881,26 +951,36 @@ def train_unified_omni_joint(
                 "native_3d_mse": round(geo_mse, 5),
             }
             if use_wild_brain and hasattr(omni, "wild_cortex"):
-                # Evaluate NumberSynesthesiaCortex on held-out Round-31 math + video/music perception + EP!
-                mf = torch.stack([m["features"] for m in math_ev], dim=0).to(device)
-                ma = torch.tensor([m["arm_idx"] for m in math_ev], dtype=torch.long, device=device)
-                mr = torch.tensor([m["log_runtime"] for m in math_ev], dtype=torch.float32, device=device)
-                nc_o = omni.wild_cortex.number_cortex(mf)
-                res_ev["math_synesthesia_arm_acc"] = round(float((nc_o["arm_logits"].argmax(dim=-1) == ma).float().mean().item()), 4)
-                res_ev["math_synesthesia_log_rt_mae"] = round(float(F.l1_loss(nc_o["pred_log_runtime"], mr).item()), 4)
+                # Evaluate NumberSynesthesiaCortex on strictly held-out Round-31 math + video/music perception + EP!
+                if math_ev:
+                    mf = torch.stack([m["features"] for m in math_ev], dim=0).to(device)
+                    ma = torch.tensor([m["arm_idx"] for m in math_ev], dtype=torch.long, device=device)
+                    mr = torch.tensor([m["log_runtime"] for m in math_ev], dtype=torch.float32, device=device)
+                    nc_o = omni.wild_cortex.number_cortex(mf)
+                    res_ev["math_synesthesia_arm_acc"] = round(float((nc_o["arm_logits"].argmax(dim=-1) == ma).float().mean().item()), 4)
+                    res_ev["math_synesthesia_log_rt_mae"] = round(float(F.l1_loss(nc_o["pred_log_runtime"], mr).item()), 4)
+                else:
+                    res_ev["math_synesthesia_arm_acc"] = None
+                    res_ev["math_synesthesia_log_rt_mae"] = None
 
                 _, ep_lg = omni.wild_cortex.eq_prop.relax_free(out_all["pooled_hidden"])
                 res_ev["eq_prop_lobe_acc"] = round(float((ep_lg.argmax(dim=-1) == batch_ev.lobe_idx).float().mean().item()), 4)
 
-                vf_ev = torch.stack([v["video_frames"] for v in vid_ev], dim=0).to(device)
-                vd_gt = torch.stack([v["target_dynamics"] for v in vid_ev], dim=0).to(device)
-                v_perc = omni.perceive_media(video_frames=vf_ev)
-                res_ev["video_perception_dyn_mae"] = round(float(F.l1_loss(v_perc["video_dynamics_tensor"], vd_gt).item()), 4)
+                if vid_ev:
+                    vf_ev = torch.stack([v["video_frames"] for v in vid_ev], dim=0).to(device)
+                    vd_gt = torch.stack([v["target_dynamics"] for v in vid_ev], dim=0).to(device)
+                    v_perc = omni.perceive_media(video_frames=vf_ev)
+                    res_ev["video_perception_dyn_mae"] = round(float(F.l1_loss(v_perc["video_dynamics_tensor"], vd_gt).item()), 4)
+                else:
+                    res_ev["video_perception_dyn_mae"] = None
 
-                ap_ev = torch.stack([a["audio_pcm"] for a in aud_ev], dim=0).to(device)
-                ab_gt = torch.tensor([a["target_bpm"] for a in aud_ev], dtype=torch.float32, device=device)
-                a_perc = omni.perceive_media(audio_pcm=ap_ev)
-                res_ev["music_perception_bpm_mae"] = round(float(F.l1_loss(a_perc["music_perception_tensors"]["bpm"], ab_gt).item()), 2)
+                if aud_ev:
+                    ap_ev = torch.stack([a["audio_pcm"] for a in aud_ev], dim=0).to(device)
+                    ab_gt = torch.tensor([a["target_bpm"] for a in aud_ev], dtype=torch.float32, device=device)
+                    a_perc = omni.perceive_media(audio_pcm=ap_ev)
+                    res_ev["music_perception_bpm_mae"] = round(float(F.l1_loss(a_perc["music_perception_tensors"]["bpm"], ab_gt).item()), 2)
+                else:
+                    res_ev["music_perception_bpm_mae"] = None
             return res_ev
 
     before_eval = _eval_split(eval_items)
@@ -1003,35 +1083,44 @@ def train_unified_omni_joint(
                 loss_phasor = omni.wild_cortex.phasor_space.phasor_infonce_loss(z_ph_a, z_ph_b, z_b_shifted_neg=z_ph_neg)
                 loss_wild_route = F.cross_entropy(r_mod["arm_logits"], batch.arm_idx)
 
-                # Real video_encoder + music_encoder distillation from real WAV/GIF/MP4 DSP teachers!
-                v_pick = [rng.choice(vid_tr) for _ in range(min(3, len(vid_tr)))]
-                vf_b = torch.stack([v["video_frames"] for v in v_pick], dim=0).to(device)
-                vd_b = torch.stack([v["target_dynamics"] for v in v_pick], dim=0).to(device)
-                v_p = omni.perceive_media(video_frames=vf_b)
-                loss_vperc = F.l1_loss(v_p["video_dynamics_tensor"], vd_b)
+                # Real video_encoder + music_encoder distillation strictly from `train` split WAV/GIF/MP4 DSP teachers!
+                if vid_tr:
+                    v_pick = [rng.choice(vid_tr) for _ in range(min(3, len(vid_tr)))]
+                    vf_b = torch.stack([v["video_frames"] for v in v_pick], dim=0).to(device)
+                    vd_b = torch.stack([v["target_dynamics"] for v in v_pick], dim=0).to(device)
+                    v_p = omni.perceive_media(video_frames=vf_b)
+                    loss_vperc = F.l1_loss(v_p["video_dynamics_tensor"], vd_b)
+                else:
+                    loss_vperc = torch.zeros((), device=device)
 
-                a_pick = [rng.choice(aud_tr) for _ in range(min(3, len(aud_tr)))]
-                ap_b = torch.stack([a["audio_pcm"] for a in a_pick], dim=0).to(device)
-                ab_b = torch.tensor([a["target_bpm"] for a in a_pick], dtype=torch.float32, device=device)
-                ak_b = torch.tensor([a["target_key_idx"] for a in a_pick], dtype=torch.long, device=device)
-                ac_b = torch.stack([a["target_chroma"] for a in a_pick], dim=0).to(device)
-                ad_b = torch.stack([a["target_dynamics"] for a in a_pick], dim=0).to(device)
-                a_p = omni.perceive_media(audio_pcm=ap_b)
-                mp_t = a_p["music_perception_tensors"]
-                loss_mperc = (
-                    F.l1_loss(mp_t["bpm"] / 100.0, ab_b / 100.0)
-                    + 0.35 * F.cross_entropy(mp_t["key_logits"], ak_b)
-                    + 0.25 * F.kl_div(F.log_softmax(mp_t["chroma_logits"], dim=-1), ac_b, reduction="batchmean")
-                    + 0.5 * F.l1_loss(mp_t["dynamics"], ad_b)
-                )
+                if aud_tr:
+                    a_pick = [rng.choice(aud_tr) for _ in range(min(3, len(aud_tr)))]
+                    ap_b = torch.stack([a["audio_pcm"] for a in a_pick], dim=0).to(device)
+                    ab_b = torch.tensor([a["target_bpm"] for a in a_pick], dtype=torch.float32, device=device)
+                    ak_b = torch.tensor([a["target_key_idx"] for a in a_pick], dtype=torch.long, device=device)
+                    ac_b = torch.stack([a["target_chroma"] for a in a_pick], dim=0).to(device)
+                    ad_b = torch.stack([a["target_dynamics"] for a in a_pick], dim=0).to(device)
+                    a_p = omni.perceive_media(audio_pcm=ap_b)
+                    mp_t = a_p["music_perception_tensors"]
+                    loss_mperc = (
+                        F.l1_loss(mp_t["bpm"] / 100.0, ab_b / 100.0)
+                        + 0.35 * F.cross_entropy(mp_t["key_logits"], ak_b)
+                        + 0.25 * F.kl_div(F.log_softmax(mp_t["chroma_logits"], dim=-1), ac_b, reduction="batchmean")
+                        + 0.5 * F.l1_loss(mp_t["dynamics"], ad_b)
+                    )
+                else:
+                    loss_mperc = torch.zeros((), device=device)
 
-                # Real Round-31 NumberSynesthesiaCortex math triage + log-runtime distillation!
-                m_pick = [rng.choice(math_tr) for _ in range(min(12, len(math_tr)))]
-                mf_b = torch.stack([m["features"] for m in m_pick], dim=0).to(device)
-                ma_b = torch.tensor([m["arm_idx"] for m in m_pick], dtype=torch.long, device=device)
-                mr_b = torch.tensor([m["log_runtime"] for m in m_pick], dtype=torch.float32, device=device)
-                nc_b = omni.wild_cortex.number_cortex(mf_b)
-                loss_math = F.cross_entropy(nc_b["arm_logits"], ma_b) + 0.5 * F.l1_loss(nc_b["pred_log_runtime"], mr_b)
+                # Real Round-31 NumberSynesthesiaCortex math triage strictly from `train` split!
+                if math_tr:
+                    m_pick = [rng.choice(math_tr) for _ in range(min(12, len(math_tr)))]
+                    mf_b = torch.stack([m["features"] for m in m_pick], dim=0).to(device)
+                    ma_b = torch.tensor([m["arm_idx"] for m in m_pick], dtype=torch.long, device=device)
+                    mr_b = torch.tensor([m["log_runtime"] for m in m_pick], dtype=torch.float32, device=device)
+                    nc_b = omni.wild_cortex.number_cortex(mf_b)
+                    loss_math = F.cross_entropy(nc_b["arm_logits"], ma_b) + 0.5 * F.l1_loss(nc_b["pred_log_runtime"], mr_b)
+                else:
+                    loss_math = torch.zeros((), device=device)
 
                 loss_wild = 0.35 * loss_phasor + 0.35 * loss_wild_route + 0.5 * loss_vperc + 0.5 * loss_mperc + 0.6 * loss_math
 
@@ -1075,37 +1164,56 @@ def train_unified_omni_joint(
         if step_i % 30 == 0 or step_i == steps:
             print(f"[unified-omni-4c] step={step_i}/{steps} joint_loss={loss_hist[-1]:.4f}", flush=True)
 
-    # Sleep Dendritic Crystallization (absorb verified episodes -> orthogonal anchor-nullspace slow weights!)
+    # Sleep Dendritic Crystallization (absorb verified `train`-only episodes -> orthogonal anchor-nullspace slow weights!)
+    # CRITICAL SPLIT HYGIENE: Anchor & wake hidden states MUST come strictly from disjoint `train_items`
+    # slices and NEVER touch `eval_items` (`frozen_eval`) before `after_eval`!
     sleep_cryst_report: dict[str, Any] | None = None
     if use_wild_brain and hasattr(omni, "wild_cortex"):
         omni.eval()
         with torch.no_grad():
-            ev_b = pad_multimodal_batch(eval_items[:4], pad_token_id=pad_id, device=device)
-            anc_h = BatchedMultimodalVectorizer.forward_omni_batched(
-                omni, ev_b, decode_modalities=False, include_labels=False
-            )["pooled_hidden"]
-            tr_b = pad_multimodal_batch(train_items[:2], pad_token_id=pad_id, device=device)
-            wake_h = BatchedMultimodalVectorizer.forward_omni_batched(
-                omni, tr_b, decode_modalities=False, include_labels=False
-            )["pooled_hidden"]
-            cryst = omni.wild_cortex.crystallizer
-            anc_before = cryst(anc_h).detach().clone()
-            cryst.absorb_wake_episode(wake_h[0], (wake_h[1] - wake_h[0]) * 0.1)
-            c_rep = cryst.crystallize_into_slow_weights(anchor_hidden=anc_h, strength=0.25)
-            anc_after = cryst(anc_h).detach()
-            sleep_cryst_report = {
-                **c_rep,
-                "measured_anchor_drift": round(float((anc_after - anc_before).abs().max().item()), 8),
-            }
+            anc_items = train_items[:4]
+            wake_items = train_items[4:6] if len(train_items) >= 6 else train_items[-2:]
+            if anc_items and len(wake_items) >= 2:
+                anc_b = pad_multimodal_batch(anc_items, pad_token_id=pad_id, device=device)
+                anc_h = BatchedMultimodalVectorizer.forward_omni_batched(
+                    omni, anc_b, decode_modalities=False, include_labels=False
+                )["pooled_hidden"]
+                wake_b = pad_multimodal_batch(wake_items, pad_token_id=pad_id, device=device)
+                wake_h = BatchedMultimodalVectorizer.forward_omni_batched(
+                    omni, wake_b, decode_modalities=False, include_labels=False
+                )["pooled_hidden"]
+                cryst = omni.wild_cortex.crystallizer
+                anc_before = cryst(anc_h).detach().clone()
+                cryst.absorb_wake_episode(wake_h[0], (wake_h[1] - wake_h[0]) * 0.1)
+                c_rep = cryst.crystallize_into_slow_weights(anchor_hidden=anc_h, strength=0.25)
+                anc_after = cryst(anc_h).detach()
+                sleep_cryst_report = {
+                    **c_rep,
+                    "anchor_source": "train_only_no_frozen_eval",
+                    "anchor_count": len(anc_items),
+                    "wake_count": len(wake_items),
+                    "measured_anchor_drift": round(float((anc_after - anc_before).abs().max().item()), 8),
+                }
 
     after_eval = _eval_split(eval_items)
     return {
         "steps": steps,
         "use_turbo": bool(use_turbo),
         "use_wild_brain": bool(use_wild_brain),
+        "strict_disjoint_splits": True,
         "turbo_optimizer": turbo_opt_summary,
         "real_media_counts": {"video": len(real_media["video"]), "audio": len(real_media["audio"])},
         "verified_math_episodes": len(math_eps),
+        "split_counts": {
+            "paired_train": len(train_items),
+            "paired_frozen_eval": len(eval_items),
+            "video_train": len(vid_tr),
+            "video_frozen_eval": len(vid_ev),
+            "audio_train": len(aud_tr),
+            "audio_frozen_eval": len(aud_ev),
+            "math_train": len(math_tr),
+            "math_frozen_eval": len(math_ev),
+        },
         "homoscedastic_precision_weights": last_homoscedastic_weights,
         "sleep_dendritic_crystallization": sleep_cryst_report,
         "frozen_eval_before": before_eval,

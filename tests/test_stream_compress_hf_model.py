@@ -1398,3 +1398,150 @@ def test_15_batched_cached_ldlq_cold_group_single_ldl_and_exact_roundtrip(
             w_rec = scm.StreamingCrossExpertE8TANSLDLQCompressor.reconstruct_expert(grp, eid)
             w_cos_check = scm._cosine_flat(w_rec, experts[eid])
             assert abs(w_cos_check - grp.experts[eid].weight_cosine) < 1e-4
+
+
+def test_16_ple_ngram_zero_svd_e8_tans_mtp_isolation_and_bounded_rank_polish(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Path 2 Polish: 0-SVD streaming PLE E8+tANS, mtp/visual isolation, bounded Hero/Warm rank & --cold-e8-mode."""
+    from safetensors.torch import load_file, save_file
+    from qwen_learning.vocab_ple_compressor import dequantize_cold_rows_e8_tans, lookup_cold_rows_e8_tans
+
+    src = tmp_path / "src_qwen4_ple_mtp"
+    _make_sharded_per_expert_hf_checkpoint(
+        src, n_moe_layers=2, include_dense_prefix=False, e_cnt=12, d_model=48, h_inter=48, seed=202616,
+    )
+
+    # Inject realistic Qwen4-35B-A3B extras: Layer 1 PLE N-gram shards + mtp.layers.0 + model.visual + narrow proj
+    g = torch.Generator().manual_seed(202616)
+    ple_shard0 = (torch.randn((512, 64), generator=g) * 0.05).to(torch.bfloat16)
+    ple_shard1 = (torch.randn((512, 64), generator=g) * 0.05).to(torch.bfloat16)
+    extras: dict[str, torch.Tensor] = {
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": ple_shard0,
+        "model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": ple_shard1,
+        "model.layers.1.ple.key_proj.weight": (torch.randn((48, 48), generator=g) * 0.06).to(torch.bfloat16),
+        "model.layers.0.linear_attn.in_proj_a.weight": (torch.randn((16, 48), generator=g) * 0.06).to(torch.bfloat16),
+        "mtp.layers.0.self_attn.q_proj.weight": (torch.randn((48, 48), generator=g) * 0.06).to(torch.bfloat16),
+        "mtp.layers.0.mlp.experts.down_proj": (torch.randn((12, 48, 48), generator=g) * 0.06).to(torch.bfloat16),
+        "model.visual.blocks.0.attn.qkv.weight": (torch.randn((48, 48), generator=g) * 0.06).to(torch.bfloat16),
+    }
+    extra_shard = "model-extra-ple-mtp.safetensors"
+    save_file(extras, str(src / extra_shard))
+    idx_path = src / "model.safetensors.index.json"
+    idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+    for k in extras:
+        idx_obj["weight_map"][k] = extra_shard
+    idx_path.write_text(json.dumps(idx_obj, indent=2, sort_keys=True), encoding="utf-8")
+
+    # 1. Layer discovery routes PLE shards & mtp/visual OUT of transformer layers (keeping ple.key_proj in Layer 1!)
+    with scm.StreamingCheckpointStore(src) as store:
+        layouts, global_keys = scm._discover_checkpoint_layers(store)
+        assert len(layouts) == 2
+        assert "model.layers.1.ple.key_proj.weight" in layouts[1].backbone_keys
+        assert "model.layers.0.linear_attn.in_proj_a.weight" in layouts[0].backbone_keys
+        for lay in layouts:
+            assert not any("ngram_embedding" in k or k.startswith("mtp.") or k.startswith("model.visual.") for k in lay.backbone_keys)
+            assert not any("ngram_embedding" in k or k.startswith("mtp.") or k.startswith("model.visual.") for k in lay.passthrough_keys)
+        assert "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" in global_keys
+        assert "model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight" in global_keys
+        assert "mtp.layers.0.self_attn.q_proj.weight" in global_keys
+        assert "mtp.layers.0.mlp.experts.down_proj" in global_keys
+        assert "model.visual.blocks.0.attn.qkv.weight" in global_keys
+
+    # 2. `--compress-mode llm --codec e8_tans_ldlq --cold-e8-mode e8_1bit`: strips mtp/visual, compresses PLE 0-SVD E8+tANS!
+    dst_llm = tmp_path / "dst_ple_llm_e8_1bit"
+    rc = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_llm),
+        "--device", "cpu",
+        "--codec", "e8_tans_ldlq",
+        "--cold-e8-mode", "e8_1bit",
+        "--ple-target-bpw", "0.65",
+        "--compress-mode", "llm",
+        "--hero-svd-rank", "32",
+        "--top-m-hero", "2",
+        "--top-m-warm", "2",
+        "--cold-shared-rank", "4",
+        "--min-hero-cosine", "0.990",
+        "--min-warm-cosine", "0.960",
+        "--min-cold-cosine", "0.900",
+        "--min-layer-output-cosine", "0.930",
+        "--json",
+    ])
+    assert rc == 0
+    m_llm = json.loads(capsys.readouterr().out)
+    assert scm.verify_compressed_checkpoint(dst_llm)["ok"] is True
+    assert m_llm["config"]["cold_e8_mode"] == "e8_1bit"
+    assert m_llm["config"]["ple_target_bpw"] == 0.65
+    # mtp.* & model.visual.* stripped cleanly in llm mode!
+    assert "mtp.layers.0.self_attn.q_proj.weight" in m_llm["stripped_omni_keys"]
+    assert "mtp.layers.0.mlp.experts.down_proj" in m_llm["stripped_omni_keys"]
+    assert "model.visual.blocks.0.attn.qkv.weight" in m_llm["stripped_omni_keys"]
+
+    out_idx = json.loads((dst_llm / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wmap = out_idx["weight_map"]
+    assert not any(k.startswith("mtp.") or k.startswith("model.visual.") for k in wmap)
+
+    # Verify PLE shards compressed as `ple_e8_tans` (~0.65-0.90 b/w!) and support exact Wave 8C O(1) lookup!
+    global_shards = [s for s in m_llm["shards"] if s["kind"] == "global"]
+    assert len(global_shards) >= 1
+    found_ple = 0
+    for gs in global_shards:
+        g_path = dst_llm / gs["shard_file"]
+        with scm._PreadSafetensorsFile(g_path) as pf:
+            gspec = json.loads(pf.metadata()["helix_global_spec"])
+        gtensors = load_file(str(g_path))
+        for pkey, pmeta in gspec["compressed"].items():
+            if pmeta.get("kind") == "ple_e8_tans":
+                found_ple += 1
+                assert pmeta["effective_bits_per_weight"] < 1.05
+                ple_pkg = scm._unpack_ple_e8_tans_from_dict(gtensors, f"{pkey}.__helix_ple_e8_tans", pmeta)
+                full_rec = dequantize_cold_rows_e8_tans(ple_pkg, backend="cpu")
+                q_ids = torch.tensor([0, 17, 255, 511], dtype=torch.long)
+                sub_rec, _ = lookup_cold_rows_e8_tans(ple_pkg, q_ids)
+                assert float((sub_rec - full_rec[q_ids]).abs().max().item()) == 0.0
+    assert found_ple == 2
+
+    # 3. Narrow projection bounded start-rank check (16x64 never escalates above min_dim//2 = 8!)
+    w_narrow = torch.randn((16, 64), generator=g) * 0.06
+    comp = scm.StreamingZeroLossMoECompressor(hero_svd_rank=32, min_hero_cosine=0.990, auto_escalate=True)
+    pkg_n = scm._compress_hero_matrix_bounded(comp, w_narrow, None, seed=2026)
+    assert pkg_n.svd_rank <= 8, f"Expected narrow 16x64 rank <= 8, got {pkg_n.svd_rank}"
+    assert pkg_n.activation_output_cosine >= 0.990
+
+    # 3b. LLM-scale (>=256) Warm E8 uses 0-extra-bit LDLQ + reusable Hessian context + bounded rank!
+    w_warm_1 = (
+        torch.randn((256, 24), generator=g) @ torch.randn((24, 512), generator=g) * 0.03
+        + torch.randn((256, 512), generator=g) * 0.015
+    )
+    w_warm_2 = (
+        torch.randn((256, 24), generator=g) @ torch.randn((24, 512), generator=g) * 0.03
+        + torch.randn((256, 512), generator=g) * 0.015
+    )
+    x_warm = torch.randn((64, 512), generator=g)
+    pkg_w1, w_w1, o_w1, h_ctx1 = scm._compress_warm_e8_matrix(
+        w_warm_1, x_warm, mode="e8_2bit", tower_rank=16, min_cosine=0.990, auto_escalate=True, seed=2026,
+    )
+    assert h_ctx1 is not None, "Expected LLM-scale Warm E8 to build reusable LDLQHessianContext"
+    assert pkg_w1.tower_rank <= 64 and o_w1 >= 0.990 and w_w1 >= 0.960
+    pkg_w2, w_w2, o_w2, h_ctx2 = scm._compress_warm_e8_matrix(
+        w_warm_2, x_warm, mode="e8_2bit", tower_rank=16, min_cosine=0.990, auto_escalate=True, seed=2027,
+        hessian_ctx=h_ctx1,
+    )
+    assert h_ctx2 is h_ctx1, "Expected sibling Warm expert to reuse shared LDLQHessianContext"
+    assert pkg_w2.tower_rank <= 64 and o_w2 >= 0.990 and w_w2 >= 0.960
+
+    # 4. `--resume` rejects `--cold-e8-mode` drift fail-closed, and invalid params fail closed!
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src, dst_llm,
+            codec="e8_tans_ldlq", cold_e8_mode="e8_1p6bit", ple_target_bpw=0.65,
+            compress_mode="llm", hero_svd_rank=32, top_m_hero=2, top_m_warm=2,
+            cold_shared_rank=4, min_hero_cosine=0.990, min_warm_cosine=0.960,
+            min_cold_cosine=0.900, min_layer_output_cosine=0.930, resume=True, verbose=False,
+        )
+    with pytest.raises(ValueError, match="ple_target_bpw"):
+        scm.compress_hf_model_streaming(src, tmp_path / "bad_ple", ple_target_bpw=0.10, verbose=False)
+    with pytest.raises(ValueError, match="cold_e8_mode"):
+        scm.compress_hf_model_streaming(src, tmp_path / "bad_mode", cold_e8_mode="bogus", verbose=False)

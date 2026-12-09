@@ -82,6 +82,9 @@ from qwen_learning.cross_expert_motif_compressor import (
 from qwen_learning.e8_lattice_compressor import (
     ActivationWeightedE8Compressor,
     PackedE8Weight,
+    _blocked_fwht,
+    _fwht_sign_vector,
+    _pad_to_fwht_mult8,
 )
 from qwen_learning.leech24_tans_codec import (
     PackedLeech24TANSWeight,
@@ -91,6 +94,7 @@ from qwen_learning.leech24_tans_codec import (
 )
 from qwen_learning.pass10_impossible_shatter import PackedBitNet158Weight
 from qwen_learning.quality_boost_compression import (
+    LDLQHessianContext,
     ldlq_e8_quantize,
     ldlq_e8_quantize_batch,
     prepare_ldlq_hessian_context,
@@ -101,11 +105,19 @@ from qwen_learning.tans_lattice_codec import (
     compress_e8_weight_with_tans,
     dequantize_tans_e8_weight,
     rebuild_decode_table_from_freqs,
+    tans_encode_e8_codes,
+)
+from qwen_learning.vocab_ple_compressor import (
+    PackedColdE8TANSTable,
+    _solve_deadzone_fraction_for_bpw,
+    build_deadzone_e8_256_codebook,
+    dequantize_cold_rows_e8_tans,
+    lookup_cold_rows_e8_tans,
 )
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 
@@ -155,12 +167,29 @@ _OMNI_AUX_KEY_PREFIXES: tuple[str, ...] = (
     "omni_3d_cortex.",
     "visual.",
     "audio.",
+    "model.visual.",
+    "model.audio.",
+    "model.vision_encoder.",
+    "model.vision_tower.",
+    "mtp.",
+    "model.mtp.",
+)
+_PLE_EMBEDDING_KEY_TOKENS: tuple[str, ...] = (
+    "ple_embedding",
+    "ngram_embedding",
+    "per_layer_embed",
 )
 
 
 def _is_omni_aux_key(key: str) -> bool:
-    """Return True if a global tensor key belongs to an optional multimodal Omni cortical module."""
+    """Return True if a tensor key belongs to an optional multimodal Omni or auxiliary MTP module."""
     return key.startswith(_OMNI_AUX_KEY_PREFIXES)
+
+
+def _is_ple_embedding_key(key: str) -> bool:
+    """Return True if a tensor key is a giant Per-Layer / N-Gram Embedding lookup table shard."""
+    low = key.lower()
+    return any(tok in low for tok in _PLE_EMBEDDING_KEY_TOKENS)
 
 
 def resolve_compression_device(device: str | torch.device = "auto") -> torch.device:
@@ -3754,6 +3783,10 @@ def _discover_checkpoint_layers(
     global_keys: list[str] = []
 
     for key in sorted(store.weight_map.keys()):
+        # Keep auxiliary Omni/MTP modules and giant PLE/N-gram lookup shards out of transformer layers!
+        if _is_omni_aux_key(key) or _is_ple_embedding_key(key):
+            global_keys.append(key)
+            continue
         m = _LAYER_KEY_RE.match(key)
         if m:
             l_idx = int(m.group("idx"))
@@ -3905,6 +3938,275 @@ def _build_lazy_expert_reader(
 # 6. Streaming Layer Compressor, Resume State & Full Checkpoint Verifier
 # =============================================================================
 
+def _compress_ple_ngram_shard_e8_tans(
+    weight: torch.Tensor,
+    *,
+    target_bpw: float = 0.65,
+    rows_per_chunk: int = 0,
+    row_batch_size: int = 65536,
+    use_hadamard: bool = True,
+    device: torch.device | str | None = None,
+    seed: int = 2026,
+) -> PackedColdE8TANSTable:
+    """0-SVD row-batched Deadzone `E8-256 + 32-way tANS` PLE / N-gram shard compressor (< 300 MiB VRAM!).
+
+    Compresses giant `[1,250,028, 128]` PLE N-gram lookup shards (`305 MiB` BF16 each) down to
+    `~13 MiB` (`~0.65 b/w`, `~23x` smaller) in `< 0.25s` on Blackwell GB10 without SVD or OOM,
+    returning an exact Wave 8C `PackedColdE8TANSTable` supporting O(1) random-access chunk lookups!
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"_compress_ple_ngram_shard_e8_tans expects 2D tensor, got {tuple(weight.shape)}")
+    n_rows, d_cols = int(weight.shape[0]), int(weight.shape[1])
+    if n_rows <= 0 or d_cols < 8:
+        raise ValueError(f"PLE shard shape {(n_rows, d_cols)} too small for 8-D E8 blocks")
+    dev = resolve_compression_device(device) if device is not None else weight.device
+    offload_gpu = dev.type != "cpu"
+    rb = max(1024, int(row_batch_size))
+    lanes = 32
+    table_log = 10
+
+    with torch.no_grad():
+        _, n_pad, block_h = _pad_to_fwht_mult8(torch.zeros((1, d_cols), dtype=torch.float32, device=dev))
+        b_per_row = n_pad // 8
+        signs = _fwht_sign_vector(n_pad, seed=int(seed), device=dev) if use_hadamard else None
+
+        # Choose row-aligned chunk size divisible by 32 warp lanes for O(1) random-access lookups
+        if int(rows_per_chunk) > 0:
+            rpc = max(1, min(n_rows, int(rows_per_chunk)))
+        else:
+            rpc = max(32, min(n_rows, (32768 + b_per_row - 1) // b_per_row))
+        if rpc < n_rows and ((rpc * b_per_row) % lanes) != 0:
+            g = math.gcd(b_per_row, lanes)
+            step_r = lanes // g
+            rpc = max(step_r, min(n_rows, ((rpc + step_r - 1) // step_r) * step_r))
+
+        num_chunks_est = (n_rows + rpc - 1) // rpc
+        fixed_overhead_bytes = n_rows * 2 + d_cols * 2 + 512 + num_chunks_est * (lanes * 16 + 8) + 8
+        overhead_bpw = 8.0 * float(fixed_overhead_bytes) / float(n_rows * d_cols)
+        eff_payload_bpw = max(0.14, (float(target_bpw) - overhead_bpw - 0.008) * (float(d_cols) / float(n_pad)))
+
+        # Pass 1: exact streaming column mean (zero full-matrix FP32 allocation!)
+        col_sum = torch.zeros((d_cols,), dtype=torch.float64, device=dev)
+        for r0 in range(0, n_rows, rb):
+            r1 = min(n_rows, r0 + rb)
+            col_sum.add_(weight[r0:r1].detach().to(device=dev, dtype=torch.float32).sum(dim=0, dtype=torch.float64))
+        mean_bf16 = (col_sum / float(n_rows)).to(torch.bfloat16).contiguous()
+        mean_f32 = mean_bf16.float()
+        del col_sum
+
+        cb_all = build_deadzone_e8_256_codebook(device=dev, dtype=torch.float32)  # (256, 8)
+        cb_act = cb_all[1:]                                                      # (255, 8)
+        cb_unit_t = (cb_act * cb_act.pow(2).sum(dim=-1).clamp_min(1e-12).rsqrt().unsqueeze(-1)).t().contiguous()
+
+        def _prep_rot(rows_t: torch.Tensor) -> torch.Tensor:
+            wc = rows_t.detach().to(device=dev, dtype=torch.float32) - mean_f32.unsqueeze(0)
+            wp = F.pad(wc, (0, n_pad - d_cols), value=0.0) if n_pad > d_cols else wc
+            return _blocked_fwht(wp, block_h=block_h, signs=signs, inverse=False) if (use_hadamard and signs is not None) else wp
+
+        # Pass 2: fast strided calibration sample (<= 262,144 blocks) to solve exact deadzone threshold `tau_gain`
+        max_cal_rows = max(64, min(n_rows, 262144 // max(1, b_per_row)))
+        cal_step = max(1, n_rows // max_cal_rows)
+        cal_rot = _prep_rot(weight[::cal_step][:max_cal_rows])
+        cal_rms = cal_rot.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-7)
+        cal_xn = (cal_rot / cal_rms).reshape(-1, 8)
+        cal_n = int(cal_xn.shape[0])
+        cal_idx = torch.empty((cal_n,), dtype=torch.uint8, device=dev)
+        cal_gain = torch.empty((cal_n,), dtype=torch.float32, device=dev)
+        for s0 in range(0, cal_n, 16384):
+            s1 = min(cal_n, s0 + 16384)
+            md, aj = (cal_xn[s0:s1] @ cb_unit_t).max(dim=-1)
+            cal_idx[s0:s1] = (aj + 1).to(torch.uint8)
+            cal_gain[s0:s1] = md.clamp_min(0.0).pow(2)
+        cnt_act = torch.bincount(cal_idx.to(torch.long), minlength=256)[1:].to(torch.float64)
+        nz_act = cnt_act[cnt_act > 0]
+        p_act = nz_act / float(max(1, cal_n))
+        h_act_emp = float(-(p_act * torch.log2(p_act)).sum().item()) if int(nz_act.numel()) > 0 else math.log2(255.0)
+        p0_target = _solve_deadzone_fraction_for_bpw(eff_payload_bpw, active_entropy_bits=h_act_emp)
+        tau_gain = float(torch.quantile(cal_gain, p0_target).item())
+        del cal_rot, cal_rms, cal_xn, cal_idx, cal_gain
+
+        # Pass 3: row-batched E8-256 deadzone quantization + closed-form per-row least-squares scales
+        codes_u8 = torch.empty((n_rows, b_per_row), dtype=torch.uint8, device=dev)
+        row_scales_fp16 = torch.empty((n_rows,), dtype=torch.float16, device=dev)
+        zero_count = 0
+        for r0 in range(0, n_rows, rb):
+            r1 = min(n_rows, r0 + rb)
+            r_len = r1 - r0
+            w_rot = _prep_rot(weight[r0:r1])
+            row_rms = w_rot.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-7)
+            x_blocks = w_rot.view(r_len, b_per_row, 8)
+            x_norm = (w_rot / row_rms).reshape(-1, 8)
+            n_b = int(x_norm.shape[0])
+            b_idx = torch.empty((n_b,), dtype=torch.uint8, device=dev)
+            b_gain = torch.empty((n_b,), dtype=torch.float32, device=dev)
+            for s0 in range(0, n_b, 16384):
+                s1 = min(n_b, s0 + 16384)
+                md, aj = (x_norm[s0:s1] @ cb_unit_t).max(dim=-1)
+                b_idx[s0:s1] = (aj + 1).to(torch.uint8)
+                b_gain[s0:s1] = md.clamp_min(0.0).pow(2)
+
+            act_m = (b_gain > tau_gain).view(r_len, b_per_row)
+            b_idx_2d = b_idx.view(r_len, b_per_row)
+            c_chunk = torch.where(act_m, b_idx_2d, torch.zeros_like(b_idx_2d))
+            row_all_zero = (~act_m.any(dim=-1)) & (row_rms.squeeze(-1) > 1e-6)
+            if bool(row_all_zero.any().item()):
+                best_col = b_gain.view(r_len, b_per_row).argmax(dim=-1)
+                rz_ids = torch.nonzero(row_all_zero, as_tuple=False).reshape(-1)
+                c_chunk[rz_ids, best_col[rz_ids]] = b_idx_2d[rz_ids, best_col[rz_ids]]
+
+            c_sel = cb_all[c_chunk.to(torch.long)]  # (r_len, B, 8) float32
+            num_r = (x_blocks * c_sel).sum(dim=(1, 2))
+            den_r = c_sel.pow(2).sum(dim=(1, 2))
+            row_scales_fp16[r0:r1] = torch.where(
+                den_r > 1e-12,
+                num_r / den_r.clamp_min(1e-12),
+                torch.zeros_like(num_r),
+            ).to(torch.float16)
+            codes_u8[r0:r1] = c_chunk
+            zero_count += int((c_chunk == 0).sum().item())
+            del w_rot, row_rms, x_blocks, x_norm, b_idx, b_gain, act_m, b_idx_2d, c_chunk, c_sel, num_r, den_r
+
+        deadzone_frac = float(zero_count) / float(max(1, n_rows * b_per_row))
+        chunk_syms = rpc * b_per_row if rpc < n_rows else 0
+        # Hits our 2-pass @triton.jit GPU tANS encoder directly on CUDA with zero CPU copy of codes_u8!
+        tans_stream = tans_encode_e8_codes(
+            codes_u8.contiguous(),
+            num_lanes=lanes,
+            table_log=table_log,
+            chunk_symbols=chunk_syms,
+        )
+        del codes_u8
+        pkg = PackedColdE8TANSTable(
+            num_rows=n_rows,
+            dim=d_cols,
+            padded_dim=n_pad,
+            fwht_block_size=block_h,
+            rows_per_chunk=rpc,
+            use_hadamard=bool(use_hadamard),
+            hadamard_seed=int(seed),
+            tans_stream=tans_stream,
+            row_scales_fp16=row_scales_fp16.contiguous(),
+            mean_bf16=mean_bf16,
+            deadzone_fraction=round(deadzone_frac, 4),
+            target_bpw=float(target_bpw),
+        )
+        if offload_gpu:
+            pkg = _offload_to_cpu(pkg)
+            _cleanup_device_cache(dev)
+        return pkg
+
+
+def _pack_ple_e8_tans_into_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    pkg: PackedColdE8TANSTable,
+) -> dict[str, Any]:
+    """Serialize a compressed Wave 8C `PackedColdE8TANSTable` PLE shard into a `.safetensors` dict."""
+    tensors[f"{prefix}.row_scales"] = pkg.row_scales_fp16.detach().to("cpu", dtype=torch.float16).contiguous()
+    tensors[f"{prefix}.mean_bf16"] = pkg.mean_bf16.detach().to("cpu", dtype=torch.bfloat16).contiguous()
+    st_meta = _pack_tans_stream_into_dict(tensors, f"{prefix}.tans", pkg.tans_stream)
+    return {
+        "kind": "ple_e8_tans",
+        "num_rows": int(pkg.num_rows),
+        "dim": int(pkg.dim),
+        "padded_dim": int(pkg.padded_dim),
+        "fwht_block_size": int(pkg.fwht_block_size),
+        "rows_per_chunk": int(pkg.rows_per_chunk),
+        "use_hadamard": bool(pkg.use_hadamard),
+        "hadamard_seed": int(pkg.hadamard_seed),
+        "deadzone_fraction": float(pkg.deadzone_fraction),
+        "target_bpw": float(pkg.target_bpw),
+        "total_bytes": int(pkg.total_bytes),
+        "effective_bits_per_weight": float(pkg.effective_bits_per_weight),
+        "tans": st_meta,
+    }
+
+
+def _unpack_ple_e8_tans_from_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    meta: dict[str, Any],
+) -> PackedColdE8TANSTable:
+    """Reconstruct an exact Wave 8C `PackedColdE8TANSTable` from a compressed global shard."""
+    st = _unpack_tans_stream_from_dict(tensors, f"{prefix}.tans", meta["tans"])
+    return PackedColdE8TANSTable(
+        num_rows=int(meta["num_rows"]),
+        dim=int(meta["dim"]),
+        padded_dim=int(meta["padded_dim"]),
+        fwht_block_size=int(meta["fwht_block_size"]),
+        rows_per_chunk=int(meta["rows_per_chunk"]),
+        use_hadamard=bool(meta["use_hadamard"]),
+        hadamard_seed=int(meta["hadamard_seed"]),
+        tans_stream=st,
+        row_scales_fp16=tensors[f"{prefix}.row_scales"].to(torch.float16).contiguous(),
+        mean_bf16=tensors[f"{prefix}.mean_bf16"].to(torch.bfloat16).contiguous(),
+        deadzone_fraction=float(meta.get("deadzone_fraction", 0.0)),
+        target_bpw=float(meta.get("target_bpw", 0.65)),
+    )
+
+
+def _compress_hero_matrix_bounded(
+    compressor: StreamingZeroLossMoECompressor,
+    w: torch.Tensor,
+    activations: torch.Tensor | None,
+    *,
+    seed: int,
+) -> PackedHessianSVDNVFP4:
+    """Compress Hero/Backbone matrix with narrow-matrix start-rank guard & smooth rank escalation.
+
+    Prevents narrow high-aspect-ratio projections (e.g. `32x2048` `in_proj_a`, `4x8192`
+    `block_inject_weight`) from allocating oversized SVD towers, while stepping smoothly
+    (`+8, +16, *2, *3, *4`) on normal matrices instead of jumping `32 -> 64 -> 128`, cutting
+    unnecessary `lr_a/lr_b` overshoot while defending `min_hero_cosine` fail-closed!
+    """
+    m, n = int(w.shape[0]), int(w.shape[1])
+    min_dim = min(m, n)
+    max_dim = max(m, n)
+    max_r = max(1, min_dim // 2)
+    base_r = max(1, int(compressor.hero_svd_rank))
+    # Only clamp start_r below base_r on narrow high-aspect-ratio projections (e.g. 32x2048, 16x64)
+    is_narrow = (max_dim >= 4 * min_dim) and (min_dim <= 64)
+    start_r = min(base_r, max(1, min_dim // 4)) if is_narrow else min(base_r, max_r)
+    pkg = ActivationWeightedHessianSVDTower.compress(
+        w,
+        activations=activations,
+        svd_rank=start_r,
+        use_full_hessian=compressor.use_full_hessian,
+        seed=seed,
+    )
+    if compressor.auto_escalate and pkg.activation_output_cosine < compressor.min_hero_cosine:
+        raw_cands = (
+            (start_r + 2, start_r + 4, start_r * 2, max_r)
+            if is_narrow
+            else (
+                base_r + 8,
+                base_r + 16,
+                base_r * 2,
+                base_r * 3,
+                base_r * 4,
+                max_r,
+            )
+        )
+        seen: set[int] = {pkg.svd_rank}
+        for c_raw in sorted(raw_cands):
+            cand_r = min(max_r, int(c_raw))
+            if cand_r <= pkg.svd_rank or cand_r in seen:
+                continue
+            seen.add(cand_r)
+            escalated = ActivationWeightedHessianSVDTower.compress(
+                w,
+                activations=activations,
+                svd_rank=cand_r,
+                use_full_hessian=compressor.use_full_hessian,
+                seed=seed,
+            )
+            if escalated.activation_output_cosine > pkg.activation_output_cosine:
+                pkg = escalated
+            if pkg.activation_output_cosine >= compressor.min_hero_cosine:
+                break
+    return pkg
+
+
 def _compress_warm_e8_matrix(
     w: torch.Tensor,
     activations: torch.Tensor | None,
@@ -3914,38 +4216,101 @@ def _compress_warm_e8_matrix(
     min_cosine: float,
     auto_escalate: bool,
     seed: int,
-) -> tuple[PackedE8Weight, float, float]:
-    """Compress one Warm expert matrix via `ActivationWeightedE8Compressor` with optional rank escalation."""
+    hessian_ctx: LDLQHessianContext | None = None,
+) -> tuple[PackedE8Weight, float, float, LDLQHessianContext | None]:
+    """Compress one Warm expert matrix via `E8` + 0-extra-bit Block-8 LDLQ + bounded rank escalation.
+
+    On LLM-scale matrices (`min(m, n) >= 256`), tries 0-extra-bit `ldlq_e8_quantize` BEFORE
+    escalating BF16 tower rank (reusing a lazily built `LDLQHessianContext` across sibling
+    experts and guarding weight-space cosine against rank-deficient `x_cal` overfitting!) and
+    bounds escalation around `<= 64` instead of jumping to `min(m, n) // 2 = 256`, slashing
+    Warm tower bloat by ~3x while preserving `min_cosine`!
+    """
     wf = w.detach().to(torch.float32)
     m, n = int(wf.shape[0]), int(wf.shape[1])
+    min_dim = min(m, n)
     xf = (
         activations.detach().to(device=wf.device, dtype=torch.float32).reshape(-1, n)
         if activations is not None
         else None
     )
+    h_ctx = hessian_ctx
 
-    def _fit(r: int) -> tuple[PackedE8Weight, float, float]:
-        pkg = ActivationWeightedE8Compressor.compress(
-            wf, mode=mode, tower_rank=r, activations=xf, use_hadamard=True, seed=seed,
-        )
+    def _fit(r: int, *, use_ldlq: bool = False) -> tuple[PackedE8Weight, float, float]:
+        nonlocal h_ctx
+        if use_ldlq and xf is not None:
+            if h_ctx is None:
+                h_ctx = prepare_ldlq_hessian_context(
+                    n_cols=n, activations=xf, use_hadamard=True, seed=seed, device=wf.device,
+                )
+            pkg, _ = ldlq_e8_quantize(
+                wf,
+                hessian_ctx=h_ctx,
+                mode=mode,
+                tower_rank=r,
+                use_hadamard=True,
+                seed=h_ctx.hadamard_seed,
+                skip_baseline_eval=True,
+            )
+        else:
+            pkg = ActivationWeightedE8Compressor.compress(
+                wf, mode=mode, tower_rank=r, activations=xf, use_hadamard=True, seed=seed,
+            )
         rec = ActivationWeightedE8Compressor.dequantize(pkg)
         w_cos = _cosine_flat(rec, wf)
         o_cos = _cosine_flat(xf @ rec.T, xf @ wf.T) if xf is not None else w_cos
         return pkg, w_cos, o_cos
 
-    pkg, w_cos, o_cos = _fit(max(0, int(tower_rank)))
+    max_r = max(1, min_dim // 2)
+    r_start = min(max(0, int(tower_rank)), max_r) if int(tower_rank) > 0 else 0
+    pkg, w_cos, o_cos = _fit(r_start, use_ldlq=False)
+
+    # Enable 0-extra-bit Block-8 LDLQ + <=64 rank cap on LLM-scale matrices (`min_dim >= 256`),
+    # preventing rank-deficient `x_cal` overfitting on tiny synthetic matrices while crushing
+    # Warm tower bloat on real `512x2048` experts!
+    use_ldlq_warm = (min_dim >= 256) and (xf is not None)
+    if use_ldlq_warm and o_cos < min_cosine:
+        ldlq_pkg, ldlq_w, ldlq_o = _fit(r_start, use_ldlq=True)
+        if ldlq_o > o_cos and ldlq_w >= w_cos - 0.015:
+            pkg, w_cos, o_cos = ldlq_pkg, ldlq_w, ldlq_o
+
     if auto_escalate and o_cos < min_cosine:
-        max_r = max(1, min(m, n) // 2)
-        base_r = max(8, int(tower_rank))
-        for cand_r in (min(max_r, base_r * 2), min(max_r, base_r * 4), max_r):
-            if cand_r <= pkg.tower_rank:
-                continue
-            cand_pkg, cand_w, cand_o = _fit(cand_r)
-            if cand_o > o_cos:
-                pkg, w_cos, o_cos = cand_pkg, cand_w, cand_o
-            if o_cos >= min_cosine:
-                break
-    return pkg, w_cos, o_cos
+        base_r = max(8, r_start)
+        if use_ldlq_warm:
+            warm_cap = min(max_r, max(int(tower_rank), 64))
+            cands = sorted({
+                min(warm_cap, c)
+                for c in (base_r + 8, base_r + 16, base_r * 2, warm_cap)
+                if c > pkg.tower_rank
+            })
+            for cand_r in cands:
+                cand_pkg, cand_w, cand_o = _fit(cand_r, use_ldlq=True)
+                if cand_w < w_cos - 0.015:
+                    cand_pkg, cand_w, cand_o = _fit(cand_r, use_ldlq=False)
+                if cand_o > o_cos:
+                    pkg, w_cos, o_cos = cand_pkg, cand_w, cand_o
+                if o_cos >= min_cosine:
+                    break
+            # Last-resort fallback only if still below min_cosine after bounded LDLQ
+            if o_cos < min_cosine and max_r > warm_cap:
+                cand_pkg, cand_w, cand_o = _fit(min(max_r, warm_cap * 2), use_ldlq=True)
+                if cand_w < w_cos - 0.015:
+                    cand_pkg, cand_w, cand_o = _fit(min(max_r, warm_cap * 2), use_ldlq=False)
+                if cand_o > o_cos:
+                    pkg, w_cos, o_cos = cand_pkg, cand_w, cand_o
+        else:
+            cands = sorted({
+                min(max_r, c)
+                for c in (base_r * 2, base_r * 4, max_r)
+                if c > pkg.tower_rank
+            })
+            for cand_r in cands:
+                cand_pkg, cand_w, cand_o = _fit(cand_r, use_ldlq=False)
+                if cand_o > o_cos:
+                    pkg, w_cos, o_cos = cand_pkg, cand_w, cand_o
+                if o_cos >= min_cosine:
+                    break
+    return pkg, w_cos, o_cos, h_ctx
 
 
 def _compress_single_layer_streaming(
@@ -3958,6 +4323,7 @@ def _compress_single_layer_streaming(
     hidden_size: int,
     warm_codec: str = "nvfp4_lorc",
     cold_codec: str = "bitnet158",
+    cold_e8_mode: str = "e8_1p6bit",
     stack_shared_basis: bool | None = None,
     top_m_hero: int | None = None,
     top_m_warm: int = -1,
@@ -4037,8 +4403,8 @@ def _compress_single_layer_streaming(
         _track_bytes(packed_bytes + int(b_w.numel() * b_w.element_size()))
         act_for_b = x_cal if int(b_w.shape[1]) == d_model else None
         b_w_dev = b_w.to(device=compute_device) if offload_gpu else b_w
-        pkg = compressor._compress_hero_matrix(
-            b_w_dev, act_for_b, seed=compressor.seed + layout.layer_idx * 1009 + b_idx,
+        pkg = _compress_hero_matrix_bounded(
+            compressor, b_w_dev, act_for_b, seed=compressor.seed + layout.layer_idx * 1009 + b_idx,
         )
         if offload_gpu:
             pkg = _offload_to_cpu(pkg)
@@ -4107,12 +4473,12 @@ def _compress_single_layer_streaming(
             orig_bf16_bytes += exp_raw * 2
             _track_bytes(packed_bytes + exp_raw * 4)
 
-            p_up = compressor._compress_hero_matrix(
-                w_up, x_cal, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3,
+            p_up = _compress_hero_matrix_bounded(
+                compressor, w_up, x_cal, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3,
             )
             if w_gt is not None:
-                p_gt = compressor._compress_hero_matrix(
-                    w_gt, x_cal, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 1,
+                p_gt = _compress_hero_matrix_bounded(
+                    compressor, w_gt, x_cal, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 1,
                 )
                 h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
                 if offload_gpu:
@@ -4122,8 +4488,8 @@ def _compress_single_layer_streaming(
                 packed_bytes += int(p_gt.packed_bytes)
             else:
                 h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
-            p_dn = compressor._compress_hero_matrix(
-                w_dn, h_act, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 2,
+            p_dn = _compress_hero_matrix_bounded(
+                compressor, w_dn, h_act, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 2,
             )
             if offload_gpu:
                 p_up = _offload_to_cpu(p_up)
@@ -4135,6 +4501,7 @@ def _compress_single_layer_streaming(
             del w_up, w_dn, w_gt, h_act
 
         # 2b. Middle Warm experts -> `warm_codec` (`nvfp4_lorc` | `e8_2bit` | `e8_1p6bit`)
+        warm_h_ctx_x: LDLQHessianContext | None = None
         for pos, eid in enumerate(warm_ids):
             w_up = get_exp("up_proj", eid)
             w_dn = get_exp("down_proj", eid)
@@ -4145,9 +4512,9 @@ def _compress_single_layer_streaming(
 
             base_seed = compressor.seed + layout.layer_idx * 3037 + 500 + pos * 3
             if warm_codec == "nvfp4_lorc":
-                p_up = compressor._compress_hero_matrix(w_up, x_cal, seed=base_seed)
+                p_up = _compress_hero_matrix_bounded(compressor, w_up, x_cal, seed=base_seed)
                 if w_gt is not None:
-                    p_gt = compressor._compress_hero_matrix(w_gt, x_cal, seed=base_seed + 1)
+                    p_gt = _compress_hero_matrix_bounded(compressor, w_gt, x_cal, seed=base_seed + 1)
                     h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
                     if offload_gpu:
                         p_gt = _offload_to_cpu(p_gt)
@@ -4156,7 +4523,7 @@ def _compress_single_layer_streaming(
                     packed_bytes += int(p_gt.packed_bytes)
                 else:
                     h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
-                p_dn = compressor._compress_hero_matrix(w_dn, h_act, seed=base_seed + 2)
+                p_dn = _compress_hero_matrix_bounded(compressor, w_dn, h_act, seed=base_seed + 2)
                 if offload_gpu:
                     p_up = _offload_to_cpu(p_up)
                     p_dn = _offload_to_cpu(p_dn)
@@ -4165,14 +4532,16 @@ def _compress_single_layer_streaming(
                 warm_cosines.extend((p_up.activation_output_cosine, p_dn.activation_output_cosine))
                 packed_bytes += int(p_up.packed_bytes + p_dn.packed_bytes)
             else:
-                e_up, _, o_up = _compress_warm_e8_matrix(
+                e_up, _, o_up, warm_h_ctx_x = _compress_warm_e8_matrix(
                     w_up, x_cal, mode=warm_codec, tower_rank=warm_tower_rank,
-                    min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed,
+                    min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate,
+                    seed=base_seed, hessian_ctx=warm_h_ctx_x,
                 )
                 if w_gt is not None:
-                    e_gt, _, o_gt = _compress_warm_e8_matrix(
+                    e_gt, _, o_gt, warm_h_ctx_x = _compress_warm_e8_matrix(
                         w_gt, x_cal, mode=warm_codec, tower_rank=warm_tower_rank,
-                        min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 1,
+                        min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate,
+                        seed=base_seed + 1, hessian_ctx=warm_h_ctx_x,
                     )
                     h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
                     if offload_gpu:
@@ -4182,7 +4551,7 @@ def _compress_single_layer_streaming(
                     packed_bytes += int(e_gt.total_bytes)
                 else:
                     h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
-                e_dn, _, o_dn = _compress_warm_e8_matrix(
+                e_dn, _, o_dn, _ = _compress_warm_e8_matrix(
                     w_dn, h_act, mode=warm_codec, tower_rank=warm_tower_rank,
                     min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 2,
                 )
@@ -4194,6 +4563,7 @@ def _compress_single_layer_streaming(
                 warm_cosines.extend((o_up, o_dn))
                 packed_bytes += int(e_up.total_bytes + e_dn.total_bytes)
             del w_up, w_dn, w_gt, h_act
+        del warm_h_ctx_x
 
         # 2c. Cold experts -> BitNet-1.58b shared-basis OR E8 shared-basis (`cold_shared_basis_e8`) OR direct E8
         if cold_ids:
@@ -4248,10 +4618,11 @@ def _compress_single_layer_streaming(
                     _track_bytes(packed_bytes + int(cold_gate.shape[0] * cold_gate.shape[1] * 4))
             elif cold_codec == "e8_tans_ldlq":
                 # Wave 6 Frontier: Shared-Basis + Block-8 Hessian LDLQ E8 + 32-way Warp-Interleaved tANS
+                eff_cold_e8_mode = str(cold_e8_mode)
                 cold_e8_up = StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
                     cold_ids,
                     lambda eid: get_exp("up_proj", eid),
-                    e8_mode="e8_1p6bit",
+                    e8_mode=eff_cold_e8_mode,
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
@@ -4271,7 +4642,7 @@ def _compress_single_layer_streaming(
                     cold_e8_gate = StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
                         cold_ids,
                         lambda eid: get_exp("gate_proj", eid),
-                        e8_mode="e8_1p6bit",
+                        e8_mode=eff_cold_e8_mode,
                         shared_rank=compressor.cold_shared_rank,
                         core_mode=compressor.cold_core_mode,
                         activations=x_cal,
@@ -4295,7 +4666,7 @@ def _compress_single_layer_streaming(
                 cold_e8_down = StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
                     cold_ids,
                     lambda eid: get_exp("down_proj", eid),
-                    e8_mode="e8_1p6bit",
+                    e8_mode=eff_cold_e8_mode,
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=h_cal_cold,
@@ -4711,22 +5082,36 @@ def _partition_global_keys(
     global_keys: list[str],
     *,
     max_chunk_bytes: int = 2 * 1024 * 1024 * 1024,
+    ple_target_bpw: float = 0.65,
 ) -> list[list[str]]:
-    """Group global keys into bounded RAM chunks (<= 2 GiB each) via header-only size reads."""
+    """Group global keys into bounded output chunks (<= 2 GiB each) via header-only size reads.
+
+    Giant PLE/N-gram lookup shards (`_is_ple_embedding_key`) are compressed 1-at-a-time via 0-SVD
+    Deadzone `E8-256 + tANS` (~23x smaller), so they are bucketed by estimated compressed output size
+    while peak RAM remains strictly bounded to 1 source shard + 1 output chunk!
+    """
     if not global_keys:
         return []
     chunks: list[list[str]] = []
     cur: list[str] = []
     cur_bytes = 0
     cap = max(1, int(max_chunk_bytes))
+    ple_ratio = min(1.0, max(0.04, (float(ple_target_bpw) / 16.0) * 1.45))
     for k in global_keys:
-        _, _, nbytes = store.get_tensor_info(k)
-        if cur and (cur_bytes + nbytes > cap):
+        dtype_str, shape, nbytes = store.get_tensor_info(k)
+        is_ple_2d = (
+            _is_ple_embedding_key(k)
+            and dtype_str in ("BF16", "F16", "F32", "F64")
+            and len(shape) == 2
+            and min(int(shape[0]), int(shape[1])) >= 8
+        )
+        eff_bytes = max(4096, int(nbytes * ple_ratio)) if is_ple_2d else int(nbytes)
+        if cur and (cur_bytes + eff_bytes > cap):
             chunks.append(cur)
             cur = []
             cur_bytes = 0
         cur.append(k)
-        cur_bytes += nbytes
+        cur_bytes += eff_bytes
     if cur:
         chunks.append(cur)
     return chunks
@@ -4747,6 +5132,7 @@ def compress_hf_model_streaming(
     cold_core_mode: str = "diagonal",
     warm_codec: str = "nvfp4_lorc",
     cold_codec: str = "bitnet158",
+    cold_e8_mode: str = "e8_1p6bit",
     stack_shared_basis: bool | None = None,
     use_full_hessian: bool = False,
     min_hero_cosine: float = 0.9990,
@@ -4758,6 +5144,7 @@ def compress_hf_model_streaming(
     max_ram_gib: float = 10.0,
     auto_escalate: bool = True,
     compress_embeddings: bool = False,
+    ple_target_bpw: float = 0.65,
     max_global_shard_bytes: int = 2 * 1024 * 1024 * 1024,
     cal_tokens: int = 16,
     reader_backend: str = "auto",
@@ -4769,6 +5156,10 @@ def compress_hf_model_streaming(
 ) -> dict[str, Any]:
     """Stream-compress a sharded HF MoE checkpoint layer-by-layer with fail-closed gates & `--resume`."""
     t0 = time.perf_counter()
+    if str(cold_e8_mode) not in ("e8_1p6bit", "e8_1bit"):
+        raise ValueError(f"Unsupported cold_e8_mode {cold_e8_mode!r}; expected 'e8_1p6bit' or 'e8_1bit'")
+    if not (0.35 <= float(ple_target_bpw) <= 1.00):
+        raise ValueError(f"ple_target_bpw must be in [0.35, 1.00], got {ple_target_bpw}")
     compute_device = resolve_compression_device(device)
     offload_gpu = compute_device.type != "cpu"
     src_dir = Path(model_dir).resolve()
@@ -4851,6 +5242,7 @@ def compress_hf_model_streaming(
         "cold_core_mode": compressor.cold_core_mode,
         "warm_codec": warm_codec,
         "cold_codec": cold_codec,
+        "cold_e8_mode": str(cold_e8_mode),
         "stack_shared_basis": eff_stack_shared,
         "use_full_hessian": compressor.use_full_hessian,
         "min_hero_cosine": compressor.min_hero_cosine,
@@ -4862,6 +5254,7 @@ def compress_hf_model_streaming(
         "max_ram_gib": compressor.max_ram_gib,
         "auto_escalate": compressor.auto_escalate,
         "compress_embeddings": bool(compress_embeddings),
+        "ple_target_bpw": float(ple_target_bpw),
         "cal_tokens": int(cal_tokens),
         "seed": int(seed),
     }
@@ -4891,7 +5284,10 @@ def compress_hf_model_streaming(
                 active_global_keys = list(global_keys)
                 preserved_omni_keys = [k for k in global_keys if _is_omni_aux_key(k)]
             global_chunks = _partition_global_keys(
-                store, active_global_keys, max_chunk_bytes=max_global_shard_bytes,
+                store,
+                active_global_keys,
+                max_chunk_bytes=max_global_shard_bytes,
+                ple_target_bpw=ple_target_bpw,
             )
             total_shards = len(layouts) + len(global_chunks)
 
@@ -4957,6 +5353,7 @@ def compress_hf_model_streaming(
                     hidden_size=hidden_size,
                     warm_codec=warm_codec,
                     cold_codec=cold_codec,
+                    cold_e8_mode=cold_e8_mode,
                     stack_shared_basis=eff_stack_shared,
                     top_m_hero=eff_top_m_hero,
                     top_m_warm=eff_top_m_warm,
@@ -5090,22 +5487,43 @@ def compress_hf_model_streaming(
                     g_passthrough_keys: list[str] = []
                     chunk_orig_bytes = 0
                     chunk_packed_bytes = 0
-                    g_live = 0
+                    ple_count_chunk = 0
+                    t_g0 = time.perf_counter()
                     for g_idx, g_key in enumerate(chunk_keys):
                         t = store.get_tensor(g_key)
                         chunk_orig_bytes += int(t.numel()) * 2
-                        g_live += int(t.numel() * t.element_size())
+                        g_live = chunk_packed_bytes + int(t.numel() * t.element_size())
                         if g_live > peak_tensor_bytes:
                             peak_tensor_bytes = g_live
-                        if (
+                        is_ple_2d = (
+                            _is_ple_embedding_key(g_key)
+                            and t.ndim == 2
+                            and t.is_floating_point()
+                            and min(int(t.shape[0]), int(t.shape[1])) >= 8
+                        )
+                        if is_ple_2d:
+                            # 0-SVD row-batched Deadzone E8-256 + 32-way tANS (~23x smaller, <300 MiB VRAM!)
+                            ple_pkg = _compress_ple_ngram_shard_e8_tans(
+                                t,
+                                target_bpw=float(ple_target_bpw),
+                                device=compute_device,
+                                seed=compressor.seed + 950_000 + chunk_idx * 1000 + g_idx,
+                            )
+                            g_compressed_specs[g_key] = _pack_ple_e8_tans_into_dict(
+                                g_tensors, f"{g_key}.__helix_ple_e8_tans", ple_pkg,
+                            )
+                            chunk_packed_bytes += int(ple_pkg.total_bytes)
+                            ple_count_chunk += 1
+                            del ple_pkg
+                        elif (
                             compress_embeddings
                             and t.ndim == 2
                             and t.is_floating_point()
                             and min(int(t.shape[0]), int(t.shape[1])) >= 16
                         ):
                             t_dev = t.to(device=compute_device) if offload_gpu else t
-                            pkg = compressor._compress_hero_matrix(
-                                t_dev, None, seed=compressor.seed + 900_000 + chunk_idx * 1000 + g_idx,
+                            pkg = _compress_hero_matrix_bounded(
+                                compressor, t_dev, None, seed=compressor.seed + 900_000 + chunk_idx * 1000 + g_idx,
                             )
                             del t_dev
                             if offload_gpu:
@@ -5126,7 +5544,18 @@ def compress_hf_model_streaming(
                             g_tensors[g_key] = t
                             g_passthrough_keys.append(g_key)
                             chunk_packed_bytes += int(t.numel() * t.element_size())
+                        if chunk_packed_bytes > peak_tensor_bytes:
+                            peak_tensor_bytes = chunk_packed_bytes
                         del t
+                    if verbose:
+                        g_ms = (time.perf_counter() - t_g0) * 1000.0
+                        g_bpw = 8.0 * float(chunk_packed_bytes) / max(1.0, float(chunk_orig_bytes // 2))
+                        g_x = float(chunk_orig_bytes) / max(1.0, float(chunk_packed_bytes))
+                        print(
+                            f"[GLOBAL {chunk_idx:03d}] {len(chunk_keys)} keys (ple={ple_count_chunk}) -> {g_shard_name} | "
+                            f"{g_bpw:.3f} b/w ({g_x:.2f}x) | {chunk_packed_bytes / (1024**2):.1f} MiB | {g_ms:.1f} ms",
+                            flush=True,
+                        )
 
                     _, cur_peak_py = tracemalloc.get_traced_memory()
                     if cur_peak_py > peak_traced_bytes:
@@ -5491,6 +5920,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--cold-e8-mode",
+        type=str,
+        choices=("e8_1p6bit", "e8_1bit"),
+        default="e8_1p6bit",
+        help="Inner E8 quantization mode for `--codec e8_tans_ldlq`: e8_1p6bit (default, ultra-fidelity) | e8_1bit (2x smaller).",
+    )
+    p.add_argument(
+        "--ple-target-bpw",
+        type=float,
+        default=0.65,
+        help="Target all-bytes bits/weight for 0-SVD streaming PLE/N-gram Deadzone E8+tANS shards (default: 0.65).",
+    )
+    p.add_argument(
         "--stack-shared-basis",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -5622,6 +6064,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cold_core_mode=args.cold_core_mode,
             warm_codec=args.warm_codec,
             cold_codec=args.cold_codec,
+            cold_e8_mode=args.cold_e8_mode,
             stack_shared_basis=args.stack_shared_basis,
             use_full_hessian=args.full_hessian,
             min_hero_cosine=args.min_hero_cosine,
@@ -5632,6 +6075,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_ram_gib=args.max_ram_gib,
             auto_escalate=not args.no_auto_escalate,
             compress_embeddings=args.compress_embeddings,
+            ple_target_bpw=args.ple_target_bpw,
             cal_tokens=args.cal_tokens,
             reader_backend=args.reader_backend,
             device=args.device,

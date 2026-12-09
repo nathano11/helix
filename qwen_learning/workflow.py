@@ -612,15 +612,22 @@ class Workflow:
             return ""
 
     def _observe_harness_rounds(self, prompt, rounds, outcome=None):
-        """Record executed harness rounds into the tool-policy evidence store.
+        """Record executed harness rounds into tool-policy and ActionLog.
 
         outcome=None means each round gets its measured outcome: "error" when
-        the tool returned an error dict, else "useful". The store is bounded
-        and gated by its own setting; a failure here can never break the loop."""
+        the tool returned an error dict, else "useful". Both stores are
+        bounded and non-fatal; a failure here can never break the loop."""
         try:
             from .tool_policy import observe
         except (ImportError, AttributeError):
-            return
+            observe = None
+        action_log = None
+        if outcome is None:
+            try:
+                from .agent import ActionLog
+                action_log = ActionLog(self.state_dir)
+            except (ImportError, OSError, TypeError, ValueError):
+                action_log = None
         for entry in rounds[:8]:
             if not isinstance(entry, dict):
                 continue
@@ -628,10 +635,20 @@ class Workflow:
             if not isinstance(tool, str) or not tool:
                 continue
             measured = outcome or _harness_round_outcome(entry.get("result"))
-            try:
-                observe(self.state_dir, prompt, tool, measured)
-            except (OSError, TypeError, ValueError):
-                continue
+            if observe is not None:
+                try:
+                    observe(self.state_dir, prompt, tool, measured)
+                except (OSError, TypeError, ValueError):
+                    pass
+            if action_log is not None:
+                try:
+                    args = entry.get("arguments")
+                    args_obj = args if isinstance(args, dict) else {}
+                    action_outcome = "error" if measured == "error" else "ok"
+                    detail = json.dumps(entry.get("result"), default=str)[:400]
+                    action_log.record(tool, args_obj, action_outcome, detail, 0.0)
+                except (OSError, TypeError, ValueError):
+                    pass
 
     def _observe_verified_harness_rounds(self, prompt, rounds, receipt):
         """Add the verified weight for error-free rounds of a verified run.
@@ -859,6 +876,12 @@ class Workflow:
         # rounds with the verified outcome when this run really verified.
         self._observe_verified_harness_rounds(prompt, harness_rounds,
                                               result.get("receipt"))
+        if use_memory and recalled and isinstance(result.get("receipt"), dict):
+            try:
+                from .learning_loops import confirm_verified_memory_recall
+                confirm_verified_memory_recall(self.memory, recalled, result["receipt"])
+            except (ImportError, OSError, sqlite3.Error, TypeError, ValueError):
+                pass
         result["prefix_cache"] = cache_report
         result["context_budget"] = context_budget
         result["model_called"] = True

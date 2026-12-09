@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+import tempfile
 import time
 from pathlib import Path
 
@@ -181,8 +183,29 @@ def evolve_chains(job, generations=3, population=8, seed=0,
 
 
 def save_chains(path: str, buckets: dict) -> None:
-    Path(path).write_text(json.dumps({"version": VERSION, "buckets": buckets},
-                                     indent=2, sort_keys=True), encoding="utf-8")
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"version": VERSION, "buckets": buckets},
+                     indent=2, sort_keys=True, allow_nan=False) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        from .audit import append_audit
+        append_audit(dst.parent, "champion_chains_written",
+                     {"version": VERSION, "buckets": len(buckets)})
+    except ImportError:
+        pass
 
 
 def load_chains(path: str) -> dict:

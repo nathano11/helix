@@ -92,18 +92,33 @@ class ActionLog:
 
     def record(self, action: str, args: dict, outcome: str, detail: str,
                elapsed_ms: float) -> dict:
-        entry = {"action": action, "args": args, "outcome": outcome,
-                 "detail": detail[:2000], "elapsed_ms": round(elapsed_ms, 2),
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"action": str(action)[:80],
+                 "args": args if isinstance(args, dict) else {},
+                 "outcome": "ok" if outcome == "ok" else "error",
+                 "detail": str(detail)[:2000],
+                 "elapsed_ms": round(float(elapsed_ms), 2),
                  "at": int(time.time())}
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(entry, separators=(",", ":"), default=str) + "\n")
         return entry
 
     def recent(self, limit: int = 64) -> dict:
         if not self.path.is_file():
             return {"actions": []}
-        lines = self.path.read_text(encoding="utf-8").strip().splitlines()
-        return {"actions": [json.loads(line) for line in lines[-limit:]]}
+        lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        out = []
+        for line in lines[-max(1, int(limit)):]:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                item = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                out.append(item)
+        return {"actions": out}
 
 
 def http_request(url: str, method: str = "GET", headers: dict | None = None,

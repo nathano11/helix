@@ -10,6 +10,8 @@ compression never costs a lost verified preference.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 VERSION = "int8-artifact-v1"
@@ -116,8 +118,21 @@ def write_quantized_combo(path: str, policy: dict) -> dict:
     payload = {"version": VERSION, "kind": "combo-policy",
                "artifact": quantized}
     target = Path(str(path) + ".int8.json")
-    target.write_text(json.dumps(payload, separators=(",", ":"),
-                                 sort_keys=True), encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return {"written": True, "path": str(target),
             "original_bytes": Path(path).stat().st_size,
             "quantized_bytes": target.stat().st_size}

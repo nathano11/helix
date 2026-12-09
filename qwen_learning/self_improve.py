@@ -136,6 +136,15 @@ def collect_signals(state_dir: str | Path) -> dict[str, float]:
     signals["memory_db_bytes"] = _size("memory.sqlite3")
     signals["memory_picks_bytes"] = _size("memory-picks.jsonl")
     signals["memory_policy_bytes"] = _size("memory-policy.json")
+    signals["action_priors_bytes"] = _size("action-priors.json")
+    signals["ab_policy_bytes"] = _size("ab-policy.json")
+    signals["episode_priors_bytes"] = max(
+        _size("combo-organism/episode-priors.json"),
+        _size("omni-organism/episode-priors.json"),
+    )
+    signals["chains_bytes"] = _size("chains.json")
+    signals["combo_policy_bytes"] = _size("combo-policy.json")
+    signals["learning_loops_ledger_bytes"] = _size("learning-loops/ledger.jsonl")
     signals["tool_policy_bytes"] = _size("tool-policy.json")
     signals["self_tune_bytes"] = _size("self-tune.json")
     signals["research_db_bytes"] = _size("research.sqlite3")
@@ -159,6 +168,11 @@ def _score(signals: dict[str, float]) -> float:
         + 2.0 * bool(signals.get("self_tune_bytes", 0.0))
         + 2.0 * bool(signals.get("memory_policy_bytes", 0.0))
         + 1.0 * bool(signals.get("memory_picks_bytes", 0.0))
+        + 1.5 * bool(signals.get("action_priors_bytes", 0.0))
+        + 1.5 * bool(signals.get("ab_policy_bytes", 0.0))
+        + 1.5 * bool(signals.get("episode_priors_bytes", 0.0))
+        + 1.5 * bool(signals.get("chains_bytes", 0.0))
+        + 2.0 * bool(signals.get("combo_policy_bytes", 0.0))
         + 2.0 * bool(signals.get("coding_bench_bytes", 0.0))
         + 2.0 * bool(signals.get("adapter_registry_bytes", 0.0))
         + (signals.get("research_db_bytes", 0.0) / 65536.0)
@@ -240,15 +254,21 @@ def _domain_evidence(state_dir: str | Path) -> dict[str, dict[str, Any]]:
                    "policy_bytes": signals.get("memory_policy_bytes", 0.0)},
         "math": {"learned_artifacts": signals.get("learned_json", 0.0),
                  "receipts": signals.get("receipts", 0.0),
-                 "self_tune_bytes": signals.get("self_tune_bytes", 0.0)},
+                 "self_tune_bytes": signals.get("self_tune_bytes", 0.0),
+                 "episode_priors_bytes": signals.get("episode_priors_bytes", 0.0),
+                 "chains_bytes": signals.get("chains_bytes", 0.0),
+                 "combo_policy_bytes": signals.get("combo_policy_bytes", 0.0)},
         "gpu": {"plan_bytes": signals.get("gpu_plan_bytes", 0.0)},
         "coding": _coding_evidence(base),
         "media": {"workflows": signals.get("comfyui_workflows", 0.0)},
         "prompts": {"receipt_count": signals.get("receipts", 0.0),
                     "prompt_gate_bytes": signals.get("prompt_gate_bytes", 0.0)},
         "routing": {"tool_policy_bytes": signals.get("tool_policy_bytes", 0.0),
+                    "ab_policy_bytes": signals.get("ab_policy_bytes", 0.0),
                     "research_db_bytes": signals.get("research_db_bytes", 0.0)},
-        "autonomy": {"log_bytes": signals.get("autonomy_log_bytes", 0.0)},
+        "autonomy": {"log_bytes": signals.get("autonomy_log_bytes", 0.0),
+                     "action_priors_bytes": signals.get("action_priors_bytes", 0.0),
+                     "learning_loops_ledger_bytes": signals.get("learning_loops_ledger_bytes", 0.0)},
         "ui": {"receipt_count": signals.get("receipts", 0.0)},
         "security": {"hold_by_default": True},
     }

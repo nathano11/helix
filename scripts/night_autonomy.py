@@ -387,6 +387,40 @@ def _bounded_cycles(value):
     return _as_int(value, 0, 0, MAX_CYCLES)
 
 
+def _run_learning_loops_tick(state_dir, cycle, *, entry_status="answered",
+                             mode="full", elapsed_ms=0.0) -> dict:
+    """Bounded, crash-isolated learning-loops tick after an active autonomy cycle.
+
+    Records the real autonomy cycle outcome into ActionLog (feeding
+    action-learning) and executes all six gated learning loops without ever
+    bypassing a gate or changing the cycle's own status.
+    """
+    from qwen_learning.agent import ActionLog
+    from qwen_learning.learning_loops import compact_cycle_summary, run_learning_loops_tick
+
+    try:
+        outcome = "ok" if entry_status in ("answered", "verified", "completed", "tool_driven") else "error"
+        ActionLog(Path(state_dir)).record(
+            "autonomy_cycle",
+            {"cycle": int(cycle), "mode": str(mode)[:32]},
+            outcome,
+            f"status={entry_status}",
+            float(elapsed_ms),
+        )
+    except (OSError, TypeError, ValueError):
+        pass
+    report = run_learning_loops_tick(
+        state_dir,
+        cycle=int(cycle),
+        generations=1,
+        population=4,
+        max_nodes=4,
+        timeout_ms=2_000,
+        max_evaluations=50_000,
+    )
+    return compact_cycle_summary(report)
+
+
 # ---------------------------------------------------------------------------
 # The driver
 # ---------------------------------------------------------------------------
@@ -415,7 +449,9 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
                      "paused": True, "answer": "", "harness_rounds": [],
                      "receipt_status": None, "company_action": False,
                      "company_actions": [],
-                     "company_workers": _skipped_workers("autonomy paused")}
+                     "company_workers": _skipped_workers("autonomy paused"),
+                     "learning_loops": {"ok": True, "skipped": True,
+                                        "reason": "autonomy paused"}}
             _append_log(log_path, entry)
             print(json.dumps({"cycle": cycle, "status": "paused",
                               "mode": snapshot["mode"]},
@@ -426,6 +462,7 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
             continue
         prompt = build_prompt(cycle, mode=snapshot["mode"],
                               company_mode=snapshot["company_mode"])
+        cycle_started = time.perf_counter()
         entry = {"at": int(time.time()), "cycle": cycle,
                  "mode": snapshot["mode"], "status": "error",
                  "prompt": prompt[:PROMPT_LOG_CHARS], "answer": "",
@@ -447,6 +484,18 @@ def run(state_dir, base_url: str, model: str, cycles=None, sleep_s=None) -> None
                                  "error": type(exc).__name__ + ": "
                                           + str(exc)[:200]}
         entry["company_workers"] = _bounded_company_workers(reconcile_summary)
+        # Tick HELIX's six gated learning loops (action_learning, memory_policy,
+        # episode_priors, champion_chains, combo_policy + int8, live_ab).
+        # Bounded, strictly gated, and never fatal to the autonomy cycle.
+        try:
+            entry["learning_loops"] = _run_learning_loops_tick(
+                state_dir, cycle, entry_status=entry["status"],
+                mode=snapshot["mode"],
+                elapsed_ms=(time.perf_counter() - cycle_started) * 1000.0)
+        except Exception as exc:  # noqa: BLE001 - learning loops never kill a cycle
+            entry["learning_loops"] = {"ok": False,
+                                       "error": type(exc).__name__ + ": "
+                                                + str(exc)[:200]}
         _append_log(log_path, entry)
         print(json.dumps({"cycle": cycle, "status": entry["status"],
                           "mode": entry["mode"],

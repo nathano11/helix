@@ -22,6 +22,8 @@ file per state directory.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from . import arms
@@ -121,11 +123,25 @@ def observe_bucket(combo: dict, bucket: str, winner: str) -> dict:
 
 
 def save_combo(path: str, combo: dict) -> None:
-    Path(path).write_text(json.dumps(combo, indent=2, sort_keys=True),
-                          encoding="utf-8")
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(combo, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     try:
         from .audit import append_audit
-        append_audit(Path(path).parent, "combo_policy_written",
+        append_audit(dst.parent, "combo_policy_written",
                      {"version": combo.get("version")})
     except ImportError:
         pass  # the audit trail is optional for the policy writer

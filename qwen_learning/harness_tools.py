@@ -242,8 +242,8 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "task": {"type": "string"},
               "solution": {"type": "string", "description": "Python solution source (<= 20k chars)"}},
              ["sub"]),
-        tool("harness_self_improve", "Run/read the recursive self-improvement controller: per-domain exploit/explore/hold modes, preserved branches, bounded meta-policy adaptation (advisory only).",
-             {"sub": {"type": "string", "enum": ["status", "cycle"]}}, ["sub"]),
+        tool("harness_self_improve", "Run/read the recursive self-improvement controller and gated learning-loops runtime tick (action_learning, memory_policy, episode_priors, champion_chains, combo_policy, live_ab).",
+             {"sub": {"type": "string", "enum": ["status", "cycle", "loops", "loops_status"]}}, ["sub"]),
         tool("harness_mersenne", "Prove/independently verify a Mersenne number M_p = 2^p - 1 with HELIX's native exact IBDWT Lucas-Lehmer engine (dual-radix verification).",
              {"exponent": {"type": "integer", "minimum": 2, "maximum": 20000000}},
              ["exponent"]),
@@ -937,12 +937,18 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
 
         if short == "self_improve":
             from .self_improve import run_cycle, status as improve_status
+            from .learning_loops import learning_loops_status, run_learning_loops_tick
             sub = str(arguments.get("sub", "status"))
             if sub == "status":
                 return improve_status(state_dir)
             if sub == "cycle":
                 return run_cycle(state_dir)
-            return {"error": "unknown self_improve subcommand", "allowed": ["status", "cycle"]}
+            if sub == "loops":
+                return run_learning_loops_tick(state_dir, memory=memory)
+            if sub == "loops_status":
+                return learning_loops_status(state_dir)
+            return {"error": "unknown self_improve subcommand",
+                    "allowed": ["status", "cycle", "loops", "loops_status"]}
 
         if short == "mersenne":
             from .frontier_engines import _mersenne_safety_cap

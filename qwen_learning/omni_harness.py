@@ -1059,6 +1059,14 @@ class OmniHarnessOrchestrator:
     def status(self) -> dict[str, Any]:
         bank_st = self.bank.status()
         budgets = {k: compute_spark_1m_budget(k) for k in SPARK_OMNI_PROFILES}
+        piper_configured = bool(
+            (os.environ.get("HELIX_PIPER_URL") or "").strip()
+            or (os.environ.get("HELIX_VOICE_TTS_CMD") or "").strip()
+        )
+        whisper_configured = bool(
+            (os.environ.get("HELIX_WHISPER_URL") or "").strip()
+            or (os.environ.get("HELIX_VOICE_STT_URL") or "").strip()
+        )
         return {
             "schema": "helix.omni_harness.v1",
             "ready": True,
@@ -1068,8 +1076,8 @@ class OmniHarnessOrchestrator:
             "omni_tools_count": len(omni_harness_tools_schema()),
             "spark_1m_profiles_fit": {k: v["fits_spark_128gb"] for k, v in budgets.items()},
             "comfyui_url": os.environ.get("HELIX_COMFYUI_URL") or None,
-            "piper_daemon": bool(os.environ.get("HELIX_PIPER_URL")),
-            "whisper_stt": bool(os.environ.get("HELIX_WHISPER_URL")),
+            "piper_daemon": piper_configured,
+            "whisper_stt": whisper_configured,
             "fast_memory_facts": len(self.fast_memory.records),
             "active_sleep_adapter": self.sleep.ledger.data.get("active_adapter_id"),
             "omni_checkpoint": self.checkpoint.status(),

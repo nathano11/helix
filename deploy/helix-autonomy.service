@@ -11,6 +11,8 @@ Environment=HELIX_MODEL_MAX_CONTEXT_TOKENS=1048576
 Environment=HELIX_HARNESS_TOOLS=on
 Environment=HELIX_SELF_TUNE=on
 Environment=HELIX_SELF_TUNE_STATE=/home/nollspark/helix-state
+Environment=HELIX_VOICE_STT_URL=http://127.0.0.1:18030/transcribe
+EnvironmentFile=-/home/nollspark/.config/helix/inference.env
 ExecStart=/home/nollspark/helix/.venv/bin/python -B scripts/night_autonomy.py --state /home/nollspark/helix-state --base-url http://127.0.0.1:8091 --model qwen4-35b-a3b --cycles 100000 --sleep 180
 Restart=always
 RestartSec=10

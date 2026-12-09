@@ -2392,15 +2392,75 @@ class ServiceApp:
             raise ValueError("unknown tool kind; known: " + ", ".join(KNOWN_KINDS))
         return {"kind": kind, "doc": tool_doc(kind)}
 
+    def _record_voice_receipt(self, short_kind, kind, *, ok, elapsed_ms, detail=None):
+        """Atomically persist one compact, privacy-safe voice receipt in <state_dir>/receipts/.
+
+        Never stores raw spoken text, transcripts, audio bytes, or secrets, and
+        never fails a voice request if the state directory is absent or unwritable.
+        """
+        try:
+            state_dir = self._state_path()
+            if state_dir is None or not state_dir.is_dir():
+                return None
+            import tempfile
+            import uuid
+            receipts_dir = state_dir / "receipts"
+            receipts_dir.mkdir(parents=True, exist_ok=True)
+            receipt = {
+                "schema": "helix.voice_receipt.v1",
+                "kind": kind,
+                "status": "verified" if ok else "failed",
+                "ok": bool(ok),
+                "created_at": int(time.time()),
+                "cost": {"elapsed_ms": float(elapsed_ms)},
+            }
+            if isinstance(detail, dict):
+                receipt.update(detail)
+            payload = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            name = f"voice-{short_kind}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:12]}.json"
+            target = receipts_dir / name
+            fd, tmp = tempfile.mkstemp(dir=str(receipts_dir), prefix=".voice-receipt.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            return target
+        except Exception:  # noqa: BLE001 - voice receipts are best-effort telemetry
+            return None
+
     def _voice_transcribe(self, payload):
         import base64
+        import math
         from .voice import transcribe
         encoded = self._text(payload.get("audio_base64"), "audio_base64", 8_000_000)
         try:
             audio = base64.b64decode(encoded, validate=True)
         except ValueError:
             raise ValueError("audio_base64 is not valid base64")
-        return transcribe(audio)
+        started = time.perf_counter()
+        result = transcribe(audio)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        ok = bool(isinstance(result, dict) and result.get("ok"))
+        text_val = result.get("text") if isinstance(result, dict) else ""
+        backend_ms = result.get("elapsed_ms") if isinstance(result, dict) else None
+        detail = {
+            "input_bytes": len(audio),
+            "transcript_chars": len(text_val) if isinstance(text_val, str) else 0,
+        }
+        if isinstance(backend_ms, (int, float)) and not isinstance(backend_ms, bool) and math.isfinite(backend_ms):
+            detail["backend_elapsed_ms"] = round(float(backend_ms), 2)
+        if not ok and isinstance(result, dict) and result.get("error"):
+            detail["error"] = str(result.get("error"))[:160]
+        self._record_voice_receipt("stt", "voice_transcribe", ok=ok, elapsed_ms=elapsed_ms, detail=detail)
+        return result
 
     def _voice_speak(self, payload):
         import base64
@@ -2416,10 +2476,25 @@ class ServiceApp:
             options["voice"] = voice
         if rate is not None:
             options["rate"] = rate
+        started = time.perf_counter()
         try:
             audio = speak(text, **options)
         except RuntimeError as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            detail = {"text_chars": len(text), "audio_bytes": 0, "format": "wav", "error": str(exc)[:160]}
+            if voice is not None:
+                detail["voice"] = voice
+            if rate is not None:
+                detail["rate"] = rate
+            self._record_voice_receipt("tts", "voice_speak", ok=False, elapsed_ms=elapsed_ms, detail=detail)
             raise ValueError("TTS unavailable: " + str(exc)[:200]) from None
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        detail = {"text_chars": len(text), "audio_bytes": len(audio), "format": "wav"}
+        if voice is not None:
+            detail["voice"] = voice
+        if rate is not None:
+            detail["rate"] = rate
+        self._record_voice_receipt("tts", "voice_speak", ok=True, elapsed_ms=elapsed_ms, detail=detail)
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
 

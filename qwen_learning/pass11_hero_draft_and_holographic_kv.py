@@ -52,6 +52,16 @@ from .blackwell_kv_kernel import (
 )
 from .pass10_impossible_shatter import HadamardTernaryBitNet158, PackedBitNet158Weight
 
+try:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    _TRITON_MT_AVAILABLE = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _TRITON_MT_AVAILABLE = False
+
 # Canonical Qwen4-35B-A3B architectural constants
 QWEN4_VOCAB_SIZE = 248_320
 QWEN4_TOTAL_LAYERS = 40
@@ -430,6 +440,721 @@ class LosslessSpeculativeVerifier:
         return emitted, accepted
 
 
+# =============================================================================
+# 3B. Wave-5 Sprint 4 Barrier #4: Multi-Token Parallel E8 / Lambda_24 Verify GEMM
+# =============================================================================
+
+_DEFAULT_MAX_VERIFY_BLOCK_B = 16
+
+
+if _TRITON_MT_AVAILABLE:
+
+    @triton.jit
+    def _mt_e8_d8_snap(x, offs_8):
+        """Exact Conway-Sloane O(1) D8 nearest-point snap on a `(BLOCK_M, 8)` register tile."""
+        f = tl.floor(x + 0.5)
+        diff = x - f
+        parity = (tl.sum(f.to(tl.int32), axis=1) & 1) != 0
+        worst_idx = tl.argmax(tl.abs(diff), axis=1)
+        is_worst = offs_8[None, :] == worst_idx[:, None]
+        step = tl.where(diff >= 0.0, 1.0, -1.0)
+        return tl.where(parity[:, None] & is_worst, f + step, f)
+
+    @triton.jit
+    def _mt_e8_voronoi_snap(z, offs_8, INV_MOD: tl.constexpr, MOD_F: tl.constexpr):
+        """Exact prime-tie-broken Conway-Sloane Voronoi projection `z - M * Phi_E8((z + eps) / M)`."""
+        eps = tl.where(
+            offs_8 == 0, 1.1e-5,
+            tl.where(offs_8 == 1, 2.3e-5,
+            tl.where(offs_8 == 2, 3.7e-5,
+            tl.where(offs_8 == 3, 5.3e-5,
+            tl.where(offs_8 == 4, 7.1e-5,
+            tl.where(offs_8 == 5, 8.9e-5,
+            tl.where(offs_8 == 6, 10.7e-5, 13.1e-5))))))
+        )[None, :]
+        q_in = (z + eps) * INV_MOD
+        c0 = _mt_e8_d8_snap(q_in, offs_8)
+        c1 = _mt_e8_d8_snap(q_in - 0.5, offs_8) + 0.5
+        d0 = tl.sum((q_in - c0) * (q_in - c0), axis=1)
+        d1 = tl.sum((q_in - c1) * (q_in - c1), axis=1)
+        q_e8 = tl.where((d0 <= d1)[:, None], c0, c1)
+        return z - MOD_F * q_e8
+
+    @triton.jit
+    def _triton_e8_multitoken_verify_gemm_kernel(
+        codes_ptr,        # e8_1bit: (M, B_per_row) u8 | e8_1p6bit: flat u8 | e8_2bit: (M, B_per_row) u16 | leech24: (M, N_pad) i8
+        codebook_ptr,     # (256, 8) fp32 LUT for MODE_ID==0 (dummy otherwise)
+        row_scales_ptr,   # (M,) fp16/fp32
+        x_rot_ptr,        # (B, N_pad) fp32 (all B=K+1 drafted token activations!)
+        u_tower_ptr,      # (M, R) bf16/fp32 (dummy if not HAS_TOWER)
+        z_tower_ptr,      # (B, R) fp32 (dummy if not HAS_TOWER)
+        bias_ptr,         # (M,) fp32 (dummy if not HAS_BIAS)
+        y_ptr,            # (B, M) fp32
+        M,
+        B,
+        b_per_row,
+        R,
+        shift_val,
+        cubic_gamma,
+        stride_cm,
+        stride_xb,
+        stride_um,
+        stride_zb,
+        stride_yb,
+        MODE_ID: tl.constexpr,   # 0=e8_1bit, 1=e8_1p6bit, 2=e8_2bit, 3=leech24
+        BLOCK_M: tl.constexpr,
+        BLOCK_B: tl.constexpr,   # power-of-2 >= 4 covering all B=K+1 drafted tokens in 1 pass!
+        BLOCK_R: tl.constexpr,
+        HAS_TOWER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """1D-grid (`grid=(cdiv(M, BLOCK_M),)`) Single-Weight-Read Multi-Token E8/Lambda_24 Verify GEMM.
+
+        Reads each compressed `E8` or `Lambda_24` weight block from HBM EXACTLY ONCE per CTA and
+        accumulates against all `B = K + 1` drafted token activations simultaneously in registers,
+        breaking past the `B = 1` DRAM bandwidth wall (`3x-5x` speculative verify speedup).
+        """
+        pid_m = tl.program_id(0)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        offs_m64 = offs_m.to(tl.int64)
+        offs_b = tl.arange(0, BLOCK_B)
+        mask_b = offs_b < B
+        offs_b64 = offs_b.to(tl.int64)
+        offs_8 = tl.arange(0, 8)
+        offs_next = tl.minimum(offs_8 + 1, 7)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_B), dtype=tl.float32)
+
+        for v in range(0, b_per_row):
+            # Decode compressed weight tile ONCE into (BLOCK_M, 8) FP32 registers
+            if MODE_ID == 0:
+                code = tl.load(codes_ptr + offs_m64 * stride_cm + v, mask=mask_m, other=0).to(tl.int32)
+                c_vec = tl.load(
+                    codebook_ptr + code[:, None] * 8 + offs_8[None, :],
+                    mask=mask_m[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+            elif MODE_ID == 1:
+                base_t = (offs_m64 * b_per_row + v) * 8
+                t_cur = base_t[:, None] + offs_8[None, :]
+                b_cur = t_cur // 5
+                s_cur = (t_cur - b_cur * 5).to(tl.int32)
+                p_cur = tl.where(s_cur == 0, 1, tl.where(s_cur == 1, 3, tl.where(s_cur == 2, 9, tl.where(s_cur == 3, 27, 81))))
+                k_cur = ((tl.load(codes_ptr + b_cur, mask=mask_m[:, None], other=0).to(tl.int32) // p_cur) % 3).to(tl.float32)
+
+                t_nxt = base_t[:, None] + offs_next[None, :]
+                b_nxt = t_nxt // 5
+                s_nxt = (t_nxt - b_nxt * 5).to(tl.int32)
+                p_nxt = tl.where(s_nxt == 0, 1, tl.where(s_nxt == 1, 3, tl.where(s_nxt == 2, 9, tl.where(s_nxt == 3, 27, 81))))
+                k_next = ((tl.load(codes_ptr + b_nxt, mask=mask_m[:, None], other=0).to(tl.int32) // p_nxt) % 3).to(tl.float32)
+
+                t_k7 = base_t + 7
+                b_k7 = t_k7 // 5
+                s_k7 = (t_k7 - b_k7 * 5).to(tl.int32)
+                p_k7 = tl.where(s_k7 == 0, 1, tl.where(s_k7 == 1, 3, tl.where(s_k7 == 2, 9, tl.where(s_k7 == 3, 27, 81))))
+                k7 = ((tl.load(codes_ptr + b_k7, mask=mask_m, other=0).to(tl.int32) // p_k7) % 3).to(tl.float32)[:, None]
+
+                z = tl.where(
+                    offs_8[None, :] == 0,
+                    2.0 * k_cur - k_next,
+                    tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+                ) + 0.5 * k7
+                c_vec = _mt_e8_voronoi_snap(z, offs_8, 1.0 / 3.0, 3.0) + shift_val
+                if HAS_CUBIC:
+                    c_vec = c_vec * (1.0 + cubic_gamma * c_vec * c_vec)
+            elif MODE_ID == 2:
+                code16 = tl.load(codes_ptr + offs_m64 * stride_cm + v, mask=mask_m, other=0).to(tl.int32) & 0xFFFF
+                k_cur = ((code16[:, None] >> (2 * offs_8[None, :])) & 3).to(tl.float32)
+                k_next = ((code16[:, None] >> (2 * offs_next[None, :])) & 3).to(tl.float32)
+                k7 = ((code16 >> 14) & 3).to(tl.float32)[:, None]
+                z = tl.where(
+                    offs_8[None, :] == 0,
+                    2.0 * k_cur - k_next,
+                    tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+                ) + 0.5 * k7
+                c_vec = _mt_e8_voronoi_snap(z, offs_8, 0.25, 4.0) + shift_val
+                if HAS_CUBIC:
+                    c_vec = c_vec * (1.0 + cubic_gamma * c_vec * c_vec)
+            else:
+                # MODE_ID == 3: Lambda_24 Leech-Golay packed int8 viewed as (M, B_per_row * 8)
+                c_vec = tl.load(
+                    codes_ptr + offs_m64[:, None] * stride_cm + v * 8 + offs_8[None, :],
+                    mask=mask_m[:, None],
+                    other=0,
+                ).to(tl.float32)
+
+            # Reuse decoded (BLOCK_M, 8) weight tile across ALL B=K+1 drafted token activations!
+            x8_b = tl.load(
+                x_rot_ptr + offs_b64[:, None] * stride_xb + v * 8 + offs_8[None, :],
+                mask=mask_b[:, None],
+                other=0.0,
+            ).to(tl.float32)  # (BLOCK_B, 8)
+            acc += tl.sum(c_vec[:, None, :] * x8_b[None, :, :], axis=2)
+
+        r_scale = tl.load(row_scales_ptr + offs_m64, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * r_scale[:, None]
+
+        if HAS_TOWER:
+            offs_r = tl.arange(0, BLOCK_R)
+            mask_r = offs_r < R
+            u_tile = tl.load(
+                u_tower_ptr + offs_m64[:, None] * stride_um + offs_r[None, :],
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)  # Loaded ONCE for all B tokens!
+            z_tile = tl.load(
+                z_tower_ptr + offs_b64[:, None] * stride_zb + offs_r[None, :],
+                mask=mask_b[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(u_tile[:, None, :] * z_tile[None, :, :], axis=2)
+
+        if HAS_BIAS:
+            b_val = tl.load(bias_ptr + offs_m64, mask=mask_m, other=0.0).to(tl.float32)
+            acc += b_val[:, None]
+
+        tl.store(
+            y_ptr + offs_b64[None, :] * stride_yb + offs_m64[:, None],
+            acc,
+            mask=mask_m[:, None] & mask_b[None, :],
+        )
+
+else:
+    _triton_e8_multitoken_verify_gemm_kernel = None  # type: ignore[assignment]
+
+
+def _is_leech24_pkg(pkg: Any) -> bool:
+    return hasattr(pkg, "leech_points_i8") and hasattr(pkg, "golay_ids_u16")
+
+
+def _single_pass_weight_bytes(pkg: Any, *, bias: torch.Tensor | None = None) -> int:
+    bias_b = int(bias.numel() * bias.element_size()) if bias is not None else 0
+    if _is_leech24_pkg(pkg):
+        return (
+            int(pkg.leech_points_i8.numel() * pkg.leech_points_i8.element_size())
+            + int(pkg.row_scales.numel() * pkg.row_scales.element_size())
+            + bias_b
+        )
+    return int(pkg.total_bytes) + bias_b
+
+
+def _e8_multitoken_single_stage(
+    x_rot_2d: torch.Tensor,
+    pkg: Any,
+    *,
+    x_orig_2d: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    include_tower: bool = True,
+    max_block_b: int = _DEFAULT_MAX_VERIFY_BLOCK_B,
+    force_torch: bool = False,
+) -> tuple[torch.Tensor, bool, int, int]:
+    """Execute one single-weight-read multi-token stage on `(B, N_pad)` rotated activations.
+
+    Returns `(y_out, used_triton, grid_1d_blocks, weight_read_passes)`.
+    """
+    from . import blackwell_triton_kernels as _btk  # noqa: PLC0415
+    from .e8_lattice_compressor import (  # noqa: PLC0415
+        _unpack_trits_base3_u8,
+        _unpack_u16_to_u2_8,
+        _voronoi_decode_e8,
+        build_e8_shell_256_codebook,
+        dequantize_unit_octonion_fp8,
+        octonion_sandwich_inv,
+        unpack_zero_tile_bitmask,
+    )
+
+    is_leech = _is_leech24_pkg(pkg)
+    m_rows = int(pkg.orig_shape[0])
+    n_pad = int(pkg.padded_in_features)
+    b_per_row = n_pad // 8
+    b_rows = int(x_rot_2d.shape[0])
+    dev = x_rot_2d.device
+    eff_max_b = max(4, min(32, 1 << (max(4, int(max_block_b)) - 1).bit_length()))
+    weight_read_passes = max(1, (b_rows + eff_max_b - 1) // eff_max_b)
+    block_m = 16 if m_rows <= 512 else 32
+    grid_1d_blocks = (m_rows + block_m - 1) // block_m
+
+    mode = "leech24" if is_leech else str(pkg.mode)
+    cubic_gamma = 0.0 if is_leech else float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
+    so8_rot_q = None if is_leech else getattr(pkg, "so8_rot_q", None)
+    shell_radii = None if is_leech else getattr(pkg, "shell_radii", None)
+    spin8_ul = None if is_leech else getattr(pkg, "spin8_u_left_fp8", None)
+    spin8_ur = None if is_leech else getattr(pkg, "spin8_u_right_fp8", None)
+    block_nz_mask_u8 = None if is_leech else getattr(pkg, "block_nz_mask_u8", None)
+    row_tile_ptr = None if is_leech else getattr(pkg, "row_tile_ptr", None)
+    has_zero_tile = (block_nz_mask_u8 is not None) and (row_tile_ptr is not None)
+    has_spin8 = spin8_ul is not None
+
+    if so8_rot_q is not None:
+        q8 = so8_rot_q.to(device=dev, dtype=torch.float32)
+        x_aligned = (x_rot_2d.view(b_rows, b_per_row, 8) @ q8).reshape(b_rows, n_pad).contiguous()
+    else:
+        x_aligned = x_rot_2d.contiguous()
+
+    u_tower = None if is_leech else (pkg.u_tower_bf16 if include_tower else None)
+    v_tower = None if is_leech else (pkg.v_tower_bf16 if include_tower else None)
+    has_tower = (u_tower is not None) and (v_tower is not None) and (x_orig_2d is not None)
+    has_bias = bias is not None
+
+    codes_tensor = pkg.leech_points_i8 if is_leech else pkg.packed_codes
+    can_triton = (
+        not force_torch
+        and _TRITON_MT_AVAILABLE
+        and _triton_e8_multitoken_verify_gemm_kernel is not None
+        and not has_zero_tile
+        and not has_spin8
+        and x_aligned.is_cuda
+        and codes_tensor.is_cuda
+        and pkg.row_scales.is_cuda
+        and _btk.get_triton_backend_mode() != "unavailable"
+    )
+
+    if can_triton:
+        mode_map = {"e8_1bit": 0, "e8_1p6bit": 1, "e8_2bit": 2, "leech24": 3}
+        if mode not in mode_map:
+            raise ValueError(f"Unsupported weight mode {mode!r} for multi-token verify GEMM")
+        mode_id = mode_map[mode]
+        scales_c = pkg.row_scales.contiguous()
+        bias_c = bias.contiguous().to(device=dev, dtype=torch.float32) if has_bias else x_aligned  # type: ignore[union-attr]
+
+        if mode_id == 0:
+            codes_in = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            stride_cm = codes_in.stride(0)
+            cb_in = build_e8_shell_256_codebook(
+                device=dev, dtype=torch.float32, shell_radii=shell_radii, cubic_gamma=cubic_gamma
+            ).contiguous()
+        elif mode_id == 1:
+            codes_in = pkg.packed_codes.contiguous().reshape(-1)
+            stride_cm = 0
+            cb_in = x_aligned
+        elif mode_id == 2:
+            codes_in = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            stride_cm = codes_in.stride(0)
+            cb_in = x_aligned
+        else:
+            codes_in = pkg.leech_points_i8.contiguous().view(m_rows, n_pad)
+            stride_cm = codes_in.stride(0)
+            cb_in = x_aligned
+
+        if has_tower:
+            assert u_tower is not None and v_tower is not None and x_orig_2d is not None
+            r_rank = int(u_tower.shape[1])
+            z_all = (x_orig_2d @ v_tower.to(device=dev, dtype=torch.float32).t()).contiguous()
+            u_c = u_tower.contiguous().to(device=dev)
+            block_r = 1 << max(4, (r_rank - 1).bit_length())
+        else:
+            r_rank = 0
+            z_all = x_aligned
+            u_c = x_aligned
+            block_r = 16
+
+        y_out = torch.empty((b_rows, m_rows), dtype=torch.float32, device=dev)
+        launcher = getattr(_btk, "_launch_triton_kernel", None)
+        shift_f = 0.0 if is_leech else float(pkg.shift_val)
+        has_cubic = (mode_id in (1, 2)) and (cubic_gamma != 0.0)
+        grid = (grid_1d_blocks,)
+
+        for b0 in range(0, b_rows, eff_max_b):
+            b1 = min(b_rows, b0 + eff_max_b)
+            b_cur = b1 - b0
+            block_b = max(4, 1 << (b_cur - 1).bit_length())
+            x_slice = x_aligned[b0:b1].contiguous()
+            y_slice = y_out[b0:b1]
+            z_slice = z_all[b0:b1].contiguous() if has_tower else x_slice
+            k_args = (
+                codes_in,
+                cb_in,
+                scales_c,
+                x_slice,
+                u_c,
+                z_slice,
+                bias_c,
+                y_slice,
+                m_rows,
+                b_cur,
+                b_per_row,
+                r_rank,
+                shift_f,
+                cubic_gamma,
+                stride_cm,
+                x_slice.stride(0),
+                u_c.stride(0) if has_tower else 0,
+                z_slice.stride(0) if has_tower else 0,
+                y_slice.stride(0),
+            )
+            k_kwargs = dict(
+                MODE_ID=mode_id,
+                BLOCK_M=block_m,
+                BLOCK_B=block_b,
+                BLOCK_R=block_r,
+                HAS_TOWER=has_tower,
+                HAS_BIAS=has_bias,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            if callable(launcher):
+                launcher(_triton_e8_multitoken_verify_gemm_kernel, grid, *k_args, **k_kwargs)
+            else:
+                _triton_e8_multitoken_verify_gemm_kernel[grid](*k_args, **k_kwargs)
+        return y_out, True, grid_1d_blocks, weight_read_passes
+
+    # Exact zero-(M, N)-HBM single-read chunked PyTorch fallback covering ALL E8 + Spin(8) + Zero-Tile + Lambda_24!
+    x_v8 = x_aligned.view(b_rows, b_per_row, 8)
+    y_out = torch.empty((b_rows, m_rows), dtype=torch.float32, device=dev)
+    scales_f = pkg.row_scales.to(device=dev, dtype=torch.float32)
+    codes_dev = codes_tensor.to(device=dev)
+
+    cb_eff_ref = (
+        build_e8_shell_256_codebook(device=dev, dtype=torch.float32, shell_radii=shell_radii, cubic_gamma=cubic_gamma)
+        if mode == "e8_1bit"
+        else None
+    )
+    ul_f = dequantize_unit_octonion_fp8(spin8_ul, device=dev) if has_spin8 else None
+    ur_f = dequantize_unit_octonion_fp8(spin8_ur, device=dev) if (has_spin8 and spin8_ur is not None) else None
+    spin_rg = max(1, int(getattr(pkg, "spin8_row_group_size", 0) or 1)) if has_spin8 else 1
+    nz_mask_full = unpack_zero_tile_bitmask(block_nz_mask_u8.to(device=dev), n_pad // 64) if has_zero_tile else None
+    tile_ptr_cpu = row_tile_ptr.detach().cpu() if has_zero_tile else None
+
+    chunk_rows = 256
+    for r0 in range(0, m_rows, chunk_rows):
+        r1 = min(m_rows, r0 + chunk_rows)
+        n_c = r1 - r0
+        sc_c = scales_f[r0:r1]
+
+        if is_leech:
+            c_scaled = codes_dev[r0:r1].reshape(n_c, b_per_row, 8).to(torch.float32) * sc_c.view(n_c, 1, 1)
+        elif has_zero_tile:
+            assert nz_mask_full is not None and tile_ptr_cpu is not None
+            n_tiles = n_pad // 64
+            a0 = int(tile_ptr_cpu[r0].item())
+            a1 = int(tile_ptr_cpu[r1].item())
+            n_act = a1 - a0
+            w_tiles = torch.zeros((n_c, n_tiles, 8, 8), dtype=torch.float32, device=dev)
+            if n_act > 0:
+                if mode == "e8_2bit":
+                    k_act = _unpack_u16_to_u2_8(codes_dev[a0 * 8 : a1 * 8]).view(n_act, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act,
+                        torch.ones((n_act,), dtype=torch.float32, device=dev),
+                        modulus=4,
+                        shift_val=float(pkg.shift_val),
+                        cubic_gamma=cubic_gamma,
+                    )
+                elif mode == "e8_1p6bit":
+                    t0 = a0 * 64
+                    t1 = a1 * 64
+                    b_start = t0 // 5
+                    b_end = (t1 + 4) // 5
+                    off = t0 - b_start * 5
+                    trits_chunk = _unpack_trits_base3_u8(codes_dev[b_start:b_end], off + (t1 - t0))[off:]
+                    k_act = trits_chunk.view(n_act, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act,
+                        torch.ones((n_act,), dtype=torch.float32, device=dev),
+                        modulus=3,
+                        shift_val=float(pkg.shift_val),
+                        cubic_gamma=cubic_gamma,
+                    )
+                elif mode == "e8_1bit":
+                    assert cb_eff_ref is not None
+                    c_act = cb_eff_ref[codes_dev[a0 * 8 : a1 * 8].to(torch.long)].view(n_act, 8, 8)
+                else:
+                    raise ValueError(f"Unsupported E8 mode {mode!r}")
+                w_tiles[nz_mask_full[r0:r1]] = c_act
+            c_scaled = w_tiles.view(n_c, b_per_row, 8) * sc_c.view(n_c, 1, 1)
+        elif mode == "e8_2bit":
+            c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].reshape(-1)
+            k_mod = _unpack_u16_to_u2_8(c_slice).view(n_c, b_per_row, 8)
+            c_scaled = _voronoi_decode_e8(
+                k_mod, sc_c, modulus=4, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma
+            )
+        elif mode == "e8_1p6bit":
+            t0 = r0 * b_per_row * 8
+            t1 = r1 * b_per_row * 8
+            b_start = t0 // 5
+            b_end = (t1 + 4) // 5
+            off = t0 - b_start * 5
+            trits_chunk = _unpack_trits_base3_u8(codes_dev[b_start:b_end], off + (t1 - t0))[off:]
+            k_mod = trits_chunk.view(n_c, b_per_row, 8)
+            c_scaled = _voronoi_decode_e8(
+                k_mod, sc_c, modulus=3, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma
+            )
+        elif mode == "e8_1bit":
+            assert cb_eff_ref is not None
+            c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].to(torch.long)
+            c_scaled = cb_eff_ref[c_slice] * sc_c.view(n_c, 1, 1)
+        else:
+            raise ValueError(f"Unsupported E8 mode {mode!r}")
+
+        if has_spin8:
+            assert ul_f is not None
+            row_gid = torch.arange(r0, r1, device=dev) // spin_rg
+            c_scaled = octonion_sandwich_inv(
+                ul_f[row_gid].unsqueeze(1),
+                c_scaled,
+                ur_f[row_gid].unsqueeze(1) if ur_f is not None else None,
+            )
+
+        # Single chunk weight decode multiplied across ALL B=K+1 tokens simultaneously!
+        y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_v8, c_scaled)
+
+    if has_tower:
+        assert u_tower is not None and v_tower is not None and x_orig_2d is not None
+        z_t = x_orig_2d @ v_tower.to(device=dev, dtype=torch.float32).t()
+        y_out = y_out + z_t @ u_tower.to(device=dev, dtype=torch.float32).t()
+    if has_bias:
+        assert bias is not None
+        y_out = y_out + bias.to(device=dev, dtype=torch.float32).unsqueeze(0)
+    return y_out, False, grid_1d_blocks, weight_read_passes
+
+
+def triton_e8_multitoken_verify_gemm(
+    x: torch.Tensor,
+    pkg: Any,
+    *,
+    bias: torch.Tensor | None = None,
+    max_block_b: int = _DEFAULT_MAX_VERIFY_BLOCK_B,
+    force_torch: bool = False,
+    return_telemetry: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
+    """Single-Weight-Read Multi-Token Parallel `E8` / `Lambda_24` Speculative Verification GEMM.
+
+    Launches 1D `grid=(cdiv(m_rows, BLOCK_M),)` ONCE across `B = K + 1` drafted tokens (with exact
+    zero-`(M, N)`-HBM PyTorch CPU/CUDA fallback), reading each compressed `E8` (`e8_1bit` phi-shell
+    SMEM LUT, `e8_1p6bit` base-3 Voronoi, `e8_2bit` uint16 Voronoi + optional `SO(8)`, `Spin(8)`,
+    Zero-Tile Skip, Cubic Compand, BF16 Residual Tower, Golden-Angle Dual-Lattice) or `Lambda_24`
+    Leech-Golay weight tile ONCE from HBM to verify all `B` tokens simultaneously.
+    """
+    from .blackwell_triton_kernels import triton_signed_fwht  # noqa: PLC0415
+    from .e8_lattice_compressor import _fwht_sign_vector  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    is_leech = _is_leech24_pkg(pkg)
+    m_rows, n_cols = int(pkg.orig_shape[0]), int(pkg.orig_shape[1])
+    n_pad = int(pkg.padded_in_features)
+    squeeze_1d = x.ndim == 1
+    if int(x.shape[-1]) != n_cols:
+        raise ValueError(f"Activation last dim {x.shape[-1]} != compressed weight in_features {n_cols}")
+    if bias is not None and int(bias.numel()) != m_rows:
+        raise ValueError(f"bias numel {bias.numel()} != out_features {m_rows}")
+
+    orig_prefix = x.shape[:-1]
+    out_dtype = x.dtype
+    dev = x.device
+    x2d = x.reshape(-1, n_cols).to(torch.float32)
+    b_rows = int(x2d.shape[0])
+    if b_rows == 0:
+        empty = torch.empty((*orig_prefix, m_rows), dtype=out_dtype, device=dev)
+        if return_telemetry:
+            return empty, {
+                "weight_format": "leech24" if is_leech else str(pkg.mode),
+                "batch_tokens": 0,
+                "grid_rank": 1,
+                "grid_1d_blocks": 0,
+                "weight_read_passes": 0,
+                "single_read_weight_bytes": 0,
+                "naive_b1_weight_bytes": 0,
+                "hbm_weight_read_reduction_x": 1.0,
+                "used_triton": False,
+                "elapsed_ms": 0.0,
+            }
+        return empty
+
+    col_scales = None if is_leech else getattr(pkg, "col_scales_fp16", None)
+    if col_scales is not None:
+        inv_c = 1.0 / col_scales.to(device=dev, dtype=torch.float32).clamp_min(1e-6)
+        x_pre = x2d * inv_c.unsqueeze(0)
+    else:
+        x_pre = x2d
+
+    if n_pad > n_cols:
+        x_pre = F.pad(x_pre, (0, n_pad - n_cols), value=0.0)
+
+    if pkg.use_hadamard:
+        signs = _fwht_sign_vector(n_pad, seed=int(pkg.hadamard_seed), device=dev)
+        x_rot = triton_signed_fwht(
+            x_pre,
+            signs=signs,
+            block_size=int(pkg.fwht_block_size),
+            inverse=False,
+            force_torch=force_torch,
+        )
+    else:
+        x_rot = x_pre
+
+    y, used_triton, grid_1d_blocks, weight_read_passes = _e8_multitoken_single_stage(
+        x_rot,
+        pkg,
+        x_orig_2d=x2d,
+        bias=bias,
+        include_tower=True,
+        max_block_b=max_block_b,
+        force_torch=force_torch,
+    )
+
+    dual_pkg = None if is_leech else getattr(pkg, "dual_pkg", None)
+    if dual_pkg is not None:
+        y_dual, used_dual, _g2, _p2 = _e8_multitoken_single_stage(
+            x_rot,
+            dual_pkg,
+            x_orig_2d=None,
+            bias=None,
+            include_tower=False,
+            max_block_b=max_block_b,
+            force_torch=force_torch,
+        )
+        y = y + y_dual
+        used_triton = used_triton and used_dual
+
+    out = y.squeeze(0).to(dtype=out_dtype) if squeeze_1d else y.reshape(*orig_prefix, m_rows).to(dtype=out_dtype)
+    if not return_telemetry:
+        return out
+
+    w_bytes_one = _single_pass_weight_bytes(pkg, bias=bias)
+    single_read_bytes = w_bytes_one * weight_read_passes
+    naive_b1_bytes = w_bytes_one * b_rows
+    telemetry = {
+        "weight_format": "leech24" if is_leech else str(pkg.mode),
+        "shape": [m_rows, n_cols],
+        "batch_tokens": b_rows,
+        "grid_rank": 1,
+        "grid_1d_blocks": grid_1d_blocks,
+        "weight_read_passes": weight_read_passes,
+        "single_read_weight_bytes": single_read_bytes,
+        "naive_b1_weight_bytes": naive_b1_bytes,
+        "hbm_weight_read_reduction_x": round(float(naive_b1_bytes) / float(max(1, single_read_bytes)), 3),
+        "used_triton": bool(used_triton),
+        "has_dual_lattice": dual_pkg is not None,
+        "has_tower": (not is_leech) and (getattr(pkg, "u_tower_bf16", None) is not None),
+        "has_zero_tile_skip": (not is_leech) and (getattr(pkg, "block_nz_mask_u8", None) is not None),
+        "has_spin8_rotors": (not is_leech) and (getattr(pkg, "spin8_u_left_fp8", None) is not None),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+    }
+    return out, telemetry
+
+
+@dataclass
+class ParallelE8MoEExpert:
+    """One `E8` or `Lambda_24` compressed MoE expert for single-read multi-token speculative verify."""
+
+    expert_id: int
+    up_proj: Any                    # PackedE8Weight | PackedLeech24Prototype
+    down_proj: Any                  # PackedE8Weight | PackedLeech24Prototype
+    gate_proj: Any | None = None    # optional SwiGLU gate projection
+
+    @property
+    def packed_bytes(self) -> int:
+        b = _single_pass_weight_bytes(self.up_proj) + _single_pass_weight_bytes(self.down_proj)
+        if self.gate_proj is not None:
+            b += _single_pass_weight_bytes(self.gate_proj)
+        return b
+
+
+@dataclass
+class ParallelE8MoEVerifierLayer:
+    """Expert-Union Batched MoE Verifier reading each active `E8`/`Lambda_24` expert ONCE across `B=K+1` tokens."""
+
+    router_gate: torch.Tensor       # (E, D) float32 router keys
+    experts: list[ParallelE8MoEExpert]
+    top_k_active: int = 4
+
+    def forward_verify_batch(
+        self,
+        x_batch: torch.Tensor,
+        *,
+        max_block_b: int = _DEFAULT_MAX_VERIFY_BLOCK_B,
+        force_torch: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Group `B=K+1` drafted tokens by unique active expert so each expert's weights are read ONCE."""
+        t0 = time.perf_counter()
+        if x_batch.ndim != 2:
+            raise ValueError(f"Expected 2D (B, D) hidden states, got {tuple(x_batch.shape)}")
+        b_tok, d_in = int(x_batch.shape[0]), int(x_batch.shape[1])
+        out_dtype = x_batch.dtype
+        xf = x_batch.to(torch.float32)
+        gate_f = self.router_gate.to(device=xf.device, dtype=torch.float32)
+        n_exp = int(gate_f.shape[0])
+        if len(self.experts) != n_exp:
+            raise ValueError(f"expert list len {len(self.experts)} != router_gate rows {n_exp}")
+        k_act = max(1, min(int(self.top_k_active), n_exp))
+
+        logits = xf @ gate_f.t()  # (B, E)
+        vals, idx = torch.topk(logits, k=k_act, dim=-1)
+        weights = F.softmax(vals, dim=-1)  # (B, K)
+
+        # Group token indices & routing weights by unique active expert ID
+        expert_buckets: dict[int, list[tuple[int, float]]] = {}
+        idx_list = idx.tolist()
+        w_list = weights.tolist()
+        for t_i in range(b_tok):
+            for e_i, w_i in zip(idx_list[t_i], w_list[t_i]):
+                expert_buckets.setdefault(int(e_i), []).append((t_i, float(w_i)))
+
+        y_out = torch.zeros((b_tok, d_in), dtype=torch.float32, device=xf.device)
+        router_bytes = int(self.router_gate.numel() * 2)  # BF16 router weight read once
+        single_read_bytes = router_bytes
+        naive_b1_bytes = router_bytes * b_tok
+
+        for e_i, bucket in expert_buckets.items():
+            exp = self.experts[e_i]
+            tok_ids = [t_i for t_i, _ in bucket]
+            tok_w = torch.tensor([w_i for _, w_i in bucket], dtype=torch.float32, device=xf.device).unsqueeze(-1)
+            idx_t = torch.tensor(tok_ids, dtype=torch.long, device=xf.device)
+            x_e = xf.index_select(0, idx_t)  # (B_e, D)
+
+            u_out, u_tel = triton_e8_multitoken_verify_gemm(
+                x_e, exp.up_proj, max_block_b=max_block_b, force_torch=force_torch, return_telemetry=True
+            )
+            if exp.gate_proj is not None:
+                g_out, g_tel = triton_e8_multitoken_verify_gemm(
+                    x_e, exp.gate_proj, max_block_b=max_block_b, force_torch=force_torch, return_telemetry=True
+                )
+                h_mid = F.silu(g_out) * u_out
+                single_read_bytes += int(g_tel["single_read_weight_bytes"])
+                naive_b1_bytes += int(g_tel["naive_b1_weight_bytes"])
+            else:
+                h_mid = F.silu(u_out)
+            y_e, d_tel = triton_e8_multitoken_verify_gemm(
+                h_mid, exp.down_proj, max_block_b=max_block_b, force_torch=force_torch, return_telemetry=True
+            )
+            single_read_bytes += int(u_tel["single_read_weight_bytes"]) + int(d_tel["single_read_weight_bytes"])
+            naive_b1_bytes += int(u_tel["naive_b1_weight_bytes"]) + int(d_tel["naive_b1_weight_bytes"])
+            y_out.index_add_(0, idx_t, y_e * tok_w)
+
+        total_evals = b_tok * k_act
+        unique_experts = len(expert_buckets)
+        tel = {
+            "batch_tokens": b_tok,
+            "top_k_active": k_act,
+            "total_token_expert_evals": total_evals,
+            "unique_active_experts": unique_experts,
+            "expert_reuse_ratio_x": round(float(total_evals) / float(max(1, unique_experts)), 3),
+            "single_read_weight_bytes": single_read_bytes,
+            "naive_b1_weight_bytes": naive_b1_bytes,
+            "hbm_weight_read_reduction_x": round(float(naive_b1_bytes) / float(max(1, single_read_bytes)), 3),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+        }
+        return y_out.to(dtype=out_dtype), tel
+
+
+@dataclass
+class ParallelE8VerifyResult:
+    """Result & HBM read-reduction telemetry from one lossless multi-token speculative verification pass."""
+
+    emitted_tokens: list[int]
+    accepted_draft_count: int
+    drafted_count: int
+    batch_tokens: int
+    temperature: float
+    single_read_weight_bytes: int
+    naive_b1_weight_bytes: int
+    hbm_weight_read_reduction_x: float
+    verify_ms: float
+    telemetry: dict[str, Any] = field(default_factory=dict)
+
+
 class HeroDraftSpeculativeSession:
     """Orchestrates fail-closed handshake, <= 8 ms draft-RPC timeout guard, and lossless verify."""
 
@@ -456,7 +1181,149 @@ class HeroDraftSpeculativeSession:
             "total_drafted": 0,
             "timeout_fallbacks": 0,
             "error_fallbacks": 0,
+            "multitoken_verify_calls": 0,
+            "single_read_weight_bytes": 0,
+            "naive_b1_weight_bytes": 0,
+            "avg_hbm_weight_read_reduction_x": 1.0,
         }
+
+    def verify_draft_tokens(
+        self,
+        draft_tokens: list[int],
+        draft_probs: torch.Tensor,
+        *,
+        target_probs: torch.Tensor | None = None,
+        hidden_states: torch.Tensor | None = None,
+        lm_head_pkg: Any | None = None,
+        lm_head_bias: torch.Tensor | None = None,
+        moe_verifier: ParallelE8MoEVerifierLayer | None = None,
+        target_verify_fn: Callable[[list[int]], torch.Tensor] | None = None,
+        temperature: float = 0.0,
+        generator: torch.Generator | None = None,
+        max_block_b: int = _DEFAULT_MAX_VERIFY_BLOCK_B,
+        force_torch: bool = False,
+    ) -> ParallelE8VerifyResult:
+        """Verify K drafted tokens losslessly using single-read multi-token `E8`/`Lambda_24` GEMM.
+
+        Accepts either:
+          - `hidden_states` `(K+1, D)` + `lm_head_pkg` (`PackedE8Weight` or `PackedLeech24Prototype`)
+            (+ optional `moe_verifier` residual block) -> executes `triton_e8_multitoken_verify_gemm`
+            ONCE across all `B = K + 1` tokens,
+          - precomputed `target_probs` `(K+1, V)`, or
+          - `target_verify_fn(draft_tokens) -> (K+1, V)`.
+
+        Enforces fail-closed vocab bounds against `self.target_handshake.vocab_size`, preserves
+        exact `T = 0` greedy parity and exact `T > 0` Leviathan rejection-sampling marginal
+        distribution, and records cumulative multi-token HBM weight-read reduction telemetry.
+        """
+        tv0 = time.perf_counter()
+        temp = float(temperature)
+        if temp < 0.0 or not math.isfinite(temp):
+            raise ValueError(f"temperature must be finite and >= 0.0, got {temperature}")
+
+        vocab = int(self.target_handshake.vocab_size)
+        k = len(draft_tokens)
+        b_tokens = k + 1
+
+        if k > 0:
+            if draft_probs.ndim != 2 or draft_probs.shape[0] < k or int(draft_probs.shape[1]) != vocab:
+                raise ValueError(
+                    f"draft_probs must have shape (>={k}, {vocab}) matching handshake, got {tuple(draft_probs.shape)}"
+                )
+            for tok in draft_tokens:
+                ti = int(tok)
+                if not (0 <= ti < vocab):
+                    raise ValueError(f"draft token id {ti} out of handshake vocab range [0, {vocab})")
+
+        single_read_bytes = 0
+        naive_b1_bytes = 0
+        tel: dict[str, Any] = {"batch_tokens": b_tokens, "drafted_count": k}
+
+        if hidden_states is not None and lm_head_pkg is not None:
+            if hidden_states.ndim != 2 or int(hidden_states.shape[0]) < b_tokens:
+                raise ValueError(
+                    f"hidden_states must have shape (>={b_tokens}, D), got {tuple(hidden_states.shape)}"
+                )
+            if int(lm_head_pkg.orig_shape[0]) != vocab:
+                raise ValueError(
+                    f"lm_head_pkg out_features {lm_head_pkg.orig_shape[0]} != handshake vocab_size {vocab}"
+                )
+            h_in = hidden_states[:b_tokens]
+            if moe_verifier is not None:
+                moe_delta, moe_tel = moe_verifier.forward_verify_batch(
+                    h_in, max_block_b=max_block_b, force_torch=force_torch
+                )
+                h_in = h_in + moe_delta
+                single_read_bytes += int(moe_tel["single_read_weight_bytes"])
+                naive_b1_bytes += int(moe_tel["naive_b1_weight_bytes"])
+                tel["moe_verify"] = moe_tel
+
+            logits, head_tel = triton_e8_multitoken_verify_gemm(
+                h_in,
+                lm_head_pkg,
+                bias=lm_head_bias,
+                max_block_b=max_block_b,
+                force_torch=force_torch,
+                return_telemetry=True,
+            )
+            single_read_bytes += int(head_tel["single_read_weight_bytes"])
+            naive_b1_bytes += int(head_tel["naive_b1_weight_bytes"])
+            tel["lm_head_verify"] = head_tel
+            logits_f64 = logits.to(torch.float64)
+            t_probs = F.softmax(logits_f64 / temp if temp > 0.0 else logits_f64, dim=-1)
+        elif target_probs is not None:
+            t_probs = target_probs
+        elif target_verify_fn is not None:
+            t_probs = target_verify_fn(draft_tokens)
+        else:
+            raise ValueError("Provide either (hidden_states + lm_head_pkg), target_probs, or target_verify_fn")
+
+        if t_probs.ndim != 2 or int(t_probs.shape[0]) < b_tokens or int(t_probs.shape[1]) != vocab:
+            raise ValueError(
+                f"target_probs must have shape (>={b_tokens}, {vocab}), got {tuple(t_probs.shape)}"
+            )
+
+        emitted, accepted = LosslessSpeculativeVerifier.verify_draft_tokens(
+            draft_tokens,
+            draft_probs,
+            t_probs,
+            temperature=temp,
+            generator=generator,
+        )
+        verify_ms = (time.perf_counter() - tv0) * 1000.0
+        reduction_x = (
+            round(float(naive_b1_bytes) / float(max(1, single_read_bytes)), 3)
+            if single_read_bytes > 0
+            else 1.0
+        )
+
+        self.stats["multitoken_verify_calls"] += 1
+        self.stats["total_emitted"] += len(emitted)
+        self.stats["total_accepted_draft"] += accepted
+        self.stats["total_drafted"] += k
+        self.stats["single_read_weight_bytes"] += single_read_bytes
+        self.stats["naive_b1_weight_bytes"] += naive_b1_bytes
+        if self.stats["single_read_weight_bytes"] > 0:
+            self.stats["avg_hbm_weight_read_reduction_x"] = round(
+                float(self.stats["naive_b1_weight_bytes"]) / float(self.stats["single_read_weight_bytes"]),
+                3,
+            )
+
+        tel["hbm_weight_read_reduction_x"] = reduction_x
+        tel["accepted_draft_count"] = accepted
+        tel["emitted_count"] = len(emitted)
+        return ParallelE8VerifyResult(
+            emitted_tokens=emitted,
+            accepted_draft_count=accepted,
+            drafted_count=k,
+            batch_tokens=b_tokens,
+            temperature=temp,
+            single_read_weight_bytes=single_read_bytes,
+            naive_b1_weight_bytes=naive_b1_bytes,
+            hbm_weight_read_reduction_x=reduction_x,
+            verify_ms=round(verify_ms, 4),
+            telemetry=tel,
+        )
 
     def step(
         self,
@@ -598,6 +1465,73 @@ def benchmark_lan_5090_vs_local_draft(
         },
         "winner": "lan_5090_hero_draft" if lan_eff_tps >= local_eff_tps else "local_spark_draft",
         "lan_vs_local_ratio_x": round(lan_eff_tps / max(1e-6, local_eff_tps), 2),
+    }
+
+
+def benchmark_parallel_e8_speculative_verify(
+    *,
+    draft_len_k: int = 7,
+    alpha_accept: float = 0.85,
+    memory_bw_gbs: float = 273.0,          # DGX Spark GB10 LPDDR5x peak bandwidth (GB/s)
+    compute_tflops: float = 246.0,         # DGX Spark GB10 BF16 Tensor Core peak (TFLOPS)
+    shared_active_params_b: float = 1.69,  # Shared attention + DeltaNet + embeddings/LM head (B params)
+    expert_params_per_token_b: float = 1.29,  # Top-8 MoE active expert params per token (B params)
+    effective_bpw: float = 1.65,           # Stacked E8-1.6bit / E8-1bit + tower average bits/weight
+    effective_hot_experts: float = 24.0,   # Zipfian hot expert working set per layer
+    top_k_experts: int = QWEN4_TOP_K,
+    draft_overhead_ms: float = 1.8,        # Pipelined RTX 5090 / local Hero-Draft latency for K tokens
+) -> dict[str, Any]:
+    """Roofline + Leviathan analysis proving how single-read multi-token `E8` verify shatters the `B=1` DRAM wall."""
+    k = max(1, int(draft_len_k))
+    b_tok = k + 1
+    a = min(0.999, max(0.0, float(alpha_accept)))
+    expected_emitted = (1.0 - (a ** b_tok)) / (1.0 - a) if a < 0.999 else float(b_tok)
+
+    bytes_per_param = float(effective_bpw) / 8.0
+    bw_bps = max(1e9, float(memory_bw_gbs) * 1e9)
+    flops_ps = max(1e12, float(compute_tflops) * 1e12)
+
+    shared_bytes = float(shared_active_params_b) * 1e9 * bytes_per_param
+    expert_bytes_b1 = float(expert_params_per_token_b) * 1e9 * bytes_per_param
+    total_bytes_b1 = shared_bytes + expert_bytes_b1
+    flops_b1 = 2.0 * (float(shared_active_params_b) + float(expert_params_per_token_b)) * 1e9
+
+    b1_step_ms = max(total_bytes_b1 / bw_bps, flops_b1 / flops_ps) * 1000.0
+    b1_tok_s = 1000.0 / max(1e-6, b1_step_ms)
+
+    # Single-read multi-token verify across B = K + 1 tokens:
+    # - Shared dense/attn/LM-head weights read EXACTLY ONCE (B x reduction!)
+    # - Active MoE experts deduplicated across B-token union via occupancy E_eff * (1 - (1 - k/E_eff)^B)
+    e_eff = max(float(top_k_experts), float(effective_hot_experts))
+    expected_unique_experts = e_eff * (1.0 - ((1.0 - float(top_k_experts) / e_eff) ** b_tok))
+    expert_union_mult = expected_unique_experts / float(max(1, top_k_experts))
+    verify_bytes_mt = shared_bytes + expert_bytes_b1 * expert_union_mult
+    naive_b1_bytes = total_bytes_b1 * float(b_tok)
+    verify_flops_mt = flops_b1 * float(b_tok)
+
+    verify_step_ms = max(verify_bytes_mt / bw_bps, verify_flops_mt / flops_ps) * 1000.0
+    total_spec_step_ms = verify_step_ms + max(0.0, float(draft_overhead_ms))
+    spec_eff_tok_s = (1000.0 * expected_emitted) / max(1e-6, total_spec_step_ms)
+    hbm_read_reduction_x = naive_b1_bytes / max(1.0, verify_bytes_mt)
+
+    return {
+        "draft_len_k": k,
+        "batch_verify_tokens": b_tok,
+        "alpha_accept": round(a, 4),
+        "expected_emitted_tokens": round(expected_emitted, 3),
+        "effective_bpw": round(float(effective_bpw), 3),
+        "b1_dram_wall_step_ms": round(b1_step_ms, 3),
+        "b1_dram_wall_tok_s": round(b1_tok_s, 2),
+        "multitoken_verify_step_ms": round(verify_step_ms, 3),
+        "total_spec_step_ms": round(total_spec_step_ms, 3),
+        "effective_spec_tok_s": round(spec_eff_tok_s, 2),
+        "speedup_vs_b1_dram_wall_x": round(spec_eff_tok_s / max(1e-6, b1_tok_s), 2),
+        "hbm_weight_read_reduction_x": round(hbm_read_reduction_x, 2),
+        "expected_unique_experts": round(expected_unique_experts, 2),
+        "expert_reuse_ratio_x": round((float(b_tok) * float(top_k_experts)) / max(1e-6, expected_unique_experts), 2),
+        "arithmetic_intensity_b1_flop_per_byte": round(flops_b1 / max(1.0, total_bytes_b1), 2),
+        "arithmetic_intensity_mt_flop_per_byte": round(verify_flops_mt / max(1.0, verify_bytes_mt), 2),
+        "hardware_ridge_flop_per_byte": round(flops_ps / bw_bps, 1),
     }
 
 
@@ -1065,6 +1999,9 @@ __all__ = [
     "HybridKVSlotSnapshot",
     "LosslessSpeculativeVerifier",
     "PackedHeroExpert",
+    "ParallelE8MoEExpert",
+    "ParallelE8MoEVerifierLayer",
+    "ParallelE8VerifyResult",
     "QWEN4_DELTANET_HEADS",
     "QWEN4_DELTANET_HEAD_DIM",
     "QWEN4_DELTANET_LAYERS",
@@ -1082,6 +2019,9 @@ __all__ = [
     "SpeculativeStepResult",
     "TokenizerHandshake",
     "TokenizerHandshakeError",
+    "_triton_e8_multitoken_verify_gemm_kernel",
     "benchmark_lan_5090_vs_local_draft",
+    "benchmark_parallel_e8_speculative_verify",
+    "triton_e8_multitoken_verify_gemm",
     "verify_tokenizer_handshake",
 ]

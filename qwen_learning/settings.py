@@ -455,6 +455,10 @@ REGISTRY = (
      "default": False,
      "description": "route UI and gateway chat turns through the dedicated Omni inference service (/api/omni/chat)",
      "scope": "feature", "persistable": True},
+    {"name": "omni_planner", "env": "HELIX_OMNI_PLANNER", "kind": "bool",
+     "default": False,
+     "description": "enable adaptive Omni planner steering on chat turns (default off; preserves prompt KV cache)",
+     "scope": "feature", "persistable": True},
     {"name": "omni_gateway_url", "env": "HELIX_OMNI_GATEWAY_URL", "kind": "str",
      "default": "",
      "description": "loopback URL of the dedicated HELIX Omni inference service (e.g. http://127.0.0.1:8093)",
@@ -817,8 +821,27 @@ def constraints():
 
 
 # ---- writes --------------------------------------------------------------
+def _is_preserved_unknown(name, value):
+    """True when an unknown override is safe to carry through on rollback."""
+    if type(name) is not str or not name or "\x00" in name:
+        return False
+    if type(value) in (bool, int):
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    if type(value) is str:
+        return "\x00" not in value and len(value) <= MAX_VALUE_CHARS
+    return False
+
+
 def _load_for_write(state_dir):
-    """Existing valid overrides, or an honest refusal. Raises ValueError only."""
+    """Existing valid overrides, or an honest refusal. Raises ValueError only.
+
+    Unknown keys with valid JSON-safe scalar values are carried through
+    unchanged so rolling back to an older release leaves settings.json
+    writable without clobbering newer settings. Known invalid/secret entries
+    and unreadable files are still refused.
+    """
     overrides, status, reason, _path = _read_document(state_dir)
     if status == "unreadable":
         raise ValueError(f"{SETTINGS_FILE} is unreadable ({reason}); "
@@ -829,8 +852,11 @@ def _load_for_write(state_dir):
     for name, value in overrides.items():
         entry = _BY_NAME.get(name) if type(name) is str else None
         if entry is None:
-            raise ValueError(f"{SETTINGS_FILE} contains an unknown setting; "
-                             "refusing to overwrite it")
+            if _is_preserved_unknown(name, value):
+                valid[name] = value
+                continue
+            raise ValueError(f"{SETTINGS_FILE} contains an invalid unknown "
+                             "setting; refusing to overwrite it")
         if entry["scope"] == "secret" or not entry["persistable"]:
             raise ValueError(f"{SETTINGS_FILE} contains a non-persistable "
                              f"setting; refusing to overwrite it")

@@ -578,6 +578,7 @@ class SavedChatTests(UsersCase):
     @unittest.skipIf(os.name == "nt", "POSIX modes are not meaningful on Windows")
     def test_files_and_directories_are_private_on_posix(self):
         self.operator()
+        self.login()
         chat_id = self.turn(content="private")["chat_id"]
         for path in (self.state / "users.json",
                      self.state / "users-sessions.json",

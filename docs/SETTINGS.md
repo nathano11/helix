@@ -110,7 +110,7 @@ docs/USERS.md for the sign-in flow.
 
 ## 2. The complete registry
 
-Generated from qwen_learning/settings.py at doc time (82 entries) and
+Generated from qwen_learning/settings.py at doc time (94 entries) and
 hand-checked. "persistable" is whether an operator override may be stored in
 <state_dir>/settings.json; secrets are deliberately not persistable.
 
@@ -182,6 +182,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | tts_rate | HELIX_TTS_RATE | int | 170 | feature | yes | TTS speaking rate 50..300. |
 | voice_dir | HELIX_VOICE_DIR | str | /home/nollspark/voices | endpoint | yes | Directory containing local TTS voice models. |
 | omni_chat | HELIX_OMNI_CHAT | bool | off | feature | yes | Route UI and gateway chat turns through the dedicated Omni inference service (/api/omni/chat). |
+| omni_planner | HELIX_OMNI_PLANNER | bool | off | feature | yes | Enable adaptive Omni planner steering on chat turns (default off; preserves prompt KV cache). |
 | omni_gateway_url | HELIX_OMNI_GATEWAY_URL | str | (empty) | endpoint | yes | Loopback URL of the dedicated HELIX Omni inference service (e.g. http://127.0.0.1:8093). |
 | omni_token | HELIX_OMNI_TOKEN | str | (empty) | secret | no | Bearer token required by standalone Omni Gateway POSTs; never persisted or echoed. |
 | ui_token | HELIX_UI_TOKEN | str | (empty) | secret | no | Pre-shared UI/API session token; also accepted via --token. |
@@ -299,9 +300,12 @@ Overrides live in one bounded document, <state_dir>/settings.json:
 * Invalid individual entries inside an otherwise valid file are skipped on
   read and counted in health (raw_overrides vs valid_overrides vs
   invalid_overrides).
-* Mutations are strict: they refuse to overwrite an unreadable or invalid
-  file (ValueError explaining why), so a hand-edited or corrupt settings file
-  is never silently destroyed. The file on disk is left byte-for-byte intact.
+* Mutations are strict: they refuse to overwrite an unreadable file, a
+  non-persistable/secret entry, or an invalid value for a known setting
+  (ValueError explaining why), leaving the file on disk byte-for-byte intact.
+  Unknown keys with valid JSON-safe scalar values (such as newer settings kept
+  across a rollback) are carried through unchanged on write while remaining
+  ignored on read.
 * The state file is written with the default platform permissions; it holds
   no secrets, so this is safe (secrets are never persisted at all).
 

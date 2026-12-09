@@ -549,6 +549,25 @@ class MutationTests(SettingsCase):
         payload = json.loads(self.state_file().read_text(encoding="utf-8"))
         self.assertEqual(payload["overrides"]["chat_rate_limit_per_min"], 600)
 
+    def test_omni_planner_switch_defaults_off_and_persists(self):
+        self.assertIs(get("omni_planner", self.root), False)
+        self.assertIs(enabled("omni_planner", self.root), False)
+        os.environ["HELIX_OMNI_PLANNER"] = "on"
+        self.assertIs(get("omni_planner", self.root), True)
+        self.assertIs(enabled("omni_planner", self.root), True)
+        set_setting("omni_planner", "off", self.root)
+        self.assertIs(get("omni_planner", self.root), False)
+        self.assertEqual(os.environ["HELIX_OMNI_PLANNER"], "off")
+        flipped = toggle("omni_planner", self.root)
+        self.assertIs(flipped["value"], True)
+        self.assertEqual(os.environ["HELIX_OMNI_PLANNER"], "on")
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertIs(payload["overrides"]["omni_planner"], True)
+        reset("omni_planner", self.root)
+        self.assertIs(get("omni_planner", self.root), True)  # env restored
+        os.environ.pop("HELIX_OMNI_PLANNER", None)
+        self.assertIs(get("omni_planner", self.root), False)
+
     def test_set_into_a_missing_state_dir_creates_it(self):
         nested = Path(self.root) / "nested" / "state"
         set_setting("company_mode", "off", nested)
@@ -642,6 +661,66 @@ class CorruptionTests(SettingsCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["file"]["valid_overrides"], 1)
         self.assertEqual(report["file"]["invalid_overrides"], 1)
+
+    def test_unknown_future_keys_are_carried_through_on_write_for_rollback_safety(self):
+        future = {
+            "future_flag": True,
+            "future_limit": 42,
+            "future_ratio": 0.5,
+            "future_mode": "auto",
+        }
+        self.write_overrides({"company_mode": False, **future})
+        report = health(self.root)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["file"]["valid_overrides"], 1)
+        self.assertEqual(report["file"]["invalid_overrides"], len(future))
+
+        set_setting("autonomy_cycles", 5, self.root)
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertEqual(payload["overrides"],
+                         {"autonomy_cycles": 5, "company_mode": False, **future})
+
+        toggle("company_mode", self.root)
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertEqual(payload["overrides"],
+                         {"autonomy_cycles": 5, "company_mode": True, **future})
+
+        reset("company_mode", self.root)
+        payload = json.loads(self.state_file().read_text(encoding="utf-8"))
+        self.assertEqual(payload["overrides"],
+                         {"autonomy_cycles": 5, **future})
+
+        with self.assertRaises(ValueError):
+            set_setting("future_flag", False, self.root)
+        with self.assertRaises(ValueError):
+            reset("future_flag", self.root)
+        self.assertNotIn("HELIX_FUTURE_FLAG", os.environ)
+        self.assertEqual(apply_to_environ(self.root), ["autonomy_cycles"])
+        self.assertNotIn("HELIX_FUTURE_FLAG", os.environ)
+
+    def test_malformed_unknown_keys_and_known_invalid_entries_still_refuse_write(self):
+        cases = (
+            json.dumps({"version": 1, "overrides": {"future_obj": {"nested": 1}}}),
+            json.dumps({"version": 1, "overrides": {"future_list": [1, 2]}}),
+            json.dumps({"version": 1, "overrides": {"future_none": None}}),
+            json.dumps({"version": 1, "overrides": {"": True}}),
+            json.dumps({"version": 1, "overrides": {"bad\x00key": True}}),
+            json.dumps({"version": 1, "overrides": {"future_str": "a\x00b"}}),
+            json.dumps({"version": 1, "overrides": {
+                "future_str": "x" * (settings.MAX_VALUE_CHARS + 1)}}),
+            '{"version":1,"overrides":{"future_nan":NaN}}',
+            json.dumps({"version": 1, "overrides": {
+                "future_flag": True, "company_mode": "maybe"}}),
+            json.dumps({"version": 1, "overrides": {
+                "future_flag": True, "wallet_wif": "SECRET"}}),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw[:80]):
+                self.write_state(raw)
+                with self.assertRaises(ValueError) as raised:
+                    set_setting("autonomy_cycles", 5, self.root)
+                self.assertIn("refusing to overwrite", str(raised.exception))
+                self.assertEqual(self.state_file().read_text(encoding="utf-8"), raw)
 
     def test_missing_file_is_normal(self):
         report = health(self.root)

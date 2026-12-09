@@ -92,6 +92,47 @@ with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="ascii") as
 PY
 fi
 
+# Declaratively bridge ~/ft-venv site-packages (torch/CUDA) into the repo .venv
+# via helix_ft_venv.pth whenever both venvs exist with the same Python X.Y.
+if [ -x "$ROOT/.venv/bin/python" ] && [ -x "$HOME/ft-venv/bin/python" ]; then
+  venv_pyver=$("$ROOT/.venv/bin/python" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null || true)
+  ft_pyver=$("$HOME/ft-venv/bin/python" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null || true)
+  venv_site=$("$ROOT/.venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib") or "")' 2>/dev/null || true)
+  ft_site=$("$HOME/ft-venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib") or "")' 2>/dev/null || true)
+  if [ -n "$venv_pyver" ] && [ "$venv_pyver" = "$ft_pyver" ] && [ -d "$venv_site" ] && [ -d "$ft_site" ] && [ "$venv_site" != "$ft_site" ]; then
+    pth_file="$venv_site/helix_ft_venv.pth"
+    python3 - "$pth_file" "$ft_site" <<'PY' || echo "WARN: failed to update $pth_file"
+import os, sys, tempfile
+from pathlib import Path
+
+pth = Path(sys.argv[1])
+ft_dir = Path(sys.argv[2]).resolve()
+if pth.parent.resolve() == ft_dir:
+    sys.exit(0)
+target = str(ft_dir) + "\n"
+if pth.is_file() and pth.read_text(encoding="utf-8", errors="ignore") == target:
+    sys.exit(0)
+fd, tmp = tempfile.mkstemp(dir=str(pth.parent), prefix=".helix_ft_venv.", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(target)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, pth)
+    print(f"installed {pth} -> {ft_dir}")
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+  elif [ -n "$venv_pyver" ] && [ -n "$ft_pyver" ] && [ "$venv_pyver" != "$ft_pyver" ]; then
+    echo "WARN: skipping helix_ft_venv.pth bridge (Python minor mismatch: .venv=$venv_pyver vs ft-venv=$ft_pyver)"
+  fi
+fi
+
 SYSTEMD=/etc/systemd/system
 changed=0
 install_unit() {

@@ -3670,6 +3670,25 @@ class ServiceApp:
         return status, "application/json; charset=utf-8", json.dumps(payload, allow_nan=False).encode()
 
 
+def _is_embeddable_response(method, raw_path, status):
+    """Allow same-origin framing only for successful GETs of /geometry, /team,
+    or embedded chat windows (/?embed=1...) without magic sign-in tokens."""
+    if method != "GET" or status != 200 or not isinstance(raw_path, str):
+        return False
+    if raw_path in ("/geometry", "/team"):
+        return True
+    base, sep, query = raw_path.partition("?")
+    if base != "/" or not sep or not query:
+        return False
+    parsed = urlsplit(raw_path)
+    if parsed.scheme or parsed.netloc or parsed.path != "/" or parsed.fragment:
+        return False
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    if qs.get("embed") != ["1"]:
+        return False
+    return not any(k.lower() == "magic" for k in qs)
+
+
 def make_handler(app):
     class Handler(BaseHTTPRequestHandler):
         server_version = "QwenLearning/0.1"
@@ -3725,7 +3744,7 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            embeddable = self.path in ("/geometry", "/team") and status == 200
+            embeddable = _is_embeddable_response(getattr(self, "command", ""), self.path, status)
             ancestors = "'self'" if embeddable else "'none'"
             self.send_header("X-Frame-Options", "SAMEORIGIN" if embeddable else "DENY")
             self.send_header("Referrer-Policy", "no-referrer")

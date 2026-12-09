@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import os
 import re
@@ -728,6 +730,139 @@ class TeamApiAndUiTests(TeamTestCase):
         gen.close()
         self.assertIsInstance(first, str)
         self.assertTrue(first.startswith("event: snapshot\n"))
+
+    def test_service_embed_chat_framing_headers_and_clickjacking_guard(self):
+        from qwen_learning.service import ServiceApp, _is_embeddable_response, make_handler
+        from qwen_learning.workflow import Workflow
+
+        # Direct helper matrix: strict allowlist vs clickjacking / parameter-pollution defenses
+        for raw_path in (
+            "/?embed=1",
+            "/?embed=1&chat=chat-1&win=win-2&project=alpha",
+            "/?chat=chat-1&embed=1",
+            "/?embed=1&chat=",
+            "/geometry",
+            "/team",
+        ):
+            with self.subTest(allowed=raw_path):
+                self.assertTrue(_is_embeddable_response("GET", raw_path, 200))
+                self.assertFalse(_is_embeddable_response("POST", raw_path, 200))
+                self.assertFalse(_is_embeddable_response("GET", raw_path, 403))
+
+        for raw_path in (
+            "/",
+            "/?",
+            "/?embed=0",
+            "/?embed=true",
+            "/?embed=10",
+            "/?embed=1&embed=0",
+            "/?embed=1&embed=1",
+            "/?other=embed=1",
+            "/?embed=1&magic=secret-token",
+            "/?embed=1&MAGIC=",
+            "/?embed=1#frag",
+            "//evil.example/?embed=1",
+            "/api/status?embed=1",
+            "/health?embed=1",
+        ):
+            with self.subTest(denied=raw_path):
+                self.assertFalse(_is_embeddable_response("GET", raw_path, 200))
+
+        # Full HTTP handler response-header verification via make_handler(app)
+        wf = Workflow(self.state, client=ScriptedClient(lambda _m, _c: {"content": "ok"}))
+        app = ServiceApp(wf, token="svc-tok")
+        handler_cls = make_handler(app)
+
+        def dispatch_get(raw_path, req_headers=None):
+            h = handler_cls.__new__(handler_cls)
+            h.command = "GET"
+            h.path = raw_path
+            h.request_version = "HTTP/1.1"
+            msg = http.client.HTTPMessage()
+            for k, v in (req_headers or {"Host": "127.0.0.1:8092"}).items():
+                msg[k] = v
+            h.headers = msg
+            h.client_address = ("127.0.0.1", 54321)
+            h.wfile = io.BytesIO()
+            sent = {"status": None, "headers": {}}
+            h.send_response = lambda code, _msg=None: sent.__setitem__("status", code)
+            h.send_header = lambda k, v: sent["headers"].__setitem__(k.lower(), v)
+            h.end_headers = lambda: None
+            h.do_GET()
+            return sent["status"], sent["headers"], h.wfile.getvalue()
+
+        # Embedded chat windows & workspace iframes allow same-origin framing
+        for raw_path in ("/?embed=1", "/?embed=1&chat=c42&win=w2&project=alpha", "/team", "/geometry"):
+            st, hdrs, body = dispatch_get(raw_path)
+            with self.subTest(handler_allowed=raw_path):
+                self.assertEqual(st, 200)
+                self.assertTrue(len(body) > 0)
+                self.assertEqual(hdrs.get("x-frame-options"), "SAMEORIGIN")
+                csp = hdrs.get("content-security-policy", "")
+                self.assertIn("frame-ancestors 'self'", csp)
+                self.assertIn("frame-src 'self'", csp)
+
+        # Bare root, invalid embed params, magic sign-in links, health, and rejected Host stay DENY
+        for raw_path, req_hdrs, expected_status in (
+            ("/", None, 200),
+            ("/?embed=0", None, 200),
+            ("/?embed=1&magic=tok123", None, 200),
+            ("/health", None, 200),
+            ("/?embed=1", {"Host": "evil.example:8092"}, 403),
+        ):
+            st, hdrs, _body = dispatch_get(raw_path, req_headers=req_hdrs)
+            with self.subTest(handler_denied=(raw_path, expected_status)):
+                self.assertEqual(st, expected_status)
+                self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+                csp = hdrs.get("content-security-policy", "")
+                self.assertIn("frame-ancestors 'none'", csp)
+
+    def test_service_app_multi_window_joint_project_bus(self):
+        from qwen_learning.service import ServiceApp
+        from qwen_learning.workflow import Workflow
+
+        wf = Workflow(self.state, client=ScriptedClient(lambda _m, _c: {"content": "ok"}))
+        app = ServiceApp(wf, token="svc-tok")
+        get_hdrs = {"Host": "127.0.0.1:8092", "X-Qwen-Token": "svc-tok"}
+        post_hdrs = {"Host": "127.0.0.1:8092", "Content-Type": "application/json", "X-Qwen-Token": "svc-tok"}
+
+        def post_team(payload):
+            st, _ct, raw = app.handle("POST", "/api/team", post_hdrs, json.dumps(payload).encode("utf-8"))
+            return st, json.loads(raw)
+
+        # Two floating chat windows join the same joint project (idempotent re-join)
+        st1, j1 = post_team({"op": "join_session", "name": "win-alpha", "client_kind": "external_ide", "specialty": "project:alpha"})
+        st2, j2 = post_team({"op": "join_session", "name": "win-beta", "client_kind": "external_ide", "specialty": "project:alpha"})
+        st1_again, j1_again = post_team({"op": "join_session", "name": "win-alpha", "client_kind": "external_ide", "specialty": "project:alpha"})
+        self.assertEqual((st1, st2, st1_again), (200, 200, 200))
+        self.assertTrue(j1["created"])
+        self.assertTrue(j2["created"])
+        self.assertFalse(j1_again["created"])
+
+        # Shared project room channel + bidirectional chat-window handoff
+        st_ch, ch = post_team({"op": "create_channel", "channel": "proj-alpha", "topic": "Joint project alpha"})
+        self.assertEqual(st_ch, 200)
+        self.assertEqual(ch["channel"]["name"], "proj-alpha")
+
+        st_m1, m1 = post_team({
+            "op": "send", "from_session": "win-alpha", "channel": "proj-alpha",
+            "kind": "handoff", "text": "@win-beta Finished API schema; please wire the chart widget.",
+        })
+        self.assertEqual(st_m1, 200)
+        self.assertIn("win-beta", m1["message"]["mentions"])
+
+        st_m2, m2 = post_team({
+            "op": "send", "from_session": "win-beta", "channel": "proj-alpha",
+            "kind": "status", "text": "@win-alpha Received! Wiring chart against the schema now.",
+        })
+        self.assertEqual(st_m2, 200)
+
+        st_feed, _ct, raw_feed = app.handle("GET", "/api/team/feed?channel=proj-alpha&since_seq=0&limit=20", get_hdrs, b"")
+        self.assertEqual(st_feed, 200)
+        feed = json.loads(raw_feed)
+        self.assertEqual(feed["count"], 2)
+        self.assertEqual([m["from"] for m in feed["messages"]], ["win-alpha", "win-beta"])
+        self.assertEqual([m["kind"] for m in feed["messages"]], ["handoff", "status"])
 
 
 if __name__ == "__main__":

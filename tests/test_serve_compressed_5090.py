@@ -657,3 +657,29 @@ def test_6_ten_billion_session_live_cold_wavelet_and_spin8_consolidation_telemet
         assert raw.endswith(b"\n"), f"Missing trailing LF in {rel}"
         unreg = sorted({tok for tok in pat.findall(raw.decode("utf-8")) if tok not in registered})
         assert unreg == [], f"Unregistered HELIX_* tokens in {rel}: {unreg}"
+
+
+def test_7_native_qwen4_checkpoint_auto_detection_discrimination() -> None:
+    """Verify `_is_native_qwen4_checkpoint` matches real Qwen4 hybrid configs and preserves synthetic fallback."""
+    assert s5._is_native_qwen4_checkpoint({
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_value_heads": 32,
+            "hc_count": 4,
+        },
+    }) is True
+    assert s5._is_native_qwen4_checkpoint({
+        "model_type": "qwen4_moe_text",
+        "layer_types": ["linear_attention", "indexed_attention"],
+        "linear_num_value_heads": 4,
+    }) is True
+    # Synthetic minimal GQA checkpoint from `build_synthetic_compressed_checkpoint` must stay on generic path
+    assert s5._is_native_qwen4_checkpoint({
+        "model_type": "qwen4_moe",
+        "num_hidden_layers": 2,
+        "hidden_size": 64,
+    }) is False
+    assert s5._is_native_qwen4_checkpoint({"model_type": "llama", "layer_types": ["full_attention"]}) is False
+    assert s5._is_native_qwen4_checkpoint({}) is False

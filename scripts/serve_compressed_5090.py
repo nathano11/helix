@@ -728,6 +728,57 @@ class GenerationResult:
     consolidated_blocks: int = 0
     evicted_bytes: int = 0
     kv_pyramid: dict[str, Any] = dataclasses.field(default_factory=dict)
+    decode_tok_per_s: float = 0.0
+    prefill_ms: float = 0.0
+    decode_ms: float = 0.0
+    deltanet_fused_steps: int = 0
+    runtime_backend: str = "generic_compressed"
+
+
+def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
+    """Return True iff `config.json` describes a real native `qwen4_moe` / `qwen4_moe_text` hybrid checkpoint."""
+    if not isinstance(hf_config, dict) or not hf_config:
+        return False
+    mtype = str(hf_config.get("model_type") or "").strip().lower()
+    text_cfg = hf_config.get("text_config") if isinstance(hf_config.get("text_config"), dict) else hf_config
+    ttype = str(text_cfg.get("model_type") or mtype).strip().lower()
+    if mtype not in ("qwen4_moe", "qwen4_moe_text") and ttype not in ("qwen4_moe", "qwen4_moe_text"):
+        return False
+    # Distinguish genuine Qwen4 hybrid checkpoints (30 DeltaNet + 10 QSA/full + hyper-connections)
+    # from minimal GQA-only synthetic checkpoints built by `build_synthetic_compressed_checkpoint()`.
+    layer_types = text_cfg.get("layer_types")
+    if not isinstance(layer_types, list) or len(layer_types) == 0:
+        return False
+    if "linear_num_value_heads" not in text_cfg and "hc_count" not in text_cfg:
+        return False
+    return True
+
+
+class _NativeQwen4TokenizerBridge:
+    """Thin adapter exposing `LocalTokenizerAdapter`'s interface over `Qwen4TiktokenTokenizer`."""
+
+    def __init__(self, native_tok: Any) -> None:
+        self._tok = native_tok
+        self.vocab_size = int(native_tok.vocab_size)
+        self.backend = str(native_tok.backend)
+        self.eos_token_id = int(native_tok.eos_token_id)
+        self.bos_token_id = int(native_tok.bos_token_id)
+
+    def format_chat_prompt(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+    ) -> str:
+        think = bool(enable_thinking) if enable_thinking is not None else bool(reasoning_effort and reasoning_effort != "off")
+        return str(self._tok.format_chat(messages, add_generation_prompt=True, enable_thinking=think))
+
+    def encode(self, text: str) -> list[int]:
+        return list(self._tok.encode(text))
+
+    def decode(self, token_ids: Sequence[int]) -> str:
+        return str(self._tok.decode(token_ids, skip_special_tokens=True))
 
 
 def _pick_backbone_key(keys: Sequence[str], suffixes: Sequence[str]) -> str | None:
@@ -739,7 +790,12 @@ def _pick_backbone_key(keys: Sequence[str], suffixes: Sequence[str]) -> str | No
 
 
 class CompressedModelRuntime:
-    """Loads a `stream_compress_hf_model.py` checkpoint and runs Blackwell Triton generation."""
+    """Loads a `stream_compress_hf_model.py` checkpoint and runs Blackwell Triton generation.
+
+    Automatically delegates real `qwen4_moe` / `qwen4_moe_text` checkpoints to Wave 21B/22D
+    `NativeQwen4E8Runtime` (with Wave 22A fused Triton Gated-DeltaNet + GPU Triton PLE +
+    batched multi-expert E8 GEMV) when `transformers.models.qwen4_moe` is installed.
+    """
 
     def __init__(
         self,
@@ -754,6 +810,7 @@ class CompressedModelRuntime:
         shortlist_fraction: float = 0.04,
         verify_checkpoint: bool = True,
         use_adaptive_router: bool = False,
+        use_native_qwen4: bool | None = None,
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -788,6 +845,7 @@ class CompressedModelRuntime:
             "cross_expert_motif": 0,
             "xnor_shortlist_lm_head": 0,
             "ple_e8_tans_lookup": 0,
+            "deltanet_triton_fused": 0,
             "kv_ten_billion_10b": 0,
             "kv_billion_1b": 0,
             "kv_fractal100m": 0,
@@ -814,6 +872,62 @@ class CompressedModelRuntime:
             or self.model_dir.name
             or "helix-compressed-5090"
         )
+
+        # Auto-dispatch real Qwen4 hybrid checkpoints to NativeQwen4E8Runtime when transformers.models.qwen4_moe exists!
+        self._native_qwen4: Any = None
+        self.runtime_backend: str = "generic_compressed"
+        self._native_num_layers: int = 0
+        self._native_ple_shards: int = 0
+
+        should_native = False
+        if use_native_qwen4 is not False and _is_native_qwen4_checkpoint(self.hf_config):
+            from qwen_learning.qwen4_e8_native_runtime import is_native_qwen4_available
+
+            if is_native_qwen4_available():
+                should_native = True
+            elif use_native_qwen4 is True:
+                raise RuntimeError("use_native_qwen4=True requested, but transformers.models.qwen4_moe is unavailable")
+
+        if should_native:
+            from qwen_learning.qwen4_e8_native_runtime import load_native_qwen4_e8_model
+
+            self.layers = []
+            self.embed_raw = None
+            self.embed_packed = None
+            self.lm_head_raw = None
+            self.lm_head_packed = None
+            self.final_norm = None
+            self.ple_tables = {}
+            self.lm_head = None  # type: ignore[assignment]
+            self.adaptive_router = None
+
+            self._native_qwen4 = load_native_qwen4_e8_model(
+                self.model_dir,
+                device=self.device,
+                kv_tier=self.kv_tier,
+                attn_implementation="sdpa" if self.device.type == "cuda" else "eager",
+                verify_checkpoint=False,
+                verbose=True,
+            )
+            self.runtime_backend = "native_qwen4_e8"
+            tcfg = self._native_qwen4.text_config
+            lrep = self._native_qwen4.load_report
+            self.d_model = int(tcfg.hidden_size)
+            self.vocab_size = int(tcfg.vocab_size)
+            self.top_k = max(1, int(getattr(tcfg, "num_experts_per_tok", 8)))
+            self._native_num_layers = int(lrep.get("layers_loaded", getattr(tcfg, "num_hidden_layers", 0)))
+            self._native_ple_shards = int(lrep.get("ple_shards_loaded", 0))
+            self.kv_head_dim = int(getattr(tcfg, "head_dim", 256))
+            self.kv_num_q_heads = int(getattr(tcfg, "num_attention_heads", 16))
+            self.kv_num_kv_heads = int(getattr(tcfg, "num_key_value_heads", 2))
+            self.omni = OmniCortexAttachment.load(omni_checkpoint) if omni_checkpoint is not None else None
+            self.tokenizer = _NativeQwen4TokenizerBridge(self._native_qwen4.tokenizer)  # type: ignore[assignment]
+            param_bytes = sum(int(p.numel() * p.element_size()) for p in self._native_qwen4.model.parameters())
+            buf_bytes = sum(int(b.numel() * b.element_size()) for b in self._native_qwen4.model.buffers())
+            exp_bytes = sum(int(m.resident_bytes()) for m in self._native_qwen4.expert_modules)
+            ple_bytes = sum(int(m.resident_ram_bytes) for m in self._native_qwen4.ple_modules)
+            self.resident_weights_bytes = param_bytes + buf_bytes + exp_bytes + ple_bytes
+            return
 
         # Load compressed layers & global shards (embeddings, lm_head, final norm, 0-SVD PLE tables)
         self.layers: list[LoadedLayerUnit] = []
@@ -1365,6 +1479,168 @@ class CompressedModelRuntime:
             pick = int(torch.multinomial(probs, 1, generator=generator).item())
         return int(ids_1d[pick].item())
 
+    def _native_res_to_generation_result(self, nres: Any) -> GenerationResult:
+        """Convert `NativeGenerationResult` into OpenAI server `GenerationResult` preserving full telemetry."""
+        ed = dict(getattr(nres, "expert_dispatch", None) or {})
+        ple_t = dict(getattr(nres, "ple_telemetry", None) or {})
+        dn_steps = int(getattr(nres, "deltanet_fused_steps", 0))
+        dispatch: dict[str, int] = {k: 0 for k in self.kernel_dispatch_totals}
+        dispatch["nvfp4_lorc"] = int(ed.get("hero_nvfp4_svd", 0)) + int(ed.get("warm_nvfp4_svd", 0))
+        dispatch["triton_fwht_e8_gemv"] = (
+            int(ed.get("warm_e8", 0)) + int(ed.get("cold_e8_group", 0)) + int(ed.get("cold_e8_bank", 0))
+        )
+        dispatch["triton_fused_tans_e8_gemv"] = int(ed.get("cold_tans_e8_fused", 0))
+        dispatch["tans_decode_to_e8_gemv"] = (
+            int(ed.get("cold_tans_e8_gpu_decode", 0)) + int(ed.get("cold_tans_e8_cache_hit", 0))
+        )
+        dispatch["ple_e8_tans_lookup"] = int(ple_t.get("lookup_calls", 0))
+        dispatch["deltanet_triton_fused"] = dn_steps
+        kv_steps = max(1, int(nres.completion_tokens)) * max(1, self._native_num_layers)
+        if self.kv_mode == "fractal100m":
+            if self.kv_tier == "10b":
+                dispatch["kv_ten_billion_10b"] = kv_steps
+            elif self.kv_tier == "1b":
+                dispatch["kv_billion_1b"] = kv_steps
+            else:
+                dispatch["kv_fractal100m"] = kv_steps
+        else:
+            dispatch["kv_e8_flash_decode"] = kv_steps
+
+        total_tok = int(nres.prompt_tokens) + int(nres.completion_tokens)
+        # Estimate DynamicCache KV + recurrent state bytes for telemetry
+        kv_res_bytes = max(
+            1,
+            total_tok * max(1, self.kv_num_kv_heads) * max(1, self.kv_head_dim) * 2 * 2 * max(1, self._native_num_layers // 4),
+        )
+        self.requests_served += 1
+        self.tokens_generated += int(nres.completion_tokens)
+        self.kv_last_ram_bytes = int(kv_res_bytes)
+        self.kv_total_tokens_indexed += int(total_tok)
+        for k, v in dispatch.items():
+            self.kernel_dispatch_totals[k] = self.kernel_dispatch_totals.get(k, 0) + int(v)
+        vram_tel = _get_vram_telemetry(self.device)
+        kv_pyr_tel = {
+            "ram_bytes": int(kv_res_bytes),
+            "total_tokens_indexed": int(total_tok),
+            "levels": int(self.kv_levels),
+            "consolidated_blocks": 0,
+            "evicted_bytes": 0,
+        }
+        return GenerationResult(
+            text=str(nres.raw_text),
+            token_ids=list(nres.token_ids),
+            prompt_tokens=int(nres.prompt_tokens),
+            completion_tokens=int(nres.completion_tokens),
+            finish_reason=str(nres.finish_reason),
+            elapsed_ms=round(float(nres.elapsed_ms), 3),
+            tok_per_s=round(float(nres.tok_per_s), 3),
+            kernel_dispatch=dispatch,
+            xnor_skip_fraction=0.0,
+            kv_mode=self.kv_mode,
+            kv_resident_bytes=int(kv_res_bytes),
+            vram_telemetry=vram_tel,
+            kv_tier=self.kv_tier,
+            kv_engine=self.kv_engine,
+            max_context_tokens=self.max_context_tokens,
+            consolidated_blocks=0,
+            evicted_bytes=0,
+            kv_pyramid=kv_pyr_tel,
+            decode_tok_per_s=round(float(nres.decode_tok_per_s), 3),
+            prefill_ms=round(float(nres.prefill_ms), 2),
+            decode_ms=round(float(nres.decode_ms), 2),
+            deltanet_fused_steps=dn_steps,
+            runtime_backend=self.runtime_backend,
+        )
+
+    def stream_generate_chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        stop: Sequence[str] | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream chat completion deltas; delegates directly to `NativeQwen4E8Runtime` when loaded."""
+        if self._native_qwen4 is not None:
+            think = (
+                bool(enable_thinking)
+                if enable_thinking is not None
+                else bool(reasoning_effort and reasoning_effort != "off")
+            )
+            max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
+            temp = max(0.0, float(temperature))
+            tp = max(0.01, min(1.0, float(top_p)))
+            tk = max(1, min(int(top_k), self.vocab_size))
+            seed_i = int(seed) if seed is not None else 2026
+            with self._lock:
+                for ev in self._native_qwen4.stream_generate_chat(
+                    messages,
+                    max_new_tokens=max_tok,
+                    temperature=temp,
+                    top_p=tp,
+                    top_k=tk,
+                    enable_thinking=think,
+                    stop=stop,
+                    seed=seed_i,
+                ):
+                    if ev["type"] == "delta":
+                        yield ev
+                    elif ev["type"] == "done":
+                        yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
+            return
+
+        prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
+        yield from self.stream_generate(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            stop=stop,
+            seed=seed,
+        )
+
+    def generate_chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        stop: Sequence[str] | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+    ) -> GenerationResult:
+        final: GenerationResult | None = None
+        for ev in self.stream_generate_chat(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            stop=stop,
+            seed=seed,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+        ):
+            if ev["type"] == "done":
+                final = ev["result"]
+        assert final is not None
+        return final
+
+    def close(self) -> None:
+        """Release model weights & cached GPU VRAM cleanly."""
+        if self._native_qwen4 is not None:
+            self._native_qwen4.unload()
+            self._native_qwen4 = None
+
     def stream_generate(
         self,
         prompt: str,
@@ -1382,6 +1658,25 @@ class CompressedModelRuntime:
         tp = max(0.01, min(1.0, float(top_p)))
         tk = max(1, min(int(top_k), self.vocab_size))
         stop_seqs = [str(s) for s in (stop or []) if s]
+
+        if self._native_qwen4 is not None:
+            prompt_ids = self._native_qwen4.tokenizer.encode(prompt)
+            seed_i = int(seed) if seed is not None else 2026
+            with self._lock:
+                for ev in self._native_qwen4.stream_generate_ids(
+                    prompt_ids,
+                    max_new_tokens=max_tok,
+                    temperature=temp,
+                    top_p=tp,
+                    top_k=tk,
+                    stop=stop_seqs,
+                    seed=seed_i,
+                ):
+                    if ev["type"] == "delta":
+                        yield ev
+                    elif ev["type"] == "done":
+                        yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
+            return
 
         prompt_ids = self.tokenizer.encode(prompt)
         prompt_len = len(prompt_ids)
@@ -1541,9 +1836,12 @@ class CompressedModelRuntime:
 
     def health_payload(self) -> dict[str, Any]:
         kv_pyr = self.kv_pyramid_telemetry()
-        return {
+        num_layers = self._native_num_layers if self._native_qwen4 is not None else len(self.layers)
+        ple_shards = self._native_ple_shards if self._native_qwen4 is not None else len(self.ple_tables)
+        payload: dict[str, Any] = {
             "status": "ok",
             "version": VERSION,
+            "runtime_backend": self.runtime_backend,
             "model_id": self.model_id,
             "model_dir": str(self.model_dir),
             "device": str(self.device),
@@ -1556,11 +1854,11 @@ class CompressedModelRuntime:
             "consolidated_blocks": kv_pyr["consolidated_blocks"],
             "evicted_bytes": kv_pyr["evicted_bytes"],
             "kv_pyramid": kv_pyr,
-            "num_layers": len(self.layers),
+            "num_layers": num_layers,
             "d_model": self.d_model,
             "vocab_size": self.vocab_size,
             "top_k": self.top_k,
-            "ple_shards_loaded": len(self.ple_tables),
+            "ple_shards_loaded": ple_shards,
             "tokenizer_backend": self.tokenizer.backend,
             "omni_attached": self.omni is not None,
             "omni_summary": self.omni.to_dict() if self.omni is not None else None,
@@ -1570,9 +1868,16 @@ class CompressedModelRuntime:
             "tokens_generated": self.tokens_generated,
             "kernel_dispatch_totals": dict(self.kernel_dispatch_totals),
         }
+        if self._native_qwen4 is not None:
+            lrep = self._native_qwen4.load_report
+            payload["deltanet_fused_layers"] = int(lrep.get("deltanet_fused_layers_patched", 0))
+            payload["ple_gpu_triton_enabled"] = bool(lrep.get("ple_gpu_triton_enabled", False))
+        return payload
 
     def models_payload(self) -> dict[str, Any]:
         kv_pyr = self.kv_pyramid_telemetry()
+        num_layers = self._native_num_layers if self._native_qwen4 is not None else len(self.layers)
+        ple_shards = self._native_ple_shards if self._native_qwen4 is not None else len(self.ple_tables)
         return {
             "object": "list",
             "data": [
@@ -1588,6 +1893,7 @@ class CompressedModelRuntime:
                     "evicted_bytes": kv_pyr["evicted_bytes"],
                     "kv_pyramid": kv_pyr,
                     "helix": {
+                        "runtime_backend": self.runtime_backend,
                         "device": str(self.device),
                         "kv_mode": self.kv_mode,
                         "kv_tier": self.kv_tier,
@@ -1596,10 +1902,10 @@ class CompressedModelRuntime:
                         "consolidated_blocks": kv_pyr["consolidated_blocks"],
                         "evicted_bytes": kv_pyr["evicted_bytes"],
                         "kv_pyramid": kv_pyr,
-                        "num_layers": len(self.layers),
+                        "num_layers": num_layers,
                         "d_model": self.d_model,
                         "vocab_size": self.vocab_size,
-                        "ple_shards_loaded": len(self.ple_tables),
+                        "ple_shards_loaded": ple_shards,
                         "omni_attached": self.omni is not None,
                     },
                 }
@@ -1831,21 +2137,27 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
 
         ctk = body.get("chat_template_kwargs")
         reasoning_effort = str(ctk.get("reasoning_effort")) if isinstance(ctk, dict) and ctk.get("reasoning_effort") else None
+        enable_thinking = (
+            bool(ctk.get("enable_thinking"))
+            if isinstance(ctk, dict) and "enable_thinking" in ctk
+            else None
+        )
         rt = self.server.runtime
-        prompt = rt.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
         req_id = f"chatcmpl-helix-{secrets.token_hex(8)}"
         created = int(time.time())
         model_name = str(body.get("model") or rt.model_id)
 
         if not params["stream"]:
-            res = rt.generate(
-                prompt,
+            res = rt.generate_chat(
+                messages,
                 max_tokens=params["max_tokens"],
                 temperature=params["temperature"],
                 top_p=params["top_p"],
                 top_k=params["top_k"],
                 stop=params["stop"],
                 seed=params["seed"],
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
             )
             payload = {
                 "id": req_id,
@@ -1869,8 +2181,13 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "total_tokens": res.prompt_tokens + res.completion_tokens,
                 },
                 "helix_telemetry": {
+                    "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
+                    "prefill_ms": res.prefill_ms,
+                    "decode_ms": res.decode_ms,
                     "tok_per_s": res.tok_per_s,
+                    "decode_tok_per_s": res.decode_tok_per_s,
+                    "deltanet_fused_steps": res.deltanet_fused_steps,
                     "kv_mode": res.kv_mode,
                     "kv_tier": res.kv_tier,
                     "kv_engine": res.kv_engine,
@@ -1897,14 +2214,16 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
         })
         final_res: GenerationResult | None = None
-        for ev in rt.stream_generate(
-            prompt,
+        for ev in rt.stream_generate_chat(
+            messages,
             max_tokens=params["max_tokens"],
             temperature=params["temperature"],
             top_p=params["top_p"],
             top_k=params["top_k"],
             stop=params["stop"],
             seed=params["seed"],
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
         ):
             if ev["type"] == "delta":
                 self._write_sse({
@@ -1925,8 +2244,13 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 "model": model_name,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": final_res.finish_reason}],
                 "helix_telemetry": {
+                    "runtime_backend": final_res.runtime_backend,
                     "elapsed_ms": final_res.elapsed_ms,
+                    "prefill_ms": final_res.prefill_ms,
+                    "decode_ms": final_res.decode_ms,
                     "tok_per_s": final_res.tok_per_s,
+                    "decode_tok_per_s": final_res.decode_tok_per_s,
+                    "deltanet_fused_steps": final_res.deltanet_fused_steps,
                     "kv_mode": final_res.kv_mode,
                     "kv_tier": final_res.kv_tier,
                     "kv_engine": final_res.kv_engine,
@@ -1989,8 +2313,13 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "total_tokens": res.prompt_tokens + res.completion_tokens,
                 },
                 "helix_telemetry": {
+                    "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
+                    "prefill_ms": res.prefill_ms,
+                    "decode_ms": res.decode_ms,
                     "tok_per_s": res.tok_per_s,
+                    "decode_tok_per_s": res.decode_tok_per_s,
+                    "deltanet_fused_steps": res.deltanet_fused_steps,
                     "kv_mode": res.kv_mode,
                     "kv_tier": res.kv_tier,
                     "kv_engine": res.kv_engine,
@@ -2390,9 +2719,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def format_startup_banner(host: str, port: int, health: dict[str, Any]) -> str:
     """Format the 1-line startup banner advertising live KV engine, tier & consolidation telemetry."""
     kv_p = health["kv_pyramid"]
+    backend = health.get("runtime_backend", "generic_compressed")
     return (
         f"[HELIX-5090] Serving {health['model_id']} on http://{host}:{port} "
-        f"| device={health['device']} kv={health['kv_mode']} kv_tier={health['kv_tier']} "
+        f"| backend={backend} device={health['device']} kv={health['kv_mode']} kv_tier={health['kv_tier']} "
         f"kv_engine={health['kv_engine']} max_ctx={health['max_context_tokens']:,} "
         f"kv_levels={kv_p['levels']} kv_ram_bytes={kv_p['ram_bytes']} "
         f"kv_tokens_indexed={kv_p['total_tokens_indexed']} "

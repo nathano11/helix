@@ -1021,14 +1021,41 @@ def train_unified_omni_joint(
 
     for step_i in range(1, steps + 1):
         omni.train()
-        omni.backbone.eval()
+        if getattr(omni.backbone, "is_gradient_checkpointing", False):
+            # HF GradientCheckpointingLayer checks `self.gradient_checkpointing and self.training`;
+            # keep backbone.train() active so all 40 layers checkpoint while pinning Dropout to eval()!
+            omni.backbone.train()
+            for _sub in omni.backbone.modules():
+                if isinstance(_sub, nn.Dropout):
+                    _sub.eval()
+        else:
+            omni.backbone.eval()
         opt.zero_grad(set_to_none=True)
         step_cids = rng.sample(cids, int(batch_size)) if (0 < int(batch_size) < len(cids)) else cids
         picked = [rng.choice(by_cid[c]) for c in step_cids]
         batch = pad_multimodal_batch(picked, pad_token_id=pad_id, device=device)
 
+        # Pass 0 (zero activation RAM!): Frozen text-only `out_txt` has ZERO trainable upstream params
+        # before `backbone`, so running it under `torch.no_grad()` is 100% mathematically identical while
+        # eliminating an entire 40-layer Qwen4 MoE autograd graph!
+        with torch.no_grad():
+            with blackwell_precision_context(device, prec_cfg):
+                out_txt = BatchedMultimodalVectorizer.forward_omni_batched(
+                    omni,
+                    batch,
+                    include_vision=False,
+                    include_audio=False,
+                    include_spatial=False,
+                    include_labels=False,
+                    decode_modalities=False,
+                )
+        h_txt_pool = out_txt["pooled_hidden"].detach()
+        del out_txt
+
+        step_loss_val = 0.0
+        # Pass 1 (ONLY ONE checkpointed 40-layer graph alive!): Fused multimodal forward + all
+        # non-InfoNCE heads + direct encoder perception distillation -> backward immediately & free!
         with blackwell_precision_context(device, prec_cfg):
-            # 1. ONE Vectorized B=12 Fused Multimodal Forward Pass (+ chunked large-vocab CE!)
             out_f = BatchedMultimodalVectorizer.forward_omni_batched(
                 omni,
                 batch,
@@ -1037,6 +1064,7 @@ def train_unified_omni_joint(
                 ce_chunk_size=ce_chunk_size,
                 lm_loss_mode="per_sample",
             )
+            h_pooled_for_ep = out_f["pooled_hidden"].detach().float()
             loss_lm = out_f["lm_loss"] if out_f["lm_loss"] is not None else torch.zeros((), device=device)
             loss_route = (
                 F.cross_entropy(out_f["route"]["lobe_logits"], batch.lobe_idx)
@@ -1053,28 +1081,7 @@ def train_unified_omni_joint(
             )
             loss_3d = F.mse_loss(out_f["native_spatial_3d"], batch.spatial_3d)
 
-            # 2. ONE Vectorized B=12 Text-Only Forward + Vectorized Unimodal InfoNCE!
-            out_txt = BatchedMultimodalVectorizer.forward_omni_batched(
-                omni,
-                batch,
-                include_vision=False,
-                include_audio=False,
-                include_spatial=False,
-                include_labels=False,
-                decode_modalities=False,
-            )
-            zt_m = out_txt["joint_embed"]
-            h_txt_pool = out_txt["pooled_hidden"]
-            zv_m = omni.forward_omni(rgb_images=batch.rgb_images, decode_modalities=False, compute_logits=False)["joint_embed"]
-            za_m = omni.forward_omni(audio_mel=batch.audio_mel, decode_modalities=False, compute_logits=False)["joint_embed"]
-            zg_m = omni.forward_omni(spatial_3d=batch.spatial_3d, decode_modalities=False, compute_logits=False)["joint_embed"]
-            loss_nce = (
-                symmetric_infonce_loss(zt_m, zv_m, omni.logit_scale)
-                + symmetric_infonce_loss(zt_m, za_m, omni.logit_scale)
-                + symmetric_infonce_loss(zt_m, zg_m, omni.logit_scale)
-            ) / 3.0
-
-            # 3. Closed-Loop Cross-Modal Cycle Consistency (every 2nd step)
+            # Closed-Loop Cross-Modal Cycle Consistency (every 2nd step; zero backbone pass!)
             loss_cyc = torch.zeros((), device=device)
             if (step_i % 2) == 0:
                 h_t = h_txt_pool.detach()
@@ -1086,7 +1093,7 @@ def train_unified_omni_joint(
                 z_cyc_vid = F.normalize(omni.contrastive_proj(omni.vision_encoder(vid_gen[:, vid_gen.shape[1] // 2]).mean(dim=1)), dim=-1)
                 z_cyc_a = F.normalize(omni.contrastive_proj(omni.audio_encoder(mel=mel_gen).mean(dim=1)), dim=-1)
                 z_cyc_g = F.normalize(omni.contrastive_proj(omni.spatial_3d.encode(geo_gen).mean(dim=1)), dim=-1)
-                zt_det = zt_m.detach()
+                zt_det = F.normalize(omni.contrastive_proj(h_txt_pool), dim=-1, eps=1e-6).detach()
                 loss_cyc = (
                     (1.0 - (z_cyc_v * zt_det).sum(dim=-1).mean())
                     + 0.5 * (1.0 - (z_cyc_vid * zt_det).sum(dim=-1).mean())
@@ -1094,15 +1101,12 @@ def train_unified_omni_joint(
                     + (1.0 - (z_cyc_g * zt_det).sum(dim=-1).mean())
                 )
 
-            # 4. Wild Brain Single-Weights Fusion + Real Media Perception + Round-31 Math Synesthesia!
-            loss_wild = torch.zeros((), device=device)
+            # Wild Brain Single-Weights Fusion + Direct Encoder Media Perception + Round-31 Math Synesthesia!
             if use_wild_brain and hasattr(omni, "wild_cortex"):
                 sk = skill_cycle[(step_i - 1) % len(skill_cycle)]
-                # Phase hint derived cleanly from each item's musical BPM beat phase
                 bpms_t = torch.tensor(batch.music_bpms or [110.0] * batch.batch_size, dtype=torch.float32, device=device)
                 ph_hint = (bpms_t / 60.0) * math.pi
                 w_out = omni.wild_cortex(out_f["hidden_states"], skill=sk, phase_hint=ph_hint)
-                # Modulate pooled hidden via learned wild_cortex_gate & align Phasor C^{D/2} wave space!
                 h_mod = out_f["pooled_hidden"] + torch.tanh(omni.wild_cortex_gate).float() * w_out["pooled_hidden"].float()
                 r_mod = omni.cortex.route(h_mod)
                 z_ph_a = w_out["phasor"]["phasor"]
@@ -1111,13 +1115,14 @@ def train_unified_omni_joint(
                 loss_phasor = omni.wild_cortex.phasor_space.phasor_infonce_loss(z_ph_a, z_ph_b, z_b_shifted_neg=z_ph_neg)
                 loss_wild_route = F.cross_entropy(r_mod["arm_logits"], batch.arm_idx)
 
-                # Real video_encoder + music_encoder distillation strictly from `train` split WAV/GIF/MP4 DSP teachers!
+                # Direct `video_encoder` + `music_encoder` distillation via `_build_unified_inputs_with_aux`
+                # (100% bit-exact gradients on sensory encoders WITHOUT 2 wasted B=3 40-layer Qwen4 passes!)
                 if vid_tr:
                     v_pick = [rng.choice(vid_tr) for _ in range(min(3, len(vid_tr)))]
                     vf_b = torch.stack([v["video_frames"] for v in v_pick], dim=0).to(device)
                     vd_b = torch.stack([v["target_dynamics"] for v in v_pick], dim=0).to(device)
-                    v_p = omni.perceive_media(video_frames=vf_b)
-                    loss_vperc = F.l1_loss(v_p["video_dynamics_tensor"], vd_b)
+                    _, _, _, _, v_aux = omni._build_unified_inputs_with_aux(video_frames=vf_b)
+                    loss_vperc = F.l1_loss(v_aux["video_dynamics"], vd_b)
                 else:
                     loss_vperc = torch.zeros((), device=device)
 
@@ -1128,8 +1133,8 @@ def train_unified_omni_joint(
                     ak_b = torch.tensor([a["target_key_idx"] for a in a_pick], dtype=torch.long, device=device)
                     ac_b = torch.stack([a["target_chroma"] for a in a_pick], dim=0).to(device)
                     ad_b = torch.stack([a["target_dynamics"] for a in a_pick], dim=0).to(device)
-                    a_p = omni.perceive_media(audio_pcm=ap_b)
-                    mp_t = a_p["music_perception_tensors"]
+                    _, _, _, _, a_aux = omni._build_unified_inputs_with_aux(music_pcm=ap_b)
+                    mp_t = a_aux["music_perception"]
                     loss_mperc = (
                         F.l1_loss(mp_t["bpm"] / 100.0, ab_b / 100.0)
                         + 0.35 * F.cross_entropy(mp_t["key_logits"], ak_b)
@@ -1139,7 +1144,6 @@ def train_unified_omni_joint(
                 else:
                     loss_mperc = torch.zeros((), device=device)
 
-                # Real Round-31 NumberSynesthesiaCortex math triage strictly from `train` split!
                 if math_tr:
                     m_pick = [rng.choice(math_tr) for _ in range(min(12, len(math_tr)))]
                     mf_b = torch.stack([m["features"] for m in m_pick], dim=0).to(device)
@@ -1152,8 +1156,7 @@ def train_unified_omni_joint(
 
                 loss_wild = 0.35 * loss_phasor + 0.35 * loss_wild_route + 0.5 * loss_vperc + 0.5 * loss_mperc + 0.6 * loss_math
 
-                # Combine ALL 10 heterogeneous heads via HomoscedasticDendriticCrystallizer!
-                total_loss, last_homoscedastic_weights = omni.wild_cortex.crystallizer.combine_losses({
+                loss_part1, w_part1 = omni.wild_cortex.crystallizer.combine_losses({
                     "text_lm": loss_lm,
                     "route": loss_route,
                     "picture_rgb": loss_pic,
@@ -1161,20 +1164,54 @@ def train_unified_omni_joint(
                     "audio_mel": loss_aud,
                     "music_mel": loss_mus,
                     "spatial_3d": loss_3d,
-                    "contrastive": loss_nce,
                     "cycle": loss_cyc if (step_i % 2) == 0 else torch.zeros_like(loss_lm),
                     "wild_cortex": loss_wild,
                 })
+                last_homoscedastic_weights = dict(w_part1)
             else:
-                total_loss = (
+                loss_part1 = (
                     0.35 * loss_lm
                     + 1.0 * loss_route
                     + (loss_pic + loss_vid + loss_aud + loss_mus + loss_3d)
-                    + 1.0 * loss_nce
                     + 0.35 * loss_cyc
                 )
 
-        total_loss.backward()
+        loss_part1.backward()
+        step_loss_val += float(loss_part1.detach().item())
+        del out_f, loss_part1
+
+        # Pass 2 (Sequential Unimodal InfoNCE: at most ONE checkpointed 40-layer graph alive at a time!):
+        if use_wild_brain and hasattr(omni, "wild_cortex"):
+            s_nce_det = omni.wild_cortex.crystallizer.log_vars["contrastive"].detach().clamp(-4.5, 4.5)
+            nce_scale_det = 0.5 * float(torch.exp(-s_nce_det).item())
+        else:
+            nce_scale_det = 1.0
+
+        nce_vals: list[float] = []
+        for mod_kw in (
+            {"rgb_images": batch.rgb_images},
+            {"audio_mel": batch.audio_mel},
+            {"spatial_3d": batch.spatial_3d},
+        ):
+            with blackwell_precision_context(device, prec_cfg):
+                zt_cur = F.normalize(omni.contrastive_proj(h_txt_pool), dim=-1, eps=1e-6)
+                zm_cur = omni.forward_omni(decode_modalities=False, compute_logits=False, **mod_kw)["joint_embed"]
+                l_mod = symmetric_infonce_loss(zt_cur, zm_cur, omni.logit_scale) / 3.0
+                nce_vals.append(float(l_mod.detach().item()))
+                (l_mod * nce_scale_det).backward()
+            del zt_cur, zm_cur, l_mod
+
+        if use_wild_brain and hasattr(omni, "wild_cortex"):
+            loss_nce_meta, w_nce = omni.wild_cortex.crystallizer.combine_losses({
+                "contrastive": torch.tensor(sum(nce_vals), dtype=torch.float32, device=device),
+            })
+            loss_nce_meta.backward()
+            last_homoscedastic_weights.update(w_nce)
+            step_loss_val += float(loss_nce_meta.detach().item())
+            del loss_nce_meta
+        else:
+            step_loss_val += sum(nce_vals)
+
         torch.nn.utils.clip_grad_norm_(omni_params, 1.0)
         opt.step()
         sched.step()
@@ -1182,13 +1219,13 @@ def train_unified_omni_joint(
         # Zero-tape local Equilibrium Propagation update on `wild_cortex.eq_prop` (ZERO autograd memory!)
         if use_wild_brain and hasattr(omni, "wild_cortex"):
             omni.wild_cortex.eq_prop.local_ep_step(
-                out_f["pooled_hidden"].detach().float(),
+                h_pooled_for_ep,
                 batch.lobe_idx,
                 lr=0.06,
                 beta=0.08,
             )
 
-        loss_hist.append(round(float(total_loss.detach().item()), 4))
+        loss_hist.append(round(step_loss_val, 4))
         if step_i % 30 == 0 or step_i == steps:
             print(f"[unified-omni-4c] step={step_i}/{steps} joint_loss={loss_hist[-1]:.4f}", flush=True)
 

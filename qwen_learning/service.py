@@ -560,14 +560,14 @@ class ServiceApp:
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
                    "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research",
-                                 "omni_controls", "spark_profile"},
+                                 "omni_controls", "spark_profile", "web_search"},
                    "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
-                                        "thinking", "tools", "omni_controls", "spark_profile"},
+                                        "thinking", "tools", "web_search", "omni_controls", "spark_profile"},
                    "/api/chat-stop": {"stream"},
                    "/api/omni/chat": {"prompt", "messages", "attachments", "model", "chat_id", "temperature",
                                       "spark_profile", "context_tokens_used", "max_output_tokens",
                                       "max_tool_rounds", "llama_native", "stream", "images",
-                                      "thinking", "tools", "use_research", "prefer_local_omni",
+                                      "thinking", "tools", "web_search", "use_research", "prefer_local_omni",
                                       "omni_controls"},
                    "/api/omni/generate": {"prompt", "modalities", "omni_controls", "context_tokens_used"},
                    "/api/user/login": {"name", "password"},
@@ -843,6 +843,8 @@ class ServiceApp:
             return None
         return self._json(403, {"error": "This account is not an operator."})
 
+    _WEB_SEARCH_TOOLS = frozenset({"harness_search", "harness_browse"})
+
     @staticmethod
     def _validate_omni_controls(raw):
         """Validate optional `omni_controls` JSON object and return `(raw_dict, OmniGenerationControls)` or `(None, None)`."""
@@ -852,6 +854,23 @@ class ServiceApp:
             raise ValueError("omni_controls must be a JSON object")
         from .omni_media_heads import OmniGenerationControls
         return dict(raw), OmniGenerationControls.from_dict(raw)
+
+    @staticmethod
+    def _explicit_positive_max_tokens(raw_oc, parsed_oc):
+        """Return positive int max_tokens ONLY when caller explicitly supplied text_max_tokens > 0; else None (uncapped)."""
+        if not isinstance(raw_oc, dict) or parsed_oc is None:
+            return None
+        val = raw_oc.get("text_max_tokens")
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, str) and not val.strip():
+            return None
+        try:
+            if float(val) <= 0:
+                return None
+        except (TypeError, ValueError):
+            return None
+        return int(parsed_oc.text_max_tokens)
 
     @staticmethod
     def _validate_spark_profile(raw):
@@ -881,7 +900,7 @@ class ServiceApp:
             options["temperature"] = temperature
         elif parsed_oc is not None and raw_oc is not None and raw_oc.get("text_temperature") is not None:
             options["temperature"] = float(parsed_oc.text_temperature)
-        for flag in ("thinking", "tools"):
+        for flag in ("thinking", "tools", "web_search"):
             if payload.get(flag) is not None and type(payload[flag]) is not bool:
                 raise ValueError(flag + " must be true or false")
         latest = messages[-1]
@@ -928,6 +947,7 @@ class ServiceApp:
                 messages,
                 payload.get("thinking"),
                 payload.get("tools"),
+                web_search=payload.get("web_search"),
                 omni_controls=raw_oc,
                 spark_profile=spark_profile,
             )
@@ -937,13 +957,14 @@ class ServiceApp:
                                      chat_saved=self._chat_exists(identity, chat_id))
         started = time.perf_counter()
         planner_applied = None
-        max_toks_req = (
-            int(parsed_oc.text_max_tokens)
-            if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None)
-            else None
+        max_toks_req = self._explicit_positive_max_tokens(raw_oc, parsed_oc)
+        planner_allowed = (
+            self._omni_planner_enabled(state_dir)
+            and (parsed_oc is None or bool(parsed_oc.use_planner_controls))
         )
         if (
-            state_dir is not None
+            planner_allowed
+            and state_dir is not None
             and state_dir.is_dir()
             and submitted
             and (
@@ -964,10 +985,11 @@ class ServiceApp:
                 ))
                 ctrl_req, planner_applied = apply_planner_controls_to_request(
                     o_plan,
-                    {"messages": messages, "max_tokens": max_toks_req or 2048},
+                    {"messages": messages, "max_tokens": max_toks_req},
                     user_temperature=options.get("temperature"),
                     llama_native=True,
                     omni_controls=raw_oc,
+                    preserve_temperature=True,
                 )
                 messages = ctrl_req["messages"]
                 extra_knobs = {
@@ -977,9 +999,10 @@ class ServiceApp:
                 }
                 if extra_knobs:
                     options["extra"] = extra_knobs
-                if "temperature" not in options:
+                if "temperature" not in options and ctrl_req.get("temperature") is not None:
                     options["temperature"] = ctrl_req["temperature"]
-                max_toks_req = int(ctrl_req.get("max_tokens") or max_toks_req or 2048) if raw_oc is not None else max_toks_req
+                if ctrl_req.get("max_tokens") is not None:
+                    max_toks_req = int(ctrl_req["max_tokens"])
             except Exception:  # noqa: BLE001
                 planner_applied = None
         elif parsed_oc is not None and raw_oc is not None:
@@ -1045,6 +1068,17 @@ class ServiceApp:
             return bool(setting_enabled("omni_chat", None))
         except Exception:  # noqa: BLE001
             return os.environ.get("HELIX_OMNI_CHAT", "").strip().lower() in ("1", "true", "on")
+
+    def _omni_planner_enabled(self, state_dir=None) -> bool:
+        """Opt-in gate for running the Omni planner on plain /api/chat and /api/chat-stream (default OFF)."""
+        try:
+            sd = state_dir if state_dir is not None else self._state_path()
+            if sd is not None and Path(sd).is_dir():
+                return self._setting_on("omni_planner", sd)
+            from .settings import enabled as setting_enabled
+            return bool(setting_enabled("omni_planner", None))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _omni_gateway_url(self, state_dir=None) -> str:
         """Return validated loopback-only HTTP URL of the dedicated Omni inference service, or ''."""
@@ -1168,6 +1202,7 @@ class ServiceApp:
         gw_url = self._omni_gateway_url(state_dir)
         started = time.perf_counter()
 
+        explicit_oc_max = self._explicit_positive_max_tokens(raw_oc, parsed_oc)
         # Route through dedicated Omni inference service (e.g. ~/ft-venv helix-omni-gateway.service on :8093)
         if gw_url:
             fwd = {
@@ -1177,10 +1212,7 @@ class ServiceApp:
                     64,
                     min(
                         32768,
-                        int(
-                            payload.get("max_output_tokens")
-                            or (parsed_oc.text_max_tokens if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None) else 2048)
-                        ),
+                        int(payload.get("max_output_tokens") or explicit_oc_max or 2048),
                     ),
                 ),
                 "max_tool_rounds": max(1, min(8, int(payload.get("max_tool_rounds", 4)))),
@@ -1241,10 +1273,7 @@ class ServiceApp:
             64,
             min(
                 32768,
-                int(
-                    payload.get("max_output_tokens")
-                    or (parsed_oc.text_max_tokens if (parsed_oc is not None and raw_oc is not None and raw_oc.get("text_max_tokens") is not None) else 2048)
-                ),
+                int(payload.get("max_output_tokens") or explicit_oc_max or 2048),
             ),
         )
         max_rounds = max(1, min(8, int(payload.get("max_tool_rounds", 4))))
@@ -1549,16 +1578,20 @@ class ServiceApp:
             tools = bool(state_dir is not None and state_dir.is_dir()
                          and self._setting_on("chat_tools", state_dir))
             omni_chat = self._omni_chat_enabled(state_dir)
+            omni_planner = self._omni_planner_enabled(state_dir)
             omni_gw = bool(self._omni_gateway_url(state_dir))
         except Exception:  # noqa: BLE001 - the page must render whatever the state looks like
             tools = False
             omni_chat = False
+            omni_planner = False
             omni_gw = False
         return {
             "thinking": True,
             "stop": True,
             "tools": tools,
+            "web_search": tools,
             "omni_chat": omni_chat,
+            "omni_planner": omni_planner,
             "omni_controls": True,
             "omni_generate": True,
             "omni_gateway_configured": omni_gw,
@@ -1594,13 +1627,14 @@ class ServiceApp:
             pass
         return default
 
-    def _chat_plan(self, identity, messages, thinking, wants_tools, *, omni_controls=None, spark_profile=None):
+    def _chat_plan(self, identity, messages, thinking, wants_tools, *, web_search=None, omni_controls=None, spark_profile=None):
         """What one chat turn may do beyond a plain completion: the system
         prompt, the tools this account is offered and the loop limits.
         Without a real state directory (test doubles, a bare client) chat
         stays a plain completion over exactly the caller's messages."""
         plan = {"messages": messages, "tools": None, "role": None, "extra": None, "rounds": 1,
-                "max_output": None, "priority": False, "state_dir": None, "temperature": None}
+                "max_output": None, "priority": False, "state_dir": None, "temperature": None,
+                "web_search": web_search}
         raw_oc = omni_controls if isinstance(omni_controls, dict) else None
         parsed_oc = None
         if raw_oc is not None:
@@ -1608,6 +1642,7 @@ class ServiceApp:
             parsed_oc = OmniGenerationControls.from_dict(raw_oc)
             if thinking is None and raw_oc.get("thinking") is not None:
                 thinking = bool(parsed_oc.thinking)
+        explicit_oc_max = self._explicit_positive_max_tokens(raw_oc, parsed_oc)
         if thinking is not None:
             plan["extra"] = {"chat_template_kwargs": {"enable_thinking": thinking}}
         state_dir = self._state_path()
@@ -1620,8 +1655,8 @@ class ServiceApp:
                     extra_merged["min_p"] = float(parsed_oc.text_min_p)
                 if extra_merged:
                     plan["extra"] = extra_merged
-                if raw_oc.get("text_max_tokens") is not None:
-                    plan["max_output"] = int(parsed_oc.text_max_tokens)
+                if explicit_oc_max is not None:
+                    plan["max_output"] = explicit_oc_max
                 if raw_oc.get("text_temperature") is not None:
                     plan["temperature"] = float(parsed_oc.text_temperature)
                 plan["omni_controls"] = {
@@ -1638,8 +1673,22 @@ class ServiceApp:
             from . import chat_tools
             role = "operator" if (identity or {}).get("role") == "operator" else "member"
             tools = None
-            if wants_tools is not False and self._setting_on("chat_tools", state_dir):
-                tools = chat_tools.tool_schemas(role, state_dir) or None
+            tools_allowed = self._setting_on("chat_tools", state_dir)
+            if tools_allowed:
+                if wants_tools is not False:
+                    tools = chat_tools.tool_schemas(role, state_dir) or None
+                elif web_search is True:
+                    web_only = [
+                        s for s in chat_tools.tool_schemas(role, state_dir)
+                        if isinstance(s, dict) and (s.get("function") or {}).get("name") in self._WEB_SEARCH_TOOLS
+                    ]
+                    tools = web_only or None
+                if web_search is False and tools:
+                    filtered = [
+                        s for s in tools
+                        if not (isinstance(s, dict) and (s.get("function") or {}).get("name") in self._WEB_SEARCH_TOOLS)
+                    ]
+                    tools = filtered or None
             prompt = chat_tools.system_prompt(role, bool(tools))
             plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
                         state_dir=state_dir,
@@ -1649,19 +1698,24 @@ class ServiceApp:
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))
             if parsed_oc is not None and raw_oc is not None:
-                if raw_oc.get("text_max_tokens") is not None:
-                    plan["max_output"] = int(parsed_oc.text_max_tokens)
+                if explicit_oc_max is not None:
+                    plan["max_output"] = explicit_oc_max
                 if raw_oc.get("text_temperature") is not None:
                     plan["temperature"] = float(parsed_oc.text_temperature)
-            # Feed live Omni planner (bandit / KV surgeon / Woodbury fast memory) into inference
-            # whenever planner artifacts are present in state_dir (leaves bare test state dirs untouched).
+            # Gate the live Omni planner behind registered setting `omni_planner` (default OFF) so plain
+            # browser chat stays zero-torch and preserves llama.cpp's KV prompt prefix cache unless opted in.
             has_planner_state = (
                 (state_dir / "spark-omni" / "fast_memory.json").is_file()
                 or (state_dir / "spark-omni" / "continual_state.json").is_file()
                 or (state_dir / "surgeons").is_dir()
                 or (state_dir / "qwen4-router-surgeon").is_dir()
             )
-            if has_planner_state and messages:
+            planner_allowed = (
+                self._omni_planner_enabled(state_dir)
+                and has_planner_state
+                and (parsed_oc is None or bool(parsed_oc.use_planner_controls))
+            )
+            if planner_allowed and messages:
                 last_user = next(
                     (m.get("content", "") for m in reversed(messages)
                      if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)),
@@ -1678,10 +1732,11 @@ class ServiceApp:
                     ))
                     ctrl_req, ctrl_applied = apply_planner_controls_to_request(
                         o_plan,
-                        {"messages": plan["messages"], "max_tokens": plan.get("max_output") or 2048},
+                        {"messages": plan["messages"], "max_tokens": plan.get("max_output")},
                         user_temperature=plan.get("temperature"),
                         llama_native=True,
                         omni_controls=raw_oc,
+                        preserve_temperature=True,
                     )
                     plan["messages"] = ctrl_req["messages"]
                     extra_merged = dict(plan.get("extra") or {})
@@ -1692,9 +1747,9 @@ class ServiceApp:
                         extra_merged["chat_template_kwargs"] = ctrl_req["chat_template_kwargs"]
                     if extra_merged:
                         plan["extra"] = extra_merged
-                    if plan.get("temperature") is None:
+                    if plan.get("temperature") is None and ctrl_req.get("temperature") is not None:
                         plan["temperature"] = ctrl_req["temperature"]
-                    if raw_oc is not None and raw_oc.get("text_max_tokens") is not None:
+                    if ctrl_req.get("max_tokens") is not None:
                         plan["max_output"] = int(ctrl_req["max_tokens"])
                     plan["omni_controls"] = ctrl_applied
             elif parsed_oc is not None and raw_oc is not None:
@@ -1879,9 +1934,21 @@ class ServiceApp:
                         function = call.get("function") if isinstance(call.get("function"), dict) else {}
                         events.put(("tool_call", {"id": call.get("id"), "name": function.get("name"),
                                                   "arguments": function.get("arguments"), "round": rounds}))
-                        outcome = chat_tools.run_tool_call(
-                            call, role=role, state_dir=state_dir, memory_factory=self._get_memory,
-                            workflow=self.workflow, prompt=submitted, user=user, chat_id=chat_id)
+                        if plan.get("web_search") is False and function.get("name") in self._WEB_SEARCH_TOOLS:
+                            refused_json = json.dumps({"error": "web search is turned off for this turn"})
+                            outcome = {
+                                "id": str(call.get("id") or ""),
+                                "name": str(function.get("name") or ""),
+                                "arguments": {},
+                                "ok": False,
+                                "content": refused_json,
+                                "preview": refused_json,
+                                "elapsed_ms": 0,
+                            }
+                        else:
+                            outcome = chat_tools.run_tool_call(
+                                call, role=role, state_dir=state_dir, memory_factory=self._get_memory,
+                                workflow=self.workflow, prompt=submitted, user=user, chat_id=chat_id)
                         events.put(("tool_result", outcome))
                         transcript.append({"role": "tool", "tool_call_id": str(call.get("id") or ""),
                                            "content": outcome["content"]})

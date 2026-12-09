@@ -809,9 +809,16 @@ def apply_planner_controls_to_request(
     llama_native: bool = True,
     interactive: bool = True,
     omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
+    preserve_temperature: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inject ALL planner outputs (bandit, surgeons, KV-cache, MoE router, fast-memory & cortical
-    checkpoint) plus user-tuned `OmniGenerationControls` into live inference payloads."""
+    """Inject planner outputs (bandit, surgeons, KV-cache, MoE router, fast-memory & cortical
+    checkpoint) plus user-tuned `OmniGenerationControls` into live inference payloads.
+
+    KV-Cache Invariance Guarantee:
+      Per-turn `[HELIX-PLANNER]` notes are ALWAYS appended to the suffix (the tail of the final
+      user turn, or appended at the end) — NEVER inserted into or mutated on `messages[0]`
+      (the system prompt) or prior turns — keeping llama.cpp's prompt prefix cache 100% intact.
+    """
     payload = dict(base_payload)
     messages = [dict(m) for m in (base_payload.get("messages") or [])]
 
@@ -845,27 +852,49 @@ def apply_planner_controls_to_request(
     has_oc_temp = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_temperature" in raw_oc and raw_oc["text_temperature"] is not None))
     has_oc_top_p = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_top_p" in raw_oc and raw_oc["text_top_p"] is not None))
     has_oc_min_p = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_min_p" in raw_oc and raw_oc["text_min_p"] is not None))
-    has_oc_max_tok = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "text_max_tokens" in raw_oc and raw_oc["text_max_tokens"] is not None))
+    raw_max_tok = raw_oc.get("text_max_tokens") if raw_oc is not None else None
+    has_oc_max_tok = oc is not None and (
+        isinstance(omni_controls, OmniGenerationControls)
+        or (
+            raw_max_tok is not None
+            and not isinstance(raw_max_tok, bool)
+            and str(raw_max_tok).strip() != ""
+            and float(raw_max_tok) > 0
+        )
+    )
     has_oc_think = oc is not None and (isinstance(omni_controls, OmniGenerationControls) or (raw_oc is not None and "thinking" in raw_oc and raw_oc["thinking"] is not None))
 
     if user_temperature is not None:
-        temp = float(user_temperature)
-    elif has_oc_temp or not planner_enabled:
-        temp = float(oc.text_temperature) if oc is not None else float(base_temp)
-    else:
-        temp = float(base_temp)
+        payload["temperature"] = round(max(0.0, min(2.0, float(user_temperature))), 3)
+    elif has_oc_temp and oc is not None:
+        payload["temperature"] = round(max(0.0, min(2.0, float(oc.text_temperature))), 3)
+    elif not preserve_temperature:
+        temp = float(oc.text_temperature) if (not planner_enabled and oc is not None) else float(base_temp)
+        payload["temperature"] = round(max(0.0, min(2.0, temp)), 3)
+
     eff_top_p = float(oc.text_top_p) if (oc is not None and (has_oc_top_p or not planner_enabled)) else float(base_top_p)
-    payload["temperature"] = round(max(0.0, min(2.0, temp)), 3)
     payload["top_p"] = round(max(0.05, min(1.0, eff_top_p)), 3)
 
-    # 2. Clamp max_tokens safely when RAM headroom OR KV surgeon eviction pressure is tight
-    req_max_toks = int(oc.text_max_tokens) if (oc is not None and has_oc_max_tok) else int(payload.get("max_tokens") or 2048)
+    # 2. Clamp max_tokens safely when RAM headroom OR KV surgeon eviction pressure is tight,
+    #    without artificially capping uncapped requests (`base_payload.get("max_tokens") is None`)!
+    has_explicit_base_max = "max_tokens" in base_payload
+    base_max_val = base_payload.get("max_tokens")
+    if oc is not None and has_oc_max_tok:
+        req_max_toks: int | None = int(oc.text_max_tokens)
+    elif has_explicit_base_max and base_max_val is None:
+        req_max_toks = None
+    else:
+        req_max_toks = int(base_max_val or 2048)
+
     free_gb = float(budget.get("free_headroom_gb") or 64.0)
     evict_thresh = float(kv_pred.get("evict_threshold") or 0.85)
     fill_ratio = float(ctx_used) / float(max(1, slot_ctx))
     if planner_enabled and (free_gb < 12.0 or fill_ratio >= evict_thresh):
-        req_max_toks = min(req_max_toks, 1024)
-    payload["max_tokens"] = max(64, req_max_toks)
+        req_max_toks = 1024 if req_max_toks is None else min(req_max_toks, 1024)
+    if req_max_toks is not None:
+        payload["max_tokens"] = max(64, req_max_toks)
+    elif "max_tokens" in payload:
+        payload["max_tokens"] = None
     if has_oc_think and oc is not None and "chat_template_kwargs" not in payload:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(oc.thinking)}
 
@@ -882,7 +911,8 @@ def apply_planner_controls_to_request(
                     for k, v in list(pred.items())[:6]
                 }
 
-    # 4. Inject concise planner steering + surgeon hints + recalled Woodbury facts into system message
+    # 4. Append concise planner steering + surgeon hints + recalled Woodbury facts to the SUFFIX
+    #    (never mutating messages[0] system prompt or prior turns — preserves llama KV prompt cache!)
     directive_parts: list[str] = []
     if planner_enabled:
         if selected_arm:
@@ -906,11 +936,16 @@ def apply_planner_controls_to_request(
     steering_note = ""
     if directive_parts:
         steering_note = "[HELIX-PLANNER] " + " | ".join(directive_parts)
-        if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
-            if "[HELIX-PLANNER]" not in messages[0]["content"]:
-                messages[0] = {**messages[0], "content": messages[0]["content"] + "\n" + steering_note}
+        if messages and messages[-1].get("role") == "user":
+            last_content = messages[-1].get("content")
+            if isinstance(last_content, str):
+                if "[HELIX-PLANNER]" not in last_content:
+                    messages[-1] = {**messages[-1], "content": last_content + "\n\n" + steering_note}
+            elif isinstance(last_content, list):
+                if not any(isinstance(p, dict) and "[HELIX-PLANNER]" in str(p.get("text", "")) for p in last_content):
+                    messages[-1] = {**messages[-1], "content": [*last_content, {"type": "text", "text": "\n" + steering_note}]}
         else:
-            messages.insert(0, {"role": "system", "content": steering_note})
+            messages.append({"role": "system", "content": steering_note})
     payload["messages"] = messages
 
     # 5. Native llama-server KV / slot / sampler controls (stripped gracefully on strict OpenAI upstreams)
@@ -944,10 +979,10 @@ def apply_planner_controls_to_request(
             payload["id_slot"] = id_slot
 
     controls_applied: dict[str, Any] = {
-        "temperature": payload["temperature"],
-        "top_p": payload["top_p"],
-        "max_tokens": payload["max_tokens"],
-        "max_new_tokens": payload["max_tokens"],
+        "temperature": payload.get("temperature"),
+        "top_p": payload.get("top_p"),
+        "max_tokens": payload.get("max_tokens"),
+        "max_new_tokens": payload.get("max_tokens"),
         "llama_native": bool(llama_native),
         "use_planner_controls": planner_enabled,
         "cache_prompt": bool(payload.get("cache_prompt", False)),

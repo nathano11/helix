@@ -399,3 +399,215 @@ def test_omni_gateway_and_service_endpoints_media_and_controls() -> None:
         assert oc_out["controls_applied"]["min_p"] == 0.08
         assert oc_out["controls_applied"]["use_planner_controls"] is False
         assert oc_out["controls_applied"]["serving_profile"] == "spark_4m_hadamard_int2_omni"
+
+
+def test_wave2_zero_torch_hot_path_uncapped_max_tokens_kv_invariance_and_web_search() -> None:
+    """Wave 2 Regression Guards:
+    1. Zero-torch hot path on browser chat (/api/chat-stream & /api/chat with omni_controls).
+    2. Regression A: text_max_tokens unset / '' / 0 stays uncapped (max_output=None).
+    3. Regression B: omni_planner defaults OFF; when enabled, 6-turn KV prefix is 100% byte-invariant
+       (0/5 follow-up breaks) and /api/chat temperature never drifts unless caller explicitly passes one.
+    4. Per-turn `web_search` toggle filters/refuses web tools cleanly without mutating the system prompt.
+    """
+    import json
+    import os
+    import sys
+    from qwen_learning.omni_harness import OmniHarnessOrchestrator
+    from qwen_learning.service import ServiceApp
+
+    # 1. Subprocess proof: importing ServiceApp + OmniGenerationControls + handling browser chat NEVER imports torch!
+    probe_code = """
+import json, sys, tempfile
+from pathlib import Path
+from qwen_learning.service import ServiceApp
+
+class _C:
+    model = "stub"
+    base_url = "http://127.0.0.1:8091"
+    def chat(self, messages, **kwargs):
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+    def chat_stream(self, messages, **kwargs):
+        yield {"delta": "ok", "finish_reason": "stop", "usage": {"completion_tokens": 1}, "stream_used": True}
+
+class _W:
+    def __init__(self, d):
+        self.state_dir = d
+        self.client = _C()
+
+with tempfile.TemporaryDirectory() as td:
+    # Even when planner artifacts exist on disk, default omni_planner=off must stay zero-torch!
+    (Path(td) / "surgeons").mkdir()
+    app = ServiceApp(_W(Path(td)), token="tok")
+    hdrs = {"x-qwen-token": "tok", "host": "127.0.0.1:8092", "content-type": "application/json"}
+    body = json.dumps({
+        "messages": [{"role": "user", "content": "hello"}],
+        "omni_controls": {"text_top_p": 0.95, "text_min_p": 0.05, "use_planner_controls": True},
+        "spark_profile": "spark_balanced_1m",
+        "web_search": True,
+    }).encode()
+    code, _ct, it = app.handle("POST", "/api/chat-stream", hdrs, body)
+    assert code == 200 and "ok" in "".join(it)
+    code2, _ct2, raw2 = app.handle("POST", "/api/chat", hdrs, body)
+    assert code2 == 200
+    assert "torch" not in sys.modules, f"torch unexpectedly imported on browser chat hot path!"
+"""
+    res = subprocess.run([sys.executable, "-c", probe_code], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"Zero-torch hot-path check failed:\n{res.stdout}\n{res.stderr}"
+
+    class _SpyClient:
+        model = "spy-llama"
+        base_url = "http://127.0.0.1:8091"
+
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def chat(self, messages, **kwargs):
+            self.calls.append({"kind": "chat", "messages": messages, "kwargs": kwargs})
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"completion_tokens": 2}}
+
+        def chat_stream(self, messages, **kwargs):
+            self.calls.append({"kind": "stream", "messages": messages, "kwargs": kwargs})
+            yield {"delta": "ok", "finish_reason": "stop", "usage": {"completion_tokens": 2}, "stream_used": True}
+
+    class _FakeWF:
+        def __init__(self, state_dir: Path, client: _SpyClient) -> None:
+            self.state_dir = state_dir
+            self.client = client
+
+    with tempfile.TemporaryDirectory() as td:
+        state_p = Path(td)
+        # Seed real planner state (Woodbury fast memory + surgeons dir)
+        orch = OmniHarnessOrchestrator(state_p)
+        orch.fast_memory.remember("gnfs_tip", "Use Kleinjung degree-3 polynomial")
+        (state_p / "surgeons").mkdir(exist_ok=True)
+
+        client = _SpyClient()
+        app = ServiceApp(_FakeWF(state_p, client), token="w2-tok")
+        hdrs = {"x-qwen-token": "w2-tok", "host": "127.0.0.1:8092", "content-type": "application/json"}
+
+        # 2. Regression A: text_max_tokens unset, "", or 0 MUST stay uncapped (no 2048 ceiling!)
+        for oc_case in (
+            {"text_top_p": 0.95},
+            {"text_max_tokens": ""},
+            {"text_max_tokens": 0},
+        ):
+            body = json.dumps({"messages": [{"role": "user", "content": "Explain deeply"}], "omni_controls": oc_case}).encode()
+            code, _ct, it = app.handle("POST", "/api/chat-stream", hdrs, body)
+            assert code == 200 and "".join(it)
+            last = client.calls[-1]["kwargs"]
+            assert last.get("max_output") is None and last.get("max_tokens") is None, f"Unexpected cap for {oc_case}: {last}"
+
+        # Explicit positive text_max_tokens STILL applies cleanly
+        body_cap = json.dumps({"messages": [{"role": "user", "content": "Short"}], "omni_controls": {"text_max_tokens": 512}}).encode()
+        code, _ct, it = app.handle("POST", "/api/chat-stream", hdrs, body_cap)
+        assert code == 200 and "".join(it)
+        assert client.calls[-1]["kwargs"].get("max_output") == 512
+
+        # 3. Regression B: omni_planner defaults OFF (even when planner artifacts & use_planner_controls=True exist!)
+        assert app._chat_features()["omni_planner"] is False
+        code, _ct, raw = app.handle(
+            "POST",
+            "/api/chat",
+            hdrs,
+            json.dumps({
+                "messages": [{"role": "user", "content": "Factor semiprime with gnfs_tip"}],
+                "omni_controls": {"use_planner_controls": True},
+            }).encode(),
+        )
+        assert code == 200
+        assert "temperature" not in client.calls[-1]["kwargs"]
+        assert all("[HELIX-PLANNER]" not in str(m.get("content", "")) for m in client.calls[-1]["messages"])
+
+        # Now enable HELIX_OMNI_PLANNER=on and verify 6-turn KV prefix invariance (0/5 breaks!) + no /api/chat temp drift!
+        old_env = os.environ.get("HELIX_OMNI_PLANNER")
+        os.environ["HELIX_OMNI_PLANNER"] = "on"
+        try:
+            assert app._chat_features()["omni_planner"] is True
+            turns = [
+                "Hello, introduce yourself briefly.",
+                "Factor a 200-bit semiprime using gnfs_tip.",
+                "Now write a Python unit test for primality.",
+                "Draw a 1024px neon prism.",
+                "Compose 112 BPM ambient music.",
+                "Summarize everything we just discussed.",
+            ]
+            history: list[dict] = []
+            sent_histories: list[list[dict]] = []
+            for prompt_t in turns:
+                history.append({"role": "user", "content": prompt_t})
+                code, _ct, it = app.handle(
+                    "POST",
+                    "/api/chat-stream",
+                    hdrs,
+                    json.dumps({"messages": list(history), "omni_controls": {"use_planner_controls": True}}).encode(),
+                )
+                assert code == 200 and "".join(it)
+                sent_msgs = client.calls[-1]["messages"]
+                sent_histories.append(sent_msgs)
+                # System prompt MUST NEVER contain per-turn [HELIX-PLANNER]!
+                assert "[HELIX-PLANNER]" not in str(sent_msgs[0].get("content", ""))
+                # Per-turn planner note MUST live strictly on the suffix (last user message)!
+                assert "[HELIX-PLANNER]" in str(sent_msgs[-1].get("content", ""))
+                history.append({"role": "assistant", "content": "ok"})
+
+            # Check prefix invariance across ALL 5 follow-up turns: messages[:-1] of turn k must be an EXACT
+            # prefix match with messages[:-1] of turn k-1 (system prompt + every earlier turn byte-identical!)
+            breaks = 0
+            for idx in range(1, len(sent_histories)):
+                prev_prefix = sent_histories[idx - 1][:-1]
+                curr_prefix = sent_histories[idx][: len(prev_prefix)]
+                if curr_prefix != prev_prefix:
+                    breaks += 1
+            assert breaks == 0, f"KV prompt prefix broke on {breaks}/5 follow-up turns!"
+
+            # And plain /api/chat with omni_planner=on must STILL preserve caller temperature (zero drift!)
+            code, _ct, raw = app.handle(
+                "POST",
+                "/api/chat",
+                hdrs,
+                json.dumps({"messages": [{"role": "user", "content": "Factor semiprime with gnfs_tip"}]}).encode(),
+            )
+            assert code == 200
+            assert "temperature" not in client.calls[-1]["kwargs"]
+        finally:
+            if old_env is None:
+                os.environ.pop("HELIX_OMNI_PLANNER", None)
+            else:
+                os.environ["HELIX_OMNI_PLANNER"] = old_env
+
+        # 4. Per-turn web_search toggle: filters web tools cleanly & never mutates system prompt!
+        assert app._chat_features()["web_search"] is True
+        code, _ct, it = app.handle(
+            "POST",
+            "/api/chat-stream",
+            hdrs,
+            json.dumps({"messages": [{"role": "user", "content": "hello"}], "tools": True, "web_search": True}).encode(),
+        )
+        assert code == 200 and "".join(it)
+        call_web_on = client.calls[-1]
+        names_on = {t["function"]["name"] for t in (call_web_on["kwargs"].get("tools") or [])}
+        assert "harness_search" in names_on
+
+        code, _ct, it = app.handle(
+            "POST",
+            "/api/chat-stream",
+            hdrs,
+            json.dumps({"messages": [{"role": "user", "content": "hello"}], "tools": True, "web_search": False}).encode(),
+        )
+        assert code == 200 and "".join(it)
+        call_web_off = client.calls[-1]
+        names_off = {t["function"]["name"] for t in (call_web_off["kwargs"].get("tools") or [])}
+        assert "harness_search" not in names_off and "harness_browse" not in names_off
+        # System prompt stays 100% byte-identical whether web_search is True or False (KV cache preserved!)
+        assert call_web_on["messages"][0] == call_web_off["messages"][0]
+
+        # tools=False + web_search=True still offers ONLY web search tools!
+        code, _ct, it = app.handle(
+            "POST",
+            "/api/chat-stream",
+            hdrs,
+            json.dumps({"messages": [{"role": "user", "content": "search"}], "tools": False, "web_search": True}).encode(),
+        )
+        assert code == 200 and "".join(it)
+        names_web_only = {t["function"]["name"] for t in (client.calls[-1]["kwargs"].get("tools") or [])}
+        assert names_web_only and names_web_only.issubset({"harness_search", "harness_browse"})

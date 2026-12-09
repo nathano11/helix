@@ -281,16 +281,38 @@ def test_2_and_3_omni_service_verified_checkpoint_token_discipline_and_planner_i
     assert sent["extra"]["min_p"] == 0.05
     assert sent["extra"]["n_keep"] >= 64
     sys_msg = sent["messages"][0]["content"]
-    assert "[HELIX-PLANNER]" in sys_msg and "Kleinjung degree-3" in sys_msg
+    user_msg = sent["messages"][-1]["content"]
+    # Prefix invariance: system prompt is NEVER mutated per-turn; planner note lives at the suffix!
+    assert "[HELIX-PLANNER]" not in sys_msg
+    assert "[HELIX-PLANNER]" in user_msg and "Kleinjung degree-3" in user_msg
 
-    # Also verify plain POST /api/chat injects planner controls when planner state exists
+    # Plain POST /api/chat keeps Omni planner OFF by default (zero temp drift, zero prefix mutation)
     chat_body = json.dumps({"messages": [{"role": "user", "content": "Factor RSA semiprime with gnfs_rule"}]}).encode()
     code_c, _h, body_c = app.handle("POST", "/api/chat", auth_hdrs, chat_body)
     assert code_c == 200
-    chat_resp = json.loads(body_c)
-    assert chat_resp["controls_applied"]["bandit_domain"] == "frontier_math"
+    chat_resp_off = json.loads(body_c)
+    assert "controls_applied" not in chat_resp_off
     assert len(captured_calls) == 2
-    assert captured_calls[1]["extra"]["min_p"] == 0.05
+    assert captured_calls[1]["temperature"] == 0
+
+    # When operator opts in via HELIX_OMNI_PLANNER=on, plain /api/chat injects suffix planner controls WITHOUT drifting temperature!
+    import os
+    old_planner = os.environ.get("HELIX_OMNI_PLANNER")
+    os.environ["HELIX_OMNI_PLANNER"] = "on"
+    try:
+        code_c2, _h2, body_c2 = app.handle("POST", "/api/chat", auth_hdrs, chat_body)
+        assert code_c2 == 200
+        chat_resp = json.loads(body_c2)
+        assert chat_resp["controls_applied"]["bandit_domain"] == "frontier_math"
+        assert len(captured_calls) == 3
+        assert captured_calls[2]["extra"]["min_p"] == 0.05
+        assert captured_calls[2]["temperature"] == 0
+        assert "[HELIX-PLANNER]" in captured_calls[2]["messages"][-1]["content"]
+    finally:
+        if old_planner is None:
+            os.environ.pop("HELIX_OMNI_PLANNER", None)
+        else:
+            os.environ["HELIX_OMNI_PLANNER"] = old_planner
 
     # Explicit user temperature overrides planner default cleanly
     plan_sample = orch_seed.plan_turn(OmniTurnRequest(prompt="Factor semiprime"))

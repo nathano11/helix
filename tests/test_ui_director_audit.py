@@ -139,7 +139,7 @@ assert.equal(buildOmniPayload().text_max_tokens, 4096, 'explicit cap must pass t
     assert 'id="webBtn"' in html_part and '#i-globe' in html_part
     assert 'id="prefWeb"' in html_part
     assert "if (features.web_search) payload.web_search = wantsWeb();" in js_part
-    assert "$('webBtn').hidden = !features.web_search;" in js_part
+    assert "syncPair('webBtn','webMenuBtn',features.web_search,webOn);" in js_part
 
 
 def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
@@ -165,26 +165,30 @@ def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
     assert "(Image|Attachment|Audio|Video)" in js_part
     assert "(?:Image|Attachment|Audio|Video)" in js_part
 
-    # 4. Bottom #telemetry strip removed cleanly while KV cache telemetry remains recorded in turn stamp & Status
-    assert 'id="telemetry"' not in html_part
+    # 4. Minimal bottom #telemetry strip renders live context counter/limit, tok/s & optional KV cache %
+    for dom_id in ("telemetry", "ctxCell", "ctxFill", "ctxText", "speedCell", "speedText", "kvCell", "kvText"):
+        assert f'id="{dom_id}"' in html_part, f"Missing telemetry element #{dom_id}"
     assert "function setCacheHit(" in js_part and "timings.cache_n" in js_part
     assert "'KV ' + state.telemetry.cachePct + '%'" in js_part
 
 
-def test_user_ui_polish_top_bar_auto_hide_model_pill_composer_labels_and_slash_catalog() -> None:
+def test_user_ui_polish_permanent_top_bar_model_pill_composer_toggles_and_slash_catalog() -> None:
     txt = UI_PATH.read_text(encoding="utf-8")
     html_part, js_part = txt.split("<script>", 1)
 
-    # 1. Bottom telemetry strip and composer Commands button removed
-    assert 'id="telemetry"' not in html_part
+    # 1. Composer Commands button stays removed; sleek #telemetry strip lives under the composer
+    assert 'id="telemetry"' in html_part
     assert 'id="commandBtn"' not in html_part
     assert "commandBtn" not in js_part
 
-    # 2. Think, Tools, and Web buttons keep visible text labels at all viewports (including <=640px)
+    # 2. Think, Tools, and Web are permanent 1-click toggles directly in .actions with visible text labels
+    m_act = re.search(r'<div class="actions">(.*?)</div>', html_part, re.S)
+    assert m_act is not None
+    actions_html = m_act.group(1)
     assert '#thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}' in html_part
     for btn_id, label in (("thinkBtn", "Think"), ("toolsBtn", "Tools"), ("webBtn", "Web")):
-        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', html_part, re.S)
-        assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0)
+        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', actions_html, re.S)
+        assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0), f"#{btn_id} must live directly in .actions"
 
     # 3. Expanded slash-command catalog (>= 40 wired commands) with first-class generation commands & zero purged clutter commands
     ui_cmds = set(re.findall(r"\['(/[a-z0-9_-]+)'", js_part))
@@ -210,11 +214,12 @@ def test_user_ui_polish_top_bar_auto_hide_model_pill_composer_labels_and_slash_c
     assert "#status[data-state=offline],#status[data-state=error]{color:var(--red-ink)" in html_part
     assert "function refreshLiveModel(" in js_part and "function syncModelPill(" in js_part
 
-    # 5. Desktop auto-hide top bar (mouse-near-top + focus/menu pin + touch/mobile fallback)
-    assert 'id="topHotzone"' in html_part
-    assert "@media(min-width:901px) and (hover:hover) and (pointer:fine)" in html_part
-    assert "#workspace.bar-shown #bar,#bar:focus-within{transform:none;opacity:1;pointer-events:auto}" in html_part
-    assert "function wireAutoHideBar(" in js_part
+    # 5. Permanent top bar (no auto-hide!) with merged accent colors strictly contained inside #bar (zero downward wash)
+    assert 'id="topHotzone"' not in html_part
+    assert "wireAutoHideBar" not in js_part
+    assert "#workspace::before" not in html_part
+    m_bar_css = re.search(r"#bar\{[^}]+\}", html_part)
+    assert m_bar_css is not None and "linear-gradient(90deg" in m_bar_css.group(0)
 
 
 def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu() -> None:
@@ -225,19 +230,23 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     assert 'id="sideTab"' in html_part
     assert "if ($('sideTab'))" in js_part
 
-    # 2. ChatGPT-style '+' composer menu houses Attach, Mic, Think, Tools, Web, Research, Windows & Joint project
+    # 2. ChatGPT-style '+' composer menu houses Attach, Mic, synced mode toggles, Research, Windows & Joint project
     m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
     assert m_cm is not None
     cm_html = m_cm.group(1)
     assert 'id="plusBtn"' in html_part and 'id="modePills"' in html_part
-    for item_id in ("attach", "mic", "thinkBtn", "toolsBtn", "webBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
+    for item_id in ("attach", "mic", "thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
         assert f'id="{item_id}"' in cm_html, f"Missing #{item_id} inside #composeMenu"
     assert "wirePopup('composeMenu','plusBtn')" in js_part
 
-    # 3. Interactive Canvas Color Wheel + Typography upgrade in Settings -> Appearance
-    for dom_id in ("colorStudio", "colorWheel", "colorCursor", "ctPrimary", "ctSecondary", "ctBg", "colorVal", "colorHex", "colorNative", "colorResetBtn", "fonts"):
+    # 3. Curated Aesthetic Themes (matching HELIX colors) + Primary/Secondary Accent Wheel + Background Dots toggle + Typography
+    for dom_id in ("colorStudio", "colorWheel", "colorCursor", "ctPrimary", "ctSecondary", "colorVal", "colorHex", "colorNative", "colorResetBtn", "fonts", "prefDots"):
         assert f'id="{dom_id}"' in html_part, f"Missing Appearance element #{dom_id}"
-    assert "colors:'helix.colors'" in js_part and "font:'helix.font'" in js_part
+    assert 'id="ctBg"' not in html_part
+    for theme_id in ("midnight", "graphite", "snow", "desert", "forest", "light"):
+        assert f':root[data-theme={theme_id}]' in html_part, f"Missing curated theme CSS: {theme_id}"
+    assert ":root[data-dots=off] #workspace{background:var(--bg)}" in html_part
+    assert "colors:'helix.colors'" in js_part and "font:'helix.font'" in js_part and "dots:'helix.dots'" in js_part
     assert "function deriveCustomThemeVars(" in js_part and "function applyThemeToDoc(" in js_part
     assert '"Oswald"' not in html_part and '"Arial Narrow"' not in html_part
 
@@ -254,8 +263,7 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     for cmd in ("/window", "/project", "/relay"):
         assert f"['{cmd}'" in js_part, f"Missing WM slash command: {cmd}"
 
-    # 5. Blended top colors, Mic HTTP LAN fallback, inline chat tool media rendering, tactile WM drag grip & sidebar Projects/Team folders
-    assert "#workspace::before{" in html_part and "color-mix(in srgb,var(--dna-red)" in html_part
+    # 5. Mic HTTP LAN fallback, inline chat tool media rendering, tactile WM drag grip & sidebar Projects/Team folders
     assert 'id="micFile"' in html_part and 'capture="microphone"' in html_part and "async function transcribeAudioBlob(" in js_part
     assert "function renderInlineMediaArtifacts(" in js_part and "function safeMediaDataUri(" in js_part
     assert "Array.isArray(info.media)" in js_part and "^\\/api\\/" in js_part

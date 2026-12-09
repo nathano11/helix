@@ -32,25 +32,64 @@
   --f-display:"Cascadia Code","Cascadia Mono","JetBrains Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
   --f-body:"Cascadia Code","Cascadia Mono","JetBrains Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
 }
+:root[data-theme=midnight]{
+  color-scheme:dark;
+  --bg:#070c18;--bg-2:#0b1222;--bg-deep:#040812;--panel:#10182b;--field:#162038;--hover:#1e2c4b;
+  --ink:#eef4ff;--muted:#9fb2d4;--faint:#6e83a8;--line:#1c2944;--line-2:#384d78;
+  --accent:#38bdf8;--accent-hi:#5ccbff;--accent-ink:#7dd3fc;--on-accent:#04111d;
+  --red:#a855f7;--red-ink:#c084fc;--green:#34d399;--green-ink:#6ee7b7;--ok:#7dd3fc;
+  --dna-blue:#38bdf8;--dna-blue-dim:#155e75;--dna-rung-b:#bae6fd;
+  --dna-red:#a855f7;--dna-red-dim:#581c87;--dna-rung-a:#e9d5ff;
+  --grid:rgba(125,211,252,.06);--scrim:rgba(4,8,18,.8);--shadow:0 18px 60px rgba(2,6,18,.85);
+}
+:root[data-theme=graphite]{
+  color-scheme:dark;
+  --bg:#121318;--bg-2:#171920;--bg-deep:#0c0d11;--panel:#1c1e26;--field:#242731;--hover:#2d313e;
+  --ink:#f1f2f6;--muted:#a8acb8;--faint:#7c8191;--line:#2a2d38;--line-2:#4f5466;
+  --accent:#6366f1;--accent-hi:#818cf8;--accent-ink:#a5b4fc;--on-accent:#ffffff;
+  --red:#f43f5e;--red-ink:#fb7185;--green:#22c55e;--green-ink:#4ade80;--ok:#a5b4fc;
+  --dna-blue:#6366f1;--dna-blue-dim:#312e81;--dna-rung-b:#c7d2fe;
+  --dna-red:#f43f5e;--dna-red-dim:#881337;--dna-rung-a:#fecdd3;
+  --grid:rgba(255,255,255,.055);--scrim:rgba(10,11,16,.8);--shadow:0 18px 60px rgba(0,0,0,.78);
+}
 :root[data-theme=light]{
   color-scheme:light;
   --bg:#f4f4ef;--bg-2:#ebebe5;--bg-deep:#ffffff;--panel:#ffffff;--field:#ffffff;--hover:#e3e3db;
   --ink:#11111f;--muted:#52536a;--faint:#66677d;--line:#d6d6cd;--line-2:#949490;
-  --accent:#1414f0;--accent-hi:#3030ff;--accent-ink:#1a1ad2;--on-accent:#fff;
-  --red:#e11d38;--red-ink:#c2132c;--green:#15803d;--green-ink:#166534;--ok:#1a1ad2;
-  --dna-red-dim:#b3263e;--dna-blue-dim:#2a47c4;--dna-rung-a:#ee8795;--dna-rung-b:#8aa2f2;
+  --accent:#1d4ed8;--accent-hi:#2563eb;--accent-ink:#1e40af;--on-accent:#fff;
+  --red:#e11d48;--red-ink:#be123c;--green:#15803d;--green-ink:#166534;--ok:#1e40af;
+  --dna-blue:#1d4ed8;--dna-blue-dim:#93c5fd;--dna-rung-b:#60a5fa;
+  --dna-red:#e11d48;--dna-red-dim:#fda4af;--dna-rung-a:#fb7185;
   --grid:rgba(10,10,60,.07);--scrim:rgba(20,20,40,.45);--shadow:0 18px 50px rgba(20,20,60,.2);
 }
+:root[data-theme=snow]{
+  color-scheme:light;
+  --bg:#f8fafc;--bg-2:#f1f5f9;--bg-deep:#ffffff;--panel:#ffffff;--field:#ffffff;--hover:#e2e8f0;
+  --ink:#0f172a;--muted:#475569;--faint:#64748b;--line:#cbd5e1;--line-2:#94a3b8;
+  --accent:#6366f1;--accent-hi:#4f46e5;--accent-ink:#4338ca;--on-accent:#ffffff;
+  --red:#ec4899;--red-ink:#be185d;--green:#15803d;--green-ink:#166534;--ok:#4338ca;
+  --dna-blue:#6366f1;--dna-blue-dim:#a5b4fc;--dna-rung-b:#818cf8;
+  --dna-red:#ec4899;--dna-red-dim:#f9a8d4;--dna-rung-a:#f472b6;
+  --grid:rgba(15,23,42,.06);--scrim:rgba(15,23,42,.42);--shadow:0 18px 50px rgba(15,23,42,.16);
+}
 :root[data-theme=desert]{
+  color-scheme:dark;
   --bg:#17120c;--bg-2:#1d1710;--bg-deep:#0f0b07;--panel:#231b12;--field:#2c2318;--hover:#3a2e20;
   --ink:#f4e9d6;--muted:#c9b697;--faint:#a3906f;--line:#3c2f20;--line-2:#776550;
-  --accent:#c9631c;--accent-hi:#e0782c;--accent-ink:#f0a35c;--on-accent:#150d05;--green:#4ade80;--green-ink:#86efac;--ok:#f0a35c;
-  --grid:rgba(255,220,170,.05);
+  --accent:#d97706;--accent-hi:#f59e0b;--accent-ink:#fbbf24;--on-accent:#150d05;
+  --red:#e15b38;--red-ink:#fb923c;--green:#4ade80;--green-ink:#86efac;--ok:#fbbf24;
+  --dna-blue:#d97706;--dna-blue-dim:#78350f;--dna-rung-b:#fde68a;
+  --dna-red:#e15b38;--dna-red-dim:#7c2d12;--dna-rung-a:#fdba74;
+  --grid:rgba(255,220,170,.055);
 }
 :root[data-theme=forest]{
+  color-scheme:dark;
   --bg:#0b120e;--bg-2:#0f1813;--bg-deep:#060b08;--panel:#132019;--field:#192a21;--hover:#22382c;
   --ink:#e4f1e7;--muted:#a5bdab;--faint:#7f9a87;--line:#223528;--line-2:#4e7059;
-  --accent:#188f4e;--accent-hi:#1fa15a;--accent-ink:#6fd69b;--on-accent:#03120a;--green:#22c55e;--green-ink:#6fd69b;--ok:#6fd69b;
+  --accent:#10b981;--accent-hi:#34d399;--accent-ink:#6ee7b7;--on-accent:#03120a;
+  --red:#38bdf8;--red-ink:#7dd3fc;--green:#22c55e;--green-ink:#6fd69b;--ok:#6ee7b7;
+  --dna-blue:#10b981;--dna-blue-dim:#065f46;--dna-rung-b:#a7f3d0;
+  --dna-red:#38bdf8;--dna-red-dim:#0c4a6e;--dna-rung-a:#bae6fd;
   --grid:rgba(190,255,215,.045);
 }
 
@@ -112,21 +151,12 @@ kbd{display:inline-block;min-width:20px;padding:2px 5px;border:1px solid var(--l
 /* ---------- shell ---------- */
 #workspace{position:relative;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:clip;
   background:var(--bg) radial-gradient(circle at 1px 1px,var(--grid) 1px,transparent 0) 0 0/24px 24px}
-#workspace::before{content:"";position:absolute;top:0;left:0;right:0;height:160px;z-index:0;pointer-events:none;
-  background:radial-gradient(62% 120% at 24% 0%,color-mix(in srgb,var(--dna-red) 16%,transparent) 0%,transparent 72%),
-    radial-gradient(62% 120% at 76% 0%,color-mix(in srgb,var(--dna-blue) 16%,transparent) 0%,transparent 72%)}
+:root[data-dots=off] #workspace{background:var(--bg)}
 #strand{flex:none;height:3px;position:relative;z-index:26;background:linear-gradient(90deg,var(--dna-red) 0%,color-mix(in srgb,var(--dna-red) 52%,var(--dna-blue)) 50%,var(--dna-blue) 100%)}
 #workspace.busy #strand{background:linear-gradient(90deg,var(--dna-red),var(--dna-blue),var(--dna-red),var(--dna-blue),var(--dna-red)) 0 0/200% 100%;animation:strand-flow 1.4s linear infinite}
 @keyframes strand-flow{to{background-position:-100% 0}}
-#topHotzone{position:absolute;top:0;left:0;right:0;height:18px;z-index:24;pointer-events:none}
 #bar{display:flex;align-items:center;gap:8px;flex:none;height:56px;padding:0 12px;border-bottom:1px solid var(--line);position:relative;z-index:25;
-  background:linear-gradient(90deg,color-mix(in srgb,var(--dna-red) 11%,var(--bg)) 0%,color-mix(in srgb,var(--dna-blue) 11%,var(--bg)) 100%);
-  transition:transform .22s var(--ease),opacity .18s var(--ease)}
-@media(min-width:901px) and (hover:hover) and (pointer:fine){
-  #topHotzone{pointer-events:auto}
-  #bar{position:absolute;top:2px;left:0;right:0;box-shadow:var(--shadow);transform:translateY(calc(-100% - 4px));opacity:0;pointer-events:none}
-  #workspace.bar-shown #bar,#bar:focus-within{transform:none;opacity:1;pointer-events:auto}
-}
+  background:linear-gradient(90deg,color-mix(in srgb,var(--dna-red) 14%,var(--bg-2)) 0%,color-mix(in srgb,var(--dna-blue) 14%,var(--bg-2)) 100%)}
 .icon-btn{width:36px;min-width:36px;padding:0}
 #brand{display:flex;align-items:center;margin-right:6px;min-height:0;padding:0 4px;border:0;
   font:600 21px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--ink)}
@@ -408,6 +438,15 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #plusBtn:hover:not(:disabled),#plusBtn[aria-expanded=true]{border-color:var(--accent-ink);background:var(--hover);color:var(--accent-ink)}
 #plusBtn[aria-expanded=true] .ic{transform:rotate(45deg)}
 #plusBtn .ic{transition:transform .16s var(--ease)}
+.actions .bar-toggle{display:inline-flex;align-items:center;gap:5px;min-height:28px;padding:0 9px;border:1px solid var(--line);background:transparent;
+  font:500 12px/1 var(--f-body);letter-spacing:.01em;color:var(--faint);opacity:.76}
+.actions .bar-toggle[hidden]{display:none}
+.actions .bar-toggle .pip{width:6px;height:6px;background:var(--faint);flex:none;transition:background-color .16s}
+.actions .bar-toggle .ic{width:13px;height:13px;color:var(--faint);transition:color .16s}
+.actions .bar-toggle:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink);opacity:1}
+.actions .bar-toggle[aria-pressed=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));background:var(--field);color:var(--ink);opacity:1}
+.actions .bar-toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
+.actions .bar-toggle[aria-pressed=true] .ic{color:var(--accent-ink)}
 #modePills{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0}
 .mode-pill{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 9px;border:1px solid var(--line-2);background:var(--field);
   font:500 12px/1 var(--f-body);letter-spacing:.01em;color:var(--ink)}
@@ -428,6 +467,18 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #stop:hover:not(:disabled){background:var(--red);color:#fff;border-color:#fff}
 #commands{left:6px;bottom:calc(100% + 6px);min-width:340px;max-width:min(540px,calc(100% - 12px))}
 #commands button .cmd-name{font:500 12px/1 var(--f-mono);letter-spacing:0;text-transform:none}
+#telemetry{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;min-height:20px;margin-top:6px;padding:0 2px;
+  font:400 11px/1.2 var(--f-mono);letter-spacing:.03em;color:var(--faint);user-select:none}
+#telemetry .cell{display:inline-flex;align-items:center;gap:6px}
+#telemetry .cell[hidden]{display:none}
+#telemetry .t-lbl{text-transform:uppercase;letter-spacing:.08em;font-size:10px;color:var(--faint)}
+#telemetry b{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
+.ctx-track{position:relative;width:72px;height:5px;background:var(--field);border:1px solid var(--line);overflow:hidden;flex:none}
+#ctxFill{display:block;height:100%;width:0;background:var(--accent-ink);transition:width .24s var(--ease),background-color .2s}
+#ctxCell[data-level=warn] #ctxFill{background:#f59e0b}
+#ctxCell[data-level=high] #ctxFill{background:var(--red)}
+#ctxCell[data-level=high] #ctxText{color:var(--red-ink)}
+#kvCell b{color:var(--green-ink)}
 #feedback{margin:8px 0 0;padding:8px 12px;border:1px solid var(--line-2);border-left:3px solid var(--accent-ink);background:var(--panel);color:var(--ink)}
 #feedback button.linkish{min-height:24px;margin-left:4px;padding:0 8px;border-color:transparent;color:var(--accent-ink);font-size:11px}
 
@@ -472,7 +523,7 @@ body.wm-dragging .wm-drag-shield{display:block}
 #wmDock button.active{border-color:var(--accent-ink);color:var(--ink);background:var(--field)}
 #wmDock button.min{opacity:.65;border-style:dashed}
 #wmDock button .ic{width:13px;height:13px}
-html.embed #strand,html.embed #topHotzone,html.embed #bar,html.embed #sidebar,html.embed #sideTab,html.embed #scrim,html.embed #wmLayer,html.embed #wmDock{display:none!important}
+html.embed #strand,html.embed #bar,html.embed #sidebar,html.embed #sideTab,html.embed #scrim,html.embed #wmLayer,html.embed #wmDock{display:none!important}
 html.embed .thread,html.embed .compose-wrap,html.embed #hero{width:100%;padding-left:14px;padding-right:14px}
 html.embed #helixCanvas{height:68px}
 html.embed #empty{font-size:clamp(36px,9vw,72px);margin:4px 0 12px}
@@ -744,7 +795,6 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 </svg>
 <div id="workspace">
   <div id="strand" aria-hidden="true"></div>
-  <div id="topHotzone" aria-hidden="true"></div>
   <header id="bar">
     <a id="skip" class="skip" href="#input">Skip to the message box</a>
     <button type="button" id="navToggle" class="icon-btn quiet" aria-controls="sidebar" aria-expanded="true" aria-label="Chat history" title="Toggle chat history"><svg class="ic" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
@@ -794,7 +844,10 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
           <div class="actions">
             <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
             <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
-            <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, voice, Think, Tools, Web &amp; windows"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, voice, research, windows &amp; project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+            <button type="button" id="thinkBtn" class="bar-toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
+            <button type="button" id="toolsBtn" class="bar-toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
+            <button type="button" id="webBtn" class="bar-toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span></button>
             <div id="modePills"></div>
             <button type="button" id="recStopBtn" hidden title="Stop voice recording"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span>Stop rec</span></button>
             <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
@@ -805,9 +858,9 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <button type="button" id="attach" title="Attach images, audio, video, text or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
             <button type="button" id="mic" title="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Voice input (Mic)</span></button>
             <div class="menu-head">Chat modes</div>
-            <button type="button" id="thinkBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
-            <button type="button" id="toolsBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
-            <button type="button" id="webBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
+            <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
+            <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
+            <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
             <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
             <div class="menu-head" data-desktop-only="1">Windows &amp; project</div>
             <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
@@ -815,6 +868,21 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
           </nav>
           <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
         </form>
+        <div id="telemetry" aria-label="Live context and generation speed">
+          <span class="cell" id="ctxCell" title="Context window usage">
+            <span class="t-lbl">ctx</span>
+            <span class="ctx-track" aria-hidden="true"><i id="ctxFill"></i></span>
+            <b id="ctxText">0</b>
+          </span>
+          <span class="cell" id="speedCell" title="Live generation speed">
+            <b id="speedText">&mdash;</b>
+            <span class="t-lbl">tok/s</span>
+          </span>
+          <span class="cell" id="kvCell" title="Prompt KV cache reuse" hidden>
+            <span class="t-lbl">kv</span>
+            <b id="kvText"></b>
+          </span>
+        </div>
         <p id="feedback" role="status" hidden></p>
         <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
       </div>
@@ -920,15 +988,15 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <div class="row"><button id="voiceTest" type="button"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Test voice</span></button></div>
   </div>
   <div class="pane" data-pane="look" role="tabpanel" hidden>
-    <h3>Theme presets</h3>
+    <h3>Themes</h3>
+    <p class="hint">Each theme applies a curated surface palette and matching HELIX strand colors.</p>
     <div class="swatches" id="themes"></div>
-    <h3>Custom colors</h3>
-    <p class="hint">Pick your own primary accent, secondary accent, and background color on the wheel. Contrast and surfaces adjust automatically.</p>
+    <h3>HELIX accent colors</h3>
+    <p class="hint">Customize the primary and secondary HELIX colors on top of any theme.</p>
     <div class="color-studio" id="colorStudio">
       <div class="color-targets" role="group" aria-label="Color target">
         <button type="button" class="color-target" id="ctPrimary" data-target="primary" aria-pressed="true"><i class="dot" id="dotPrimary"></i><span>Primary<small id="hexPrimary"></small></span></button>
         <button type="button" class="color-target" id="ctSecondary" data-target="secondary" aria-pressed="false"><i class="dot" id="dotSecondary"></i><span>Secondary<small id="hexSecondary"></small></span></button>
-        <button type="button" class="color-target" id="ctBg" data-target="bg" aria-pressed="false"><i class="dot" id="dotBg"></i><span>Background<small id="hexBg"></small></span></button>
       </div>
       <div class="color-wheel-row">
         <div class="color-wheel-wrap" id="colorWheelWrap">
@@ -944,6 +1012,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     </div>
     <h3>Typography</h3>
     <div class="swatches" id="fonts"></div>
+    <label class="check"><input type="checkbox" id="prefDots"><span>Background dots<small>Shows the subtle dot-grid pattern behind the workspace.</small></span></label>
     <label class="check"><input type="checkbox" id="prefMotion"><span>Reduce motion<small>Turns off the animated helix and transitions.</small></span></label>
     <label class="check"><input type="checkbox" id="prefEnter"><span>Enter sends the message<small>When off, Enter adds a new line and Ctrl+Enter sends.</small></span></label>
     <p class="hint">Appearance changes apply straight away and are remembered on this device.</p>
@@ -990,7 +1059,7 @@ const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:
   liveModel:chatConfig.default_model || '', online:true, settingsTab:'',
   project:{room:'', autoSync:true, peers:new Map(), notes:[]},
   lastUser:null, accountNotice:'', opening:0, voiceOff:false, undoDelete:null, stale:false};
-const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', colors:'helix.colors', font:'helix.font', research:'helix.useResearch',
+const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', colors:'helix.colors', font:'helix.font', dots:'helix.dots', research:'helix.useResearch',
   voice:'helix.voice', rate:'helix.voiceRate', autoSpeak:'helix.autoSpeak', autoSendVoice:'helix.autoSendVoice',
   thinking:'helix.thinking', tools:'helix.tools', webSearch:'helix.webSearch', motion:'helix.motion', enterSends:'helix.enterSends', nav:'helix.nav',
   projects:'helix.projects', omniControls:'helix.omniControls'};
@@ -1024,7 +1093,7 @@ function buildOmniPayload() {
   delete out.spark_profile;
   return out;
 }
-const THEMES = [['dark','Black'],['light','Paper'],['desert','Desert'],['forest','Forest']];
+const THEMES = [['dark','Obsidian'],['midnight','Midnight'],['graphite','Graphite'],['desert','Desert'],['forest','Forest'],['light','Paper'],['snow','Snow']];
 const FONTS = [['sans','Modern Sans'],['geometric','Geometric'],['serif','Editorial Serif'],['mono','Technical Mono']];
 
 /* ---------- storage ---------- */
@@ -1063,13 +1132,14 @@ function enterSends() {
 }
 const THEME_DEFAULTS = {
   dark:{primary:'#2424ff',secondary:'#ff3148',bg:'#000000'},
-  light:{primary:'#1414f0',secondary:'#e11d38',bg:'#f4f4ef'},
-  desert:{primary:'#c9631c',secondary:'#ff3148',bg:'#17120c'},
-  forest:{primary:'#188f4e',secondary:'#ff3148',bg:'#0b120e'}
+  midnight:{primary:'#38bdf8',secondary:'#a855f7',bg:'#070c18'},
+  graphite:{primary:'#6366f1',secondary:'#f43f5e',bg:'#121318'},
+  desert:{primary:'#d97706',secondary:'#e15b38',bg:'#17120c'},
+  forest:{primary:'#10b981',secondary:'#38bdf8',bg:'#0b120e'},
+  light:{primary:'#1d4ed8',secondary:'#e11d48',bg:'#f4f4ef'},
+  snow:{primary:'#6366f1',secondary:'#ec4899',bg:'#f8fafc'}
 };
 const CUSTOM_COLOR_PROPS = [
-  'color-scheme','--bg','--bg-2','--bg-deep','--panel','--field','--hover',
-  '--ink','--muted','--faint','--line','--line-2','--grid','--scrim',
   '--accent','--accent-hi','--accent-ink','--on-accent','--ok',
   '--red','--red-ink','--dna-blue','--dna-blue-dim','--dna-rung-b',
   '--dna-red','--dna-red-dim','--dna-rung-a'
@@ -1122,37 +1192,23 @@ function readCustomColors() {
   try {
     const raw = JSON.parse(prefs.colors);
     if (!raw || typeof raw !== 'object') return null;
-    const p = normalizeHex(raw.primary), s = normalizeHex(raw.secondary), b = normalizeHex(raw.bg);
-    if (!p && !s && !b) return null;
+    const p = normalizeHex(raw.primary), s = normalizeHex(raw.secondary);
+    if (!p && !s) return null;
     const base = THEME_DEFAULTS[THEMES.some(([id]) => id === prefs.theme) ? prefs.theme : 'dark'];
-    return {primary:p || base.primary, secondary:s || base.secondary, bg:b || base.bg};
+    return {primary:p || base.primary, secondary:s || base.secondary};
   } catch {return null;}
 }
-function deriveCustomThemeVars(colors) {
+function deriveCustomThemeVars(colors, themeId) {
   if (!colors) return null;
-  const {primary,secondary,bg} = colors;
+  const base = THEME_DEFAULTS[themeId] || THEME_DEFAULTS.dark;
+  const {primary,secondary} = colors;
+  const bg = base.bg;
   const light = relLum(bg) >= 0.35;
-  const targetHi = light ? '#000000' : '#ffffff';
-  const targetLo = light ? '#ffffff' : '#000000';
   const accentInk = light ? mixHex(primary,'#000000',relLum(primary) > 0.35 ? 0.38 : 0.12) : mixHex(primary,'#ffffff',relLum(primary) < 0.25 ? 0.48 : 0.2);
   const redInk = light ? mixHex(secondary,'#000000',relLum(secondary) > 0.35 ? 0.32 : 0.12) : mixHex(secondary,'#ffffff',relLum(secondary) < 0.25 ? 0.42 : 0.2);
   return {
-    'color-scheme':light ? 'light' : 'dark',
-    '--bg':bg,
-    '--bg-2':mixHex(bg,targetHi,light ? 0.04 : 0.045),
-    '--bg-deep':mixHex(bg,targetLo,light ? 0.5 : 0.35),
-    '--panel':mixHex(bg,light ? '#ffffff' : '#ffffff',light ? 0.45 : 0.065),
-    '--field':mixHex(bg,light ? '#ffffff' : '#ffffff',light ? 0.65 : 0.095),
-    '--hover':mixHex(bg,targetHi,light ? 0.08 : 0.14),
-    '--ink':light ? '#11111f' : '#f3f3f3',
-    '--muted':light ? '#4d4e66' : '#b2b2ba',
-    '--faint':light ? '#66677d' : '#85858f',
-    '--line':mixHex(bg,targetHi,light ? 0.14 : 0.15),
-    '--line-2':mixHex(bg,targetHi,light ? 0.36 : 0.38),
-    '--grid':light ? 'rgba(10,10,40,.07)' : 'rgba(255,255,255,.07)',
-    '--scrim':light ? 'rgba(16,16,32,.46)' : 'rgba(0,0,0,.78)',
     '--accent':primary,
-    '--accent-hi':mixHex(primary,'#ffffff',0.16),
+    '--accent-hi':mixHex(primary,light ? '#000000' : '#ffffff',0.16),
     '--accent-ink':accentInk,
     '--on-accent':relLum(primary) > 0.42 ? '#0b0b10' : '#ffffff',
     '--ok':accentInk,
@@ -1173,6 +1229,8 @@ function applyThemeToDoc(doc, theme, customVars) {
   const fontId = FONTS.some(([id]) => id === prefs.font) ? prefs.font : 'sans';
   if (fontId !== 'sans') root.dataset.font = fontId;
   else delete root.dataset.font;
+  if (prefs.dots === 'off') root.dataset.dots = 'off';
+  else delete root.dataset.dots;
   if (prefs.motion === 'off') root.dataset.motion = 'off';
   else delete root.dataset.motion;
   for (const prop of CUSTOM_COLOR_PROPS) {
@@ -1182,7 +1240,7 @@ function applyThemeToDoc(doc, theme, customVars) {
 }
 function applyTheme(fromBus) {
   const theme = THEMES.some(([id]) => id === prefs.theme) ? prefs.theme : 'dark';
-  const customVars = deriveCustomThemeVars(readCustomColors());
+  const customVars = deriveCustomThemeVars(readCustomColors(),theme);
   const docs = [document, state.panel?.doc];
   if (typeof wm !== 'undefined' && wm.windows) {
     for (const win of wm.windows.values()) {
@@ -1193,7 +1251,7 @@ function applyTheme(fromBus) {
   hero.colors = null;
   startHero();
   if (!fromBus && typeof postWmBus === 'function') {
-    postWmBus({type:'theme-sync',theme,colors:prefs.colors || '',font:prefs.font || '',motion:prefs.motion || ''});
+    postWmBus({type:'theme-sync',theme,colors:prefs.colors || '',font:prefs.font || '',dots:prefs.dots || '',motion:prefs.motion || ''});
   }
 }
 
@@ -1330,6 +1388,8 @@ async function refreshLiveModel() {
   try {
     const info = await api('/api/status');
     if (info && typeof info.model === 'string' && info.model.trim()) state.liveModel = info.model.trim();
+    const liveCtx = Number(info?.context_tokens ?? info?.n_ctx);
+    if (liveCtx > 0 && liveCtx !== state.context.max) setContext(state.context.used,liveCtx,state.context.estimate);
     const healthy = Boolean(info && info.ok !== false && info.model_ok !== false && info.status !== 'offline' && info.status !== 'error');
     state.online = healthy;
   } catch {
@@ -1451,26 +1511,29 @@ function setDraft(text, focus) {
 }
 function syncToggles() {
   const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb(), researchOn = prefs.research === 'true';
-  $('thinkBtn').hidden = !features.thinking;
-  $('toolsBtn').hidden = !features.tools;
-  $('webBtn').hidden = !features.web_search;
-  $('thinkBtn').setAttribute('aria-pressed',String(thinkOn));
-  $('toolsBtn').setAttribute('aria-pressed',String(toolsOn));
-  $('webBtn').setAttribute('aria-pressed',String(webOn));
-  if ($('researchQuickBtn')) $('researchQuickBtn').setAttribute('aria-pressed',String(researchOn));
-  const tag = (id, on) => {const el = $(id)?.querySelector('.state-tag'); if (el) el.textContent = on ? 'On' : 'Off';};
-  tag('thinkBtn',thinkOn);
-  tag('toolsBtn',toolsOn);
-  tag('webBtn',webOn);
-  tag('researchQuickBtn',researchOn);
+  const syncPair = (barId, menuId, enabled, on) => {
+    for (const id of [barId,menuId]) {
+      const el = $(id);
+      if (!el) continue;
+      el.hidden = !enabled;
+      el.setAttribute('aria-pressed',String(on));
+    }
+    const tag = $(menuId)?.querySelector('.state-tag');
+    if (tag) tag.textContent = on ? 'On' : 'Off';
+  };
+  syncPair('thinkBtn','thinkMenuBtn',features.thinking,thinkOn);
+  syncPair('toolsBtn','toolsMenuBtn',features.tools,toolsOn);
+  syncPair('webBtn','webMenuBtn',features.web_search,webOn);
+  if ($('researchQuickBtn')) {
+    $('researchQuickBtn').setAttribute('aria-pressed',String(researchOn));
+    const rTag = $('researchQuickBtn').querySelector('.state-tag');
+    if (rTag) rTag.textContent = researchOn ? 'On' : 'Off';
+  }
   if ($('projectMenuTag')) $('projectMenuTag').textContent = state.project.room ? '#' + state.project.room : 'Off';
   const pills = $('modePills');
   if (!pills) return;
   pills.replaceChildren();
   const active = [
-    features.thinking && thinkOn && ['Think','spark',() => $('thinkBtn').click()],
-    features.tools && toolsOn && ['Tools','tool',() => $('toolsBtn').click()],
-    features.web_search && webOn && ['Web','globe',() => $('webBtn').click()],
     researchOn && ['Research','book',() => $('researchQuickBtn').click()]
   ].filter(Boolean);
   for (const [label,ic,run] of active) {
@@ -2818,7 +2881,7 @@ function resetChat() {
   setRate(null);
   state.telemetry.tokens = 0;
   state.telemetry.ttftMs = 0;
-  state.telemetry.cachePct = null;
+  setCacheHit(null,null);
   state.telemetry.cacheCached = 0;
   state.telemetry.cacheEval = 0;
   feedback('');
@@ -2892,22 +2955,47 @@ function showSavedChat(saved) {
 
 /* ---------- telemetry ---------- */
 function setRate(value) {
-  state.telemetry.tps = Number.isFinite(value) && value > 0 ? value : null;
+  const ok = Number.isFinite(value) && value > 0;
+  state.telemetry.tps = ok ? value : null;
+  const el = $('speedText');
+  if (el) el.textContent = ok ? value.toFixed(1) : '—';
 }
 function setContext(used, max, estimate) {
-  state.context = {used:used || 0,max:max || state.context.max || 0,estimate:Boolean(estimate)};
+  const u = Math.max(0,Number(used) || 0);
+  const m = Math.max(0,Number(max) || state.context.max || 0);
+  state.context = {used:u,max:m,estimate:Boolean(estimate)};
+  const text = $('ctxText'), fill = $('ctxFill'), cell = $('ctxCell');
+  if (!text || !fill || !cell) return;
+  const prefix = estimate && u > 0 ? '~' : '';
+  text.textContent = m > 0 ? prefix + compact(u) + ' / ' + compact(m) : prefix + compact(u);
+  const pct = m > 0 ? Math.max(0,Math.min(100,(u / m) * 100)) : 0;
+  fill.style.width = (u > 0 && pct < 2 ? 2 : pct).toFixed(1) + '%';
+  cell.dataset.level = pct >= 90 ? 'high' : pct >= 75 ? 'warn' : '';
+  cell.title = m > 0
+    ? 'Context: ' + Math.round(u).toLocaleString() + ' / ' + Math.round(m).toLocaleString() + ' tokens (' + pct.toFixed(1) + '%)'
+    : 'Context: ' + Math.round(u).toLocaleString() + ' tokens';
 }
 function setCacheHit(cached, evaluated, ratioOverride) {
-  const c = Number(cached), e = Number(evaluated);
+  const c = cached === null || cached === undefined ? NaN : Number(cached);
+  const e = evaluated === null || evaluated === undefined ? NaN : Number(evaluated);
   const total = (Number.isFinite(c) && c >= 0 ? c : 0) + (Number.isFinite(e) && e >= 0 ? e : 0);
-  let ratio = Number(ratioOverride);
+  let ratio = ratioOverride === null || ratioOverride === undefined ? NaN : Number(ratioOverride);
+  const cell = $('kvCell'), text = $('kvText');
   if (!Number.isFinite(ratio)) {
-    if (!(total > 0) || !Number.isFinite(c)) {state.telemetry.cachePct = null; return;}
+    if (!(total > 0) || !Number.isFinite(c)) {
+      state.telemetry.cachePct = null;
+      if (cell) cell.hidden = true;
+      return;
+    }
     ratio = Math.max(0,Math.min(1,c / total));
   } else ratio = Math.max(0,Math.min(1,ratio));
   state.telemetry.cachePct = Math.round(ratio * 100);
   state.telemetry.cacheCached = Number.isFinite(c) && c >= 0 ? Math.round(c) : 0;
   state.telemetry.cacheEval = Number.isFinite(e) && e >= 0 ? Math.round(e) : 0;
+  if (cell && text) {
+    text.textContent = state.telemetry.cachePct + '%';
+    cell.hidden = false;
+  }
 }
 
 /* ---------- sending and streaming ---------- */
@@ -3100,7 +3188,7 @@ function showStats(view, info) {
   const prompt = Number(usage.prompt_tokens ?? info.prompt_tokens);
   const total = Number(usage.total_tokens) || ((prompt || 0) + (tokens || 0));
   if (total > 0) setContext(total,Number(info.context_tokens) || state.context.max,false);
-  state.telemetry.cachePct = null;
+  setCacheHit(null,null);
   const timings = info.timings && typeof info.timings === 'object' ? info.timings : null;
   if (timings && (Number.isFinite(Number(timings.cache_n)) || Number.isFinite(Number(timings.prompt_n)))) {
     setCacheHit(Number(timings.cache_n) || 0,Number(timings.prompt_n) || 0,info.cache_hit_ratio);
@@ -3832,41 +3920,9 @@ async function signOut() {
 }
 
 /* ---------- popups ---------- */
-let barHideTimer = 0;
-function barPinned() {
-  const bar = $('bar');
-  return !$('menu').hidden || $('palette').open || (bar && bar.contains(document.activeElement));
-}
-function showTopBar() {
-  clearTimeout(barHideTimer);
-  $('workspace').classList.add('bar-shown');
-}
-function scheduleHideTopBar(ms) {
-  clearTimeout(barHideTimer);
-  barHideTimer = setTimeout(() => {if (!barPinned()) $('workspace').classList.remove('bar-shown');},ms ?? 220);
-}
-function wireAutoHideBar() {
-  const bar = $('bar'), hot = $('topHotzone');
-  const nearTop = y => y <= 18;
-  const inZone = (y, target) => y <= 78 || bar.contains(target) || $('menu').contains(target);
-  if (hot) hot.addEventListener('pointerenter',showTopBar);
-  bar.addEventListener('mouseenter',showTopBar);
-  bar.addEventListener('mouseleave',() => scheduleHideTopBar(220));
-  bar.addEventListener('focusin',showTopBar);
-  bar.addEventListener('focusout',() => scheduleHideTopBar(140));
-  document.addEventListener('mousemove',event => {
-    if (nearTop(event.clientY)) showTopBar();
-    else if ($('workspace').classList.contains('bar-shown')) {
-      if (inZone(event.clientY,event.target)) clearTimeout(barHideTimer);
-      else scheduleHideTopBar(220);
-    }
-  },{passive:true});
-  document.documentElement.addEventListener('mouseleave',() => scheduleHideTopBar(180));
-}
 function setPopup(id, trigger, show) {
   $(id).hidden = !show;
   if (trigger && $(trigger)) $(trigger).setAttribute('aria-expanded',String(show));
-  if (id === 'menu') {if (show) showTopBar(); else scheduleHideTopBar(220);}
 }
 function wirePopup(id, trigger) {
   const activeButtons = () => [...$(id).querySelectorAll('button')].filter(button => !button.disabled && button.offsetParent !== null);
@@ -3953,13 +4009,14 @@ function speakLatestReply() {
 }
 function switchThemeCommand(arg) {
   const clean = String(arg || '').trim().toLowerCase();
-  const alias = {black:'dark',dark:'dark',paper:'light',light:'light',desert:'desert',forest:'forest'};
+  const alias = {obsidian:'dark',black:'dark',dark:'dark',midnight:'midnight',graphite:'graphite',desert:'desert',forest:'forest',paper:'light',light:'light',snow:'snow'};
   let nextId = alias[clean];
   if (!nextId) {
     const cur = THEMES.findIndex(([id]) => id === (prefs.theme || 'dark'));
     nextId = THEMES[(cur + 1) % THEMES.length][0];
   }
   prefs.theme = nextId;
+  prefs.colors = '';
   savePrefs();
   applyTheme();
   const label = (THEMES.find(([id]) => id === nextId) || [nextId,nextId])[1];
@@ -4073,8 +4130,7 @@ function runClientCommand(draft) {
 // Keep the list between the top edge/header and the message box so it never runs off
 // the top of the screen (the empty-state phone had /help above the viewport).
 function placeCommands() {
-  const barVisible = $('workspace').classList.contains('bar-shown') || narrow.matches;
-  const top = barVisible ? $('bar').getBoundingClientRect().bottom : 8;
+  const top = $('bar').getBoundingClientRect().bottom;
   const room = $('compose').getBoundingClientRect().top - top - 12;
   $('commands').style.maxHeight = Math.max(180,Math.min(520,room)) + 'px';
 }
@@ -4324,6 +4380,7 @@ function initWmBus() {
           prefs.theme = msg.theme || '';
           prefs.colors = msg.colors || '';
           prefs.font = msg.font || '';
+          prefs.dots = msg.dots || '';
           prefs.motion = msg.motion || '';
           applyTheme(true);
           return;
@@ -6279,16 +6336,15 @@ async function loadSettings(p) {
     }
   }).catch(() => {});
   const themes = p.get('themes');
-  const palette = {dark:'#000000',light:'#f4f4ef',desert:'#17120c',forest:'#0b120e'};
-  const accents = {dark:'#2424ff',light:'#1414f0',desert:'#c9631c',forest:'#17874a'};
   let syncColorStudio = () => {};
   for (const [id,label] of THEMES) {
+    const def = THEME_DEFAULTS[id] || THEME_DEFAULTS.dark;
     const swatch = node(p.doc,'button',null,'swatch');
     swatch.type = 'button';
     const chip = node(p.doc,'i');
-    chip.style.background = 'linear-gradient(90deg,' + palette[id] + ' 0 70%,' + accents[id] + ' 70% 100%)';
+    chip.style.background = 'linear-gradient(90deg,' + def.bg + ' 0 64%,' + def.primary + ' 64% 82%,' + def.secondary + ' 82% 100%)';
     swatch.append(chip,node(p.doc,'span',label));
-    swatch.setAttribute('aria-pressed',String((prefs.theme || 'dark') === id && !prefs.colors));
+    swatch.setAttribute('aria-pressed',String((prefs.theme || 'dark') === id));
     swatch.onclick = () => {
       prefs.theme = id;
       prefs.colors = '';
@@ -6299,7 +6355,7 @@ async function loadSettings(p) {
     };
     themes.append(swatch);
   }
-  // Interactive HSV Canvas Color Wheel for Primary, Secondary, and Background colors
+  // Interactive HSV Color Wheel for Primary and Secondary HELIX accent colors
   const wheel = p.get('colorWheel'), cursor = p.get('colorCursor'), valSlider = p.get('colorVal');
   const hexIn = p.get('colorHex'), nativeIn = p.get('colorNative'), colorResetBtn = p.get('colorResetBtn');
   if (wheel && cursor && valSlider && hexIn && nativeIn) {
@@ -6307,14 +6363,13 @@ async function loadSettings(p) {
     let curH = 240, curS = 0.85, curV = 1;
     const targets = {
       primary:{btn:p.get('ctPrimary'),dot:p.get('dotPrimary'),hex:p.get('hexPrimary')},
-      secondary:{btn:p.get('ctSecondary'),dot:p.get('dotSecondary'),hex:p.get('hexSecondary')},
-      bg:{btn:p.get('ctBg'),dot:p.get('dotBg'),hex:p.get('hexBg')}
+      secondary:{btn:p.get('ctSecondary'),dot:p.get('dotSecondary'),hex:p.get('hexSecondary')}
     };
     const currentColors = () => {
       const saved = readCustomColors();
       if (saved) return saved;
       const base = THEME_DEFAULTS[THEMES.some(([id]) => id === prefs.theme) ? prefs.theme : 'dark'];
-      return Object.assign({},base);
+      return {primary:base.primary,secondary:base.secondary};
     };
     function drawWheel() {
       const ctx = wheel.getContext('2d'), w = wheel.width, h = wheel.height, r = w / 2;
@@ -6357,7 +6412,6 @@ async function loadSettings(p) {
       prefs.colors = JSON.stringify(c);
       savePrefs();
       applyTheme();
-      for (const sw of themes.children) sw.setAttribute('aria-pressed','false');
       paintTargets(c);
       hexIn.value = clean.toUpperCase();
       nativeIn.value = clean;
@@ -6383,7 +6437,7 @@ async function loadSettings(p) {
       const dist = Math.min(r,Math.hypot(dx,dy));
       curH = (Math.atan2(dy,dx) * 180 / Math.PI + 360) % 360;
       curS = r ? dist / r : 0;
-      if (curV < 0.08 && activeTarget !== 'bg') {curV = 0.9; valSlider.value = '90'; drawWheel();}
+      if (curV < 0.08) {curV = 0.9; valSlider.value = '90'; drawWheel();}
       positionCursor();
       const [cr,cg,cb] = hsvToRgb(curH,curS,curV);
       commitColor(rgbToHex(cr,cg,cb));
@@ -6465,7 +6519,11 @@ async function loadSettings(p) {
       fontsBox.append(btn);
     }
   }
-  const motion = p.get('prefMotion'), enter = p.get('prefEnter');
+  const dots = p.get('prefDots'), motion = p.get('prefMotion'), enter = p.get('prefEnter');
+  if (dots) {
+    dots.checked = prefs.dots !== 'off';
+    dots.onchange = () => {prefs.dots = dots.checked ? '' : 'off'; savePrefs(); applyTheme(); flashSaved(field(dots));};
+  }
   motion.checked = prefs.motion === 'off';
   enter.checked = enterSends();
   // On a touch keyboard there is no Ctrl+Enter, so say so plainly.
@@ -6707,7 +6765,7 @@ function paletteItems() {
   if (features.tools) add(wantsTools() ? 'Turn tools off' : 'Turn tools on','Action',() => $('toolsBtn').click(),'','tool');
   if (features.web_search) add(wantsWeb() ? 'Turn web search off' : 'Turn web search on','Action',() => $('webBtn').click(),'internet browse','globe');
   for (const [name,spec] of Object.entries(panels)) add(name,'Panel',() => openPanel(state.identity ? name : 'Account'),'open ' + (spec.find || ''),spec.icon);
-  for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; savePrefs(); applyTheme();},'appearance colour color ' + id,'theme');
+  for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; prefs.colors = ''; savePrefs(); applyTheme();},'appearance colour color ' + id,'theme');
   for (const [name,help,,,ic,localRun] of myCommands()) {
     const runCmd = () => localRun ? localRun('') : setDraft(name + ' ');
     add(name,'Command',runCmd,help,ic || 'slash');
@@ -7022,7 +7080,6 @@ async function boot() {
   idleStatus();
   if (/Mac|iPhone|iPad/.test(navigator.platform || '')) $('paletteKey').textContent = '⌘K';
   initWmBus();
-  wireAutoHideBar();
   wirePopup('menu','menuBtn');
   wirePopup('composeMenu','plusBtn');
   wireCommandsPopup();
@@ -7075,9 +7132,15 @@ async function boot() {
   };
   $('mic').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleMic();};
   if ($('recStopBtn')) $('recStopBtn').onclick = toggleMic;
-  $('thinkBtn').onclick = () => {prefs.thinking = wantsThinking() ? 'false' : ''; savePrefs(); syncToggles();};
-  $('toolsBtn').onclick = () => {prefs.tools = wantsTools() ? 'false' : ''; savePrefs(); syncToggles();};
-  $('webBtn').onclick = () => {prefs.webSearch = wantsWeb() ? 'false' : ''; savePrefs(); syncToggles();};
+  const toggleThink = () => {prefs.thinking = wantsThinking() ? 'false' : ''; savePrefs(); syncToggles();};
+  const toggleTools = () => {prefs.tools = wantsTools() ? 'false' : ''; savePrefs(); syncToggles();};
+  const toggleWeb = () => {prefs.webSearch = wantsWeb() ? 'false' : ''; savePrefs(); syncToggles();};
+  $('thinkBtn').onclick = toggleThink;
+  $('toolsBtn').onclick = toggleTools;
+  $('webBtn').onclick = toggleWeb;
+  if ($('thinkMenuBtn')) $('thinkMenuBtn').onclick = toggleThink;
+  if ($('toolsMenuBtn')) $('toolsMenuBtn').onclick = toggleTools;
+  if ($('webMenuBtn')) $('webMenuBtn').onclick = toggleWeb;
   if ($('researchQuickBtn')) $('researchQuickBtn').onclick = () => {prefs.research = prefs.research === 'true' ? '' : 'true'; savePrefs(); syncToggles();};
   if ($('newWinQuickBtn')) $('newWinQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); openChatWindow('','');};
   if ($('projectQuickBtn')) $('projectQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); promptJoinProject();};

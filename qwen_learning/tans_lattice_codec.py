@@ -49,12 +49,127 @@ from .e8_lattice_compressor import (
     fit_e8_256_orbit_radii,
 )
 
-# Optional Blackwell Triton 32-way warp-parallel tANS decode kernel
+# Optional Blackwell Triton 32-way warp-parallel tANS encode/decode kernels
 _TRITON_AVAILABLE = False
 _triton_tans_decode_32way_kernel: Any = None
+_triton_tans_encode_32way_pass1_kernel: Any = None
+_triton_tans_encode_32way_pack_kernel: Any = None
 try:
     import triton  # type: ignore[import-not-found]
     import triton.language as tl  # type: ignore[import-not-found]
+
+    @triton.jit
+    def _triton_tans_encode_32way_pass1_impl(
+        flat_codes_ptr,       # (N,) uint8 input symbol stream
+        state_table_ptr,      # (L,) int32 encode state lookup table
+        sym_base_off_ptr,     # (256,) int32 precomputed `sym_offsets[s] - freqs[s]`
+        k_hi_ptr,             # (256,) int32 max bits emitted per symbol
+        thresh_ptr,           # (256,) int32 state threshold `freqs[s] << k_hi[s]`
+        lane_sym_counts_ptr,  # (num_chunks, NUM_LANES) int32 symbols per lane
+        chunk_out_offs_ptr,   # (num_chunks,) int64 starting symbol index per chunk
+        emit_packed_ptr,      # (num_chunks * NUM_LANES, max_steps_per_chunk) int32 `bits | (nb << 16)`
+        init_states_ptr,      # (num_chunks, NUM_LANES) int32 final initial state in [0, L-1]
+        lane_bit_counts_ptr,  # (num_chunks, NUM_LANES) int64 total emitted bits per lane
+        max_steps_per_chunk,  # runtime int32 max steps in any lane of a chunk
+        table_size,           # runtime int32 L = 2**table_log
+        NUM_LANES: tl.constexpr,
+    ):
+        """Pass-1 32-Way Warp-Parallel LIFO `tANS` Encoder (1 CUDA warp per chunk, exact `int64` offsets)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        lanes = tl.arange(0, NUM_LANES).to(tl.int64)
+        lane_idx = pid_c * NUM_LANES + lanes
+
+        lane_len = tl.load(lane_sym_counts_ptr + lane_idx).to(tl.int64)
+        chunk_base = tl.load(chunk_out_offs_ptr + pid_c).to(tl.int64)
+        max_steps64 = max_steps_per_chunk + tl.zeros((), dtype=tl.int64)
+        table_size64 = table_size + tl.zeros((), dtype=tl.int64)
+        zero64 = tl.zeros((NUM_LANES,), dtype=tl.int64)
+        one64 = tl.full((NUM_LANES,), 1, dtype=tl.int64)
+
+        state = tl.zeros((NUM_LANES,), dtype=tl.int64) + table_size64
+        lane_bits = tl.zeros((NUM_LANES,), dtype=tl.int64)
+
+        for r_step in range(0, max_steps_per_chunk):
+            r_step64 = r_step + tl.zeros((), dtype=tl.int64)
+            step64 = (max_steps64 - 1) - r_step64
+            active = (step64 >= 0) & (step64 < lane_len)
+
+            sym_pos = chunk_base + step64 * NUM_LANES + lanes
+            s = tl.load(flat_codes_ptr + sym_pos, mask=active, other=0).to(tl.int64)
+            k_hi = tl.load(k_hi_ptr + s, mask=active, other=0).to(tl.int64)
+            thr = tl.load(thresh_ptr + s, mask=active, other=0).to(tl.int64)
+            base_off = tl.load(sym_base_off_ptr + s, mask=active, other=0).to(tl.int64)
+
+            nb = k_hi - tl.where(state < thr, one64, zero64)
+            nb_safe = tl.where(active, nb, zero64)
+            bits = state & ((one64 << nb_safe) - 1)
+            y = state >> nb_safe
+            st_idx = tl.where(active, base_off + y, zero64)
+            next_state = tl.load(state_table_ptr + st_idx, mask=active, other=0).to(tl.int64) + table_size64
+
+            state = tl.where(active, next_state, state)
+            packed_val = (bits | (nb_safe << 16)).to(tl.int32)
+            out_slot = lane_idx * max_steps64 + step64
+            tl.store(emit_packed_ptr + out_slot, packed_val, mask=active)
+            lane_bits = tl.where(active, lane_bits + nb_safe, lane_bits)
+
+        init_st = tl.where(lane_len > 0, state - table_size64, zero64).to(tl.int32)
+        tl.store(init_states_ptr + lane_idx, init_st)
+        tl.store(lane_bit_counts_ptr + lane_idx, lane_bits)
+
+    @triton.jit
+    def _triton_tans_encode_32way_pack_impl(
+        emit_packed_ptr,      # (num_chunks * NUM_LANES, max_steps_per_chunk) int32 `bits | (nb << 16)`
+        lane_sym_counts_ptr,  # (num_chunks, NUM_LANES) int32 symbols per lane
+        lane_bit_counts_ptr,  # (num_chunks, NUM_LANES) int64 total emitted bits per lane
+        lane_bit_offs_ptr,    # (num_chunks, NUM_LANES) int64 exclusive prefix sum of lane bit counts
+        bitstream_ptr,        # (W + 2,) int32 zero-initialized output bitstream (+2 zero pad words)
+        max_steps_per_chunk,  # runtime int32 max steps per chunk
+        NUM_LANES: tl.constexpr,
+    ):
+        """Pass-2 32-Way Warp-Parallel Bit-Exact Bitstream Packer (direct interior stores, <=2 atomics/lane)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        lanes = tl.arange(0, NUM_LANES).to(tl.int64)
+        lane_idx = pid_c * NUM_LANES + lanes
+
+        lane_len = tl.load(lane_sym_counts_ptr + lane_idx).to(tl.int64)
+        lane_total_bits = tl.load(lane_bit_counts_ptr + lane_idx).to(tl.int64)
+        start_bit = tl.load(lane_bit_offs_ptr + lane_idx).to(tl.int64)
+        max_steps64 = max_steps_per_chunk + tl.zeros((), dtype=tl.int64)
+
+        cur_w = start_bit >> 5
+        acc_bits = start_bit & 31
+        acc = tl.zeros((NUM_LANES,), dtype=tl.int64)
+        is_first = tl.full((NUM_LANES,), 1, dtype=tl.int32)
+        mask_u32 = tl.full((NUM_LANES,), 0xFFFFFFFF, dtype=tl.int64)
+        has_bits = lane_total_bits > 0
+
+        for step in range(0, max_steps_per_chunk):
+            step64 = step + tl.zeros((), dtype=tl.int64)
+            active = has_bits & (step64 < lane_len)
+
+            packed = tl.load(emit_packed_ptr + lane_idx * max_steps64 + step64, mask=active, other=0).to(tl.int64)
+            bits = packed & 0xFFFF
+            nb = (packed >> 16) & 0x0F
+
+            acc = tl.where(active, acc | (bits << acc_bits), acc)
+            acc_bits = tl.where(active, acc_bits + nb, acc_bits)
+
+            do_flush = active & (acc_bits >= 32)
+            word32 = (acc & mask_u32).to(tl.int32)
+            flush_atomic = do_flush & (is_first != 0)
+            flush_direct = do_flush & (is_first == 0)
+
+            tl.atomic_or(bitstream_ptr + cur_w, word32, mask=flush_atomic)
+            tl.store(bitstream_ptr + cur_w, word32, mask=flush_direct)
+
+            acc = tl.where(do_flush, acc >> 32, acc)
+            acc_bits = tl.where(do_flush, acc_bits - 32, acc_bits)
+            cur_w = tl.where(do_flush, cur_w + 1, cur_w)
+            is_first = tl.where(do_flush, 0, is_first)
+
+        tail_flush = has_bits & (acc_bits > 0)
+        tl.atomic_or(bitstream_ptr + cur_w, (acc & mask_u32).to(tl.int32), mask=tail_flush)
 
     @triton.jit
     def _triton_tans_decode_32way_impl(
@@ -109,6 +224,8 @@ try:
             state = tl.where(active, new_base + bits, state)
             bit_pos = tl.where(active, bit_pos + nb, bit_pos)
 
+    _triton_tans_encode_32way_pass1_kernel = _triton_tans_encode_32way_pass1_impl
+    _triton_tans_encode_32way_pack_kernel = _triton_tans_encode_32way_pack_impl
     _triton_tans_decode_32way_kernel = _triton_tans_decode_32way_impl
     _TRITON_AVAILABLE = True
 except Exception:
@@ -300,44 +417,35 @@ class PackedTANSStream:
         return round(float(self.num_symbols) / float(max(1, self.total_compressed_bytes)), 3)
 
 
-def tans_encode_e8_codes(
-    codes_u8: torch.Tensor,
+def _entropy_from_counts(counts: np.ndarray, n_sym: int) -> float:
+    """Compute exact Shannon entropy in bits/symbol directly from a 256-bin histogram."""
+    if n_sym <= 0:
+        return 0.0
+    nz = counts[counts > 0].astype(np.float64)
+    p = nz / float(n_sym)
+    return float(-(p * np.log2(p)).sum())
+
+
+def _tans_encode_python_ref(
+    flat_np: np.ndarray,
+    freqs: np.ndarray,
+    state_table: np.ndarray,
+    sym_offsets: np.ndarray,
+    k_hi_arr: np.ndarray,
+    thresh_arr: np.ndarray,
     *,
-    num_lanes: int = DEFAULT_TANS_NUM_LANES,
-    table_log: int = DEFAULT_TANS_TABLE_LOG,
-    chunk_symbols: int = 0,
-) -> PackedTANSStream:
-    """Losslessly compress `uint8` (`E8-256`) codes into a 32-way warp-interleaved `tANS` stream."""
-    if codes_u8.dtype != torch.uint8:
-        raise ValueError(f"tans_encode_e8_codes expects torch.uint8 tensor, got {codes_u8.dtype}")
-    lanes = int(num_lanes)
-    if lanes < 1 or (lanes & (lanes - 1)) != 0:
-        raise ValueError(f"num_lanes must be a power of 2 (e.g. 32), got {lanes}")
-    orig_shape = tuple(int(d) for d in codes_u8.shape)
-    flat_np = codes_u8.detach().to("cpu").contiguous().numpy().reshape(-1)
+    lanes: int,
+    table_size: int,
+    c_size: int,
+    num_chunks: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Canonical pure-Python scalar reference encoder (used for bit-exact parity auditing)."""
     n_sym = int(flat_np.size)
-    if n_sym == 0:
-        raise ValueError("Cannot tANS-encode an empty code tensor")
-
-    counts = np.bincount(flat_np, minlength=256)
-    entropy = empirical_shannon_entropy_bits(flat_np)
-    freqs = normalize_symbol_frequencies(counts, table_log=table_log)
-    decode_u32, state_table, sym_offsets, k_hi_arr, thresh_arr = build_tans_tables(freqs, table_log=table_log)
-    table_size = 1 << int(table_log)
-
-    if int(chunk_symbols) > 0:
-        c_size = max(lanes, ((int(chunk_symbols) + lanes - 1) // lanes) * lanes)
-    else:
-        # 1 chunk for compact tensors <= 65,536 symbols; multi-chunk 65,536-symbol tiles for multi-SM saturation
-        c_size = 65536 if n_sym > 65536 else max(lanes, ((n_sym + lanes - 1) // lanes) * lanes)
-    num_chunks = (n_sym + c_size - 1) // c_size
-
     init_states = np.zeros((num_chunks, lanes), dtype=np.int32)
     lane_bit_offs = np.zeros((num_chunks, lanes), dtype=np.int64)
     lane_sym_counts = np.zeros((num_chunks, lanes), dtype=np.int32)
     chunk_out_offs = np.zeros((num_chunks,), dtype=np.int64)
 
-    # Local Python bindings for tight inner loop speed
     f_list = freqs.tolist()
     off_list = sym_offsets.tolist()
     khi_list = k_hi_arr.tolist()
@@ -355,7 +463,6 @@ def tans_encode_e8_codes(
         c_end = min(n_sym, c_start + c_size)
         chunk_out_offs[cid] = c_start
         chunk_arr = flat_np[c_start:c_end]
-        c_len = int(chunk_arr.size)
 
         for lane in range(lanes):
             lane_syms = chunk_arr[lane::lanes].tolist()
@@ -368,7 +475,6 @@ def tans_encode_e8_codes(
                 init_states[cid, lane] = 0
                 continue
 
-            # LIFO reverse encode: start from canonical state S = L (x = 0)
             state_s = table_size
             emitted_bits: list[int] = []
             emitted_nb: list[int] = []
@@ -385,7 +491,6 @@ def tans_encode_e8_codes(
 
             init_states[cid, lane] = state_s - table_size
 
-            # Flush emitted bits in forward decode order (reverse of LIFO push order)
             for idx_b in range(len(emitted_bits) - 1, -1, -1):
                 nb = emitted_nb[idx_b]
                 if nb > 0:
@@ -399,16 +504,297 @@ def tans_encode_e8_codes(
 
     if acc_bits > 0:
         out_words.append(acc_u64 & 0xFFFFFFFF)
-    # 2 trailing zero words guarantee safe branchless 64-bit sliding-window reads at stream end
     out_words.extend((0, 0))
-
     bitstream_np = np.asarray(out_words, dtype=np.uint32).view(np.int32)
+    return bitstream_np, init_states, lane_bit_offs, lane_sym_counts, chunk_out_offs, total_bits, max_steps
+
+
+def _tans_encode_numpy_vectorized(
+    flat_np: np.ndarray,
+    freqs: np.ndarray,
+    state_table: np.ndarray,
+    sym_offsets: np.ndarray,
+    k_hi_arr: np.ndarray,
+    thresh_arr: np.ndarray,
+    *,
+    lanes: int,
+    table_size: int,
+    c_size: int,
+    num_chunks: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Bit-exact vectorized 32-lane NumPy `tANS` encoder (zero per-symbol Python loop!)."""
+    n_sym = int(flat_np.size)
+    max_steps = (min(n_sym, c_size) + lanes - 1) // lanes
+    k_total = num_chunks * lanes
+
+    chunk_out_offs = np.arange(num_chunks, dtype=np.int64) * c_size
+    c_lens = np.minimum(c_size, n_sym - chunk_out_offs)
+    lane_ar = np.arange(lanes, dtype=np.int64)[None, :]
+    lane_sym_counts = np.maximum(0, (c_lens[:, None] - lane_ar + lanes - 1) // lanes).astype(np.int32)
+    counts_1d = lane_sym_counts.reshape(-1)
+
+    # Reshape flat symbol stream into C-contiguous (max_steps, num_chunks * lanes) for unit-stride SIMD steps
+    syms_t = np.zeros((max_steps, k_total), dtype=np.uint8)
+    if num_chunks > 1:
+        full_n = (num_chunks - 1) * c_size
+        full_steps_c = c_size // lanes
+        syms_t[:full_steps_c, : (num_chunks - 1) * lanes] = (
+            flat_np[:full_n].reshape(num_chunks - 1, full_steps_c, lanes).transpose(1, 0, 2).reshape(full_steps_c, -1)
+        )
+    last_start = (num_chunks - 1) * c_size
+    last_arr = flat_np[last_start:n_sym]
+    last_len = int(last_arr.size)
+    last_steps = (last_len + lanes - 1) // lanes
+    if last_steps > 0:
+        if last_len == last_steps * lanes:
+            syms_t[:last_steps, (num_chunks - 1) * lanes :] = last_arr.reshape(last_steps, lanes)
+        else:
+            pad_last = np.zeros((last_steps * lanes,), dtype=np.uint8)
+            pad_last[:last_len] = last_arr
+            syms_t[:last_steps, (num_chunks - 1) * lanes :] = pad_last.reshape(last_steps, lanes)
+
+    # All intermediate values fit strictly in signed int16 for table_log <= 12 (max state/thresh = 8192 < 32767)
+    sym_base_off = (sym_offsets - freqs).astype(np.int16)
+    st_plus_l = (state_table + table_size).astype(np.int16)
+    bit_masks = ((1 << np.arange(14, dtype=np.int32)) - 1).astype(np.int16)
+    k_hi_all = k_hi_arr.astype(np.int16)[syms_t]
+    thr_all = thresh_arr.astype(np.int16)[syms_t]
+    base_all = sym_base_off[syms_t]
+
+    state = np.full((k_total,), table_size, dtype=np.int16)
+    emit_bits_t = np.zeros((max_steps, k_total), dtype=np.uint16)
+    emit_nb_t = np.zeros((max_steps, k_total), dtype=np.uint8)
+
+    full_steps = int(counts_1d.min())
+    # Partial tail steps (only if final chunk is shorter than c_size)
+    for step in range(max_steps - 1, full_steps - 1, -1):
+        idx = np.flatnonzero(step < counts_1d)
+        if idx.size == 0:
+            continue
+        st = state[idx]
+        nb = k_hi_all[step, idx] - (st < thr_all[step, idx])
+        emit_bits_t[step, idx] = st & bit_masks[nb]
+        emit_nb_t[step, idx] = nb
+        state[idx] = st_plus_l[base_all[step, idx] + (st >> nb)]
+
+    # Full-warp steps (branchless unit-stride SIMD across all K_total = num_chunks * 32 lanes simultaneously!)
+    for step in range(full_steps - 1, -1, -1):
+        nb = k_hi_all[step] - (state < thr_all[step])
+        emit_bits_t[step] = state & bit_masks[nb]
+        emit_nb_t[step] = nb
+        state = st_plus_l[base_all[step] + (state >> nb)]
+
+    emit_nb = np.ascontiguousarray(emit_nb_t.T)
+    emit_bits = np.ascontiguousarray(emit_bits_t.T)
+    init_states = (
+        np.where(counts_1d > 0, state.astype(np.int32) - table_size, 0)
+        .astype(np.int32)
+        .reshape(num_chunks, lanes)
+    )
+    lane_bits = emit_nb.sum(axis=1, dtype=np.int64)
+    total_bits = int(lane_bits.sum())
+    lane_bit_offs = (np.cumsum(lane_bits, dtype=np.int64) - lane_bits).reshape(num_chunks, lanes)
+
+    # Exact vectorized global bit-packing (`a | b == a + b` on disjoint bitfields; <= 2^32 fits exact in float64!)
+    num_words = (total_bits + 31) // 32
+    if total_bits == 0:
+        out_words = np.zeros((2,), dtype=np.uint32)
+    else:
+        nb_flat = emit_nb.reshape(-1)
+        nz = nb_flat > 0
+        nb_nz = nb_flat[nz].astype(np.int64)
+        bits_nz = emit_bits.reshape(-1)[nz].astype(np.uint64)
+        g_bit = np.cumsum(nb_nz, dtype=np.int64) - nb_nz
+        w_idx = g_bit >> 5
+        b_off = (g_bit & 31).astype(np.uint64)
+        shifted = bits_nz << b_off
+        lo32 = (shifted & np.uint64(0xFFFFFFFF)).astype(np.float64)
+        hi32 = (shifted >> np.uint64(32)).astype(np.float64)
+        w_lo = np.bincount(w_idx, weights=lo32, minlength=num_words + 2).astype(np.uint64)
+        hi_mask = hi32 > 0.0
+        if bool(hi_mask.any()):
+            w_hi = np.bincount(w_idx[hi_mask] + 1, weights=hi32[hi_mask], minlength=num_words + 2).astype(np.uint64)
+            out_words = (w_lo | w_hi).astype(np.uint32)
+        else:
+            out_words = w_lo.astype(np.uint32)
+
+    return out_words.view(np.int32), init_states, lane_bit_offs, lane_sym_counts, chunk_out_offs, total_bits, max_steps
+
+
+def _tans_encode_triton_gpu(
+    flat_u8: torch.Tensor,
+    freqs: np.ndarray,
+    state_table: np.ndarray,
+    sym_offsets: np.ndarray,
+    k_hi_arr: np.ndarray,
+    thresh_arr: np.ndarray,
+    *,
+    lanes: int,
+    table_size: int,
+    c_size: int,
+    num_chunks: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+    """2-Pass `@triton.jit` GPU parallel `(num_chunks, 32-lane)` bit-exact `tANS` encoder (zero CPU code copy!)."""
+    dev = flat_u8.device
+    n_sym = int(flat_u8.numel())
+    max_steps = (min(n_sym, c_size) + lanes - 1) // lanes
+
+    chunk_out_offs = torch.arange(num_chunks, dtype=torch.int64, device=dev) * c_size
+    c_lens = (n_sym - chunk_out_offs).clamp_max(c_size)
+    lane_ar = torch.arange(lanes, dtype=torch.int64, device=dev).unsqueeze(0)
+    lane_sym_counts = ((c_lens.unsqueeze(1) - lane_ar + lanes - 1) // lanes).clamp_min(0).to(torch.int32).contiguous()
+
+    sym_base_off_np = (sym_offsets - freqs).astype(np.int32)
+    st_tbl_t = torch.from_numpy(state_table.astype(np.int32, copy=True)).to(device=dev)
+    sym_base_t = torch.from_numpy(sym_base_off_np.copy()).to(device=dev)
+    k_hi_t = torch.from_numpy(k_hi_arr.astype(np.int32, copy=True)).to(device=dev)
+    thr_t = torch.from_numpy(thresh_arr.astype(np.int32, copy=True)).to(device=dev)
+
+    emit_packed = torch.empty((num_chunks * lanes, max_steps), dtype=torch.int32, device=dev)
+    init_states = torch.empty((num_chunks, lanes), dtype=torch.int32, device=dev)
+    lane_bit_counts = torch.empty((num_chunks, lanes), dtype=torch.int64, device=dev)
+
+    # Pass 1: Parallel reverse LIFO tANS encode across all (num_chunks, NUM_LANES) warp lanes
+    _triton_tans_encode_32way_pass1_kernel[(num_chunks,)](
+        flat_u8,
+        st_tbl_t,
+        sym_base_t,
+        k_hi_t,
+        thr_t,
+        lane_sym_counts,
+        chunk_out_offs,
+        emit_packed,
+        init_states,
+        lane_bit_counts,
+        int(max_steps),
+        int(table_size),
+        NUM_LANES=lanes,
+    )
+
+    # Exclusive GPU prefix sum -> exact global bit offsets for every (chunk, lane)
+    counts_flat = lane_bit_counts.reshape(-1)
+    cum_bits = torch.cumsum(counts_flat, dim=0)
+    total_bits = int(cum_bits[-1].item()) if int(cum_bits.numel()) > 0 else 0
+    lane_bit_offs = (cum_bits - counts_flat).reshape(num_chunks, lanes).contiguous()
+
+    num_words = (total_bits + 31) // 32
+    bitstream_i32 = torch.zeros((num_words + 2,), dtype=torch.int32, device=dev)
+    if total_bits > 0:
+        # Pass 2: Parallel register-buffered bit packing (direct interior stores, <=2 atomics/lane)
+        _triton_tans_encode_32way_pack_kernel[(num_chunks,)](
+            emit_packed,
+            lane_sym_counts,
+            lane_bit_counts,
+            lane_bit_offs,
+            bitstream_i32,
+            int(max_steps),
+            NUM_LANES=lanes,
+        )
+
+    return bitstream_i32, init_states, lane_bit_offs, lane_sym_counts, chunk_out_offs, total_bits, max_steps
+
+
+def tans_encode_e8_codes(
+    codes_u8: torch.Tensor,
+    *,
+    num_lanes: int = DEFAULT_TANS_NUM_LANES,
+    table_log: int = DEFAULT_TANS_TABLE_LOG,
+    chunk_symbols: int = 0,
+    backend: str = "auto",
+) -> PackedTANSStream:
+    """Losslessly compress `uint8` (`E8-256`) codes into a bit-exact 32-way warp-interleaved `tANS` stream.
+
+    Backends:
+      - `"auto"` (default): uses 2-pass `@triton.jit` GPU encoder on CUDA when Triton is available
+        (zero CPU copy of `codes_u8`!), else bit-exact vectorized 32-lane NumPy encoder on CPU.
+      - `"triton"`: requires CUDA tensor + Triton (raises `RuntimeError` if unavailable).
+      - `"cpu"`: forces bit-exact vectorized 32-lane NumPy CPU encoder.
+      - `"python_ref"`: forces canonical scalar pure-Python reference encoder (for parity audits).
+    """
+    if codes_u8.dtype != torch.uint8:
+        raise ValueError(f"tans_encode_e8_codes expects torch.uint8 tensor, got {codes_u8.dtype}")
+    if backend not in ("auto", "triton", "cpu", "python_ref"):
+        raise ValueError(f"Unsupported encode backend {backend!r}; expected 'auto', 'triton', 'cpu', or 'python_ref'")
+    lanes = int(num_lanes)
+    if lanes < 1 or (lanes & (lanes - 1)) != 0:
+        raise ValueError(f"num_lanes must be a power of 2 (e.g. 32), got {lanes}")
+    orig_shape = tuple(int(d) for d in codes_u8.shape)
+    n_sym = int(codes_u8.numel())
+    if n_sym == 0:
+        raise ValueError("Cannot tANS-encode an empty code tensor")
+
+    dev = codes_u8.device
+    use_triton = bool(
+        backend in ("auto", "triton")
+        and _TRITON_AVAILABLE
+        and _triton_tans_encode_32way_pass1_kernel is not None
+        and _triton_tans_encode_32way_pack_kernel is not None
+        and codes_u8.is_cuda
+    )
+    if backend == "triton" and not use_triton:
+        raise RuntimeError(
+            f"backend='triton' requested for tANS encode but unavailable (triton={_TRITON_AVAILABLE}, cuda={codes_u8.is_cuda})"
+        )
+
+    if int(chunk_symbols) > 0:
+        c_size = max(lanes, ((int(chunk_symbols) + lanes - 1) // lanes) * lanes)
+    else:
+        # 1 chunk for compact tensors <= 65,536 symbols; multi-chunk 65,536-symbol tiles for multi-SM saturation
+        c_size = 65536 if n_sym > 65536 else max(lanes, ((n_sym + lanes - 1) // lanes) * lanes)
+    num_chunks = (n_sym + c_size - 1) // c_size
+    table_size = 1 << int(table_log)
+
+    if use_triton:
+        flat_u8 = codes_u8.detach().contiguous().reshape(-1)
+        # Histogram on GPU -> only 256 ints (2 KB) copied to CPU for table construction!
+        counts = torch.bincount(flat_u8.to(torch.int32), minlength=256).to("cpu").numpy()
+        entropy = _entropy_from_counts(counts, n_sym)
+        freqs = normalize_symbol_frequencies(counts, table_log=table_log)
+        decode_u32, state_table, sym_offsets, k_hi_arr, thresh_arr = build_tans_tables(freqs, table_log=table_log)
+        bitstream_t, init_states_t, lane_bit_offs_t, lane_sym_counts_t, chunk_out_offs_t, total_bits, max_steps = (
+            _tans_encode_triton_gpu(
+                flat_u8,
+                freqs,
+                state_table,
+                sym_offsets,
+                k_hi_arr,
+                thresh_arr,
+                lanes=lanes,
+                table_size=table_size,
+                c_size=c_size,
+                num_chunks=num_chunks,
+            )
+        )
+    else:
+        flat_np = codes_u8.detach().to("cpu").contiguous().numpy().reshape(-1)
+        counts = np.bincount(flat_np, minlength=256)
+        entropy = _entropy_from_counts(counts, n_sym)
+        freqs = normalize_symbol_frequencies(counts, table_log=table_log)
+        decode_u32, state_table, sym_offsets, k_hi_arr, thresh_arr = build_tans_tables(freqs, table_log=table_log)
+        enc_fn = _tans_encode_python_ref if backend == "python_ref" else _tans_encode_numpy_vectorized
+        bitstream_np, init_states, lane_bit_offs, lane_sym_counts, chunk_out_offs, total_bits, max_steps = enc_fn(
+            flat_np,
+            freqs,
+            state_table,
+            sym_offsets,
+            k_hi_arr,
+            thresh_arr,
+            lanes=lanes,
+            table_size=table_size,
+            c_size=c_size,
+            num_chunks=num_chunks,
+        )
+        bitstream_t = torch.from_numpy(bitstream_np.copy()).to(dev)
+        init_states_t = torch.from_numpy(init_states).to(dev)
+        lane_bit_offs_t = torch.from_numpy(lane_bit_offs).to(dev)
+        lane_sym_counts_t = torch.from_numpy(lane_sym_counts).to(dev)
+        chunk_out_offs_t = torch.from_numpy(chunk_out_offs).to(dev)
+
     decode_i32_np = decode_u32.view(np.int32)
     freqs_t = torch.from_numpy(freqs.astype(np.uint16, copy=False).view(np.int16).copy())
     if hasattr(torch, "uint16"):
         freqs_t = freqs_t.view(torch.uint16)
 
-    dev = codes_u8.device
     return PackedTANSStream(
         orig_shape=orig_shape,
         num_symbols=n_sym,
@@ -418,11 +804,11 @@ def tans_encode_e8_codes(
         max_steps_per_chunk=max_steps,
         freqs_u16=freqs_t.to(dev),
         decode_table_i32=torch.from_numpy(decode_i32_np.copy()).to(dev),
-        bitstream_i32=torch.from_numpy(bitstream_np.copy()).to(dev),
-        init_states_i32=torch.from_numpy(init_states).to(dev),
-        lane_bit_offs_i64=torch.from_numpy(lane_bit_offs).to(dev),
-        lane_sym_counts_i32=torch.from_numpy(lane_sym_counts).to(dev),
-        chunk_out_offs_i64=torch.from_numpy(chunk_out_offs).to(dev),
+        bitstream_i32=bitstream_t,
+        init_states_i32=init_states_t,
+        lane_bit_offs_i64=lane_bit_offs_t,
+        lane_sym_counts_i32=lane_sym_counts_t,
+        chunk_out_offs_i64=chunk_out_offs_t,
         payload_bits=int(total_bits),
         shannon_entropy_bits_per_sym=round(entropy, 6),
     )
@@ -727,6 +1113,7 @@ def compress_e8_weight_with_tans(
     *,
     num_lanes: int = DEFAULT_TANS_NUM_LANES,
     table_log: int = DEFAULT_TANS_TABLE_LOG,
+    backend: str = "auto",
 ) -> PackedTANSE8Weight:
     """Losslessly wrap any `uint8` `PackedE8Weight` (`e8_1bit` or `e8_1p6bit`) in 32-way `tANS`.
 
@@ -737,11 +1124,13 @@ def compress_e8_weight_with_tans(
         raise ValueError(
             f"compress_e8_weight_with_tans requires uint8 packed_codes (e8_1bit/e8_1p6bit), got {pkg.packed_codes.dtype}"
         )
-    stream = tans_encode_e8_codes(pkg.packed_codes, num_lanes=num_lanes, table_log=table_log)
+    stream = tans_encode_e8_codes(pkg.packed_codes, num_lanes=num_lanes, table_log=table_log, backend=backend)
     empty_codes = torch.empty((0,), dtype=torch.uint8, device=pkg.packed_codes.device)
     dual_tans: PackedTANSE8Weight | None = None
     if pkg.dual_pkg is not None and pkg.dual_pkg.packed_codes.dtype == torch.uint8:
-        dual_tans = compress_e8_weight_with_tans(pkg.dual_pkg, num_lanes=num_lanes, table_log=table_log)
+        dual_tans = compress_e8_weight_with_tans(
+            pkg.dual_pkg, num_lanes=num_lanes, table_log=table_log, backend=backend
+        )
         tpl = replace(pkg, packed_codes=empty_codes, dual_pkg=None)
     else:
         tpl = replace(pkg, packed_codes=empty_codes)

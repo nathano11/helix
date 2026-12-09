@@ -384,3 +384,244 @@ def test_5_benchmark_triton_ast_contract_and_hygiene() -> None:
     assert empirical_shannon_entropy_bits(torch.empty((0,), dtype=torch.uint8)) == 0.0
     assert empirical_shannon_entropy_bits(torch.full((128,), 7, dtype=torch.uint8)) == 0.0
     assert abs(empirical_shannon_entropy_bits(torch.arange(256, dtype=torch.uint8)) - 8.0) < 1e-6
+
+
+def _simulate_triton_2pass_tans_encode_with_race_audit(
+    codes_u8: torch.Tensor,
+    *,
+    num_lanes: int,
+    table_log: int,
+    chunk_symbols: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Exact CPU mirror of `_triton_tans_encode_32way_pass1_impl` + `_triton_tans_encode_32way_pack_impl`.
+
+    Also mechanically audits race-freedom of Pass-2's direct-vs-atomic stores:
+      - Asserts every lane issues <= 2 `atomic_or` operations.
+      - Asserts every word written via direct `tl.store` (`is_first == 0`) is NEVER touched by any other lane!
+    """
+    flat_np = codes_u8.detach().to("cpu").contiguous().numpy().reshape(-1)
+    n_sym = int(flat_np.size)
+    lanes = int(num_lanes)
+    table_size = 1 << int(table_log)
+    if int(chunk_symbols) > 0:
+        c_size = max(lanes, ((int(chunk_symbols) + lanes - 1) // lanes) * lanes)
+    else:
+        c_size = 65536 if n_sym > 65536 else max(lanes, ((n_sym + lanes - 1) // lanes) * lanes)
+    num_chunks = (n_sym + c_size - 1) // c_size
+    max_steps = (min(n_sym, c_size) + lanes - 1) // lanes
+
+    counts = np.bincount(flat_np, minlength=256)
+    freqs = normalize_symbol_frequencies(counts, table_log=table_log)
+    _, state_table, sym_offsets, k_hi_arr, thresh_arr = build_tans_tables(freqs, table_log=table_log)
+    sym_base_off = (sym_offsets - freqs).astype(np.int64)
+
+    chunk_out_offs = np.arange(num_chunks, dtype=np.int64) * c_size
+    c_lens = np.minimum(c_size, n_sym - chunk_out_offs)
+    lane_ar = np.arange(lanes, dtype=np.int64)[None, :]
+    lane_sym_counts = np.maximum(0, (c_lens[:, None] - lane_ar + lanes - 1) // lanes).astype(np.int32)
+
+    # Pass 1: Parallel reverse LIFO tANS encode
+    emit_packed = np.zeros((num_chunks * lanes, max_steps), dtype=np.int32)
+    init_states = np.zeros((num_chunks, lanes), dtype=np.int32)
+    lane_bit_counts = np.zeros((num_chunks, lanes), dtype=np.int64)
+
+    for cid in range(num_chunks):
+        c_base = int(chunk_out_offs[cid])
+        for lane in range(lanes):
+            l_idx = cid * lanes + lane
+            l_len = int(lane_sym_counts[cid, lane])
+            state = int(table_size)
+            l_bits = 0
+            for r_step in range(max_steps):
+                step = (max_steps - 1) - r_step
+                if 0 <= step < l_len:
+                    s = int(flat_np[c_base + step * lanes + lane])
+                    k_hi = int(k_hi_arr[s])
+                    thr = int(thresh_arr[s])
+                    nb = k_hi - (1 if state < thr else 0)
+                    bits = state & ((1 << nb) - 1)
+                    y = state >> nb
+                    state = int(state_table[int(sym_base_off[s]) + y]) + table_size
+                    packed_val = bits | (nb << 16)
+                    assert 0 <= packed_val < (1 << 31), f"packed_val must fit non-negative int32: {packed_val}"
+                    emit_packed[l_idx, step] = packed_val
+                    l_bits += nb
+            init_states[cid, lane] = (state - table_size) if l_len > 0 else 0
+            lane_bit_counts[cid, lane] = l_bits
+
+    # Exclusive prefix sum
+    counts_flat = lane_bit_counts.reshape(-1)
+    cum_bits = np.cumsum(counts_flat, dtype=np.int64)
+    total_bits = int(cum_bits[-1]) if cum_bits.size > 0 else 0
+    lane_bit_offs = (cum_bits - counts_flat).reshape(num_chunks, lanes)
+
+    # Pass 2: Parallel register-buffered packing with strict direct-vs-atomic race audit
+    num_words = (total_bits + 31) // 32
+    bitstream_u32 = np.zeros((num_words + 2,), dtype=np.uint32)
+    word_direct_owners: dict[int, set[int]] = {}
+    word_all_writers: dict[int, set[int]] = {}
+
+    if total_bits > 0:
+        for cid in range(num_chunks):
+            for lane in range(lanes):
+                l_idx = cid * lanes + lane
+                l_len = int(lane_sym_counts[cid, lane])
+                l_tot = int(lane_bit_counts[cid, lane])
+                start_bit = int(lane_bit_offs[cid, lane])
+                has_bits = l_tot > 0
+                cur_w = start_bit >> 5
+                acc_bits = start_bit & 31
+                acc = 0
+                is_first = 1
+                atomic_ops = 0
+
+                for step in range(max_steps):
+                    if has_bits and step < l_len:
+                        packed = int(emit_packed[l_idx, step])
+                        bits = packed & 0xFFFF
+                        nb = (packed >> 16) & 0x0F
+                        acc |= bits << acc_bits
+                        acc_bits += nb
+                        assert acc_bits <= 43 and acc < (1 << 44), "acc must never touch int64 sign bit"
+                        if acc_bits >= 32:
+                            word32 = np.uint32(acc & 0xFFFFFFFF)
+                            assert 0 <= cur_w < num_words, f"OOB word write {cur_w} >= {num_words}"
+                            word_all_writers.setdefault(cur_w, set()).add(l_idx)
+                            if is_first != 0:
+                                bitstream_u32[cur_w] |= word32
+                                atomic_ops += 1
+                            else:
+                                bitstream_u32[cur_w] = word32
+                                word_direct_owners.setdefault(cur_w, set()).add(l_idx)
+                            acc >>= 32
+                            acc_bits -= 32
+                            cur_w += 1
+                            is_first = 0
+
+                if has_bits and acc_bits > 0:
+                    assert 0 <= cur_w < num_words, f"OOB tail write {cur_w} >= {num_words}"
+                    bitstream_u32[cur_w] |= np.uint32(acc & 0xFFFFFFFF)
+                    word_all_writers.setdefault(cur_w, set()).add(l_idx)
+                    atomic_ops += 1
+
+                assert atomic_ops <= 2, f"Lane {l_idx} exceeded 2 atomics ({atomic_ops})"
+
+    # Race-freedom theorem: any word written by direct `tl.store` MUST have strictly 1 total writer!
+    for w_idx, direct_set in word_direct_owners.items():
+        all_set = word_all_writers[w_idx]
+        assert len(direct_set) == 1 and all_set == direct_set, (
+            f"Data race on word {w_idx}: direct={direct_set}, all={all_set}"
+        )
+    # 2 trailing zero pad words must remain strictly untouched
+    assert int(bitstream_u32[-1]) == 0 and int(bitstream_u32[-2]) == 0
+
+    return bitstream_u32.view(np.int32), init_states, lane_bit_offs, total_bits
+
+
+def test_6_parallel_tans_encoder_bit_exact_parity_triton_sim_and_ast() -> None:
+    """Prove 100% bit-exact parity across vectorized NumPy CPU, 2-pass Triton GPU simulator, and Python ref."""
+    rng = np.random.default_rng(202609)
+
+    # Mixed zero-bit & non-zero-bit sibling lanes (1000 copies of sym 0 + 1 copy of sym 1)
+    ultra_skew = np.zeros((1001,), dtype=np.uint8)
+    ultra_skew[17] = 1
+    ultra_skew[513] = 2
+
+    cases: list[tuple[str, torch.Tensor, int, int, int]] = [
+        ("const_len1_l32", torch.tensor([240], dtype=torch.uint8), 32, 10, 0),
+        ("const_len513_l32", torch.full((513,), 240, dtype=torch.uint8), 32, 10, 0),
+        ("short_17_lt_32lanes", torch.from_numpy(rng.integers(0, 256, size=(17,), dtype=np.uint8)), 32, 10, 0),
+        ("binary_skew_31_l32", torch.from_numpy((rng.random(31) < 0.15).astype(np.uint8) * 17), 32, 10, 0),
+        ("binary_skew_32_l32", torch.from_numpy((rng.random(32) < 0.08).astype(np.uint8) * 99), 32, 10, 0),
+        ("binary_skew_33_l32", torch.from_numpy((rng.random(33) < 0.25).astype(np.uint8) * 255), 32, 10, 0),
+        ("ultra_skew_mixed_zero_bit_lanes", torch.from_numpy(ultra_skew), 32, 10, 256),
+        ("all_256_exact_log8_l8", torch.arange(256, dtype=torch.uint8), 8, 8, 64),
+        ("all_256_log12_multichunk_l32", torch.from_numpy(rng.integers(0, 256, size=(32, 41), dtype=np.uint8)), 32, 12, 256),
+        ("single_lane_log10", torch.from_numpy(np.minimum(255, rng.zipf(1.9, size=(300,)) - 1).astype(np.uint8)), 1, 10, 128),
+        (
+            "zipf_multichunk_l32",
+            torch.from_numpy(np.minimum(255, rng.zipf(1.8, size=(48, 64)) - 1).astype(np.uint8)),
+            32,
+            10,
+            512,
+        ),
+        (
+            "partial_tail_multichunk_65601",
+            torch.from_numpy(np.minimum(255, rng.zipf(1.8, size=(65601,)) - 1).astype(np.uint8)),
+            32,
+            10,
+            0,
+        ),
+        (
+            "exact_two_chunks_131072",
+            torch.from_numpy(np.minimum(255, rng.zipf(1.75, size=(512, 256)) - 1).astype(np.uint8)),
+            32,
+            10,
+            0,
+        ),
+    ]
+
+    for name, codes, lanes, t_log, c_syms in cases:
+        s_ref = tans_encode_e8_codes(codes, num_lanes=lanes, table_log=t_log, chunk_symbols=c_syms, backend="python_ref")
+        s_cpu = tans_encode_e8_codes(codes, num_lanes=lanes, table_log=t_log, chunk_symbols=c_syms, backend="cpu")
+
+        # 100% bit-for-bit parity across every stream field!
+        assert torch.equal(s_cpu.bitstream_i32, s_ref.bitstream_i32), f"{name}: bitstream mismatch"
+        assert torch.equal(s_cpu.init_states_i32, s_ref.init_states_i32), f"{name}: init_states mismatch"
+        assert torch.equal(s_cpu.lane_bit_offs_i64, s_ref.lane_bit_offs_i64), f"{name}: lane_bit_offs mismatch"
+        assert torch.equal(s_cpu.lane_sym_counts_i32, s_ref.lane_sym_counts_i32), f"{name}: lane_sym_counts mismatch"
+        assert torch.equal(s_cpu.chunk_out_offs_i64, s_ref.chunk_out_offs_i64), f"{name}: chunk_out_offs mismatch"
+        assert torch.equal(s_cpu.freqs_u16, s_ref.freqs_u16), f"{name}: freqs_u16 mismatch"
+        assert torch.equal(s_cpu.decode_table_i32, s_ref.decode_table_i32), f"{name}: decode_table mismatch"
+        assert s_cpu.payload_bits == s_ref.payload_bits, f"{name}: payload_bits mismatch"
+        assert s_cpu.max_steps_per_chunk == s_ref.max_steps_per_chunk, f"{name}: max_steps mismatch"
+        assert s_cpu.num_chunks == s_ref.num_chunks, f"{name}: num_chunks mismatch"
+        assert s_cpu.shannon_entropy_bits_per_sym == s_ref.shannon_entropy_bits_per_sym, f"{name}: entropy mismatch"
+
+        decoded = tans_decode_e8_codes(s_cpu, backend="cpu")
+        assert torch.equal(decoded, codes), f"{name}: roundtrip decode error"
+
+        # Verify exact 2-pass Triton GPU kernel algorithm & race-freedom on all smaller/medium cases
+        if codes.numel() <= 4096:
+            sim_bs, sim_init, sim_offs, sim_bits = _simulate_triton_2pass_tans_encode_with_race_audit(
+                codes, num_lanes=lanes, table_log=t_log, chunk_symbols=c_syms
+            )
+            assert np.array_equal(sim_bs, s_ref.bitstream_i32.numpy()), f"{name}: Triton sim bitstream mismatch"
+            assert np.array_equal(sim_init, s_ref.init_states_i32.numpy()), f"{name}: Triton sim init_states mismatch"
+            assert np.array_equal(sim_offs, s_ref.lane_bit_offs_i64.numpy()), f"{name}: Triton sim lane_bit_offs mismatch"
+            assert sim_bits == s_ref.payload_bits, f"{name}: Triton sim payload_bits mismatch"
+
+    # compress_e8_weight_with_tans backend forwarding parity (including dual_pkg!)
+    g = torch.Generator(device="cpu").manual_seed(2026)
+    w_small = torch.randn((32, 128), generator=g) * 0.2
+    pkg_dual = ActivationWeightedE8Compressor.compress(
+        w_small, mode="e8_1bit", zero_tile_skip_ratio=0.3, dual_lattice_mode="e8_1bit", seed=2026
+    )
+    tw_ref = compress_e8_weight_with_tans(pkg_dual, backend="python_ref")
+    tw_cpu = compress_e8_weight_with_tans(pkg_dual, backend="cpu")
+    assert torch.equal(tw_cpu.tans_stream.bitstream_i32, tw_ref.tans_stream.bitstream_i32)
+    assert tw_cpu.dual_tans is not None and tw_ref.dual_tans is not None
+    assert torch.equal(tw_cpu.dual_tans.tans_stream.bitstream_i32, tw_ref.dual_tans.tans_stream.bitstream_i32)
+
+    # Fail-closed backend guards on CPU without touching CUDA
+    probe = torch.zeros((64,), dtype=torch.uint8)
+    with pytest.raises(RuntimeError):
+        tans_encode_e8_codes(probe, backend="triton")
+    with pytest.raises(ValueError):
+        tans_encode_e8_codes(probe, backend="invalid_backend")
+
+    # Static AST audit of BOTH new `@triton.jit` 2-pass encoder kernels (int64 safety, zero hasattr)
+    src_path = Path(__file__).resolve().parents[1] / "qwen_learning" / "tans_lattice_codec.py"
+    src_text = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src_text)
+    fns = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    for kname in ("_triton_tans_encode_32way_pass1_impl", "_triton_tans_encode_32way_pack_impl"):
+        assert kname in fns, f"Missing @triton.jit kernel {kname}"
+        ksrc = ast.get_source_segment(src_text, fns[kname]) or ""
+        assert "tl.int64" in ksrc, f"{kname} must use tl.int64 pointer arithmetic"
+        assert "tl.zeros((), dtype=tl.int64)" in ksrc, f"{kname} must promote runtime ints via tl.zeros((), dtype=tl.int64)"
+        assert "NUM_LANES: tl.constexpr" in ksrc, f"{kname} must declare NUM_LANES: tl.constexpr"
+        assert "hasattr(" not in ksrc, f"{kname} must not call hasattr() inside @triton.jit"
+    pack_src = ast.get_source_segment(src_text, fns["_triton_tans_encode_32way_pack_impl"]) or ""
+    assert "tl.atomic_or" in pack_src and "tl.store" in pack_src
+

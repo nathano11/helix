@@ -24,13 +24,16 @@ from qwen_learning.blackwell_trainer_turbo import (
     ChunkedVocabCrossEntropy,
     E8StraightThroughLinear,
     StaticCUDAGraphStep,
+    TritonE8CompressedLinear,
     _BenchMiniBackbone,
     blackwell_precision_context,
     chunked_cross_entropy,
     convert_linear_to_e8_ste,
     convert_linear_to_fp8,
+    convert_linear_to_triton_e8,
     detect_blackwell_turbo_capabilities,
     estimate_chunked_ce_vram,
+    estimate_compressed_native_training_memory,
     is_fp8_scaled_mm_eligible,
     main as turbo_cli_main,
     masked_mean_pool,
@@ -40,7 +43,7 @@ from qwen_learning.blackwell_trainer_turbo import (
     polar_express_orthogonalize,
     run_turbo_benchmark,
 )
-from qwen_learning.e8_lattice_compressor import E8LatticeLinear
+from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, E8LatticeLinear
 from qwen_learning.unified_omni_model import UnifiedOmniBrainModel, UnifiedOmniConfig
 
 
@@ -604,3 +607,133 @@ def test_e8_straight_through_linear_qat_so8_cayley_and_export() -> None:
     assert not isinstance(net.tiny_skip, E8StraightThroughLinear)
     assert not isinstance(net.lm_head, E8StraightThroughLinear)
     assert convert_linear_to_e8_ste(net, min_dim=32, exclude_names=("lm_head", "embed"), cayley_rank=4) == 0
+
+
+def test_triton_e8_compressed_linear_zero_dense_training_with_muon_and_liger_ce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(542)
+
+    # 1. Step-0 exact preservation vs E8LatticeLinear & ZERO dense (M, N) weight buffers/params!
+    base = nn.Linear(64, 48, bias=True)
+    pkg = ActivationWeightedE8Compressor.compress(base.weight.detach(), mode="e8_2bit", tower_rank=0, seed=2026)
+    e8_ref = E8LatticeLinear(pkg, bias=base.bias)
+    comp = TritonE8CompressedLinear.from_packed_e8(
+        pkg,
+        bias=base.bias,
+        tower_rank=4,
+        cayley_rank=4,
+        use_local_so8=True,
+        apply_rmsnorm=False,
+    )
+    x_probe = torch.randn(4, 64)
+    with torch.no_grad():
+        y_ref = e8_ref(x_probe)
+        y_step0 = comp(x_probe)
+    assert float((y_step0 - y_ref).abs().max().item()) < 1e-5
+
+    # Confirm ZERO dense (M, N) float parameter or buffer exists anywhere inside TritonE8CompressedLinear!
+    for p_name, p in comp.named_parameters():
+        assert p.numel() < 64 * 48, f"Dense weight parameter leaked in {p_name}: {tuple(p.shape)}"
+    mem = comp.memory_footprint_summary()
+    assert mem["frozen_e8_bytes"] < mem["dense_bf16_weight_bytes"] * 0.25
+    assert mem["training_ram_savings_x"] > 2.0
+
+    # 2. Forbid ActivationWeightedE8Compressor.dequantize during ALL forward/backward/training steps!
+    def _forbid_dequant(*_a: object, **_kw: object) -> torch.Tensor:
+        raise AssertionError("Dense dequantize() must NEVER be called during compressed-native training!")
+
+    monkeypatch.setattr(ActivationWeightedE8Compressor, "dequantize", classmethod(_forbid_dequant))
+
+    # Non-multiple-of-8 width + fused RMSNorm + BF16 autocast: all adapters get exact finite non-zero grads!
+    lin_odd = nn.Linear(29, 20, bias=True)
+    comp_odd = TritonE8CompressedLinear.from_linear(
+        lin_odd,
+        mode="e8_1p6bit",
+        tower_rank=4,
+        cayley_rank=4,
+        use_local_so8=True,
+        apply_rmsnorm=True,
+    )
+    x_odd = torch.randn(6, 29, requires_grad=True)
+    t_odd = torch.randn(6, 20)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        y_odd = comp_odd(x_odd)
+        loss_odd = F.mse_loss(y_odd.float(), t_odd)
+    loss_odd.backward()
+    assert x_odd.grad is not None and torch.isfinite(x_odd.grad).all() and float(x_odd.grad.abs().max().item()) > 0.0
+    assert comp_odd.u_tower is not None and comp_odd.u_tower.grad is not None and float(comp_odd.u_tower.grad.abs().max().item()) > 0.0
+    assert comp_odd.so8_raw is not None and comp_odd.so8_raw.grad is not None and float(comp_odd.so8_raw.grad.abs().max().item()) > 0.0
+    assert comp_odd.cayley_rotor is not None and comp_odd.cayley_rotor.v_param.grad is not None
+    assert float(comp_odd.cayley_rotor.v_param.grad.abs().max().item()) > 0.0
+    assert comp_odd.norm_weight is not None and comp_odd.norm_weight.grad is not None and float(comp_odd.norm_weight.grad.abs().max().item()) > 0.0
+    assert comp_odd.bias is not None and comp_odd.bias.grad is not None and float(comp_odd.bias.grad.abs().max().item()) > 0.0
+
+    # 3. End-to-End Compressed-Native LM Training: convert_linear_to_triton_e8 + BlackwellMuonAdamWHybrid + Liger CE!
+    lm = _BenchMiniBackbone(vocab_size=128, d_model=64, n_layers=2, n_heads=4)
+    n_conv = convert_linear_to_triton_e8(
+        lm,
+        min_dim=32,
+        exclude_names=("lm_head", "embed"),
+        mode="e8_2bit",
+        tower_rank=4,
+        cayley_rank=4,
+        use_local_so8=True,
+    )
+    assert n_conv == 8  # 2 layers x (qkv, proj, mlp_up, mlp_dn)
+    assert not isinstance(lm.lm_head, TritonE8CompressedLinear)
+    assert convert_linear_to_triton_e8(lm, min_dim=32, exclude_names=("lm_head", "embed")) == 0
+
+    opt = BlackwellMuonAdamWHybrid.from_module(lm, muon_lr=2e-2, adamw_lr=5e-3)
+    ids = torch.randint(0, 128, (2, 16))
+    losses: list[float] = []
+    for _ in range(8):
+        opt.zero_grad(set_to_none=True)
+        out = lm(inputs_embeds=lm.embed_tokens(ids), labels=None)
+        loss = chunked_cross_entropy(
+            out["hidden_states"],
+            lm.lm_head.weight,
+            ids,
+            chunk_size=8,
+            vocab_tile_size=32,
+            shift_labels=True,
+            backend="liger_pytorch",
+        )
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.detach().item()))
+    assert losses[-1] < losses[0], f"Expected compressed-native training loss drop, got {losses[0]} -> {losses[-1]}"
+
+    # Verify orthogonality & state_dict round-trip across every converted TritonE8CompressedLinear
+    for mod in lm.modules():
+        if isinstance(mod, TritonE8CompressedLinear):
+            om = mod.orthogonality_metrics()
+            assert om["so8_orthogonality_err"] < 1e-5
+            assert om["cayley_orthogonality_err"] < 1e-5
+    sd = lm.state_dict()
+    lm.load_state_dict(sd)
+
+    # 4. Offline merge_and_recompress_e8 export (after lifting dequantize guard)
+    monkeypatch.undo()
+    exported = comp.merge_and_recompress_e8(mode="e8_2bit", tower_rank=4)
+    assert isinstance(exported, E8LatticeLinear)
+    with torch.no_grad():
+        cos_exp = float(F.cosine_similarity(comp(x_probe).reshape(-1), exported(x_probe).reshape(-1), dim=0).item())
+    assert cos_exp > 0.90
+
+    # 5. Honest Qwen4-35B-A3B compressed-native training RAM budget (~100+ GiB -> ~18-22 GiB, fits RTX 5090!)
+    ram = estimate_compressed_native_training_memory(
+        total_params_b=35.0,
+        unquantized_params_b=1.5,
+        e8_bits_per_weight=2.04,
+        trainable_adapter_params_b=0.60,
+        batch_size=12,
+        seq_len=512,
+        vocab_size=248_320,
+        ce_chunk_size=128,
+    )
+    assert 15.0 <= ram["total_compressed_native_gib"] <= 24.0
+    assert ram["dense_bf16_baseline_gib"] >= 90.0
+    assert ram["ram_reduction_x"] >= 4.0
+    assert ram["fits_rtx_5090_32gb"] is True
+    assert ram["spark_128gb_headroom_gib"] >= 95.0

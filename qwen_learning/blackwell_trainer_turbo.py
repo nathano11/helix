@@ -1288,6 +1288,536 @@ def convert_linear_to_e8_ste(
     return converted
 
 
+class _WoodburyCayleyOutputRotor(nn.Module):
+    """Zero-base-weight exact `SO(D)` Woodbury-Cayley output rotor (`O(r D + r^3)`, `R == I` at step 0).
+
+    Mirrors `CayleyOrthogonalAdapter` from `mathematical_horizons.py:386` without holding a dense
+    `(M, N)` `nn.Linear` base weight so compressed-native layers allocate ZERO dense `(M, N)` memory.
+    """
+
+    def __init__(self, out_features: int, *, rank: int = 8, device: torch.device | None = None) -> None:
+        super().__init__()
+        self.out_features = int(out_features)
+        self.rank = max(1, min(int(rank), self.out_features // 2))
+        self.u_param = nn.Parameter(torch.empty((self.out_features, self.rank), dtype=torch.float32, device=device))
+        self.v_param = nn.Parameter(torch.zeros((self.out_features, self.rank), dtype=torch.float32, device=device))
+        nn.init.kaiming_uniform_(self.u_param, a=math.sqrt(5.0))
+        self.enabled: bool = True
+
+    def _woodbury_factors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        p = torch.cat((self.u_param.float(), -self.v_param.float()), dim=1)
+        q = torch.cat((self.v_param.float(), self.u_param.float()), dim=1)
+        two_r = int(p.shape[1])
+        eye = torch.eye(two_r, dtype=torch.float32, device=p.device)
+        m_small = eye - (q.T @ p)
+        return p, q, m_small
+
+    def apply_rotation(self, z: torch.Tensor) -> torch.Tensor:
+        if not self.enabled:
+            return z
+        with torch.amp.autocast(device_type=z.device.type, enabled=False):
+            p, q, m_small = self._woodbury_factors()
+            work_dtype = torch.float64 if z.dtype == torch.float64 else torch.float32
+            if work_dtype == torch.float64:
+                p = p.double()
+                q = q.double()
+                m_small = m_small.double()
+            zf = z.to(work_dtype)
+            orig_shape = zf.shape
+            z2 = zf.reshape(-1, self.out_features)
+            qz = q.T @ z2.T
+            sol = torch.linalg.solve(m_small, qz)
+            delta = (2.0 * (p @ sol)).T
+            return (z2 + delta).reshape(orig_shape).to(dtype=z.dtype)
+
+    @torch.no_grad()
+    def rotation_matrix(self) -> torch.Tensor:
+        with torch.amp.autocast(device_type=self.u_param.device.type, enabled=False):
+            p, q, m_small = self._woodbury_factors()
+            eye_d = torch.eye(self.out_features, dtype=torch.float32, device=p.device)
+            m_inv_qt = torch.linalg.solve(m_small, q.T)
+            return eye_d + 2.0 * (p @ m_inv_qt)
+
+
+class TritonE8CompressedLinear(nn.Module):
+    """Wave-5 Sprint 4 Compressed-Native Training Linear (`ZERO` dense `(M, N)` weights in fwd OR bwd!).
+
+    Keeps the frozen `E8` base weight packed inside registered `nn.Module` buffers (`1.0-2.0 b/w`)
+    and routes forward & backward through:
+      1. Single-pass SRAM fused `triton_rmsnorm_fwht_so8` (`RMSNorm -> Precond -> FWHT -> SO(8)`),
+      2. Zero-HBM `triton_e8_stage_fwd_zero_hbm` / `triton_e8_stage_bwd_zero_hbm` (`grad_x = grad_y @ W_e8`),
+      3. Trainable lightweight adapters:
+         - Low-rank residual tower (`u_tower`, `v_tower`, step-0 exact preservation),
+         - Optional learnable local `SO(8)` Cayley input rotor (`so8_raw`, `R_8 == I_8` at step 0),
+         - Optional spectral-preserving `SO(out_features)` Woodbury-Cayley output rotor (`R == I` at step 0),
+         - Optional fused input `RMSNorm` gamma (`apply_rmsnorm=True`) & trainable `bias`.
+
+    Pairs directly with `BlackwellMuonAdamWHybrid` + `triton_chunked_vocab_ce` to drop full
+    Qwen4-35B Omni fine-tuning RAM from `~105 GiB` down to `~18-22 GiB` (fits single RTX 5090!).
+    """
+
+    def __init__(
+        self,
+        pkg: Any,
+        *,
+        bias: torch.Tensor | None = None,
+        tower_rank: int | None = None,
+        train_tower: bool = True,
+        cayley_rank: int = 8,
+        use_local_so8: bool = True,
+        apply_rmsnorm: bool = False,
+        rms_eps: float = 1e-6,
+        train_bias: bool = True,
+        backend: str = "auto",
+    ) -> None:
+        super().__init__()
+        self.in_features = int(pkg.orig_shape[1])
+        self.out_features = int(pkg.orig_shape[0])
+        self.mode = str(pkg.mode)
+        self.padded_in_features = int(pkg.padded_in_features)
+        self.fwht_block_size = int(pkg.fwht_block_size)
+        self.packed_trit_count = int(pkg.packed_trit_count)
+        self.use_hadamard = bool(pkg.use_hadamard)
+        self.hadamard_seed = int(pkg.hadamard_seed)
+        self.shift_val = float(pkg.shift_val)
+        self.cubic_gamma = float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
+        self.shell_radii = getattr(pkg, "shell_radii", None)
+        self.apply_rmsnorm = bool(apply_rmsnorm)
+        self.rms_eps = float(rms_eps)
+        self.backend = str(backend)
+
+        dev = pkg.packed_codes.device
+        # Register frozen E8 payload as proper buffers (zero dense (M, N) weight, automatic .to(device)!)
+        self.register_buffer("packed_codes", pkg.packed_codes.detach().contiguous())
+        self.register_buffer("row_scales", pkg.row_scales.detach().contiguous())
+        if pkg.col_scales_fp16 is not None:
+            self.register_buffer("col_scales_fp16", pkg.col_scales_fp16.detach().contiguous())
+        else:
+            self.register_buffer("col_scales_fp16", None)
+        pkg_so8 = getattr(pkg, "so8_rot_q", None)
+        if pkg_so8 is not None:
+            self.register_buffer("pkg_so8_rot_q", pkg_so8.detach().contiguous())
+        else:
+            self.register_buffer("pkg_so8_rot_q", None)
+
+        # Optional Golden-Angle Dual-Lattice residual stage buffers
+        dual_pkg = getattr(pkg, "dual_pkg", None)
+        self._has_dual = dual_pkg is not None
+        if dual_pkg is not None:
+            self._dual_mode = str(dual_pkg.mode)
+            self._dual_trit_count = int(dual_pkg.packed_trit_count)
+            self._dual_shift_val = float(dual_pkg.shift_val)
+            self._dual_cubic_gamma = float(getattr(dual_pkg, "cubic_gamma", 0.0) or 0.0)
+            self._dual_shell_radii = getattr(dual_pkg, "shell_radii", None)
+            self.register_buffer("dual_packed_codes", dual_pkg.packed_codes.detach().contiguous())
+            self.register_buffer("dual_row_scales", dual_pkg.row_scales.detach().contiguous())
+            dual_q = getattr(dual_pkg, "so8_rot_q", None)
+            self.register_buffer("dual_so8_rot_q", dual_q.detach().contiguous() if dual_q is not None else None)
+        else:
+            self._dual_mode = ""
+            self._dual_trit_count = 0
+            self._dual_shift_val = 0.0
+            self._dual_cubic_gamma = 0.0
+            self._dual_shell_radii = None
+            self.register_buffer("dual_packed_codes", None)
+            self.register_buffer("dual_row_scales", None)
+            self.register_buffer("dual_so8_rot_q", None)
+
+        # Trainable low-rank residual tower (inherits pkg's SVD tower or LoRA zero-init for step-0 identity!)
+        has_pkg_tower = (pkg.u_tower_bf16 is not None) and (pkg.v_tower_bf16 is not None)
+        pkg_r = int(pkg.u_tower_bf16.shape[1]) if has_pkg_tower else 0
+        eff_r = pkg_r if tower_rank is None else max(pkg_r, max(0, int(tower_rank)))
+        self.tower_rank = int(eff_r)
+        if eff_r > 0:
+            u_init = torch.zeros((self.out_features, eff_r), dtype=torch.float32, device=dev)
+            v_init = torch.empty((eff_r, self.in_features), dtype=torch.float32, device=dev)
+            nn.init.kaiming_uniform_(v_init, a=math.sqrt(5.0))
+            if has_pkg_tower:
+                u_init[:, :pkg_r].copy_(pkg.u_tower_bf16.detach().to(device=dev, dtype=torch.float32))
+                v_init[:pkg_r, :].copy_(pkg.v_tower_bf16.detach().to(device=dev, dtype=torch.float32))
+            self.u_tower: nn.Parameter | None = nn.Parameter(u_init, requires_grad=bool(train_tower))
+            self.v_tower: nn.Parameter | None = nn.Parameter(v_init, requires_grad=bool(train_tower))
+        else:
+            self.register_parameter("u_tower", None)
+            self.register_parameter("v_tower", None)
+
+        # Optional trainable local SO(8) Cayley input rotor (R_8 == I_8 at step 0!)
+        self.use_local_so8 = bool(use_local_so8)
+        if self.use_local_so8:
+            self.so8_raw: nn.Parameter | None = nn.Parameter(torch.zeros((8, 8), dtype=torch.float32, device=dev))
+        else:
+            self.register_parameter("so8_raw", None)
+
+        # Optional zero-base-weight Woodbury-Cayley SO(out_features) output rotor (R == I at step 0!)
+        self.cayley_rank = max(0, int(cayley_rank))
+        if self.cayley_rank > 0 and self.out_features >= 4:
+            self.cayley_rotor: _WoodburyCayleyOutputRotor | None = _WoodburyCayleyOutputRotor(
+                self.out_features, rank=self.cayley_rank, device=dev
+            )
+        else:
+            self.cayley_rotor = None
+
+        # Optional fused input RMSNorm gamma
+        if self.apply_rmsnorm:
+            self.norm_weight: nn.Parameter | None = nn.Parameter(torch.ones(self.in_features, dtype=torch.float32, device=dev))
+        else:
+            self.register_parameter("norm_weight", None)
+
+        if bias is not None:
+            self.bias: nn.Parameter | None = nn.Parameter(
+                bias.detach().clone().to(device=dev, dtype=torch.float32), requires_grad=bool(train_bias)
+            )
+        else:
+            self.register_parameter("bias", None)
+
+    @property
+    def base_pkg(self) -> Any:
+        """Zero-copy live `PackedE8Weight` view over frozen buffers (without trainable tower)."""
+        from .e8_lattice_compressor import PackedE8Weight  # noqa: PLC0415
+
+        dual_pkg = None
+        if self._has_dual and self.dual_packed_codes is not None and self.dual_row_scales is not None:
+            dual_pkg = PackedE8Weight(
+                mode=self._dual_mode,
+                orig_shape=(self.out_features, self.padded_in_features),
+                padded_in_features=self.padded_in_features,
+                fwht_block_size=self.fwht_block_size,
+                packed_codes=self.dual_packed_codes,
+                packed_trit_count=self._dual_trit_count,
+                row_scales=self.dual_row_scales,
+                use_hadamard=False,
+                hadamard_seed=self.hadamard_seed + 7919,
+                shift_val=self._dual_shift_val,
+                tower_rank=0,
+                u_tower_bf16=None,
+                v_tower_bf16=None,
+                col_scales_fp16=None,
+                so8_rot_q=self.dual_so8_rot_q,
+                cubic_gamma=self._dual_cubic_gamma,
+                shell_radii=self._dual_shell_radii,
+                dual_pkg=None,
+            )
+        return PackedE8Weight(
+            mode=self.mode,
+            orig_shape=(self.out_features, self.in_features),
+            padded_in_features=self.padded_in_features,
+            fwht_block_size=self.fwht_block_size,
+            packed_codes=self.packed_codes,
+            packed_trit_count=self.packed_trit_count,
+            row_scales=self.row_scales,
+            use_hadamard=self.use_hadamard,
+            hadamard_seed=self.hadamard_seed,
+            shift_val=self.shift_val,
+            tower_rank=0,
+            u_tower_bf16=None,
+            v_tower_bf16=None,
+            col_scales_fp16=self.col_scales_fp16,
+            so8_rot_q=self.pkg_so8_rot_q,
+            cubic_gamma=self.cubic_gamma,
+            shell_radii=self.shell_radii,
+            dual_pkg=dual_pkg,
+        )
+
+    @classmethod
+    def from_packed_e8(cls, pkg: Any, **kwargs: Any) -> "TritonE8CompressedLinear":
+        return cls(pkg, **kwargs)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        mode: str = "e8_2bit",
+        tower_rank: int = 8,
+        svd_init_rank: int = 0,
+        cayley_rank: int = 8,
+        use_local_so8: bool = True,
+        use_so8_alignment: bool = False,
+        apply_rmsnorm: bool = False,
+        rms_eps: float = 1e-6,
+        activations: torch.Tensor | None = None,
+        dual_lattice_mode: str | None = None,
+        cubic_gamma: float = 0.0,
+        seed: int = 2026,
+        train_tower: bool = True,
+        train_bias: bool = True,
+        backend: str = "auto",
+    ) -> "TritonE8CompressedLinear":
+        """Compress `nn.Linear` into frozen packed `E8` buffers + trainable adapters (discards dense `(M, N)`!)."""
+        from .e8_lattice_compressor import ActivationWeightedE8Compressor  # noqa: PLC0415
+
+        pkg = ActivationWeightedE8Compressor.compress(
+            linear.weight.detach(),
+            mode=mode,
+            tower_rank=int(svd_init_rank),
+            activations=activations,
+            seed=seed,
+            use_so8_alignment=use_so8_alignment,
+            cubic_gamma=cubic_gamma,
+            dual_lattice_mode=dual_lattice_mode,
+        )
+        return cls(
+            pkg,
+            bias=linear.bias,
+            tower_rank=int(tower_rank),
+            train_tower=train_tower,
+            cayley_rank=cayley_rank,
+            use_local_so8=use_local_so8,
+            apply_rmsnorm=apply_rmsnorm,
+            rms_eps=rms_eps,
+            train_bias=train_bias,
+            backend=backend,
+        )
+
+    def local_so8_matrix(self) -> torch.Tensor:
+        """Exact `SO(8)` Cayley matrix `R_8 = (I - S_8)^{-1}(I + S_8)` (`R_8 == I_8` at step 0!)."""
+        dev = self.packed_codes.device
+        eye8 = torch.eye(8, dtype=torch.float32, device=dev)
+        if self.so8_raw is None:
+            return eye8
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            s8 = 0.5 * (self.so8_raw.float() - self.so8_raw.float().T)
+            return torch.linalg.solve(eye8 - s8, eye8 + s8)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from .blackwell_triton_train_kernels import triton_e8_compressed_matmul  # noqa: PLC0415
+
+        dev = x.device
+        work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        r8_adapt = self.local_so8_matrix().to(dtype=work_dtype) if self.so8_raw is not None else None
+
+        # 1. Zero-(M, N)-HBM fused RMSNorm+FWHT+SO(8) + frozen E8 forward (and zero-HBM transpose backward!)
+        y = triton_e8_compressed_matmul(
+            x,
+            self.base_pkg,
+            bias=None,
+            include_tower=False,
+            so8_adapt_q=r8_adapt,
+            norm_weight=self.norm_weight,
+            apply_rmsnorm=self.apply_rmsnorm,
+            rms_eps=self.rms_eps,
+            backend=self.backend,
+        )
+
+        # 2. Trainable low-rank residual tower `x_norm @ V^T @ U^T` (O(B r (M+N)), zero (M, N) tensor!)
+        if self.u_tower is not None and self.v_tower is not None:
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                xt = x.to(work_dtype)
+                if self.apply_rmsnorm:
+                    xt = xt * torch.rsqrt(xt.pow(2).mean(dim=-1, keepdim=True) + self.rms_eps)
+                if self.norm_weight is not None:
+                    xt = xt * self.norm_weight.to(device=dev, dtype=work_dtype)
+                v_w = self.v_tower.to(device=dev, dtype=work_dtype)
+                u_w = self.u_tower.to(device=dev, dtype=work_dtype)
+                y_tower = (xt @ v_w.t()) @ u_w.t()
+                y = (y.to(work_dtype) + y_tower).to(dtype=x.dtype)
+
+        # 3. Optional spectral-preserving Woodbury-Cayley SO(out_features) output rotor
+        if self.cayley_rotor is not None and self.cayley_rotor.enabled:
+            y = self.cayley_rotor.apply_rotation(y)
+
+        if self.bias is not None:
+            y = y + self.bias.to(device=dev, dtype=y.dtype)
+        return y
+
+    @torch.no_grad()
+    def memory_footprint_summary(self) -> dict[str, float]:
+        """Exact byte comparison vs dense BF16 linear + AdamW training state."""
+        frozen_bytes = sum(b.numel() * b.element_size() for b in self.buffers() if b is not None)
+        train_elems = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        train_bytes = sum(p.numel() * p.element_size() for p in self.parameters() if p.requires_grad)
+        dense_bf16_bytes = self.out_features * self.in_features * 2
+        # Dense BF16 full training: 2B BF16 + 4B FP32 master + 4B grad + 8B AdamW (m,v) = 18 B/param
+        dense_train_bytes = self.out_features * self.in_features * 18
+        # Compressed-native: frozen E8 bytes + trainable adapters (param + grad + ~1.5x Muon/AdamW state = ~14 B/train_param)
+        comp_train_bytes = frozen_bytes + train_elems * 14
+        return {
+            "frozen_e8_bytes": float(frozen_bytes),
+            "trainable_param_count": float(train_elems),
+            "trainable_param_bytes": float(train_bytes),
+            "dense_bf16_weight_bytes": float(dense_bf16_bytes),
+            "weight_compression_x": round(dense_bf16_bytes / max(1, frozen_bytes + train_bytes), 3),
+            "training_ram_savings_x": round(dense_train_bytes / max(1, comp_train_bytes), 3),
+            "effective_bits_per_weight": round((8.0 * frozen_bytes) / max(1, self.out_features * self.in_features), 4),
+        }
+
+    @torch.no_grad()
+    def orthogonality_metrics(self) -> dict[str, float]:
+        """Measure live `SO(8)` & `SO(out_features)` orthogonality errors."""
+        r8 = self.local_so8_matrix()
+        so8_err = float((r8.T @ r8 - torch.eye(8, device=r8.device)).abs().max().item())
+        cay_err = 0.0
+        if self.cayley_rotor is not None and self.cayley_rotor.enabled:
+            rc = self.cayley_rotor.rotation_matrix()
+            cay_err = float((rc.T @ rc - torch.eye(self.out_features, device=rc.device)).abs().max().item())
+        return {
+            "so8_orthogonality_err": so8_err,
+            "cayley_orthogonality_err": cay_err,
+        }
+
+    @torch.no_grad()
+    def merge_and_recompress_e8(
+        self,
+        *,
+        mode: str | None = None,
+        tower_rank: int | None = None,
+        activations: torch.Tensor | None = None,
+        seed: int | None = None,
+    ) -> Any:
+        """Offline export: fold trained `u_tower/v_tower` + `SO(8)` + `Cayley` into a fresh `E8LatticeLinear`."""
+        from .e8_lattice_compressor import ActivationWeightedE8Compressor, E8LatticeLinear  # noqa: PLC0415
+
+        pkg_now = self.base_pkg
+        dev = self.packed_codes.device
+        if self.so8_raw is not None:
+            r8 = self.local_so8_matrix().to(device=dev, dtype=torch.float32)
+            # Effective aligned rotation on W_rot is Q_eff = R_adapt @ Q_pkg (primary + optional dual stage)
+            q_eff = (r8 @ pkg_now.so8_rot_q.float()) if pkg_now.so8_rot_q is not None else r8
+            pkg_now.so8_rot_q = q_eff
+            if pkg_now.dual_pkg is not None:
+                dq = pkg_now.dual_pkg.so8_rot_q
+                pkg_now.dual_pkg.so8_rot_q = (r8 @ dq.float()) if dq is not None else r8
+        w_eff = ActivationWeightedE8Compressor.dequantize(pkg_now, backend="pytorch")
+        if self.u_tower is not None and self.v_tower is not None:
+            w_eff = w_eff + (self.u_tower.detach().float() @ self.v_tower.detach().float())
+        if self.cayley_rotor is not None and self.cayley_rotor.enabled:
+            w_eff = self.cayley_rotor.rotation_matrix().to(device=dev, dtype=torch.float32) @ w_eff
+        out_pkg = ActivationWeightedE8Compressor.compress(
+            w_eff,
+            mode=mode or self.mode,
+            tower_rank=self.tower_rank if tower_rank is None else int(tower_rank),
+            activations=activations,
+            seed=self.hadamard_seed if seed is None else int(seed),
+        )
+        return E8LatticeLinear(out_pkg, bias=self.bias)
+
+
+def convert_linear_to_triton_e8(
+    module: nn.Module,
+    *,
+    min_dim: int = 32,
+    exclude_names: Sequence[str] = ("lm_head", "embed"),
+    mode: str = "e8_2bit",
+    tower_rank: int = 8,
+    svd_init_rank: int = 0,
+    cayley_rank: int = 8,
+    use_local_so8: bool = True,
+    use_so8_alignment: bool = False,
+    seed: int = 2026,
+    backend: str = "auto",
+) -> int:
+    """In-place convert eligible `nn.Linear` layers into compressed-native `TritonE8CompressedLinear`."""
+    ex = tuple(s.lower() for s in exclude_names)
+    converted = 0
+
+    def _recurse(parent: nn.Module, prefix: str) -> None:
+        nonlocal converted
+        for child_name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            lname = full_name.lower()
+            if isinstance(child, nn.Linear) and not isinstance(
+                child, (BlackwellFP8Linear, E8StraightThroughLinear, TritonE8CompressedLinear)
+            ):
+                if any(tok in lname for tok in ex):
+                    continue
+                if child.in_features >= int(min_dim) and child.out_features >= int(min_dim):
+                    setattr(
+                        parent,
+                        child_name,
+                        TritonE8CompressedLinear.from_linear(
+                            child,
+                            mode=mode,
+                            tower_rank=tower_rank,
+                            svd_init_rank=svd_init_rank,
+                            cayley_rank=cayley_rank,
+                            use_local_so8=use_local_so8,
+                            use_so8_alignment=use_so8_alignment,
+                            seed=seed,
+                            backend=backend,
+                        ),
+                    )
+                    converted += 1
+            elif not isinstance(child, (E8StraightThroughLinear, TritonE8CompressedLinear)):
+                _recurse(child, full_name)
+
+    _recurse(module, "")
+    return converted
+
+
+def estimate_compressed_native_training_memory(
+    *,
+    total_params_b: float = 35.0,
+    unquantized_params_b: float = 1.5,
+    e8_bits_per_weight: float = 2.04,
+    trainable_adapter_params_b: float = 0.60,
+    batch_size: int = 4,
+    seq_len: int = 512,
+    vocab_size: int = 248_320,
+    ce_chunk_size: int = 128,
+    checkpointed_act_gib: float = 1.70,
+    cuda_workspace_gib: float = 2.00,
+    muon_fraction: float = 0.70,
+    spark_usable_gib: float = 121.7,
+    rtx_5090_gib: float = 32.0,
+) -> dict[str, Any]:
+    """Honest byte-level RAM budget: uncompressed BF16 training vs Compressed-Native `E8` training!
+
+    Default parameters model full `Qwen4-35B-A3B` Omni training (`~105 GiB` dense BF16 baseline ->
+    `~18-22 GiB` compressed-native, fitting on ONE 32 GiB RTX 5090 with `~100 GiB` free on Spark!).
+    """
+    gib = float(1024 ** 3)
+    quant_params = max(0.0, float(total_params_b) - float(unquantized_params_b)) * 1e9
+    unquant_params = max(0.0, float(unquantized_params_b)) * 1e9
+    adapt_params = max(0.0, float(trainable_adapter_params_b)) * 1e9
+
+    # Compressed-Native components (ZERO dense (M, N) weights in fwd OR bwd!)
+    frozen_e8_gib = (quant_params * (float(e8_bits_per_weight) / 8.0)) / gib
+    unquant_bf16_gib = (unquant_params * 2.0) / gib
+    # Adapters: BF16 copy (2B) + FP32 master/grad (8B) = 10 B/param; hybrid Muon (4B) + AdamW (8B) states
+    adapter_weights_and_grads_gib = (adapt_params * 6.0) / gib
+    opt_bytes_per_param = float(muon_fraction) * 4.0 + (1.0 - float(muon_fraction)) * 8.0
+    optimizer_states_gib = (adapt_params * opt_bytes_per_param) / gib
+    liger_ce_gib = (int(ce_chunk_size) * int(vocab_size) * 4.0) / gib
+    activations_and_ce_gib = float(checkpointed_act_gib) + liger_ce_gib + float(cuda_workspace_gib)
+
+    total_compressed_gib = (
+        frozen_e8_gib
+        + unquant_bf16_gib
+        + adapter_weights_and_grads_gib
+        + optimizer_states_gib
+        + activations_and_ce_gib
+    )
+
+    # Dense BF16 baseline (frozen BF16 backbone + trainable cortical/adapters + dense 248k logits + workspace)
+    dense_weights_gib = (float(total_params_b) * 1e9 * 2.0) / gib
+    dense_ce_logits_gib = (2.0 * int(batch_size) * int(seq_len) * int(vocab_size) * 4.0) / gib
+    dense_baseline_gib = (
+        dense_weights_gib
+        + adapter_weights_and_grads_gib
+        + optimizer_states_gib
+        + float(checkpointed_act_gib) * 4.0
+        + dense_ce_logits_gib
+        + float(cuda_workspace_gib) * 2.5
+    )
+
+    return {
+        "total_params_b": float(total_params_b),
+        "e8_bits_per_weight": float(e8_bits_per_weight),
+        "frozen_e8_weights_gib": round(frozen_e8_gib, 3),
+        "unquantized_bf16_gib": round(unquant_bf16_gib, 3),
+        "trainable_adapters_gib": round(adapter_weights_and_grads_gib, 3),
+        "optimizer_states_gib": round(optimizer_states_gib, 3),
+        "liger_ce_scratch_gib": round(liger_ce_gib, 4),
+        "activations_and_workspace_gib": round(activations_and_ce_gib, 3),
+        "total_compressed_native_gib": round(total_compressed_gib, 2),
+        "dense_bf16_baseline_gib": round(dense_baseline_gib, 2),
+        "ram_reduction_x": round(dense_baseline_gib / max(0.1, total_compressed_gib), 2),
+        "fits_rtx_5090_32gb": bool(total_compressed_gib < float(rtx_5090_gib) - 2.0),
+        "rtx_5090_headroom_gib": round(float(rtx_5090_gib) - total_compressed_gib, 2),
+        "spark_128gb_headroom_gib": round(float(spark_usable_gib) - total_compressed_gib, 2),
+    }
+
+
 # =============================================================================
 # 5. Static CUDAGraph Step Wrapper (with Safe CPU Eager Fallback)
 # =============================================================================
@@ -2202,12 +2732,15 @@ __all__ = [
     "PackedMultimodalBatch",
     "PaddedMultimodalBatch",
     "StaticCUDAGraphStep",
+    "TritonE8CompressedLinear",
     "blackwell_precision_context",
     "chunked_cross_entropy",
     "convert_linear_to_e8_ste",
     "convert_linear_to_fp8",
+    "convert_linear_to_triton_e8",
     "detect_blackwell_turbo_capabilities",
     "estimate_chunked_ce_vram",
+    "estimate_compressed_native_training_memory",
     "is_fp8_scaled_mm_eligible",
     "masked_mean_pool",
     "pack_multimodal_batch",

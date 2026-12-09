@@ -25,20 +25,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from qwen_learning import blackwell_triton_train_kernels as triton_train_mod
+from qwen_learning.blackwell_kv_kernel import fwht_torch
 from qwen_learning.blackwell_triton_train_kernels import (
     TritonChunkedVocabCrossEntropy,
     TritonExactAdjointWYDeltaNet,
+    TritonFusedRMSNormFWHTSO8,
     _TRITON_AVAILABLE,
+    _fwht_orthonormal_exact,
     detect_triton_train_capabilities,
     estimate_liger_ce_memory,
     is_triton_ce_eligible,
     is_triton_deltanet_eligible,
+    is_triton_e8_bwd_eligible,
+    is_triton_rmsnorm_fwht_so8_eligible,
     main as triton_train_cli_main,
     run_triton_train_verification,
     serial_deltanet_reference,
     triton_chunked_vocab_ce,
+    triton_e8_compressed_matmul,
+    triton_e8_transpose_gemv_bwd,
     triton_exact_adjoint_wy_deltanet,
+    triton_rmsnorm_fwht_so8,
 )
+from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, _fwht_sign_vector
 
 
 def test_triton_exact_adjoint_wy_deltanet_fp64_and_fp32_parity_2d_and_4d_partial_chunks() -> None:
@@ -258,6 +267,12 @@ def test_triton_kernel_ast_safety_and_verify_cpu_cli() -> None:
         "_triton_wy_state_o_fwd_kernel",
         "_triton_wy_state_bwd_kernel",
         "_triton_liger_online_ce_inplace_kernel",
+        "_triton_rmsnorm_fwht_so8_fwd_kernel",
+        "_triton_train_e8_d8_snap",
+        "_triton_train_e8_voronoi_snap_inline",
+        "_triton_e8_2bit_transpose_gemv_bwd_kernel",
+        "_triton_e8_1p6bit_transpose_gemv_bwd_kernel",
+        "_triton_e8_1bit_transpose_gemv_bwd_kernel",
     }
 
     caps = detect_triton_train_capabilities()
@@ -294,3 +309,177 @@ def test_triton_eligibility_helpers() -> None:
 
     assert "is_triton_ce_eligible" in triton_train_mod.__all__
     assert "is_triton_deltanet_eligible" in triton_train_mod.__all__
+    assert "is_triton_rmsnorm_fwht_so8_eligible" in triton_train_mod.__all__
+    assert "is_triton_e8_bwd_eligible" in triton_train_mod.__all__
+
+    # Sprint 4 eligibility helpers also fail closed on CPU / invalid block sizes
+    assert is_triton_rmsnorm_fwht_so8_eligible(torch.zeros((2, 64)), fwht_block_size=64) is False
+    assert is_triton_rmsnorm_fwht_so8_eligible(torch.zeros((2, 64)), fwht_block_size=48) is False
+    pkg_cpu = ActivationWeightedE8Compressor.compress(torch.randn(16, 32) * 0.1, mode="e8_2bit")
+    assert is_triton_e8_bwd_eligible(torch.zeros((2, 16)), pkg_cpu) is False
+
+
+def test_triton_rmsnorm_fwht_so8_exact_fp64_fp32_autograd_parity_and_module() -> None:
+    torch.manual_seed(540)
+
+    # 0. Exact orthonormal FWHT parity vs blackwell_kv_kernel.fwht_torch
+    x_fw = torch.randn(3, 64, dtype=torch.float32)
+    assert float((_fwht_orthonormal_exact(x_fw) - fwht_torch(x_fw)).abs().max().item()) < 1e-6
+
+    # 1. Exact float64 forward + backward parity (< 1e-12) across single-block, multi-block, and non-mult-8!
+    for n_cols, block_h, n_pad, apply_rms, use_had in (
+        (64, 64, 64, True, True),
+        (192, 64, 192, True, True),
+        (29, 8, 32, True, True),
+        (32, 32, 32, False, False),
+    ):
+        b_sz = 4
+        x0 = torch.randn(b_sz, n_cols, dtype=torch.float64)
+        g0 = torch.randn(n_cols, dtype=torch.float64) * 0.3 + 1.0
+        c0 = torch.empty(n_cols, dtype=torch.float64).uniform_(0.5, 2.0)
+        signs = _fwht_sign_vector(n_pad, seed=2026, device=torch.device("cpu")) if use_had else None
+        a_skew = torch.randn(8, 8, dtype=torch.float64) * 0.2
+        s_mat = 0.5 * (a_skew - a_skew.T)
+        q0 = torch.linalg.solve(torch.eye(8, dtype=torch.float64) - s_mat, torch.eye(8, dtype=torch.float64) + s_mat)
+        go = torch.randn(b_sz, n_pad, dtype=torch.float64)
+
+        # Reference PyTorch autograd
+        x1 = x0.clone().requires_grad_(True)
+        g1 = g0.clone().requires_grad_(True)
+        c1 = c0.clone().requires_grad_(True)
+        q1 = q0.clone().requires_grad_(True)
+
+        v = x1 * torch.rsqrt(x1.pow(2).mean(dim=-1, keepdim=True) + 1e-6) if apply_rms else x1
+        v = v * g1.unsqueeze(0) * c1.unsqueeze(0)
+        if n_pad > n_cols:
+            v = F.pad(v, (0, n_pad - n_cols), value=0.0)
+        if use_had:
+            v = v * signs.to(torch.float64).unsqueeze(0)
+            v = _fwht_orthonormal_exact(v.view(b_sz, n_pad // block_h, block_h)).reshape(b_sz, n_pad)
+        y_ref = (v.view(b_sz, n_pad // 8, 8) @ q1).reshape(b_sz, n_pad)
+        (y_ref * go).sum().backward()
+
+        # Fused autograd op
+        x2 = x0.clone().requires_grad_(True)
+        g2 = g0.clone().requires_grad_(True)
+        c2 = c0.clone().requires_grad_(True)
+        q2 = q0.clone().requires_grad_(True)
+        y_fus = triton_rmsnorm_fwht_so8(
+            x2,
+            norm_weight=g2,
+            eps=1e-6,
+            apply_rmsnorm=apply_rms,
+            col_inv_scale=c2,
+            signs=signs,
+            use_hadamard=use_had,
+            fwht_block_size=block_h,
+            padded_in_features=n_pad,
+            so8_q=q2,
+            backend="auto",
+        )
+        (y_fus * go).sum().backward()
+
+        assert float((y_fus - y_ref).abs().max().item()) < 1e-12
+        assert float((x2.grad - x1.grad).abs().max().item()) < 1e-12
+        assert float((g2.grad - g1.grad).abs().max().item()) < 1e-12
+        assert float((c2.grad - c1.grad).abs().max().item()) < 1e-12
+        assert float((q2.grad - q1.grad).abs().max().item()) < 1e-12
+
+    # 2. TritonFusedRMSNormFWHTSO8 nn.Module step-0 identity + BF16 autocast + finite trainable grads
+    mod = TritonFusedRMSNormFWHTSO8(hidden_size=48, fwht_block_size=16, use_local_so8=True)
+    assert float((mod.local_so8_matrix() - torch.eye(8)).abs().max().item()) < 1e-6
+    x_bf = torch.randn(2, 5, 48, requires_grad=True)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+        y_bf = mod(x_bf)
+        loss_bf = (y_bf.float() * torch.randn_like(y_bf.float())).sum()
+    loss_bf.backward()
+    assert x_bf.grad is not None and torch.isfinite(x_bf.grad).all()
+    assert mod.weight.grad is not None and float(mod.weight.grad.abs().max().item()) > 0.0
+    assert mod.so8_raw is not None and mod.so8_raw.grad is not None and float(mod.so8_raw.grad.abs().max().item()) > 0.0
+
+
+def test_triton_e8_transpose_gemv_bwd_and_compressed_matmul_exact_autograd_zero_dequant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(541)
+
+    configs = [
+        ("e8_2bit", 48, 64, 4, True, True, 0.04, None),
+        ("e8_1p6bit", 36, 29, 2, True, False, 0.03, None),
+        ("e8_1bit", 40, 64, 4, True, True, 0.0, "e8_1bit"),
+    ]
+
+    for mode, m_rows, n_cols, r_tower, use_so8, use_act, cubic_g, dual_m in configs:
+        w = torch.randn(m_rows, n_cols, dtype=torch.float32) * 0.15
+        acts = torch.randn(32, n_cols, dtype=torch.float32) if use_act else None
+        pkg = ActivationWeightedE8Compressor.compress(
+            w,
+            mode=mode,
+            tower_rank=r_tower,
+            activations=acts,
+            seed=2026,
+            use_so8_alignment=use_so8,
+            cubic_gamma=cubic_g,
+            dual_lattice_mode=dual_m,
+        )
+        # Capture exact dense reference weight BEFORE forbidding dequantize()!
+        w_ref_f64 = ActivationWeightedE8Compressor.dequantize(pkg, backend="pytorch").to(torch.float64)
+
+        def _forbid_dequant(*_a: object, **_kw: object) -> torch.Tensor:
+            raise AssertionError("ActivationWeightedE8Compressor.dequantize must NEVER be called!")
+
+        monkeypatch.setattr(ActivationWeightedE8Compressor, "dequantize", classmethod(_forbid_dequant))
+
+        # 1. Exact triton_e8_transpose_gemv_bwd parity (1D, 2D, 3D) vs grad_y @ W_ref — ZERO dequantize calls!
+        for gy_shape in ((m_rows,), (5, m_rows), (2, 3, m_rows)):
+            gy = torch.randn(*gy_shape, dtype=torch.float32)
+            gx_zero_hbm = triton_e8_transpose_gemv_bwd(gy, pkg, include_tower=True, backend="auto", chunk_rows=16)
+            gx_dense = gy.to(torch.float64) @ w_ref_f64
+            assert gx_zero_hbm.shape == (*gy_shape[:-1], n_cols)
+            assert float((gx_zero_hbm.to(torch.float64) - gx_dense).abs().max().item()) < 2e-5
+
+        # 2. Exact triton_e8_compressed_matmul forward + backward parity (x, norm_weight, bias) vs dense F.linear!
+        x0 = torch.randn(2, 4, n_cols, dtype=torch.float32)
+        nw0 = torch.randn(n_cols, dtype=torch.float32) * 0.2 + 1.0
+        b0 = torch.randn(m_rows, dtype=torch.float32) * 0.1
+        go = torch.randn(2, 4, m_rows, dtype=torch.float32)
+
+        x1 = x0.clone().requires_grad_(True)
+        nw1 = nw0.clone().requires_grad_(True)
+        b1 = b0.clone().requires_grad_(True)
+        x1_rms = x1 * torch.rsqrt(x1.pow(2).mean(dim=-1, keepdim=True) + 1e-6) * nw1
+        y_ref = F.linear(x1_rms, w_ref_f64.to(torch.float32), b1)
+        (y_ref * go).sum().backward()
+
+        x2 = x0.clone().requires_grad_(True)
+        nw2 = nw0.clone().requires_grad_(True)
+        b2 = b0.clone().requires_grad_(True)
+        y_comp = triton_e8_compressed_matmul(
+            x2,
+            pkg,
+            bias=b2,
+            include_tower=True,
+            norm_weight=nw2,
+            apply_rmsnorm=True,
+            rms_eps=1e-6,
+            backend="auto",
+        )
+        (y_comp * go).sum().backward()
+
+        assert float((y_comp - y_ref).abs().max().item()) < 2e-5
+        assert float((x2.grad - x1.grad).abs().max().item()) < 2e-5
+        assert float((nw2.grad - nw1.grad).abs().max().item()) < 2e-5
+        assert float((b2.grad - b1.grad).abs().max().item()) < 2e-5
+
+        # 3. Trainable so8_adapt_q receives exact finite non-zero gradients with ZERO dequantize!
+        a_sk = torch.randn(8, 8, dtype=torch.float32) * 0.15
+        s_sk = 0.5 * (a_sk - a_sk.T)
+        r8_in = torch.linalg.solve(torch.eye(8) - s_sk, torch.eye(8) + s_sk).detach().requires_grad_(True)
+        x3 = x0.clone().requires_grad_(True)
+        y3 = triton_e8_compressed_matmul(x3, pkg, so8_adapt_q=r8_in, include_tower=False, backend="auto")
+        (y3 * go).sum().backward()
+        assert x3.grad is not None and torch.isfinite(x3.grad).all()
+        assert r8_in.grad is not None and torch.isfinite(r8_in.grad).all()
+        assert float(r8_in.grad.abs().max().item()) > 0.0
+
+        monkeypatch.undo()

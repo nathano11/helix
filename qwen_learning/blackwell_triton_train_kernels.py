@@ -87,6 +87,36 @@ def is_triton_deltanet_eligible(q: torch.Tensor, *, chunk_size: int = 64) -> boo
     )
 
 
+def is_triton_rmsnorm_fwht_so8_eligible(x: torch.Tensor, *, fwht_block_size: int = 256) -> bool:
+    """Return True when `_triton_rmsnorm_fwht_so8_fwd_kernel` can execute in single-pass SRAM."""
+    bh = int(fwht_block_size)
+    return bool(
+        _TRITON_AVAILABLE
+        and x.is_cuda
+        and x.dtype != torch.float64
+        and bh >= 8
+        and bh <= 512
+        and (bh & (bh - 1)) == 0
+    )
+
+
+def is_triton_e8_bwd_eligible(grad_y: torch.Tensor, pkg: Any) -> bool:
+    """Return True when `triton_e8_transpose_gemv_bwd` can launch its coalesced Blackwell Triton kernels."""
+    mode = str(getattr(pkg, "mode", ""))
+    codes = getattr(pkg, "packed_codes", None)
+    scales = getattr(pkg, "row_scales", None)
+    return bool(
+        _TRITON_AVAILABLE
+        and grad_y.is_cuda
+        and grad_y.dtype != torch.float64
+        and isinstance(codes, torch.Tensor)
+        and isinstance(scales, torch.Tensor)
+        and codes.is_cuda
+        and scales.is_cuda
+        and mode in ("e8_2bit", "e8_1p6bit", "e8_1bit")
+    )
+
+
 # =============================================================================
 # 1. Triton 3.6.0 Blackwell `@triton.jit` Kernels (Active on Spark GB10 / CUDA)
 # =============================================================================
@@ -463,6 +493,310 @@ if _TRITON_AVAILABLE:
                 grad = tl.where(offs_v.to(tl.int64) == y_i, grad - one_minus_ls, grad)
                 grad = grad * inv_denom
                 tl.store(ptrs, grad, mask=v_mask)
+
+    @triton.jit
+    def _triton_rmsnorm_fwht_so8_fwd_kernel(
+        x_ptr,              # (B, N)
+        gamma_ptr,          # (N,) dummy if not HAS_GAMMA
+        col_inv_ptr,        # (N,) dummy if not HAS_COL_INV
+        signs_ptr,          # (N_pad,) dummy if not HAS_SIGNS
+        so8_ptr,            # (8, 8) dummy if not HAS_SO8
+        out_ptr,            # (B, N_pad) float32
+        rstd_ptr,           # (B,) float32 (dummy if not DO_RMSNORM)
+        N,
+        n_blocks,           # N_pad // BLOCK_H
+        inv_n,              # 1.0 / float(N)
+        eps,
+        stride_xb,
+        stride_ob,
+        DO_RMSNORM: tl.constexpr,
+        HAS_GAMMA: tl.constexpr,
+        HAS_COL_INV: tl.constexpr,
+        HAS_SIGNS: tl.constexpr,
+        HAS_SO8: tl.constexpr,
+        DO_FWHT: tl.constexpr,
+        N_BLK_ONE: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        LOG2_B: tl.constexpr,
+        INV_SQRT_B: tl.constexpr,
+    ):
+        """Single-pass SRAM fused `RMSNorm -> Precond -> Blocked Signed FWHT -> SO(8)` (3x fewer HBM trips!)."""
+        pid_b = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_H)
+        offs_8 = tl.arange(0, 8)
+
+        if HAS_SO8:
+            q_mat = tl.load(so8_ptr + offs_8[:, None] * 8 + offs_8[None, :]).to(tl.float32)
+
+        if N_BLK_ONE:
+            col = offs.to(tl.int64)
+            m_n = col < N
+            v = tl.load(x_ptr + pid_b * stride_xb + col, mask=m_n, other=0.0).to(tl.float32)
+            if DO_RMSNORM:
+                ss = tl.sum(v * v, axis=0)
+                inv_rms = tl.rsqrt(ss * inv_n + eps)
+                tl.store(rstd_ptr + pid_b, inv_rms)
+                v = v * inv_rms
+            if HAS_GAMMA:
+                v = v * tl.load(gamma_ptr + col, mask=m_n, other=0.0).to(tl.float32)
+            if HAS_COL_INV:
+                v = v * tl.load(col_inv_ptr + col, mask=m_n, other=0.0).to(tl.float32)
+            if HAS_SIGNS:
+                v = v * tl.load(signs_ptr + col).to(tl.float32)
+            if DO_FWHT:
+                for _ in tl.static_range(0, LOG2_B):
+                    v2 = tl.reshape(v, (BLOCK_H // 2, 2))
+                    a, b = tl.split(v2)
+                    v = tl.reshape(tl.trans(tl.join(a + b, a - b)), (BLOCK_H,))
+                v = v * INV_SQRT_B
+            if HAS_SO8:
+                v8 = tl.reshape(v, (BLOCK_H // 8, 8))
+                v8 = tl.sum(v8[:, :, None] * q_mat[None, :, :], axis=1)
+                v = tl.reshape(v8, (BLOCK_H,))
+            tl.store(out_ptr + pid_b * stride_ob + col, v)
+        else:
+            inv_rms = tl.zeros((), dtype=tl.float32) + 1.0
+            if DO_RMSNORM:
+                ss = tl.zeros((), dtype=tl.float32)
+                for blk in range(0, n_blocks):
+                    blk_i64 = blk + tl.zeros((), dtype=tl.int64)
+                    col = blk_i64 * BLOCK_H + offs.to(tl.int64)
+                    m_n = col < N
+                    vx = tl.load(x_ptr + pid_b * stride_xb + col, mask=m_n, other=0.0).to(tl.float32)
+                    ss += tl.sum(vx * vx, axis=0)
+                inv_rms = tl.rsqrt(ss * inv_n + eps)
+                tl.store(rstd_ptr + pid_b, inv_rms)
+
+            for blk in range(0, n_blocks):
+                blk_i64 = blk + tl.zeros((), dtype=tl.int64)
+                col = blk_i64 * BLOCK_H + offs.to(tl.int64)
+                m_n = col < N
+                v = tl.load(x_ptr + pid_b * stride_xb + col, mask=m_n, other=0.0).to(tl.float32)
+                if DO_RMSNORM:
+                    v = v * inv_rms
+                if HAS_GAMMA:
+                    v = v * tl.load(gamma_ptr + col, mask=m_n, other=0.0).to(tl.float32)
+                if HAS_COL_INV:
+                    v = v * tl.load(col_inv_ptr + col, mask=m_n, other=0.0).to(tl.float32)
+                if HAS_SIGNS:
+                    v = v * tl.load(signs_ptr + col).to(tl.float32)
+                if DO_FWHT:
+                    for _ in tl.static_range(0, LOG2_B):
+                        v2 = tl.reshape(v, (BLOCK_H // 2, 2))
+                        a, b = tl.split(v2)
+                        v = tl.reshape(tl.trans(tl.join(a + b, a - b)), (BLOCK_H,))
+                    v = v * INV_SQRT_B
+                if HAS_SO8:
+                    v8 = tl.reshape(v, (BLOCK_H // 8, 8))
+                    v8 = tl.sum(v8[:, :, None] * q_mat[None, :, :], axis=1)
+                    v = tl.reshape(v8, (BLOCK_H,))
+                tl.store(out_ptr + pid_b * stride_ob + col, v)
+
+    @triton.jit
+    def _triton_train_e8_d8_snap(x, offs_8):
+        """Exact Conway-Sloane O(1) D8 nearest-point snap on a `(BLOCK_K8, 8)` register tile."""
+        f = tl.floor(x + 0.5)
+        diff = x - f
+        parity = (tl.sum(f.to(tl.int32), axis=1) & 1) != 0
+        worst_idx = tl.argmax(tl.abs(diff), axis=1)
+        is_worst = offs_8[None, :] == worst_idx[:, None]
+        step = tl.where(diff >= 0.0, 1.0, -1.0)
+        return tl.where(parity[:, None] & is_worst, f + step, f)
+
+    @triton.jit
+    def _triton_train_e8_voronoi_snap_inline(z, offs_8, INV_MOD: tl.constexpr, MOD_F: tl.constexpr):
+        """Exact prime-tie-broken Conway-Sloane Voronoi projection `z - M * Phi_E8((z + eps) / M)`."""
+        eps = tl.where(
+            offs_8 == 0, 1.1e-5,
+            tl.where(offs_8 == 1, 2.3e-5,
+            tl.where(offs_8 == 2, 3.7e-5,
+            tl.where(offs_8 == 3, 5.3e-5,
+            tl.where(offs_8 == 4, 7.1e-5,
+            tl.where(offs_8 == 5, 8.9e-5,
+            tl.where(offs_8 == 6, 10.7e-5, 13.1e-5))))))
+        )[None, :]
+        q_in = (z + eps) * INV_MOD
+        c0 = _triton_train_e8_d8_snap(q_in, offs_8)
+        c1 = _triton_train_e8_d8_snap(q_in - 0.5, offs_8) + 0.5
+        d0 = tl.sum((q_in - c0) * (q_in - c0), axis=1)
+        d1 = tl.sum((q_in - c1) * (q_in - c1), axis=1)
+        q_e8 = tl.where((d0 <= d1)[:, None], c0, c1)
+        return z - MOD_F * q_e8
+
+    @triton.jit
+    def _triton_e8_2bit_transpose_gemv_bwd_kernel(
+        codes_ptr,          # (M, B_per_row) uint16
+        g_scaled_ptr,       # (B, M) float32 = grad_y * row_scales
+        gx_aligned_ptr,     # (B, N_pad) float32
+        B_rows,
+        M_rows,
+        b_per_row,
+        N_pad,
+        shift_val,
+        cubic_gamma,
+        stride_cm,
+        stride_gb,
+        stride_gxb,
+        BLOCK_K8: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """Zero-dense-HBM transpose backward `grad_x_aligned = g_scaled @ C_e8_2bit` (coalesced along N//8)."""
+        pid_v = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        offs_v = pid_v * BLOCK_K8 + tl.arange(0, BLOCK_K8).to(tl.int64)
+        mask_v = offs_v < b_per_row
+        offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B).to(tl.int64)
+        mask_b = offs_b < B_rows
+        offs_8 = tl.arange(0, 8)
+        acc = tl.zeros((BLOCK_B, BLOCK_K8 * 8), dtype=tl.float32)
+
+        for m in range(0, M_rows):
+            m_i64 = m + tl.zeros((), dtype=tl.int64)
+            code16 = tl.load(
+                codes_ptr + m_i64 * stride_cm + offs_v,
+                mask=mask_v,
+                other=0,
+            ).to(tl.int32) & 0xFFFF
+            k_cur = ((code16[:, None] >> (2 * offs_8[None, :])) & 3).to(tl.float32)
+            k_next = ((code16[:, None] >> (2 * tl.minimum(offs_8[None, :] + 1, 7))) & 3).to(tl.float32)
+            k7 = ((code16 >> 14) & 3).to(tl.float32)[:, None]
+
+            z = tl.where(
+                offs_8[None, :] == 0,
+                2.0 * k_cur - k_next,
+                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+            ) + 0.5 * k7
+            c_vor = _triton_train_e8_voronoi_snap_inline(z, offs_8, 0.25, 4.0) + shift_val
+            if HAS_CUBIC:
+                c_vor = c_vor * (1.0 + cubic_gamma * c_vor * c_vor)
+            c_flat = tl.reshape(c_vor, (BLOCK_K8 * 8,))
+            g_bm = tl.load(g_scaled_ptr + offs_b * stride_gb + m_i64, mask=mask_b, other=0.0).to(tl.float32)
+            acc += g_bm[:, None] * c_flat[None, :]
+
+        offs_col = pid_v * (BLOCK_K8 * 8) + tl.arange(0, BLOCK_K8 * 8).to(tl.int64)
+        mask_col = offs_col < N_pad
+        tl.store(
+            gx_aligned_ptr + offs_b[:, None] * stride_gxb + offs_col[None, :],
+            acc,
+            mask=mask_b[:, None] & mask_col[None, :],
+        )
+
+    @triton.jit
+    def _triton_e8_1p6bit_transpose_gemv_bwd_kernel(
+        packed_b3_ptr,      # flat uint8 stream (5 trits/byte across M * B_per_row * 8 trits)
+        g_scaled_ptr,       # (B, M) float32 = grad_y * row_scales
+        gx_aligned_ptr,     # (B, N_pad) float32
+        B_rows,
+        M_rows,
+        b_per_row,
+        N_pad,
+        shift_val,
+        cubic_gamma,
+        stride_gb,
+        stride_gxb,
+        BLOCK_K8: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """Zero-dense-HBM transpose backward `grad_x_aligned = g_scaled @ C_e8_1p6bit` (5 trits/byte)."""
+        pid_v = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        offs_v = pid_v * BLOCK_K8 + tl.arange(0, BLOCK_K8).to(tl.int64)
+        mask_v = offs_v < b_per_row
+        offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B).to(tl.int64)
+        mask_b = offs_b < B_rows
+        offs_8 = tl.arange(0, 8)
+        offs_next = tl.minimum(offs_8 + 1, 7)
+        acc = tl.zeros((BLOCK_B, BLOCK_K8 * 8), dtype=tl.float32)
+
+        for m in range(0, M_rows):
+            m_i64 = m + tl.zeros((), dtype=tl.int64)
+            base_t = (m_i64 * b_per_row + offs_v) * 8
+
+            t_cur = base_t[:, None] + offs_8[None, :]
+            b_cur = t_cur // 5
+            s_cur = (t_cur - b_cur * 5).to(tl.int32)
+            p_cur = tl.where(s_cur == 0, 1, tl.where(s_cur == 1, 3, tl.where(s_cur == 2, 9, tl.where(s_cur == 3, 27, 81))))
+            k_cur = ((tl.load(packed_b3_ptr + b_cur, mask=mask_v[:, None], other=0).to(tl.int32) // p_cur) % 3).to(tl.float32)
+
+            t_nxt = base_t[:, None] + offs_next[None, :]
+            b_nxt = t_nxt // 5
+            s_nxt = (t_nxt - b_nxt * 5).to(tl.int32)
+            p_nxt = tl.where(s_nxt == 0, 1, tl.where(s_nxt == 1, 3, tl.where(s_nxt == 2, 9, tl.where(s_nxt == 3, 27, 81))))
+            k_next = ((tl.load(packed_b3_ptr + b_nxt, mask=mask_v[:, None], other=0).to(tl.int32) // p_nxt) % 3).to(tl.float32)
+
+            t_k7 = base_t + 7
+            b_k7 = t_k7 // 5
+            s_k7 = (t_k7 - b_k7 * 5).to(tl.int32)
+            p_k7 = tl.where(s_k7 == 0, 1, tl.where(s_k7 == 1, 3, tl.where(s_k7 == 2, 9, tl.where(s_k7 == 3, 27, 81))))
+            k7 = ((tl.load(packed_b3_ptr + b_k7, mask=mask_v, other=0).to(tl.int32) // p_k7) % 3).to(tl.float32)[:, None]
+
+            z = tl.where(
+                offs_8[None, :] == 0,
+                2.0 * k_cur - k_next,
+                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+            ) + 0.5 * k7
+            c_vor = _triton_train_e8_voronoi_snap_inline(z, offs_8, 1.0 / 3.0, 3.0) + shift_val
+            if HAS_CUBIC:
+                c_vor = c_vor * (1.0 + cubic_gamma * c_vor * c_vor)
+            c_flat = tl.reshape(c_vor, (BLOCK_K8 * 8,))
+            g_bm = tl.load(g_scaled_ptr + offs_b * stride_gb + m_i64, mask=mask_b, other=0.0).to(tl.float32)
+            acc += g_bm[:, None] * c_flat[None, :]
+
+        offs_col = pid_v * (BLOCK_K8 * 8) + tl.arange(0, BLOCK_K8 * 8).to(tl.int64)
+        mask_col = offs_col < N_pad
+        tl.store(
+            gx_aligned_ptr + offs_b[:, None] * stride_gxb + offs_col[None, :],
+            acc,
+            mask=mask_b[:, None] & mask_col[None, :],
+        )
+
+    @triton.jit
+    def _triton_e8_1bit_transpose_gemv_bwd_kernel(
+        codes_u8_ptr,       # (M, B_per_row) uint8
+        codebook_ptr,       # (256, 8) float32 (orbit radii + cubic baked in)
+        g_scaled_ptr,       # (B, M) float32 = grad_y * row_scales
+        gx_aligned_ptr,     # (B, N_pad) float32
+        B_rows,
+        M_rows,
+        b_per_row,
+        N_pad,
+        stride_cm,
+        stride_gb,
+        stride_gxb,
+        BLOCK_K8: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+    ):
+        """Zero-dense-HBM transpose backward `grad_x_aligned = g_scaled @ C_e8_1bit` (256-entry L1 LUT)."""
+        pid_v = tl.program_id(0).to(tl.int64)
+        pid_b = tl.program_id(1).to(tl.int64)
+        offs_v = pid_v * BLOCK_K8 + tl.arange(0, BLOCK_K8).to(tl.int64)
+        mask_v = offs_v < b_per_row
+        offs_b = pid_b * BLOCK_B + tl.arange(0, BLOCK_B).to(tl.int64)
+        mask_b = offs_b < B_rows
+        offs_8 = tl.arange(0, 8)
+        acc = tl.zeros((BLOCK_B, BLOCK_K8 * 8), dtype=tl.float32)
+
+        for m in range(0, M_rows):
+            m_i64 = m + tl.zeros((), dtype=tl.int64)
+            code = tl.load(codes_u8_ptr + m_i64 * stride_cm + offs_v, mask=mask_v, other=0).to(tl.int32)
+            c_vec = tl.load(
+                codebook_ptr + code[:, None] * 8 + offs_8[None, :],
+                mask=mask_v[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            c_flat = tl.reshape(c_vec, (BLOCK_K8 * 8,))
+            g_bm = tl.load(g_scaled_ptr + offs_b * stride_gb + m_i64, mask=mask_b, other=0.0).to(tl.float32)
+            acc += g_bm[:, None] * c_flat[None, :]
+
+        offs_col = pid_v * (BLOCK_K8 * 8) + tl.arange(0, BLOCK_K8 * 8).to(tl.int64)
+        mask_col = offs_col < N_pad
+        tl.store(
+            gx_aligned_ptr + offs_b[:, None] * stride_gxb + offs_col[None, :],
+            acc,
+            mask=mask_b[:, None] & mask_col[None, :],
+        )
 
 
 # =============================================================================
@@ -1372,7 +1706,849 @@ def estimate_liger_ce_memory(
 
 
 # =============================================================================
-# 4. Self-Verify & Benchmark CLI (`--verify-cpu` | `--bench-gpu`)
+# 4. Kernel 3 Public API: Fused `RMSNorm -> Blocked-FWHT -> SO(8)` Autograd
+# =============================================================================
+
+
+def _fwht_orthonormal_exact(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthonormal Walsh-Hadamard transform along trailing power-of-2 dim (preserves fp32/fp64)."""
+    n = int(x.shape[-1])
+    if n <= 1:
+        return x
+    if (n & (n - 1)) != 0:
+        raise ValueError(f"FWHT block size must be a power of 2, got {n}")
+    y = x
+    h = 1
+    while h < n:
+        y = y.reshape(*x.shape[:-1], n // (2 * h), 2, h)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack((a + b, a - b), dim=-2).reshape(*x.shape)
+        h *= 2
+    return y * (1.0 / math.sqrt(float(n)))
+
+
+def _blocked_signed_fwht_exact(
+    x_pad: torch.Tensor,
+    *,
+    block_h: int,
+    signs: torch.Tensor | None = None,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """Exact orthogonal blocked signed FWHT matching `e8_lattice_compressor._blocked_fwht` in fp32 or fp64."""
+    b_rows, n_pad = int(x_pad.shape[0]), int(x_pad.shape[1])
+    s = signs.to(device=x_pad.device, dtype=x_pad.dtype) if signs is not None else None
+    if not inverse:
+        y = x_pad * s.unsqueeze(0) if s is not None else x_pad
+        y = _fwht_orthonormal_exact(y.view(b_rows, n_pad // block_h, block_h)).reshape(b_rows, n_pad)
+        return y
+    y = _fwht_orthonormal_exact(x_pad.view(b_rows, n_pad // block_h, block_h)).reshape(b_rows, n_pad)
+    if s is not None:
+        y = y * s.unsqueeze(0)
+    return y
+
+
+def _resolve_fwht_block_and_pad(n_cols: int, fwht_block_size: int | None, padded_in_features: int | None) -> tuple[int, int]:
+    """Resolve power-of-2 `block_h` (>= 8) and padded width `n_pad` (>= n_cols, multiple of block_h)."""
+    if fwht_block_size is not None:
+        bh = int(fwht_block_size)
+        if bh < 8 or (bh & (bh - 1)) != 0:
+            raise ValueError(f"fwht_block_size must be a power of 2 >= 8, got {bh}")
+    else:
+        bh = 8
+        for cand in (256, 128, 64, 32, 16, 8):
+            if n_cols >= cand and (n_cols % cand == 0):
+                bh = cand
+                break
+        else:
+            bh = 64 if n_cols >= 64 else 8
+    n_pad = int(padded_in_features) if padded_in_features is not None else ((n_cols + bh - 1) // bh) * bh
+    if n_pad < n_cols or (n_pad % bh) != 0 or (n_pad % 8) != 0:
+        raise ValueError(f"Invalid padded_in_features={n_pad} for n_cols={n_cols}, fwht_block_size={bh}")
+    return bh, n_pad
+
+
+class _FusedRMSNormFWHTSO8Function(torch.autograd.Function):
+    """Differentiable single-pass SRAM `RMSNorm -> Precond -> Blocked-FWHT -> SO(8)` autograd op."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x_2d: torch.Tensor,
+        norm_weight: torch.Tensor | None,
+        col_inv_scale: torch.Tensor | None,
+        signs: torch.Tensor | None,
+        so8_q: torch.Tensor | None,
+        eps: float,
+        apply_rmsnorm: bool,
+        use_hadamard: bool,
+        fwht_block_size: int,
+        n_pad: int,
+        backend: str,
+    ) -> torch.Tensor:
+        b_rows, n_cols = int(x_2d.shape[0]), int(x_2d.shape[1])
+        dev = x_2d.device
+        out_dtype = x_2d.dtype
+        work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+        n_blocks = n_pad // fwht_block_size
+
+        want_triton = bool(
+            backend != "pytorch"
+            and is_triton_rmsnorm_fwht_so8_eligible(x_2d, fwht_block_size=fwht_block_size)
+        )
+        if backend == "triton" and not want_triton:
+            raise RuntimeError(
+                "backend='triton' requested for triton_rmsnorm_fwht_so8, but CUDA+Triton or block constraints are unmet"
+            )
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            if want_triton:
+                xc = x_2d.contiguous()
+                out_f32 = torch.empty((b_rows, n_pad), dtype=torch.float32, device=dev)
+                rstd = torch.empty((b_rows,), dtype=torch.float32, device=dev) if apply_rmsnorm else out_f32
+                dummy = xc
+                gamma_c = norm_weight.contiguous() if norm_weight is not None else dummy
+                col_c = col_inv_scale.contiguous() if col_inv_scale is not None else dummy
+                signs_c = signs.contiguous() if (use_hadamard and signs is not None) else dummy
+                so8_c = so8_q.contiguous().to(torch.float32) if so8_q is not None else dummy
+                log2_b = int(round(math.log2(fwht_block_size)))
+                _triton_rmsnorm_fwht_so8_fwd_kernel[(b_rows,)](
+                    xc,
+                    gamma_c,
+                    col_c,
+                    signs_c,
+                    so8_c,
+                    out_f32,
+                    rstd,
+                    n_cols,
+                    n_blocks,
+                    1.0 / float(max(1, n_cols)),
+                    float(eps),
+                    xc.stride(0),
+                    out_f32.stride(0),
+                    DO_RMSNORM=bool(apply_rmsnorm),
+                    HAS_GAMMA=norm_weight is not None,
+                    HAS_COL_INV=col_inv_scale is not None,
+                    HAS_SIGNS=bool(use_hadamard and signs is not None),
+                    HAS_SO8=so8_q is not None,
+                    DO_FWHT=bool(use_hadamard),
+                    N_BLK_ONE=(n_blocks == 1),
+                    BLOCK_H=fwht_block_size,
+                    LOG2_B=log2_b,
+                    INV_SQRT_B=1.0 / math.sqrt(float(fwht_block_size)),
+                    num_warps=4,
+                )
+                rstd_saved = rstd if apply_rmsnorm else None
+                out = out_f32.to(dtype=out_dtype)
+            else:
+                xf = x_2d.to(work_dtype)
+                if apply_rmsnorm:
+                    rstd_saved = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=False) + float(eps))
+                    v = xf * rstd_saved.unsqueeze(-1)
+                else:
+                    rstd_saved = None
+                    v = xf
+                if norm_weight is not None:
+                    v = v * norm_weight.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                if col_inv_scale is not None:
+                    v = v * col_inv_scale.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                if n_pad > n_cols:
+                    v = F.pad(v, (0, n_pad - n_cols), value=0.0)
+                if use_hadamard:
+                    v = _blocked_signed_fwht_exact(v, block_h=fwht_block_size, signs=signs, inverse=False)
+                if so8_q is not None:
+                    q8 = so8_q.to(device=dev, dtype=work_dtype)
+                    v = (v.view(b_rows, n_pad // 8, 8) @ q8).reshape(b_rows, n_pad)
+                out = v.to(dtype=out_dtype)
+
+        ctx.save_for_backward(x_2d, norm_weight, col_inv_scale, signs, so8_q, rstd_saved)
+        ctx.eps = float(eps)
+        ctx.apply_rmsnorm = bool(apply_rmsnorm)
+        ctx.use_hadamard = bool(use_hadamard)
+        ctx.fwht_block_size = int(fwht_block_size)
+        ctx.n_pad = int(n_pad)
+        ctx.n_cols = int(n_cols)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:  # type: ignore[override]
+        x_2d, norm_weight, col_inv_scale, signs, so8_q, rstd_saved = ctx.saved_tensors
+        need_x, need_gamma, need_col, _, need_so8 = ctx.needs_input_grad[:5]
+        b_rows = int(x_2d.shape[0])
+        n_cols = int(ctx.n_cols)
+        n_pad = int(ctx.n_pad)
+        block_h = int(ctx.fwht_block_size)
+        dev = x_2d.device
+        work_dtype = torch.float64 if x_2d.dtype == torch.float64 else torch.float32
+
+        grad_x = None
+        grad_gamma = None
+        grad_col = None
+        grad_so8 = None
+
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            gy = grad_out.to(work_dtype)
+            xf = x_2d.to(work_dtype)
+            rstd_col = rstd_saved.to(work_dtype).unsqueeze(-1) if rstd_saved is not None else None
+            x_hat = xf * rstd_col if (ctx.apply_rmsnorm and rstd_col is not None) else xf
+
+            # 1. Adjoint of SO(8) rotation `y = x_fwht_8 @ so8_q`
+            if so8_q is not None:
+                q8 = so8_q.to(device=dev, dtype=work_dtype)
+                gy_8 = gy.view(b_rows, n_pad // 8, 8)
+                if need_so8:
+                    # Recompute pre-SO(8) x_fwht in work_dtype (exact even for arbitrary non-orthogonal matrices!)
+                    v_pre = x_hat
+                    if norm_weight is not None:
+                        v_pre = v_pre * norm_weight.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                    if col_inv_scale is not None:
+                        v_pre = v_pre * col_inv_scale.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                    if n_pad > n_cols:
+                        v_pre = F.pad(v_pre, (0, n_pad - n_cols), value=0.0)
+                    if ctx.use_hadamard:
+                        v_pre = _blocked_signed_fwht_exact(v_pre, block_h=block_h, signs=signs, inverse=False)
+                    x_fwht_8 = v_pre.view(b_rows, n_pad // 8, 8)
+                    grad_so8 = torch.einsum("bvd,bve->de", x_fwht_8, gy_8).to(dtype=so8_q.dtype)
+                g_fwht = (gy_8 @ q8.t()).reshape(b_rows, n_pad)
+            else:
+                g_fwht = gy
+
+            # 2. Adjoint of Blocked Signed FWHT (`inverse=True` is exact transpose!)
+            if ctx.use_hadamard:
+                g_pad = _blocked_signed_fwht_exact(g_fwht, block_h=block_h, signs=signs, inverse=True)
+            else:
+                g_pad = g_fwht
+            g_pre = g_pad[:, :n_cols]
+
+            # 3. Adjoint of diagonal Hessian preconditioner `col_inv_scale`
+            if col_inv_scale is not None:
+                c_f = col_inv_scale.to(device=dev, dtype=work_dtype)
+                if need_col:
+                    x_after_gamma = (
+                        x_hat * norm_weight.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                        if norm_weight is not None
+                        else x_hat
+                    )
+                    grad_col = (g_pre * x_after_gamma).sum(dim=0).to(dtype=col_inv_scale.dtype)
+                g_norm = g_pre * c_f.unsqueeze(0)
+            else:
+                g_norm = g_pre
+
+            # 4. Adjoint of RMSNorm gamma & normalization
+            if norm_weight is not None and need_gamma:
+                grad_gamma = (g_norm * x_hat).sum(dim=0).to(dtype=norm_weight.dtype)
+
+            if need_x:
+                u = (
+                    g_norm * norm_weight.to(device=dev, dtype=work_dtype).unsqueeze(0)
+                    if norm_weight is not None
+                    else g_norm
+                )
+                if ctx.apply_rmsnorm and rstd_col is not None:
+                    dot = (u * x_hat).mean(dim=-1, keepdim=True)
+                    gx_f = rstd_col * (u - x_hat * dot)
+                else:
+                    gx_f = u
+                grad_x = gx_f.to(dtype=x_2d.dtype)
+
+        return (grad_x, grad_gamma, grad_col, None, grad_so8, None, None, None, None, None, None)
+
+
+def triton_rmsnorm_fwht_so8(
+    x: torch.Tensor,
+    *,
+    norm_weight: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    apply_rmsnorm: bool = True,
+    col_inv_scale: torch.Tensor | None = None,
+    signs: torch.Tensor | None = None,
+    use_hadamard: bool = True,
+    fwht_block_size: int | None = None,
+    padded_in_features: int | None = None,
+    so8_q: torch.Tensor | None = None,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Single-pass SRAM fused `RMSNorm -> Precond -> Blocked-FWHT -> SO(8)` with exact autograd!
+
+    Eliminates 2 intermediate `(B, N)` HBM read/write round-trips per layer (`3x` lower token traffic)
+    while preserving exact `< 1e-12` (fp64) / `< 1e-5` (fp32) forward & backward parity.
+    """
+    if backend not in ("auto", "triton", "pytorch"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'triton', or 'pytorch'")
+    if x.ndim < 1:
+        raise ValueError(f"Expected x with ndim >= 1, got shape {tuple(x.shape)}")
+    squeeze_1d = x.ndim == 1
+    orig_prefix = x.shape[:-1]
+    n_cols = int(x.shape[-1])
+    x_2d = x.reshape(-1, n_cols)
+    block_h, n_pad = _resolve_fwht_block_and_pad(n_cols, fwht_block_size, padded_in_features)
+    if norm_weight is not None and norm_weight.shape != (n_cols,):
+        raise ValueError(f"norm_weight shape {tuple(norm_weight.shape)} != ({n_cols},)")
+    if col_inv_scale is not None and col_inv_scale.shape != (n_cols,):
+        raise ValueError(f"col_inv_scale shape {tuple(col_inv_scale.shape)} != ({n_cols},)")
+    if signs is not None and signs.shape != (n_pad,):
+        raise ValueError(f"signs shape {tuple(signs.shape)} != ({n_pad},)")
+    if so8_q is not None and so8_q.shape != (8, 8):
+        raise ValueError(f"so8_q shape {tuple(so8_q.shape)} != (8, 8)")
+
+    out_2d = _FusedRMSNormFWHTSO8Function.apply(
+        x_2d,
+        norm_weight,
+        col_inv_scale,
+        signs,
+        so8_q,
+        float(eps),
+        bool(apply_rmsnorm),
+        bool(use_hadamard),
+        int(block_h),
+        int(n_pad),
+        str(backend),
+    )
+    if squeeze_1d:
+        return out_2d.squeeze(0)
+    return out_2d.reshape(*orig_prefix, n_pad)
+
+
+class TritonFusedRMSNormFWHTSO8(nn.Module):
+    """Drop-in trainable `RMSNorm + Blocked-FWHT + SO(8)` Cayley preprocessor (step-0 `R_8 == I_8`)."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        eps: float = 1e-6,
+        use_hadamard: bool = True,
+        hadamard_seed: int = 2026,
+        fwht_block_size: int | None = None,
+        use_local_so8: bool = True,
+        backend: str = "auto",
+    ) -> None:
+        super().__init__()
+        from .e8_lattice_compressor import _fwht_sign_vector  # noqa: PLC0415
+
+        self.hidden_size = int(hidden_size)
+        self.eps = float(eps)
+        self.use_hadamard = bool(use_hadamard)
+        self.backend = str(backend)
+        self.fwht_block_size, self.padded_in_features = _resolve_fwht_block_and_pad(
+            self.hidden_size, fwht_block_size, None
+        )
+        self.weight = nn.Parameter(torch.ones(self.hidden_size, dtype=torch.float32))
+        if self.use_hadamard:
+            self.register_buffer(
+                "signs",
+                _fwht_sign_vector(self.padded_in_features, seed=int(hadamard_seed), device=torch.device("cpu")),
+            )
+        else:
+            self.signs = None
+        if use_local_so8:
+            self.so8_raw: nn.Parameter | None = nn.Parameter(torch.zeros((8, 8), dtype=torch.float32))
+        else:
+            self.register_parameter("so8_raw", None)
+
+    def local_so8_matrix(self) -> torch.Tensor:
+        dev = self.weight.device
+        eye8 = torch.eye(8, dtype=torch.float32, device=dev)
+        if self.so8_raw is None:
+            return eye8
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            s8 = 0.5 * (self.so8_raw.float() - self.so8_raw.float().T)
+            return torch.linalg.solve(eye8 - s8, eye8 + s8)
+
+    def forward(self, x: torch.Tensor, *, col_inv_scale: torch.Tensor | None = None) -> torch.Tensor:
+        q8 = self.local_so8_matrix() if self.so8_raw is not None else None
+        return triton_rmsnorm_fwht_so8(
+            x,
+            norm_weight=self.weight,
+            eps=self.eps,
+            apply_rmsnorm=True,
+            col_inv_scale=col_inv_scale,
+            signs=self.signs,
+            use_hadamard=self.use_hadamard,
+            fwht_block_size=self.fwht_block_size,
+            padded_in_features=self.padded_in_features,
+            so8_q=q8,
+            backend=self.backend,
+        )
+
+
+# =============================================================================
+# 5. Kernel 4 Public API: Zero-Dense-HBM `E8` Forward/Backward & Compressed Matmul
+# =============================================================================
+
+
+def _make_stage_only_e8_view(pkg: Any) -> Any:
+    """Zero-copy `PackedE8Weight` view with only the raw packed `E8` stage (no FWHT/SO8/tower/dual)."""
+    from .e8_lattice_compressor import PackedE8Weight  # noqa: PLC0415
+
+    m_rows = int(pkg.orig_shape[0])
+    n_pad = int(pkg.padded_in_features)
+    return PackedE8Weight(
+        mode=str(pkg.mode),
+        orig_shape=(m_rows, n_pad),
+        padded_in_features=n_pad,
+        fwht_block_size=int(pkg.fwht_block_size),
+        packed_codes=pkg.packed_codes,
+        packed_trit_count=int(pkg.packed_trit_count),
+        row_scales=pkg.row_scales,
+        use_hadamard=False,
+        hadamard_seed=int(pkg.hadamard_seed),
+        shift_val=float(pkg.shift_val),
+        tower_rank=0,
+        u_tower_bf16=None,
+        v_tower_bf16=None,
+        col_scales_fp16=None,
+        so8_rot_q=None,
+        cubic_gamma=float(getattr(pkg, "cubic_gamma", 0.0) or 0.0),
+        shell_radii=getattr(pkg, "shell_radii", None),
+        dual_pkg=None,
+    )
+
+
+def _decode_e8_chunk_no_scale(
+    pkg: Any,
+    r0: int,
+    r1: int,
+    *,
+    dev: torch.device,
+    work_dtype: torch.dtype,
+    cb_1bit: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decode ONLY rows `[r0:r1)` of `pkg` into `(r1 - r0, b_per_row, 8)` unscaled `E8` codewords (zero `(M, N)` HBM!)."""
+    from .e8_lattice_compressor import (  # noqa: PLC0415
+        _unpack_trits_base3_u8,
+        _unpack_u16_to_u2_8,
+        _voronoi_decode_e8,
+        cubic_compand_forward,
+    )
+
+    m_rows = int(pkg.orig_shape[0])
+    b_per_row = int(pkg.padded_in_features) // 8
+    n_c = r1 - r0
+    mode = str(pkg.mode)
+    cubic_gamma = float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
+    codes_dev = pkg.packed_codes.to(device=dev)
+
+    if mode == "e8_2bit":
+        c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].reshape(-1)
+        k_mod = _unpack_u16_to_u2_8(c_slice).view(n_c, b_per_row, 8)
+        ones = torch.ones((n_c,), device=dev, dtype=torch.float32)
+        c_dec = _voronoi_decode_e8(k_mod, ones, modulus=4, shift_val=float(pkg.shift_val), cubic_gamma=0.0).to(work_dtype)
+        if cubic_gamma != 0.0:
+            c_dec = cubic_compand_forward(c_dec, cubic_gamma)
+        return c_dec
+    if mode == "e8_1p6bit":
+        t0 = r0 * b_per_row * 8
+        t1 = r1 * b_per_row * 8
+        b_start = t0 // 5
+        b_end = (t1 + 4) // 5
+        off = t0 - b_start * 5
+        trits_chunk = _unpack_trits_base3_u8(codes_dev[b_start:b_end], off + (t1 - t0))[off:]
+        k_mod = trits_chunk.view(n_c, b_per_row, 8)
+        ones = torch.ones((n_c,), device=dev, dtype=torch.float32)
+        c_dec = _voronoi_decode_e8(k_mod, ones, modulus=3, shift_val=float(pkg.shift_val), cubic_gamma=0.0).to(work_dtype)
+        if cubic_gamma != 0.0:
+            c_dec = cubic_compand_forward(c_dec, cubic_gamma)
+        return c_dec
+    if mode == "e8_1bit":
+        assert cb_1bit is not None
+        c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].to(torch.long)
+        return cb_1bit[c_slice]
+    raise ValueError(f"Unsupported E8 mode {mode!r}")
+
+
+def triton_e8_stage_fwd_zero_hbm(
+    x_aligned_2d: torch.Tensor,
+    pkg: Any,
+    *,
+    backend: str = "auto",
+    chunk_rows: int = 256,
+) -> torch.Tensor:
+    """Zero-`(M, N)`-HBM forward `y = x_aligned @ (diag(row_scales) * C_e8)^T` for one raw `E8` stage."""
+    from .e8_lattice_compressor import ActivationWeightedE8Compressor, build_e8_shell_256_codebook  # noqa: PLC0415
+
+    if backend not in ("auto", "triton", "pytorch"):
+        raise ValueError(f"Unsupported backend {backend!r}")
+    b_rows = int(x_aligned_2d.shape[0])
+    m_rows = int(pkg.orig_shape[0])
+    n_pad = int(pkg.padded_in_features)
+    b_per_row = n_pad // 8
+    dev = x_aligned_2d.device
+    out_dtype = x_aligned_2d.dtype
+    work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+
+    use_triton = bool(backend != "pytorch" and is_triton_e8_bwd_eligible(x_aligned_2d, pkg))
+    if backend == "triton" and not use_triton:
+        raise RuntimeError("backend='triton' requested for triton_e8_stage_fwd_zero_hbm, but CUDA+Triton is unavailable")
+
+    if use_triton:
+        stage_view = _make_stage_only_e8_view(pkg)
+        return ActivationWeightedE8Compressor.linear_forward(
+            x_aligned_2d.contiguous(), stage_view, bias=None, backend="triton" if backend == "triton" else "auto"
+        )
+
+    # Zero-(M, N)-HBM chunked PyTorch exact path (preserves full fp64 precision when x is fp64!)
+    x_v8 = x_aligned_2d.to(work_dtype).view(b_rows, b_per_row, 8)
+    y_out = torch.empty((b_rows, m_rows), dtype=work_dtype, device=dev)
+    scales = pkg.row_scales.to(device=dev, dtype=work_dtype)
+    cb_1bit = (
+        build_e8_shell_256_codebook(
+            device=dev,
+            dtype=work_dtype,
+            shell_radii=getattr(pkg, "shell_radii", None),
+            cubic_gamma=float(getattr(pkg, "cubic_gamma", 0.0) or 0.0),
+        )
+        if str(pkg.mode) == "e8_1bit"
+        else None
+    )
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, m_rows, step):
+        r1 = min(m_rows, r0 + step)
+        c_blk = _decode_e8_chunk_no_scale(pkg, r0, r1, dev=dev, work_dtype=work_dtype, cb_1bit=cb_1bit)
+        c_scaled = c_blk * scales[r0:r1].view(r1 - r0, 1, 1)
+        y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_v8, c_scaled)
+    return y_out.to(dtype=out_dtype)
+
+
+def triton_e8_stage_bwd_zero_hbm(
+    grad_y_2d: torch.Tensor,
+    pkg: Any,
+    *,
+    backend: str = "auto",
+    chunk_rows: int = 256,
+) -> torch.Tensor:
+    """Zero-`(M, N)`-HBM transpose backward `grad_x_aligned = (grad_y * row_scales) @ C_e8` for one raw `E8` stage."""
+    from .e8_lattice_compressor import build_e8_shell_256_codebook  # noqa: PLC0415
+
+    if backend not in ("auto", "triton", "pytorch"):
+        raise ValueError(f"Unsupported backend {backend!r}")
+    b_rows = int(grad_y_2d.shape[0])
+    m_rows = int(pkg.orig_shape[0])
+    n_pad = int(pkg.padded_in_features)
+    b_per_row = n_pad // 8
+    dev = grad_y_2d.device
+    out_dtype = grad_y_2d.dtype
+    work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    mode = str(pkg.mode)
+    cubic_gamma = float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
+
+    use_triton = bool(backend != "pytorch" and is_triton_e8_bwd_eligible(grad_y_2d, pkg))
+    if backend == "triton" and not use_triton:
+        raise RuntimeError("backend='triton' requested for triton_e8_stage_bwd_zero_hbm, but CUDA+Triton is unavailable")
+
+    scales = pkg.row_scales.to(device=dev, dtype=work_dtype)
+    g_scaled = (grad_y_2d.to(work_dtype) * scales.unsqueeze(0)).contiguous()
+
+    if use_triton:
+        gx_aligned = torch.empty((b_rows, n_pad), dtype=torch.float32, device=dev)
+        block_k8 = 16
+        block_b = 16 if b_rows > 1 else 1
+        grid = (triton.cdiv(b_per_row, block_k8), triton.cdiv(b_rows, block_b))
+        has_cubic = cubic_gamma != 0.0
+
+        if mode == "e8_2bit":
+            codes_2d = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            _triton_e8_2bit_transpose_gemv_bwd_kernel[grid](
+                codes_2d,
+                g_scaled,
+                gx_aligned,
+                b_rows,
+                m_rows,
+                b_per_row,
+                n_pad,
+                float(pkg.shift_val),
+                cubic_gamma,
+                codes_2d.stride(0),
+                g_scaled.stride(0),
+                gx_aligned.stride(0),
+                BLOCK_K8=block_k8,
+                BLOCK_B=block_b,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            return gx_aligned.to(dtype=out_dtype)
+        if mode == "e8_1p6bit":
+            codes_flat = pkg.packed_codes.contiguous().reshape(-1)
+            _triton_e8_1p6bit_transpose_gemv_bwd_kernel[grid](
+                codes_flat,
+                g_scaled,
+                gx_aligned,
+                b_rows,
+                m_rows,
+                b_per_row,
+                n_pad,
+                float(pkg.shift_val),
+                cubic_gamma,
+                g_scaled.stride(0),
+                gx_aligned.stride(0),
+                BLOCK_K8=block_k8,
+                BLOCK_B=block_b,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            return gx_aligned.to(dtype=out_dtype)
+        if mode == "e8_1bit":
+            codes_2d = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            cb_eff = build_e8_shell_256_codebook(
+                device=dev,
+                dtype=torch.float32,
+                shell_radii=getattr(pkg, "shell_radii", None),
+                cubic_gamma=cubic_gamma,
+            ).contiguous()
+            _triton_e8_1bit_transpose_gemv_bwd_kernel[grid](
+                codes_2d,
+                cb_eff,
+                g_scaled,
+                gx_aligned,
+                b_rows,
+                m_rows,
+                b_per_row,
+                n_pad,
+                codes_2d.stride(0),
+                g_scaled.stride(0),
+                gx_aligned.stride(0),
+                BLOCK_K8=block_k8,
+                BLOCK_B=block_b,
+                num_warps=4,
+            )
+            return gx_aligned.to(dtype=out_dtype)
+        raise ValueError(f"Unsupported E8 mode {mode!r}")
+
+    # Zero-(M, N)-HBM chunked PyTorch exact transpose reduction (never materializes full (M, N)!)
+    gx_v8 = torch.zeros((b_rows, b_per_row, 8), dtype=work_dtype, device=dev)
+    cb_1bit = (
+        build_e8_shell_256_codebook(
+            device=dev,
+            dtype=work_dtype,
+            shell_radii=getattr(pkg, "shell_radii", None),
+            cubic_gamma=cubic_gamma,
+        )
+        if mode == "e8_1bit"
+        else None
+    )
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, m_rows, step):
+        r1 = min(m_rows, r0 + step)
+        c_blk = _decode_e8_chunk_no_scale(pkg, r0, r1, dev=dev, work_dtype=work_dtype, cb_1bit=cb_1bit)
+        gx_v8 = gx_v8 + torch.einsum("bc,cvd->bvd", g_scaled[:, r0:r1], c_blk)
+    return gx_v8.reshape(b_rows, n_pad).to(dtype=out_dtype)
+
+
+def triton_e8_transpose_gemv_bwd(
+    grad_y: torch.Tensor,
+    pkg: Any,
+    *,
+    include_tower: bool = True,
+    backend: str = "auto",
+    chunk_rows: int = 256,
+) -> torch.Tensor:
+    """Zero-dense-HBM transpose backward `grad_x = grad_y @ W_e8` directly from `PackedE8Weight`!
+
+    Tiles across contiguous `N//8` bytes, pre-scales `row_scales[m] * grad_y[b, m]` before summing,
+    and applies inverse `SO(8)` (`Q^T`) + inverse Blocked-FWHT + `1 / col_scales` ONCE at the end.
+    Allocates ZERO `(M, N)` dense BF16/FP32 weight tensors in HBM!
+    """
+    from .e8_lattice_compressor import _fwht_sign_vector  # noqa: PLC0415
+
+    m_rows, n_cols = int(pkg.orig_shape[0]), int(pkg.orig_shape[1])
+    n_pad = int(pkg.padded_in_features)
+    b_per_row = n_pad // 8
+    squeeze_1d = grad_y.ndim == 1
+    if int(grad_y.shape[-1]) != m_rows:
+        raise ValueError(f"grad_y last dim {grad_y.shape[-1]} != E8 weight out_features {m_rows}")
+    orig_prefix = grad_y.shape[:-1]
+    out_dtype = grad_y.dtype
+    work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    dev = grad_y.device
+    gy_2d = grad_y.reshape(-1, m_rows)
+    b_rows = int(gy_2d.shape[0])
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        gy_w = gy_2d.to(work_dtype)
+        # 1. Primary E8 stage backward + inverse SO(8) ONCE
+        gx_aligned = triton_e8_stage_bwd_zero_hbm(gy_w, pkg, backend=backend, chunk_rows=chunk_rows)
+        so8_q = getattr(pkg, "so8_rot_q", None)
+        if so8_q is not None:
+            q_t = so8_q.to(device=dev, dtype=work_dtype).t()
+            gx_rot = (gx_aligned.view(b_rows, b_per_row, 8) @ q_t).reshape(b_rows, n_pad)
+        else:
+            gx_rot = gx_aligned
+
+        # 2. Optional Golden-Angle Dual-Lattice residual stage backward
+        dual_pkg = getattr(pkg, "dual_pkg", None)
+        if dual_pkg is not None:
+            gx_dual = triton_e8_stage_bwd_zero_hbm(gy_w, dual_pkg, backend=backend, chunk_rows=chunk_rows)
+            dual_q = getattr(dual_pkg, "so8_rot_q", None)
+            if dual_q is not None:
+                gx_dual = (
+                    gx_dual.view(b_rows, b_per_row, 8) @ dual_q.to(device=dev, dtype=work_dtype).t()
+                ).reshape(b_rows, n_pad)
+            gx_rot = gx_rot + gx_dual
+
+        # 3. Inverse Blocked Signed FWHT ONCE at the end
+        if pkg.use_hadamard:
+            signs = _fwht_sign_vector(n_pad, seed=int(pkg.hadamard_seed), device=dev)
+            gx_pad = _blocked_signed_fwht_exact(
+                gx_rot, block_h=int(pkg.fwht_block_size), signs=signs, inverse=True
+            )
+        else:
+            gx_pad = gx_rot
+
+        # 4. Slice & diagonal Hessian preconditioner `1 / col_scales_fp16`
+        gx = gx_pad[:, :n_cols]
+        if pkg.col_scales_fp16 is not None:
+            gx = gx / pkg.col_scales_fp16.to(device=dev, dtype=work_dtype).unsqueeze(0).clamp_min(1e-6)
+
+        # 5. Optional frozen BF16 residual tower contribution `grad_y @ (U @ V) = (grad_y @ U) @ V`
+        if include_tower and pkg.u_tower_bf16 is not None and pkg.v_tower_bf16 is not None:
+            u_f = pkg.u_tower_bf16.to(device=dev, dtype=work_dtype)
+            v_f = pkg.v_tower_bf16.to(device=dev, dtype=work_dtype)
+            gx = gx + (gy_w @ u_f) @ v_f
+
+    if squeeze_1d:
+        return gx.squeeze(0).to(dtype=out_dtype)
+    return gx.reshape(*orig_prefix, n_cols).to(dtype=out_dtype)
+
+
+class _TritonE8RawStageFunction(torch.autograd.Function):
+    """Pure zero-`(M, N)`-HBM autograd op for ONE frozen packed `E8` stage (`x_aligned -> y_stage`)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        x_aligned_2d: torch.Tensor,
+        pkg: Any,
+        backend: str,
+    ) -> torch.Tensor:
+        ctx.pkg = pkg
+        ctx.backend = str(backend)
+        with torch.amp.autocast(device_type=x_aligned_2d.device.type, enabled=False):
+            return triton_e8_stage_fwd_zero_hbm(x_aligned_2d, pkg, backend=str(backend))
+
+    @staticmethod
+    def backward(ctx: Any, grad_y_2d: torch.Tensor) -> tuple[Any, ...]:  # type: ignore[override]
+        if not ctx.needs_input_grad[0]:
+            return (None, None, None)
+        with torch.amp.autocast(device_type=grad_y_2d.device.type, enabled=False):
+            gx_aligned = triton_e8_stage_bwd_zero_hbm(grad_y_2d, ctx.pkg, backend=ctx.backend)
+        return (gx_aligned, None, None)
+
+
+def triton_e8_compressed_matmul(
+    x: torch.Tensor,
+    pkg: Any,
+    *,
+    bias: torch.Tensor | None = None,
+    include_tower: bool = True,
+    so8_adapt_q: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    apply_rmsnorm: bool = False,
+    rms_eps: float = 1e-6,
+    backend: str = "auto",
+) -> torch.Tensor:
+    """Full differentiable zero-`(M, N)`-HBM `E8` linear forward + backward combining all Sprint 4 kernels!
+
+    Forward:  single-pass `triton_rmsnorm_fwht_so8` -> zero-HBM `E8` stage (+ optional dual & tower).
+    Backward: zero-HBM `triton_e8_stage_bwd_zero_hbm` -> exact gradients for `x`, `norm_weight`,
+              `so8_adapt_q`, and `bias` with ZERO `(M, N)` dense BF16/FP32 weight allocations!
+    """
+    from .e8_lattice_compressor import _fwht_sign_vector  # noqa: PLC0415
+
+    m_rows, n_cols = int(pkg.orig_shape[0]), int(pkg.orig_shape[1])
+    n_pad = int(pkg.padded_in_features)
+    squeeze_1d = x.ndim == 1
+    if int(x.shape[-1]) != n_cols:
+        raise ValueError(f"Activation last dim {x.shape[-1]} != E8 weight in_features {n_cols}")
+    orig_prefix = x.shape[:-1]
+    out_dtype = x.dtype
+    work_dtype = torch.float64 if out_dtype == torch.float64 else torch.float32
+    dev = x.device
+    x_2d = x.reshape(-1, n_cols)
+    b_rows = int(x_2d.shape[0])
+
+    col_inv = (
+        (1.0 / pkg.col_scales_fp16.to(device=dev, dtype=work_dtype).clamp_min(1e-6))
+        if pkg.col_scales_fp16 is not None
+        else None
+    )
+    signs = _fwht_sign_vector(n_pad, seed=int(pkg.hadamard_seed), device=dev) if pkg.use_hadamard else None
+    pkg_q = getattr(pkg, "so8_rot_q", None)
+    dual_pkg = getattr(pkg, "dual_pkg", None)
+
+    # Fuse RMSNorm + Precond + Blocked-FWHT (+ combined SO(8) when single-stage!) in ONE SRAM pass!
+    if dual_pkg is None:
+        eff_q: torch.Tensor | None = None
+        if so8_adapt_q is not None and pkg_q is not None:
+            eff_q = so8_adapt_q.to(device=dev, dtype=work_dtype) @ pkg_q.to(device=dev, dtype=work_dtype)
+        elif so8_adapt_q is not None:
+            eff_q = so8_adapt_q.to(device=dev, dtype=work_dtype)
+        elif pkg_q is not None:
+            eff_q = pkg_q.to(device=dev, dtype=work_dtype)
+
+        x_aligned = triton_rmsnorm_fwht_so8(
+            x_2d,
+            norm_weight=norm_weight,
+            eps=rms_eps,
+            apply_rmsnorm=apply_rmsnorm,
+            col_inv_scale=col_inv,
+            signs=signs,
+            use_hadamard=bool(pkg.use_hadamard),
+            fwht_block_size=int(pkg.fwht_block_size),
+            padded_in_features=n_pad,
+            so8_q=eff_q,
+            backend=backend,
+        )
+        y = _TritonE8RawStageFunction.apply(x_aligned, pkg, str(backend))
+    else:
+        # Dual-lattice path: fuse RMSNorm + Precond + FWHT + trainable so8_adapt_q ONCE, then branch to L1 & L2
+        x_rot = triton_rmsnorm_fwht_so8(
+            x_2d,
+            norm_weight=norm_weight,
+            eps=rms_eps,
+            apply_rmsnorm=apply_rmsnorm,
+            col_inv_scale=col_inv,
+            signs=signs,
+            use_hadamard=bool(pkg.use_hadamard),
+            fwht_block_size=int(pkg.fwht_block_size),
+            padded_in_features=n_pad,
+            so8_q=so8_adapt_q.to(device=dev, dtype=work_dtype) if so8_adapt_q is not None else None,
+            backend=backend,
+        )
+        b_per_row = n_pad // 8
+        if pkg_q is not None:
+            x_a1 = (x_rot.view(b_rows, b_per_row, 8) @ pkg_q.to(device=dev, dtype=x_rot.dtype)).reshape(b_rows, n_pad)
+        else:
+            x_a1 = x_rot
+        y = _TritonE8RawStageFunction.apply(x_a1, pkg, str(backend))
+        dual_q = getattr(dual_pkg, "so8_rot_q", None)
+        if dual_q is not None:
+            x_a2 = (x_rot.view(b_rows, b_per_row, 8) @ dual_q.to(device=dev, dtype=x_rot.dtype)).reshape(b_rows, n_pad)
+        else:
+            x_a2 = x_rot
+        y = y + _TritonE8RawStageFunction.apply(x_a2, dual_pkg, str(backend))
+
+    # Optional frozen BF16 tower on (post-RMSNorm if enabled) x_2d
+    if include_tower and pkg.u_tower_bf16 is not None and pkg.v_tower_bf16 is not None:
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            xt = x_2d.to(work_dtype)
+            if apply_rmsnorm:
+                xt = xt * torch.rsqrt(xt.pow(2).mean(dim=-1, keepdim=True) + float(rms_eps))
+            if norm_weight is not None:
+                xt = xt * norm_weight.to(device=dev, dtype=work_dtype).unsqueeze(0)
+            u_f = pkg.u_tower_bf16.to(device=dev, dtype=work_dtype)
+            v_f = pkg.v_tower_bf16.to(device=dev, dtype=work_dtype)
+            y = (y.to(work_dtype) + (xt @ v_f.t()) @ u_f.t()).to(dtype=out_dtype)
+
+    if bias is not None:
+        y = y + bias.to(device=dev, dtype=y.dtype).unsqueeze(0)
+
+    if squeeze_1d:
+        return y.squeeze(0).to(dtype=out_dtype)
+    return y.reshape(*orig_prefix, m_rows).to(dtype=out_dtype)
+
+
+# =============================================================================
+# 6. Self-Verify & Benchmark CLI (`--verify-cpu` | `--bench-gpu`)
 # =============================================================================
 
 
@@ -1581,14 +2757,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 __all__ = [
     "TritonChunkedVocabCrossEntropy",
     "TritonExactAdjointWYDeltaNet",
+    "TritonFusedRMSNormFWHTSO8",
     "detect_triton_train_capabilities",
     "estimate_liger_ce_memory",
     "is_triton_ce_eligible",
     "is_triton_deltanet_eligible",
+    "is_triton_e8_bwd_eligible",
+    "is_triton_rmsnorm_fwht_so8_eligible",
     "run_triton_train_verification",
     "serial_deltanet_reference",
     "triton_chunked_vocab_ce",
+    "triton_e8_compressed_matmul",
+    "triton_e8_stage_bwd_zero_hbm",
+    "triton_e8_stage_fwd_zero_hbm",
+    "triton_e8_transpose_gemv_bwd",
     "triton_exact_adjoint_wy_deltanet",
+    "triton_rmsnorm_fwht_so8",
 ]
 
 

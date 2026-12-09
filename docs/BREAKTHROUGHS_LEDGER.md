@@ -12,11 +12,12 @@
 |---|---|---|---|---|---|
 | 1 | **Blackwell Triton `sm_121a` Inference Kernels** | `28daef4` | Sentinel #49 **PASS** (0/0/0); live Spark GB10 `sm_121a` (`7/7` CUDA pass) | **`271.7 GB/s`** warm NVFP4+LoRC (`149.6 GB/s` cold); **`184.7 GB/s`** LUT-243; **`2.03–2.19 ms`** full 10-layer 4M XNOR+K4V2 decode (`1.49e-7` err) | `qwen_learning/blackwell_triton_kernels.py` |
 | 2 | **Exact 8-D Gosset `E8` Lattice Vector Quantizer** | `a726ad5` | Sentinel #50 **PASS** (0/0/0); `88 passed, 668 subtests` (CPU) | Beats scalar at all 3 rates (`1.06 b/w` `+0.560 dB`, `1.66 b/w` zero-LUT `+0.337 dB`, `2.06 b/w` `+0.620 dB`); LLM w/ outliers **`0.994208` cos**; fits DeepSeek `671B` in **`93.55 GiB`** analytically | `qwen_learning/e8_lattice_compressor.py` |
-| 3 | **Fused Triton Training Kernels + Zero-Logit Omni Wiring** | `62623a0`, `50f3ef1` | Sentinel #42 **PASS** (`62623a0`); `109 passed` (`50f3ef1`, CPU) | Liger-style `triton_chunked_vocab_ce`: **`11,640 -> 121.25 MiB`** (`96.0x` 248K logit VRAM cut, `<1e-12` fp64 err); Compact-WY DeltaNet adjoint; `UnifiedOmniBrainModel` skips dense `lm_head` (`0` dense calls) + `E8StraightThroughLinear` QAT (`SO(8)` + `Cayley`) | `qwen_learning/blackwell_triton_train_kernels.py`, `qwen_learning/blackwell_trainer_turbo.py`, `qwen_learning/unified_omni_model.py` |
+| 3 | **Fused Triton Training Kernels + Zero-Logit Omni Wiring** | `62623a0`, `50f3ef1` | Sentinel #42 & #53 **PASS** (0/0/0); `14/14` Sentinel / `109 passed` CPU | Liger-style `triton_chunked_vocab_ce`: **`11,640 -> 121.25 MiB`** (`96.0x` 248K logit VRAM cut, `<1e-12` fp64 err); Compact-WY DeltaNet adjoint; `UnifiedOmniBrainModel` skips dense `lm_head` (`0` dense calls) + `E8StraightThroughLinear` QAT (`SO(8)` + `Cayley`) | `qwen_learning/blackwell_triton_train_kernels.py`, `qwen_learning/blackwell_trainer_turbo.py`, `qwen_learning/unified_omni_model.py` |
 | 4 | **Entropy-Adaptive MoE & Zero-MMAP `pread` Stream Compressor** | `ec0b787`, `c9f7b09` | Sentinel #43 & #48 **PASS**; `97 passed, 668 subtests` (CPU) | `EntropyAdaptiveMoERouter`: **`2.0x`** active expert cut (`1.000000` cos, `0.015%` drift); Hessian-SVD NVFP4 (`0.999998` act cos); Shared-Basis BitNet-1.58b (`1.996 b/w`, `0.990643` cos); `<10 GiB` peak-RAM `os.pread` CLI w/ fail-closed gates & `--resume` | `qwen_learning/adaptive_moe_efficiency.py`, `scripts/stream_compress_hf_model.py` |
 | 5 | **Single-Brain Wild Cortex (6/6 Promoted) & GB10 103 GiB Activation Cut** | `df411f6`, `8e956dc` | Sentinel #51 **PASS** (`8e956dc`, `9/9` pass); `df411f6` falsifiable harness `6/6 PROMOTED` | 6 brain mechanisms integrated into `UnifiedOmniBrainModel`; 4-part activation fix keeps HF `GradientCheckpointingLayer` active, isolates text `no_grad`, removes 2 wasted 40-layer graphs, sequential `.backward()` (`>20 GiB -> <1.5 GiB` target window) | `qwen_learning/omni_wild_brain_cortex.py`, `scripts/train_unified_omni_rtx5090.py` |
 | 6 | **Learnable Voice Identity Head & Zero-Torch `NeuralVoiceEngine`** | `51316d2`, `2b26408` | Sentinel #46 & #52 **PASS**; `134 passed, 668 subtests` (CPU) | Differentiable GB10-safe DDSP head + acoustic ref cloning (`>0.94` cos) + DPO voice evolution + zero-torch Kokoro-82M (`24 kHz`) / Piper-High (`22 kHz`) cascade in `voice.py` & `/api/voice/identity` (`NVRTC` `abs()` hotfix `046e772` Review #44 PASS) | `qwen_learning/omni_voice_identity.py`, `qwen_learning/voice.py`, `qwen_learning/service.py` |
 | 7 | **Pass-10 & Wave-3 Foundations (`Proof-Gate`, Wy-Adjoint, 4M XNOR+K4V2, SIQS/ECPP)** | `9b5b69e` | Live RTX 5090 (`pass10_shatter_receipt.json`, `pass9_accel_rtx5090_receipt.json`) & Spark (`blackwell_4m_kernel_receipt.json`) | **Proof-Gate:** 5 negative-mutation regression pillars (`5/5`); **Pass-10 (5090):** WY DeltaNet `16.63x` speed / `8.02x` VRAM, DEQ IFT `3.12x` VRAM, Curve25519 ECPP `1.002 s`, batched SMEM SIQS **`485.06x`**, BitNet-1.58b `0.90156` cos w/ `15x` outliers; **4M KV:** `16/16` (`100%`) needle recall at pos `3,996,681` | `qwen_learning/proof_gate.py`, `qwen_learning/pass10_impossible_shatter.py`, `qwen_learning/blackwell_kv_kernel.py` |
+| 8 | **Fused E8 Triton GEMV, `SO(8)` / `φ`-Shells / Cubic / Dual-Lattice, `Λ₂₄` Golay & MoE Dispatch** | `fd8e1d1` | Sentinel #54 **PASS** (0/0/0); `106 passed, 1 skipped` (`22 passed, 1 skipped` Sentinel) | Register-only `triton_fwht_e8_gemv` & fused `CompressedMoELayer.forward_moe` (`<1e-4` parity); `φ`-shell `E8-256` cuts MSE **`32.1%`** (Student-t) / **`48.5%`** (spike-slab); Golden Dual-Lattice **`> +3.5 dB`**; Shared-Basis+`E8-1bit` `<1.8 b/w` (`>=0.96` cos); exact `[24,12,8]` `Λ₂₄` Leech-Golay (`100%` membership) | `qwen_learning/blackwell_triton_kernels.py`, `qwen_learning/e8_lattice_compressor.py`, `qwen_learning/adaptive_moe_efficiency.py` |
 
 ---
 
@@ -143,21 +144,39 @@
   python -B -m pytest -q tests/test_helix_proof_gate.py tests/test_settings.py
   ```
 
+#### 8. Fused E8 Triton GEMV, Rotated/Multi-Shell `E8`, MoE Dispatch & `Λ₂₄` Leech-Golay (`fd8e1d1`)
+- **What made it work:**
+  - **Blocked Signed FWHT & Zero-HBM `triton_fwht_e8_gemv`:** Adds native blocked FWHT (`triton_signed_fwht(..., block_size=block_h)`) across transformer widths `192..18432` (`<1e-5` parity) and register-only E8 GEMV kernels (`e8_2bit`, `e8_1p6bit`, `e8_1bit` `256`-entry SMEM LUT + fused BF16 `U @ (V @ x)` tower epilogue) eliminating `(M, N)` DRAM weight materialization in `ActivationWeightedE8Compressor.linear_forward()` (`<1e-4` parity).
+  - **Rotated & Concentric Orbit Extensions:** Adds Kabsch-Procrustes `SO(8)` `fit_so8_lattice_alignment` (`0` weight bits), `φ`-spaced/Lloyd-Max `fit_e8_256_orbit_radii` (`3` floats/layer cutting Student-t MSE **`32.1%`** and spike-slab MSE **`48.5%`**), parametric cubic `q*(1+gamma*q^2)` (`cubic_compand_forward`/`inverse`, `<1e-10` Newton inverse), and Golden-Angle Dual-Lattice `build_golden_angle_so8_rotation` (`> +3.5 dB` over single-stage `L_1`).
+  - **Stacked MoE Dispatch & `Λ₂₄` Prototype:** Connects `CrossExpertSharedBasisCompressor.compress_experts(..., residual_codec="e8_1bit"|"e8_1p6bit"|"e8_2bit")` (`e8_1bit` `<1.8 b/w`, `>=0.96` cos), routes `CompressedMoELayer.forward_moe` through Triton NVFP4/BitNet/E8 kernels with amortized `W_mean`/`(U, V)`, and ships an exact `[24, 12, 8]` `Λ₂₄` Leech-Golay prototype (`LeechGolay24Prototype`, `{0:1, 8:759, 12:2576, 16:759, 24:1}`, `100%` Conway–Sloane lattice membership).
+- **How to Use:**
+  ```python
+  from qwen_learning.adaptive_moe_efficiency import CrossExpertSharedBasisCompressor
+  from qwen_learning.blackwell_triton_kernels import triton_fwht_e8_gemv
+  from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, quantize_leech24_golay
+
+  pkg = ActivationWeightedE8Compressor.compress(w, mode="e8_1bit", use_so8_alignment=True, orbit_radii="auto")
+  y = triton_fwht_e8_gemv(x, pkg)
+  cold_grp = CrossExpertSharedBasisCompressor.compress_experts(expert_ids, get_w, residual_codec="e8_1bit")
+  leech_pts = quantize_leech24_golay(blocks_24d)
+  ```
+
 ---
 
 ## 2. In-Flight & Speculative Frontier (`[NOT YET BENCHMARKED AS DEPLOYED]`)
 
 > [!WARNING]
-> Items below are either active Sprint 3 development work pending final Sentinel review & live GB10 measurements or planned Sprint 4 blueprints. Targets listed are design hypotheses and pass/fail gates — **never** cite them as verified empirical results until hardware receipts land.
+> Items below are either active Sprint 3 development work pending final Sentinel review & live GB10 CUDA benchmarks or planned Sprint 4/5 blueprints. Targets listed are design hypotheses and pass/fail gates — **never** cite them as verified empirical results until hardware receipts land.
 
-### 2A. Active Sprint 3 Upgrades `[IN-FLIGHT / ABLATION PENDING]`
-- **Blocked Register-Only `triton_fwht_e8_gemv` & Rotated Extensions (`qwen_learning/blackwell_triton_kernels.py`, `qwen_learning/e8_lattice_compressor.py`):**
-  - *Components:* Non-power-of-2 blocked FWHT Triton kernel (`block_h`), register-only `e8_2bit` / `e8_1p6bit` / `e8_1bit` GEMV kernels (zero `(M, N)` HBM weight materialization), Kabsch-Procrustes `SO(8)` `R_8` (`128 B/layer`), $\varphi$-spaced concentric multi-radius `E8-256` orbit shells (`128` `(±1/2)^8` + `112` `(±1,±1,0^6)` + `16` axis = `1.01 b/w`), parametric cubic companding `q * (1 + gamma * q^2)`, Golden-Angle dual-stage `E8` (`2.02 b/w`), and fused `CompressedMoELayer.forward_moe` Triton dispatch stacked with `EntropyAdaptiveMoERouter`.
-  - *Pass Gates:* Multi-radius `E8-256` must beat single-radius `E8-Shell-256` by `>= 15%` MSE at identical `1.01 b/w`; Golden Dual-Lattice must cleanly ablate vs `E8/4E8`; Triton GEMV must match dense `dequantize` parity cleanly and sustain high GB10 bandwidth.
+### 2A. Remaining Sprint 3 Milestones `[IN-FLIGHT / LIVE SPARK BENCH PENDING]`
+- **Live DGX Spark GB10 `sm_121a` CUDA Throughput Verification (`qwen_learning/blackwell_triton_kernels.py`):**
+  - *Status:* Parity & CPU/Triton AST tests passed Sentinel #54 (`fd8e1d1`); live Spark GB10 CUDA GB/s & end-to-end MoE tok/s measurements for `triton_fwht_e8_gemv`, `φ`-shell SMEM LUT, and `CompressedMoELayer` remain `[PENDING SPARK CUDA RUN]`.
 - **Stacked Shared-Basis + `E8` Streaming Compression (`scripts/stream_compress_hf_model.py`):**
-  - *Goal:* Subtract per-layer cross-expert `W_mean + U_shared core_e V_shared^T` across 256 experts *before* `E8` / `Λ₂₄` quantization (`~1.05–1.15 b/w` cold targeting `~2.0 b/w` unshared quality), stream-compressing live Spark `/home/nollspark/models/Qwen4-35B-A3B-HF` (`103.4 GiB -> ~10–18 GiB` target, `>= 0.990` layer output cosine, SHA-256 verified).
+  - *Goal:* Expose `--cold-codec`, `--warm-codec`, and `--stack-shared-basis` inside the `os.pread` streaming CLI, then run live compression on Spark `/home/nollspark/models/Qwen4-35B-A3B-HF` (`103.4 GiB -> ~10–18 GiB` target, `>= 0.990` layer output cosine, SHA-256 verified).
 - **UnifiedOmni Native Voice Lock Phase B (`qwen_learning/unified_omni_model.py`):**
-  - *Goal:* Wire `LearnableVoiceIdentityHead` + zero-init `voice_identity_gate` into `UnifiedOmniBrainModel` with `0.000000` step-0 checkpoint drift.
+  - *Goal:* Wire `LearnableVoiceIdentityHead` + zero-init `voice_identity_gate` into `UnifiedOmniBrainModel` with `0.000000` step-0 checkpoint drift (cleared by Sentinel #53 `50f3ef1`).
+- **Full `Λ₂₄` Leech-Golay Quantizer Integration (`qwen_learning/e8_lattice_compressor.py`):**
+  - *Status:* `[24, 12, 8]` mathematical encoder/lattice verifier (`LeechGolay24Prototype`, `quantize_leech24_golay`) passed Sentinel #54 (`fd8e1d1`); packed `.safetensors` serialization & Spark Triton kernel integration remain Sprint 4 targets.
 
 ### 2B. Sprint 4 "Shatter the Next 4 Barriers" `[SPEC ONLY]`
 1. **Compressed-Native Training (`triton_e8_transpose_gemv_bwd` + Single-Pass `RMSNorm+FWHT+SO(8)` SRAM Kernel):** Eliminate dense `(M, N)` BF16 allocation in backward (`grad_x = grad_y @ W_e8`) as well as forward (`~18–22 GiB` projected Qwen4-35B fine-tuning footprint -> fits single 32 GB RTX 5090 or leaves `~100 GiB` free on Spark).

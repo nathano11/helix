@@ -43,15 +43,20 @@ def test_sidebar_is_strictly_chat_history_only_and_menu_owns_everything_else() -
     assert 'id="exportChatBtn"' in menu_html
     assert 'id="mobilePaletteBtn"' in menu_html
 
-    # Every defined panel (except Account, opened directly by #accountBtn) is reachable from MENU_GROUPS
+    # Top-level MENU_GROUPS stays ultra-clean (Team studio, Settings, Status, Chats); power-user panels tuck under ADVANCED_PANELS; Image/Video lab removed from #menu
     panel_block = js_part.split("const panels = {", 1)[1].split("};", 1)[0]
     panel_names = re.findall(r"^\s*'([^']+)':\s*\{", panel_block, re.M)
     assert "Team studio" in panel_names
     assert "url:'/team'" in panel_block
     menu_block = js_part.split("const MENU_GROUPS = [", 1)[1].split("];", 1)[0]
-    menu_names = set(re.findall(r"'([^']+)'", menu_block))
-    unreachable = [name for name in panel_names if name != "Account" and name not in menu_names]
-    assert unreachable == [], f"Panels missing from MENU_GROUPS: {unreachable}"
+    adv_block = js_part.split("const ADVANCED_PANELS = [", 1)[1].split("];", 1)[0]
+    top_menu_names = set(re.findall(r"'([^']+)'", menu_block))
+    adv_menu_names = set(re.findall(r"'([^']+)'", adv_block))
+    assert "Image/Video lab" not in top_menu_names and "Image/Video lab" not in adv_menu_names
+    assert "Geometry lab" not in top_menu_names and "Geometry lab" in adv_menu_names
+    menu_names = top_menu_names | adv_menu_names
+    unreachable = [name for name in panel_names if name not in ("Account", "Image/Video lab") and name not in menu_names]
+    assert unreachable == [], f"Panels missing from MENU_GROUPS/ADVANCED_PANELS: {unreachable}"
 
 
 def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
@@ -78,13 +83,14 @@ def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
     assert missing == [], f"Referenced SVG symbols not defined in #sprite: {missing}"
     assert unused == [], f"Unused SVG symbols in #sprite: {unused}"
 
-    # Key navigation chrome carries crisp inline SVG icons; top-bar HELIX brand has NO icon next to it
+    # Key navigation chrome carries crisp inline SVG icons; top-bar HELIX brand and Thinking block have NO DNA helix SVG
     assert 'id="navToggle"' in html_part and '#i-sidebar' in html_part
     assert 'id="menuBtn"' in html_part and '#i-menu' in html_part
     assert 'id="micon"' in html_part and 'id="mpopout"' in html_part
     m_brand = re.search(r'<button[^>]*id="brand"[^>]*>(.*?)</button>', html_part, re.S)
     assert m_brand is not None and "<svg" not in m_brand.group(1)
-    assert '<template id="dnaMark">' in html_part and "dnaMark()" in js_part
+    assert 'id="dnaMark"' not in html_part and "dnaMark" not in js_part
+    assert ".think-dot{" in html_part and "'think-dot'" in js_part
     assert "if (spec.icon) item.append(icon(spec.icon));" in js_part
     assert "if (item.ic) button.append(icon(item.ic));" in js_part
 
@@ -201,6 +207,51 @@ def test_user_ui_polish_top_bar_auto_hide_model_pill_composer_labels_and_slash_c
     assert "@media(min-width:901px) and (hover:hover) and (pointer:fine)" in html_part
     assert "#workspace.bar-shown #bar,#bar:focus-within{transform:none;opacity:1;pointer-events:auto}" in html_part
     assert "function wireAutoHideBar(" in js_part
+
+
+def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Left-edge sidebar collapse/uncollapse handle sits outside #sidebar
+    assert 'id="sideTab"' in html_part
+    assert "if ($('sideTab'))" in js_part
+
+    # 2. ChatGPT-style '+' composer menu houses Attach, Mic, Think, Tools, Web, Research, Windows & Joint project
+    m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
+    assert m_cm is not None
+    cm_html = m_cm.group(1)
+    assert 'id="plusBtn"' in html_part and 'id="modePills"' in html_part
+    for item_id in ("attach", "mic", "thinkBtn", "toolsBtn", "webBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
+        assert f'id="{item_id}"' in cm_html, f"Missing #{item_id} inside #composeMenu"
+    assert "wirePopup('composeMenu','plusBtn')" in js_part
+
+    # 3. Interactive Canvas Color Wheel + Typography upgrade in Settings -> Appearance
+    for dom_id in ("colorStudio", "colorWheel", "colorCursor", "ctPrimary", "ctSecondary", "ctBg", "colorVal", "colorHex", "colorNative", "colorResetBtn", "fonts"):
+        assert f'id="{dom_id}"' in html_part, f"Missing Appearance element #{dom_id}"
+    assert "colors:'helix.colors'" in js_part and "font:'helix.font'" in js_part
+    assert "function deriveCustomThemeVars(" in js_part and "function applyThemeToDoc(" in js_part
+    assert '"Oswald"' not in html_part and '"Arial Narrow"' not in html_part
+
+    # 4. Desktop Window Manager ("Mini Windows OS") + Aero Snap + Multi-Window Joint-Project Bus
+    for dom_id in ("wmLayer", "wmSnapGhost", "wmDock", "newChatWinBtn", "projectBar", "projectName", "projectPeers", "projectAutoSync", "projectShareBtn", "projectLeaveBtn"):
+        assert f'id="{dom_id}"' in html_part, f"Missing Desktop WM / Joint Project element #{dom_id}"
+    for token in (
+        "function useDesktopWM(", "function openDesktopWindow(", "function openChatWindow(",
+        "function computeSnapZone(", "function wireWindowDragAndResize(", "function renderWmDock(",
+        "BroadcastChannel('helix.wm.bus')", "function joinProject(", "function shareToProject(",
+        "op:'join_session'", "op:'create_channel'", "op:'send'", "embed:'1'",
+    ):
+        assert token in js_part, f"Missing Desktop WM / Bus token: {token}"
+    for cmd in ("/window", "/project", "/relay"):
+        assert f"['{cmd}'" in js_part, f"Missing WM slash command: {cmd}"
+
+    # 5. Blended top colors, Mic HTTP LAN fallback, inline chat tool media rendering & collapsed Advanced menu
+    assert "#workspace::before{" in html_part and "color-mix(in srgb,var(--dna-red)" in html_part
+    assert 'id="micFile"' in html_part and 'capture="microphone"' in html_part and "async function transcribeAudioBlob(" in js_part
+    assert "function renderInlineMediaArtifacts(" in js_part and "function safeMediaDataUri(" in js_part
+    assert "Array.isArray(info.media)" in js_part and "^\\/api\\/" in js_part
+    assert "adv.id = 'menuAdvanced';" in js_part
 
 
 def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:

@@ -85,8 +85,11 @@ async function main() {
     await page.locator('#mclose').click();
     await modal.waitFor({state: 'hidden'});
 
-    // The geometry lab opens inside the dialog (its own header is hidden when embedded).
-    await open('Geometry lab');
+    // The geometry lab lives under Advanced and opens inside the dialog (its own header is hidden when embedded).
+    await menu.click();
+    await page.locator('#menuAdvanced > summary').click();
+    await page.locator('#menu').getByRole('button', {name: 'Geometry lab', exact: true}).click();
+    await modal.waitFor({state: 'visible'});
     await frame.getByRole('heading', {name: 'Residue views'}).waitFor();
     await page.locator('#mclose').click();
     await modal.waitFor({state: 'hidden'});

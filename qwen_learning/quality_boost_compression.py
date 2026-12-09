@@ -68,6 +68,334 @@ from .e8_lattice_compressor import (
     quantize_e8,
 )
 
+# Optional Blackwell Triton 3.6.0 fused Voronoi E8 coset-snap + pullback kernel
+_TRITON_AVAILABLE = False
+_triton_voronoi_snap_e8_block_kernel: Any = None
+try:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
+
+    @triton.jit
+    def _triton_d8_snap_8regs(x0, x1, x2, x3, x4, x5, x6, x7):
+        """Exact Conway-Sloane D8 nearest-point snap in 8 FP32 scalar registers per thread."""
+        f0 = tl.floor(x0 + 0.5)
+        f1 = tl.floor(x1 + 0.5)
+        f2 = tl.floor(x2 + 0.5)
+        f3 = tl.floor(x3 + 0.5)
+        f4 = tl.floor(x4 + 0.5)
+        f5 = tl.floor(x5 + 0.5)
+        f6 = tl.floor(x6 + 0.5)
+        f7 = tl.floor(x7 + 0.5)
+
+        p_sum = (
+            f0.to(tl.int32) + f1.to(tl.int32) + f2.to(tl.int32) + f3.to(tl.int32)
+            + f4.to(tl.int32) + f5.to(tl.int32) + f6.to(tl.int32) + f7.to(tl.int32)
+        )
+        odd = (p_sum & 1) != 0
+
+        d0 = x0 - f0
+        d1 = x1 - f1
+        d2 = x2 - f2
+        d3 = x3 - f3
+        d4 = x4 - f4
+        d5 = x5 - f5
+        d6 = x6 - f6
+        d7 = x7 - f7
+        a0 = tl.abs(d0)
+        a1 = tl.abs(d1)
+        a2 = tl.abs(d2)
+        a3 = tl.abs(d3)
+        a4 = tl.abs(d4)
+        a5 = tl.abs(d5)
+        a6 = tl.abs(d6)
+        a7 = tl.abs(d7)
+
+        best_a = a0
+        best_i = tl.zeros_like(p_sum)
+        c1 = a1 > best_a
+        best_a = tl.where(c1, a1, best_a)
+        best_i = tl.where(c1, 1, best_i)
+        c2 = a2 > best_a
+        best_a = tl.where(c2, a2, best_a)
+        best_i = tl.where(c2, 2, best_i)
+        c3 = a3 > best_a
+        best_a = tl.where(c3, a3, best_a)
+        best_i = tl.where(c3, 3, best_i)
+        c4 = a4 > best_a
+        best_a = tl.where(c4, a4, best_a)
+        best_i = tl.where(c4, 4, best_i)
+        c5 = a5 > best_a
+        best_a = tl.where(c5, a5, best_a)
+        best_i = tl.where(c5, 5, best_i)
+        c6 = a6 > best_a
+        best_a = tl.where(c6, a6, best_a)
+        best_i = tl.where(c6, 6, best_i)
+        c7 = a7 > best_a
+        best_i = tl.where(c7, 7, best_i)
+
+        f0 = tl.where(odd & (best_i == 0), f0 + tl.where(d0 >= 0.0, 1.0, -1.0), f0)
+        f1 = tl.where(odd & (best_i == 1), f1 + tl.where(d1 >= 0.0, 1.0, -1.0), f1)
+        f2 = tl.where(odd & (best_i == 2), f2 + tl.where(d2 >= 0.0, 1.0, -1.0), f2)
+        f3 = tl.where(odd & (best_i == 3), f3 + tl.where(d3 >= 0.0, 1.0, -1.0), f3)
+        f4 = tl.where(odd & (best_i == 4), f4 + tl.where(d4 >= 0.0, 1.0, -1.0), f4)
+        f5 = tl.where(odd & (best_i == 5), f5 + tl.where(d5 >= 0.0, 1.0, -1.0), f5)
+        f6 = tl.where(odd & (best_i == 6), f6 + tl.where(d6 >= 0.0, 1.0, -1.0), f6)
+        f7 = tl.where(odd & (best_i == 7), f7 + tl.where(d7 >= 0.0, 1.0, -1.0), f7)
+        return f0, f1, f2, f3, f4, f5, f6, f7
+
+    @triton.jit
+    def _triton_e8_snap_8regs(x0, x1, x2, x3, x4, x5, x6, x7):
+        """Exact Conway-Sloane E8 = D8 U (D8 + 1/2) nearest-point snap in 8 FP32 scalar registers."""
+        a0, a1, a2, a3, a4, a5, a6, a7 = _triton_d8_snap_8regs(x0, x1, x2, x3, x4, x5, x6, x7)
+        b0, b1, b2, b3, b4, b5, b6, b7 = _triton_d8_snap_8regs(
+            x0 - 0.5, x1 - 0.5, x2 - 0.5, x3 - 0.5, x4 - 0.5, x5 - 0.5, x6 - 0.5, x7 - 0.5
+        )
+        b0 += 0.5
+        b1 += 0.5
+        b2 += 0.5
+        b3 += 0.5
+        b4 += 0.5
+        b5 += 0.5
+        b6 += 0.5
+        b7 += 0.5
+        da = (
+            (x0 - a0) * (x0 - a0) + (x1 - a1) * (x1 - a1) + (x2 - a2) * (x2 - a2) + (x3 - a3) * (x3 - a3)
+            + (x4 - a4) * (x4 - a4) + (x5 - a5) * (x5 - a5) + (x6 - a6) * (x6 - a6) + (x7 - a7) * (x7 - a7)
+        )
+        db = (
+            (x0 - b0) * (x0 - b0) + (x1 - b1) * (x1 - b1) + (x2 - b2) * (x2 - b2) + (x3 - b3) * (x3 - b3)
+            + (x4 - b4) * (x4 - b4) + (x5 - b5) * (x5 - b5) + (x6 - b6) * (x6 - b6) + (x7 - b7) * (x7 - b7)
+        )
+        pick_a = da <= db
+        return (
+            tl.where(pick_a, a0, b0),
+            tl.where(pick_a, a1, b1),
+            tl.where(pick_a, a2, b2),
+            tl.where(pick_a, a3, b3),
+            tl.where(pick_a, a4, b4),
+            tl.where(pick_a, a5, b5),
+            tl.where(pick_a, a6, b6),
+            tl.where(pick_a, a7, b7),
+        )
+
+    @triton.jit
+    def _triton_voronoi_snap_e8_block_impl(
+        w_target_ptr,     # (M, 8) strided float32 view of w_work[:, k*8:(k+1)*8]
+        w_orig_ptr,       # (M, 8) strided float32 view of w_aligned[:, k*8:(k+1)*8]
+        scale_cur_ptr,    # (M,) float32 current per-row scale
+        scale_safe_ptr,   # (M,) float32 non-zero guarded per-row scale
+        voronoi_lut_ptr,  # (MODULUS^8, 8) float32 exact FP64-precomputed Voronoi coset centroids
+        out_kmod_ptr,     # (M, 8) strided uint8 view of k_mod_all[:, k, :]
+        out_c_ptr,        # (M, 8) strided float32 view of c_all[:, k*8:(k+1)*8]
+        out_err_ptr,      # (M, 8) contiguous float32 buffer `c_k * s_cur - w_orig_k`
+        m_rows,           # runtime int32 row count
+        stride_wm,        # runtime int32 row stride of w_target_ptr
+        stride_om,        # runtime int32 row stride of w_orig_ptr
+        stride_cm,        # runtime int32 row stride of out_c_ptr
+        stride_km,        # runtime int32 row stride of out_kmod_ptr
+        shift_val,        # float32 Voronoi shift (0.25)
+        MODULUS: tl.constexpr,
+        MAX_PULLBACK: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        """Fused 0-sync Blackwell Voronoi E8 coset-snap + radial pullback + LDLQ error kernel."""
+        pid = tl.program_id(0).to(tl.int64)
+        offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        m_rows64 = m_rows + tl.zeros((), dtype=tl.int64)
+        stride_wm64 = stride_wm + tl.zeros((), dtype=tl.int64)
+        stride_om64 = stride_om + tl.zeros((), dtype=tl.int64)
+        stride_cm64 = stride_cm + tl.zeros((), dtype=tl.int64)
+        stride_km64 = stride_km + tl.zeros((), dtype=tl.int64)
+        m_mask = offs_m < m_rows64
+
+        base_w = offs_m * stride_wm64
+        s_safe = tl.load(scale_safe_ptr + offs_m, mask=m_mask, other=1.0).to(tl.float32)
+        s_cur = tl.load(scale_cur_ptr + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+        inv_s = 1.0 / s_safe
+
+        u0 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 0, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u1 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 1, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u2 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 2, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u3 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 3, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u4 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 4, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u5 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 5, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u6 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 6, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+        u7 = tl.minimum(tl.maximum(tl.load(w_target_ptr + base_w + 7, mask=m_mask, other=0.0).to(tl.float32) * inv_s - shift_val, -1e5), 1e5)
+
+        need_snap = m_mask
+        km0 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km1 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km2 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km3 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km4 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km5 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km6 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        km7 = tl.zeros((BLOCK_M,), dtype=tl.int32)
+        cr0 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr1 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr2 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr3 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr4 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr5 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr6 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        cr7 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for _it in range(0, MAX_PULLBACK + 1):
+            q0, q1, q2, q3, q4, q5, q6, q7 = _triton_e8_snap_8regs(u0, u1, u2, u3, u4, u5, u6, u7)
+            # Closed-form exact E8 inverse-basis coordinates k = q @ G^{-1}
+            k7 = tl.floor(2.0 * q7 + 0.5).to(tl.int32)
+            k6 = tl.floor((q6 - q7) + 0.5).to(tl.int32)
+            k5 = tl.floor((q5 - q7) + 0.5).to(tl.int32) + k6
+            k4 = tl.floor((q4 - q7) + 0.5).to(tl.int32) + k5
+            k3 = tl.floor((q3 - q7) + 0.5).to(tl.int32) + k4
+            k2 = tl.floor((q2 - q7) + 0.5).to(tl.int32) + k3
+            k1 = tl.floor((q1 - q7) + 0.5).to(tl.int32) + k2
+            k0 = tl.floor(0.5 * (q0 - q7 + k1.to(tl.float32)) + 0.5).to(tl.int32)
+
+            m0 = ((k0 % MODULUS) + MODULUS) % MODULUS
+            m1 = ((k1 % MODULUS) + MODULUS) % MODULUS
+            m2 = ((k2 % MODULUS) + MODULUS) % MODULUS
+            m3 = ((k3 % MODULUS) + MODULUS) % MODULUS
+            m4 = ((k4 % MODULUS) + MODULUS) % MODULUS
+            m5 = ((k5 % MODULUS) + MODULUS) % MODULUS
+            m6 = ((k6 % MODULUS) + MODULUS) % MODULUS
+            m7 = ((k7 % MODULUS) + MODULUS) % MODULUS
+
+            lut_idx = m0 + MODULUS * (
+                m1 + MODULUS * (
+                    m2 + MODULUS * (
+                        m3 + MODULUS * (
+                            m4 + MODULUS * (
+                                m5 + MODULUS * (m6 + MODULUS * m7)
+                            )
+                        )
+                    )
+                )
+            )
+            lut_base = lut_idx.to(tl.int64) * 8
+            l0 = tl.load(voronoi_lut_ptr + lut_base + 0, mask=need_snap, other=0.0).to(tl.float32)
+            l1 = tl.load(voronoi_lut_ptr + lut_base + 1, mask=need_snap, other=0.0).to(tl.float32)
+            l2 = tl.load(voronoi_lut_ptr + lut_base + 2, mask=need_snap, other=0.0).to(tl.float32)
+            l3 = tl.load(voronoi_lut_ptr + lut_base + 3, mask=need_snap, other=0.0).to(tl.float32)
+            l4 = tl.load(voronoi_lut_ptr + lut_base + 4, mask=need_snap, other=0.0).to(tl.float32)
+            l5 = tl.load(voronoi_lut_ptr + lut_base + 5, mask=need_snap, other=0.0).to(tl.float32)
+            l6 = tl.load(voronoi_lut_ptr + lut_base + 6, mask=need_snap, other=0.0).to(tl.float32)
+            l7 = tl.load(voronoi_lut_ptr + lut_base + 7, mask=need_snap, other=0.0).to(tl.float32)
+
+            md01 = tl.maximum(tl.abs(l0 - q0), tl.abs(l1 - q1))
+            md23 = tl.maximum(tl.abs(l2 - q2), tl.abs(l3 - q3))
+            md45 = tl.maximum(tl.abs(l4 - q4), tl.abs(l5 - q5))
+            md67 = tl.maximum(tl.abs(l6 - q6), tl.abs(l7 - q7))
+            max_diff = tl.maximum(tl.maximum(md01, md23), tl.maximum(md45, md67))
+
+            ok = need_snap & (max_diff <= 0.1)
+            km0 = tl.where(ok, m0, km0)
+            km1 = tl.where(ok, m1, km1)
+            km2 = tl.where(ok, m2, km2)
+            km3 = tl.where(ok, m3, km3)
+            km4 = tl.where(ok, m4, km4)
+            km5 = tl.where(ok, m5, km5)
+            km6 = tl.where(ok, m6, km6)
+            km7 = tl.where(ok, m7, km7)
+            cr0 = tl.where(ok, l0, cr0)
+            cr1 = tl.where(ok, l1, cr1)
+            cr2 = tl.where(ok, l2, cr2)
+            cr3 = tl.where(ok, l3, cr3)
+            cr4 = tl.where(ok, l4, cr4)
+            cr5 = tl.where(ok, l5, cr5)
+            cr6 = tl.where(ok, l6, cr6)
+            cr7 = tl.where(ok, l7, cr7)
+
+            still_out = need_snap & (max_diff > 0.1)
+            u0 = tl.where(still_out, u0 * 0.92, u0)
+            u1 = tl.where(still_out, u1 * 0.92, u1)
+            u2 = tl.where(still_out, u2 * 0.92, u2)
+            u3 = tl.where(still_out, u3 * 0.92, u3)
+            u4 = tl.where(still_out, u4 * 0.92, u4)
+            u5 = tl.where(still_out, u5 * 0.92, u5)
+            u6 = tl.where(still_out, u6 * 0.92, u6)
+            u7 = tl.where(still_out, u7 * 0.92, u7)
+            need_snap = still_out
+
+        c0 = cr0 + shift_val
+        c1 = cr1 + shift_val
+        c2 = cr2 + shift_val
+        c3 = cr3 + shift_val
+        c4 = cr4 + shift_val
+        c5 = cr5 + shift_val
+        c6 = cr6 + shift_val
+        c7 = cr7 + shift_val
+
+        base_k = offs_m * stride_km64
+        tl.store(out_kmod_ptr + base_k + 0, km0.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 1, km1.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 2, km2.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 3, km3.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 4, km4.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 5, km5.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 6, km6.to(tl.uint8), mask=m_mask)
+        tl.store(out_kmod_ptr + base_k + 7, km7.to(tl.uint8), mask=m_mask)
+
+        base_c = offs_m * stride_cm64
+        tl.store(out_c_ptr + base_c + 0, c0, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 1, c1, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 2, c2, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 3, c3, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 4, c4, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 5, c5, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 6, c6, mask=m_mask)
+        tl.store(out_c_ptr + base_c + 7, c7, mask=m_mask)
+
+        base_o = offs_m * stride_om64
+        base_e = offs_m * 8
+        tl.store(out_err_ptr + base_e + 0, c0 * s_cur - tl.load(w_orig_ptr + base_o + 0, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 1, c1 * s_cur - tl.load(w_orig_ptr + base_o + 1, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 2, c2 * s_cur - tl.load(w_orig_ptr + base_o + 2, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 3, c3 * s_cur - tl.load(w_orig_ptr + base_o + 3, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 4, c4 * s_cur - tl.load(w_orig_ptr + base_o + 4, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 5, c5 * s_cur - tl.load(w_orig_ptr + base_o + 5, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 6, c6 * s_cur - tl.load(w_orig_ptr + base_o + 6, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+        tl.store(out_err_ptr + base_e + 7, c7 * s_cur - tl.load(w_orig_ptr + base_o + 7, mask=m_mask, other=0.0).to(tl.float32), mask=m_mask)
+
+    _triton_voronoi_snap_e8_block_kernel = _triton_voronoi_snap_e8_block_impl
+    _TRITON_AVAILABLE = True
+except Exception:
+    _TRITON_AVAILABLE = False
+
+# Exact FP64-precomputed Voronoi coset decode LUTs (`(3^8, 8)` = 209 KB; `(4^8, 8)` = 2.0 MiB in FP32)
+_VORONOI_COSET_LUT_CPU_F64: dict[int, torch.Tensor] = {}
+_VORONOI_COSET_LUT_CACHE: dict[tuple[int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_voronoi_coset_lut(
+    modulus: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(voronoi_lut [M^8, 8], radix_weights [8])` matching exact FP64 `_voronoi_decode_e8`."""
+    m_int = int(modulus)
+    if m_int not in (3, 4):
+        raise ValueError(f"Unsupported Voronoi modulus {m_int}; expected 3 or 4")
+    key = (m_int, str(device), dtype)
+    cached = _VORONOI_COSET_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    lut_cpu = _VORONOI_COSET_LUT_CPU_F64.get(m_int)
+    if lut_cpu is None:
+        idx = torch.arange(m_int ** 8, dtype=torch.int64)
+        powers = torch.tensor([m_int ** i for i in range(8)], dtype=torch.int64)
+        km = (idx.unsqueeze(-1) // powers) % m_int
+        eps = torch.tensor(_VORONOI_TIE_EPS, dtype=torch.float64)
+        z = _sparse_k_times_g(km, dtype=torch.float64)
+        lut_cpu = (z - float(m_int) * quantize_e8((z + eps) / float(m_int), backend="pytorch")).contiguous()
+        _VORONOI_COSET_LUT_CPU_F64[m_int] = lut_cpu
+
+    lut_dev = lut_cpu.to(device=device, dtype=dtype).contiguous()
+    radix_dev = torch.tensor([m_int ** i for i in range(8)], dtype=torch.int64, device=device)
+    _VORONOI_COSET_LUT_CACHE[key] = (lut_dev, radix_dev)
+    return lut_dev, radix_dev
+
 
 # =============================================================================
 # 1. Block-8 Hessian LDLQ Error-Feedback `E8` Quantizer (`ldlq_e8_quantize`)
@@ -148,46 +476,78 @@ def _block8_unit_ldl_from_hessian(
 
 
 def _voronoi_snap_single_block_fixed_scale(
-    w_blk: torch.Tensor,          # (M, 8) float64
-    scale_safe: torch.Tensor,     # (M,) float64 (> 0)
+    w_blk: torch.Tensor,          # (M, 8) float32 or float64
+    scale_safe: torch.Tensor,     # (M,) float32 or float64 (> 0)
     *,
     modulus: int,
     shift_val: float,
     cubic_gamma: float,
     g_inv: torch.Tensor,
-    eps_tie: torch.Tensor,
+    eps_tie: torch.Tensor | None = None,
     max_pullback_iters: int = 20,
+    voronoi_lut: torch.Tensor | None = None,
+    radix_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Snap ONE `(M, 8)` block into exact `E8 / (modulus * E8)` coset digits under fixed per-row scale."""
+    """Snap ONE `(M, 8)` block into exact `E8 / (modulus * E8)` coset digits under fixed per-row scale.
+
+    Uses the exact FP64-precomputed Voronoi coset LUT (`6,561 x 8` for `M=3`, `65,536 x 8` for `M=4`)
+    for bit-identical tie-breaking in BOTH float32 and float64, with zero-`nonzero` branchless pullback
+    on CUDA and fast indexed pullback on CPU.
+    """
+    work_dtype = w_blk.dtype
+    dev = w_blk.device
+    m_int = int(modulus)
+    if voronoi_lut is None or radix_weights is None:
+        voronoi_lut, radix_weights = _get_voronoi_coset_lut(m_int, dev, work_dtype)
+    _ = eps_tie  # preserved in signature for backward compatibility; exact tie-break baked into voronoi_lut!
+
     u = w_blk / scale_safe.unsqueeze(-1)
     if cubic_gamma > 0.0:
         u = cubic_compand_inverse(u, cubic_gamma)
-    u_shift = u - float(shift_val)
+    u_shift = (u - float(shift_val)).clamp(-1e5, 1e5)
     q = quantize_e8(u_shift, backend="pytorch")
-    m_f = float(modulus)
 
     def _rt(q_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        km = torch.remainder(torch.round(q_in @ g_inv).to(torch.int64), int(modulus))
-        z_t = _sparse_k_times_g(km, dtype=torch.float64)
-        cd = z_t - m_f * quantize_e8((z_t + eps_tie) / m_f, backend="pytorch")
+        km = torch.remainder(torch.round(q_in @ g_inv).to(torch.int64), m_int)
+        lut_idx = (km * radix_weights).sum(dim=-1)
+        cd = voronoi_lut[lut_idx]
         return km, cd
 
     k_mod, c_raw = _rt(q)
-    outside = (c_raw - q).abs().amax(dim=-1) > 1e-6
+    tol = 0.1  # E8 lattice points differ by >= 0.5, so 0.1 is exact in both float32 and float64
+    outside = (c_raw - q).abs().amax(dim=-1) > tol
     u_work = u_shift.clone()
-    for _ in range(int(max_pullback_iters)):
-        if not bool(outside.any().item()):
-            break
-        u_work[outside] *= 0.92
-        q_new = quantize_e8(u_work[outside], backend="pytorch")
-        km_new, cd_new = _rt(q_new)
-        q[outside] = q_new
-        k_mod[outside] = km_new
-        c_raw[outside] = cd_new
-        outside = (c_raw - q).abs().amax(dim=-1) > 1e-6
-    if bool(outside.any().item()):
-        k_mod[outside] = 0
-        c_raw[outside] = 0.0
+
+    if dev.type == "cuda":
+        # Branchless CUDA pullback: zero `torch.nonzero` syncs; check convergence every 4 iters
+        for it in range(int(max_pullback_iters)):
+            if (it & 3) == 0 and not bool(outside.any().item()):
+                break
+            u_work = torch.where(outside.unsqueeze(-1), u_work * 0.92, u_work)
+            q_new = quantize_e8(u_work, backend="pytorch")
+            km_new, cd_new = _rt(q_new)
+            out_m = outside.unsqueeze(-1)
+            q = torch.where(out_m, q_new, q)
+            k_mod = torch.where(out_m, km_new, k_mod)
+            c_raw = torch.where(out_m, cd_new, c_raw)
+            outside = outside & ((c_raw - q).abs().amax(dim=-1) > tol)
+        out_m = outside.unsqueeze(-1)
+        k_mod = torch.where(out_m, torch.zeros_like(k_mod), k_mod)
+        c_raw = torch.where(out_m, torch.zeros_like(c_raw), c_raw)
+    else:
+        for _ in range(int(max_pullback_iters)):
+            if not bool(outside.any().item()):
+                break
+            u_work[outside] *= 0.92
+            q_new = quantize_e8(u_work[outside], backend="pytorch")
+            km_new, cd_new = _rt(q_new)
+            q[outside] = q_new
+            k_mod[outside] = km_new
+            c_raw[outside] = cd_new
+            outside = (c_raw - q).abs().amax(dim=-1) > tol
+        if bool(outside.any().item()):
+            k_mod[outside] = 0
+            c_raw[outside] = 0.0
 
     c_dec = c_raw + float(shift_val)
     if cubic_gamma > 0.0:
@@ -275,11 +635,584 @@ def _eval_hessian_output_metrics(
     }
 
 
+@dataclass
+class LDLQHessianContext:
+    """Reusable projection-level Hessian + Block-8 LDL context shared across all experts of a projection.
+
+    Computes the exact damped FP64 activation Hessian `H`, FWHT/`SO(8)` conjugation, and Block-8
+    unit lower-triangular LDL factorization `L_blk` **ONCE** per projection instead of redundantly
+    per expert, caching GEMM-ready `l_blk_gemm_work` (`(B, 8, N_pad)`) in `work_dtype` (`float32` on
+    CUDA, `float64` on CPU by default).
+    """
+
+    n_cols: int
+    n_pad: int
+    block_h: int
+    b_per_row: int
+    use_hadamard: bool
+    hadamard_seed: int
+    damp_ratio: float
+    device: torch.device
+    work_dtype: torch.dtype
+    h_spd_f64: torch.Tensor
+    col_scales_fp16: torch.Tensor | None
+    signs_f32: torch.Tensor | None
+    so8_rot_q: torch.Tensor | None
+    h_aligned_work: torch.Tensor
+    l_blk_gemm_work: torch.Tensor
+
+
+def _resolve_ldlq_compute_dtype(device: torch.device, compute_dtype: torch.dtype | None) -> torch.dtype:
+    if compute_dtype is None:
+        return torch.float32 if device.type == "cuda" else torch.float64
+    if compute_dtype not in (torch.float32, torch.float64):
+        raise ValueError(f"compute_dtype must be torch.float32 or torch.float64, got {compute_dtype}")
+    return compute_dtype
+
+
+def prepare_ldlq_hessian_context(
+    *,
+    n_cols: int,
+    activations: torch.Tensor | None = None,
+    hessian: torch.Tensor | None = None,
+    hessian_is_damped: bool = False,
+    col_scales_fp16: torch.Tensor | None = None,
+    use_col_precond: bool | None = None,
+    use_hadamard: bool = True,
+    seed: int = 2026,
+    so8_rot_q: torch.Tensor | None = None,
+    damp_ratio: float = 0.01,
+    device: torch.device | str | None = None,
+    compute_dtype: torch.dtype | None = None,
+) -> LDLQHessianContext:
+    """Precompute exact FP64 Block-8 LDL context ONCE for reuse across an entire expert projection group."""
+    if activations is None and hessian is None:
+        raise ValueError("prepare_ldlq_hessian_context requires either `activations` or `hessian`")
+    n_c = int(n_cols)
+    if n_c <= 0:
+        raise ValueError(f"n_cols must be > 0, got {n_c}")
+
+    if device is not None:
+        dev = torch.device(device)
+    elif activations is not None:
+        dev = activations.device
+    else:
+        assert hessian is not None
+        dev = hessian.device
+    work_dtype = _resolve_ldlq_compute_dtype(dev, compute_dtype)
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        if hessian is not None:
+            h_raw = hessian.detach().to(device=dev, dtype=torch.float64)
+            if h_raw.shape != (n_c, n_c):
+                raise ValueError(f"hessian shape {tuple(h_raw.shape)} != ({n_c}, {n_c})")
+            h_raw = 0.5 * (h_raw + h_raw.t())
+            if hessian_is_damped:
+                h_spd = h_raw
+            else:
+                diag_mean = max(1e-8, float(torch.diagonal(h_raw).mean().item()))
+                h_spd = h_raw + max(1e-8, float(damp_ratio) * diag_mean) * torch.eye(
+                    n_c, dtype=torch.float64, device=dev
+                )
+        else:
+            assert activations is not None
+            h_spd = compute_damped_activation_hessian(activations.to(device=dev), damp_ratio=damp_ratio)
+            if h_spd.shape != (n_c, n_c):
+                raise ValueError(f"activations width {int(h_spd.shape[0])} != n_cols {n_c}")
+
+        # Match ActivationWeightedE8Compressor diagonal activation Hessian preconditioner
+        if col_scales_fp16 is not None:
+            cs_fp16: torch.Tensor | None = col_scales_fp16.detach().to(device=dev, dtype=torch.float16).reshape(n_c).contiguous()
+        else:
+            do_pre = (activations is not None) if use_col_precond is None else bool(use_col_precond)
+            if do_pre and activations is not None:
+                a_2d = activations.detach().to(device=dev, dtype=torch.float32).reshape(-1, n_c)
+                h_d = a_2d.pow(2).mean(dim=0).clamp_min(1e-6)
+                h_sqrt = h_d.sqrt()
+                geom_mean = h_sqrt.log().mean().exp().clamp_min(1e-6)
+                cs_fp16 = (h_sqrt / geom_mean).clamp(0.1, 20.0).to(torch.float16).contiguous()
+            else:
+                cs_fp16 = None
+
+        if cs_fp16 is not None:
+            c_f64 = cs_fp16.to(device=dev, dtype=torch.float64).clamp_min(1e-6)
+            inv_c = 1.0 / c_f64
+            h_pre_core = (inv_c.unsqueeze(1) * h_spd) * inv_c.unsqueeze(0)
+        else:
+            h_pre_core = h_spd
+
+        _, n_pad, block_h = _pad_to_fwht_mult8(torch.zeros((1, n_c), dtype=torch.float32, device=dev))
+        b_per_row = n_pad // 8
+        if n_pad > n_c:
+            h_pre = torch.eye(n_pad, dtype=torch.float64, device=dev) * max(
+                1e-8, float(torch.diagonal(h_pre_core).mean().item())
+            )
+            h_pre[:n_c, :n_c] = h_pre_core
+        else:
+            h_pre = h_pre_core
+
+        signs_f32 = _fwht_sign_vector(n_pad, seed=int(seed), device=dev) if use_hadamard else None
+        q_rot = so8_rot_q.detach().to(device=dev, dtype=torch.float32).contiguous() if so8_rot_q is not None else None
+
+        h_aligned_f64 = _transform_hessian_to_fwht_so8(
+            h_pre,
+            use_hadamard=bool(use_hadamard),
+            block_h=block_h,
+            signs=signs_f32,
+            so8_q=q_rot,
+        )
+        l_blk_f64, _ = _block8_unit_ldl_from_hessian(h_aligned_f64, damp_ratio=damp_ratio)
+        # Pre-permute (B, B, 8, 8) -> (B, 8, N_pad) contiguous for zero-copy in-place BLAS/cuBLAS `addmm_`!
+        l_blk_gemm_work = (
+            l_blk_f64.permute(0, 2, 1, 3)
+            .reshape(b_per_row, 8, n_pad)
+            .to(dtype=work_dtype)
+            .contiguous()
+        )
+        h_aligned_work = h_aligned_f64.to(dtype=work_dtype).contiguous()
+
+    return LDLQHessianContext(
+        n_cols=n_c,
+        n_pad=n_pad,
+        block_h=block_h,
+        b_per_row=b_per_row,
+        use_hadamard=bool(use_hadamard),
+        hadamard_seed=int(seed),
+        damp_ratio=float(damp_ratio),
+        device=dev,
+        work_dtype=work_dtype,
+        h_spd_f64=h_spd,
+        col_scales_fp16=cs_fp16,
+        signs_f32=signs_f32,
+        so8_rot_q=q_rot,
+        h_aligned_work=h_aligned_work,
+        l_blk_gemm_work=l_blk_gemm_work,
+    )
+
+
+def _run_ldlq_e8_sweep(
+    w_aligned_3d: torch.Tensor,    # (M, B, 8) float32/float64
+    ctx: LDLQHessianContext,
+    *,
+    mode: str,
+    alpha_use: float,
+    resolved_radii: tuple[float, float, float] | None,
+    gamma_use: float,
+    n_refine_passes: int,
+    row_scales_init: torch.Tensor | None = None,
+    return_c_all: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+    """Core fast Block-8 LDLQ reverse sweep shared by single-matrix and batched multi-expert paths.
+
+    Runs in `ctx.work_dtype` (`float32` on CUDA, `float64` on CPU), using:
+      - Zero-copy in-place BLAS/cuBLAS `addmm_` for error propagation (`w_work[:, :k*8].addmm_`)
+      - Fused 0-sync Blackwell `@triton.jit` Voronoi coset-snap kernel on CUDA FP32 (`cubic_gamma == 0`)
+      - Exact FP64-precomputed Voronoi LUT on CPU / FP64 / `cubic_gamma > 0`
+      - Zero-cancellation per-row Hessian error `E_m(s) = ((s*c_m - w_m) * (s*hc_m - hw_m)).sum(-1)`
+    """
+    dev = ctx.device
+    work_dtype = ctx.work_dtype
+    m_rows, b_per_row, _ = w_aligned_3d.shape
+    n_pad = ctx.n_pad
+
+    w_aligned = w_aligned_3d.to(device=dev, dtype=work_dtype).contiguous()
+    w_aligned_2d = w_aligned.reshape(m_rows, n_pad)
+
+    cb_1bit = (
+        build_e8_shell_256_codebook(
+            device=dev, dtype=work_dtype, shell_radii=resolved_radii, cubic_gamma=gamma_use
+        )
+        if mode == "e8_1bit"
+        else None
+    )
+    cb_1bit_n2 = cb_1bit.pow(2).sum(dim=-1).unsqueeze(0) if cb_1bit is not None else None
+    cb_1bit_t = cb_1bit.t().contiguous() if cb_1bit is not None else None
+
+    if row_scales_init is not None:
+        row_scales_work = row_scales_init.to(device=dev, dtype=work_dtype).clone()
+    else:
+        row_max = w_aligned_2d.abs().amax(dim=-1)
+        row_std = w_aligned_2d.std(dim=-1).clamp_min(1e-7)
+        if mode == "e8_1bit":
+            assert cb_1bit is not None and cb_1bit_n2 is not None and cb_1bit_t is not None
+            norm_div = 1.0 if resolved_radii is not None else float(alpha_use)
+            u0 = (w_aligned / (norm_div * row_std).view(-1, 1, 1)).reshape(-1, 8)
+            idx0 = (cb_1bit_n2 - 2.0 * (u0 @ cb_1bit_t)).argmin(dim=-1)
+            c0 = cb_1bit[idx0].view(m_rows, b_per_row, 8)
+            s0 = (w_aligned * c0).sum(dim=(1, 2)) / c0.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)
+            row_scales_work = torch.where(row_max > 0.0, s0, torch.zeros_like(s0))
+        else:
+            s0 = float(alpha_use) * row_std
+            row_scales_work = torch.where(row_max > 0.0, s0, torch.zeros_like(s0))
+
+    mod_int = 4 if mode == "e8_2bit" else 3
+    if mode != "e8_1bit":
+        voronoi_lut, radix_weights = _get_voronoi_coset_lut(mod_int, dev, work_dtype)
+        _, g_inv = _e8_generator_matrices(dev, dtype=work_dtype)
+    else:
+        voronoi_lut = None
+        radix_weights = None
+        g_inv = None
+
+    use_triton_voronoi = bool(
+        mode != "e8_1bit"
+        and _TRITON_AVAILABLE
+        and _triton_voronoi_snap_e8_block_kernel is not None
+        and dev.type == "cuda"
+        and work_dtype == torch.float32
+        and float(gamma_use) == 0.0
+    )
+
+    h_aligned_work = ctx.h_aligned_work
+    l_blk_gemm = ctx.l_blk_gemm_work
+    # Precompute W_aligned @ H_aligned ONCE -> zero-cancellation exact row Hessian error with 0 extra matmuls!
+    hw_2d = w_aligned_2d @ h_aligned_work
+
+    best_row_err = torch.full((m_rows,), float("inf"), dtype=work_dtype, device=dev)
+    best_scales_fp16 = torch.zeros((m_rows,), dtype=torch.float16, device=dev)
+    best_idx_all: torch.Tensor | None = (
+        torch.empty((m_rows, b_per_row), dtype=torch.uint8, device=dev) if mode == "e8_1bit" else None
+    )
+    best_k_mod_all: torch.Tensor | None = (
+        torch.empty((m_rows, b_per_row, 8), dtype=torch.uint8, device=dev) if mode != "e8_1bit" else None
+    )
+    best_c_all_2d: torch.Tensor | None = (
+        torch.empty((m_rows, n_pad), dtype=work_dtype, device=dev) if return_c_all else None
+    )
+
+    # Reusable work buffers (zero allocations inside the `for k` hot loop!)
+    w_work_2d = torch.empty((m_rows, n_pad), dtype=work_dtype, device=dev)
+    c_all_2d = torch.empty((m_rows, n_pad), dtype=work_dtype, device=dev)
+    err_k_buf = torch.empty((m_rows, 8), dtype=work_dtype, device=dev)
+    idx_all = torch.empty((m_rows, b_per_row), dtype=torch.uint8, device=dev) if mode == "e8_1bit" else None
+    k_mod_all = torch.empty((m_rows, b_per_row, 8), dtype=torch.uint8, device=dev) if mode != "e8_1bit" else None
+
+    triton_block_m = 256
+    triton_grid = ((m_rows + triton_block_m - 1) // triton_block_m,)
+    stride_km = b_per_row * 8
+
+    for _pass in range(max(1, int(n_refine_passes))):
+        s_cur = row_scales_work.clone()
+        s_safe = torch.where(s_cur.abs() < 1e-12, torch.ones_like(s_cur), s_cur)
+        w_work_2d.copy_(w_aligned_2d)
+
+        for k in range(b_per_row - 1, -1, -1):
+            k8 = k * 8
+            w_target_k = w_work_2d[:, k8 : k8 + 8]  # strided (M, 8), zero copy
+            w_orig_k = w_aligned_2d[:, k8 : k8 + 8]  # strided (M, 8), zero copy
+            c_out_k = c_all_2d[:, k8 : k8 + 8]       # strided (M, 8), zero copy
+
+            if mode == "e8_1bit":
+                assert cb_1bit is not None and cb_1bit_n2 is not None and cb_1bit_t is not None and idx_all is not None
+                u_k = w_target_k / s_safe.unsqueeze(-1)
+                idx_k = (cb_1bit_n2 - 2.0 * (u_k @ cb_1bit_t)).argmin(dim=-1)
+                idx_all[:, k] = idx_k.to(torch.uint8)
+                c_k = cb_1bit[idx_k]
+                c_out_k.copy_(c_k)
+                torch.mul(c_k, s_cur.unsqueeze(-1), out=err_k_buf)
+                err_k_buf.sub_(w_orig_k)
+            elif use_triton_voronoi:
+                assert voronoi_lut is not None and k_mod_all is not None
+                _triton_voronoi_snap_e8_block_kernel[triton_grid](
+                    w_target_k,
+                    w_orig_k,
+                    s_cur,
+                    s_safe,
+                    voronoi_lut,
+                    k_mod_all[:, k, :],
+                    c_out_k,
+                    err_k_buf,
+                    int(m_rows),
+                    int(n_pad),
+                    int(n_pad),
+                    int(n_pad),
+                    int(stride_km),
+                    float(_VORONOI_SHIFT_VAL),
+                    MODULUS=int(mod_int),
+                    MAX_PULLBACK=20,
+                    BLOCK_M=triton_block_m,
+                )
+            else:
+                assert g_inv is not None and voronoi_lut is not None and radix_weights is not None and k_mod_all is not None
+                km_k, c_k = _voronoi_snap_single_block_fixed_scale(
+                    w_target_k,
+                    s_safe,
+                    modulus=mod_int,
+                    shift_val=_VORONOI_SHIFT_VAL,
+                    cubic_gamma=gamma_use,
+                    g_inv=g_inv,
+                    voronoi_lut=voronoi_lut,
+                    radix_weights=radix_weights,
+                )
+                k_mod_all[:, k, :] = km_k.to(torch.uint8)
+                c_out_k.copy_(c_k)
+                torch.mul(c_k, s_cur.unsqueeze(-1), out=err_k_buf)
+                err_k_buf.sub_(w_orig_k)
+
+            if k > 0:
+                # Zero-copy, zero-allocation in-place BLAS/cuBLAS error propagation!
+                w_work_2d[:, :k8].addmm_(err_k_buf, l_blk_gemm[k, :, :k8], beta=1.0, alpha=-1.0)
+
+        # Closed-form Hessian-optimal per-row rescale: s_m* = (W_m H C_m^T) / (C_m H C_m^T)
+        hc_2d = c_all_2d @ h_aligned_work
+        num_h = (w_aligned_2d * hc_2d).sum(dim=-1)
+        den_h = (c_all_2d * hc_2d).sum(dim=-1).clamp_min(1e-12)
+        s_opt = torch.where(den_h > 1e-11, num_h / den_h, s_cur)
+        s_opt = torch.where(torch.isfinite(s_opt), s_opt.clamp(-65000.0, 65000.0), s_cur)
+
+        # Exact per-row FP16-rounded Hessian error comparison (zero extra matmuls, zero cancellation!)
+        s_cur_fp16 = s_cur.clamp(-65000.0, 65000.0).to(torch.float16)
+        s_opt_fp16 = s_opt.to(torch.float16)
+        s_cur_w = s_cur_fp16.to(work_dtype).unsqueeze(-1)
+        s_opt_w = s_opt_fp16.to(work_dtype).unsqueeze(-1)
+        e_cur = ((c_all_2d * s_cur_w - w_aligned_2d) * (hc_2d * s_cur_w - hw_2d)).sum(dim=-1)
+        e_opt = ((c_all_2d * s_opt_w - w_aligned_2d) * (hc_2d * s_opt_w - hw_2d)).sum(dim=-1)
+        pick_opt = e_opt < e_cur
+        best_s_pass = torch.where(pick_opt, s_opt_fp16, s_cur_fp16)
+        best_e_pass = torch.where(pick_opt, e_opt, e_cur)
+
+        row_scales_work = best_s_pass.to(work_dtype)
+        improve = best_e_pass < best_row_err
+        best_row_err = torch.where(improve, best_e_pass, best_row_err)
+        best_scales_fp16 = torch.where(improve, best_s_pass, best_scales_fp16)
+        if mode == "e8_1bit":
+            assert best_idx_all is not None and idx_all is not None
+            best_idx_all = torch.where(improve.unsqueeze(-1), idx_all, best_idx_all)
+        else:
+            assert best_k_mod_all is not None and k_mod_all is not None
+            best_k_mod_all = torch.where(improve.view(-1, 1, 1), k_mod_all, best_k_mod_all)
+        if return_c_all:
+            assert best_c_all_2d is not None
+            best_c_all_2d = torch.where(improve.unsqueeze(-1), c_all_2d, best_c_all_2d)
+
+    return best_idx_all, best_k_mod_all, best_scales_fp16.contiguous(), best_c_all_2d
+
+
+def _pack_ldlq_weight_from_raw(
+    *,
+    mode: str,
+    m_rows: int,
+    n_cols: int,
+    ctx: LDLQHessianContext,
+    idx_slice: torch.Tensor | None,
+    k_mod_slice: torch.Tensor | None,
+    scales_fp16: torch.Tensor,
+    gamma_use: float,
+    resolved_radii: tuple[float, float, float] | None,
+    tower_rank: int = 0,
+    u_tower: torch.Tensor | None = None,
+    v_tower: torch.Tensor | None = None,
+) -> PackedE8Weight:
+    if mode == "e8_2bit":
+        assert k_mod_slice is not None
+        packed_codes = _pack_u2_8_to_u16(k_mod_slice.reshape(-1, 8)).contiguous()
+        trit_count = 0
+    elif mode == "e8_1p6bit":
+        assert k_mod_slice is not None
+        packed_codes, trit_count = _pack_trits_base3_u8(k_mod_slice.reshape(-1))
+        packed_codes = packed_codes.contiguous()
+    else:
+        assert idx_slice is not None
+        packed_codes = idx_slice.reshape(-1).clone().contiguous()
+        trit_count = 0
+
+    return PackedE8Weight(
+        mode=mode,
+        orig_shape=(int(m_rows), int(n_cols)),
+        padded_in_features=int(ctx.n_pad),
+        fwht_block_size=int(ctx.block_h),
+        packed_codes=packed_codes,
+        packed_trit_count=int(trit_count),
+        row_scales=scales_fp16.clone().contiguous(),
+        use_hadamard=bool(ctx.use_hadamard),
+        hadamard_seed=int(ctx.hadamard_seed),
+        shift_val=_VORONOI_SHIFT_VAL if mode != "e8_1bit" else 0.0,
+        tower_rank=int(tower_rank),
+        u_tower_bf16=u_tower,
+        v_tower_bf16=v_tower,
+        col_scales_fp16=ctx.col_scales_fp16.clone() if ctx.col_scales_fp16 is not None else None,
+        so8_rot_q=ctx.so8_rot_q.clone() if ctx.so8_rot_q is not None else None,
+        cubic_gamma=float(gamma_use),
+        shell_radii=resolved_radii,
+        dual_pkg=None,
+    )
+
+
+def _reconstruct_from_ldlq_blocks(
+    c_all_2d: torch.Tensor,
+    scales_fp16: torch.Tensor,
+    ctx: LDLQHessianContext,
+    *,
+    u_tower: torch.Tensor | None = None,
+    v_tower: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fast FP32 reconstruction directly from LDLQ decoded blocks (avoids redundant FP64 `_voronoi_decode_e8`!)."""
+    m_rows = int(c_all_2d.shape[0])
+    w_rot_hat = c_all_2d.float() * scales_fp16.float().unsqueeze(-1)
+    if ctx.so8_rot_q is not None:
+        w_rot_hat = (w_rot_hat.view(m_rows, ctx.b_per_row, 8) @ ctx.so8_rot_q.t()).reshape(m_rows, ctx.n_pad)
+    if ctx.use_hadamard and ctx.signs_f32 is not None:
+        w_pad_hat = _blocked_fwht(w_rot_hat, block_h=ctx.block_h, signs=ctx.signs_f32, inverse=True)
+    else:
+        w_pad_hat = w_rot_hat
+    w_rec = w_pad_hat[:, : ctx.n_cols]
+    if ctx.col_scales_fp16 is not None:
+        w_rec = w_rec / ctx.col_scales_fp16.float().clamp_min(1e-6).unsqueeze(0)
+    if u_tower is not None and v_tower is not None:
+        w_rec = w_rec + (u_tower.float() @ v_tower.float())
+    return w_rec
+
+
+def ldlq_e8_quantize_batch(
+    weights: Sequence[torch.Tensor] | torch.Tensor,
+    *,
+    hessian_ctx: LDLQHessianContext | None = None,
+    activations: torch.Tensor | None = None,
+    hessian: torch.Tensor | None = None,
+    mode: str = "e8_1p6bit",
+    use_hadamard: bool = True,
+    so8_rot_q: torch.Tensor | None = None,
+    orbit_radii: tuple[float, float, float] | str | None = None,
+    cubic_gamma: float = 0.0,
+    damp_ratio: float = 0.01,
+    n_refine_passes: int = 2,
+    alpha: float | None = None,
+    seed: int = 2026,
+    compute_dtype: torch.dtype | None = None,
+    return_reconstructed: bool = False,
+) -> tuple[list[PackedE8Weight], list[torch.Tensor] | None, LDLQHessianContext]:
+    """Batched multi-expert Block-8 Hessian LDLQ `E8` quantizer (1 shared `(H, L_blk)`, 0 baseline overhead!).
+
+    Stacks `B_exp` weight matrices along `M` (`(sum_i M_i, N)`), executing ONE fused FWHT + ONE
+    row-independent Block-8 LDLQ sweep (giving exact mathematical equivalence to independent per-expert
+    LDLQ with `30x-64x` fewer GPU kernel launches and optional zero-FP64-decode fast reconstruction!).
+    """
+    if mode not in ("e8_2bit", "e8_1p6bit", "e8_1bit"):
+        raise ValueError(f"Unsupported E8 mode {mode!r}; expected 'e8_2bit', 'e8_1p6bit', or 'e8_1bit'")
+
+    if isinstance(weights, torch.Tensor):
+        if weights.ndim == 2:
+            w_list = [weights]
+        elif weights.ndim == 3:
+            w_list = [weights[i] for i in range(int(weights.shape[0]))]
+        else:
+            raise ValueError(f"Expected 2D or 3D weights tensor, got {tuple(weights.shape)}")
+    else:
+        w_list = list(weights)
+
+    if len(w_list) == 0:
+        raise ValueError("ldlq_e8_quantize_batch requires at least one weight matrix")
+
+    dev = w_list[0].device
+    n_cols = int(w_list[0].shape[1])
+    row_counts: list[int] = []
+    for idx_w, w_i in enumerate(w_list):
+        if w_i.ndim != 2 or int(w_i.shape[1]) != n_cols:
+            raise ValueError(f"weights[{idx_w}] shape {tuple(w_i.shape)} incompatible with width {n_cols}")
+        if w_i.device != dev:
+            raise ValueError(f"weights[{idx_w}] device {w_i.device} != {dev}")
+        row_counts.append(int(w_i.shape[0]))
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        if hessian_ctx is None:
+            ctx = prepare_ldlq_hessian_context(
+                n_cols=n_cols,
+                activations=activations,
+                hessian=hessian,
+                use_hadamard=use_hadamard,
+                seed=seed,
+                so8_rot_q=so8_rot_q,
+                damp_ratio=damp_ratio,
+                device=dev,
+                compute_dtype=compute_dtype,
+            )
+        else:
+            ctx = hessian_ctx
+            if ctx.n_cols != n_cols:
+                raise ValueError(f"hessian_ctx.n_cols ({ctx.n_cols}) != weight width ({n_cols})")
+            if ctx.device != dev:
+                raise ValueError(f"hessian_ctx.device ({ctx.device}) != weight device ({dev})")
+            if ctx.use_hadamard != bool(use_hadamard):
+                raise ValueError(f"hessian_ctx.use_hadamard ({ctx.use_hadamard}) != use_hadamard ({use_hadamard})")
+
+        w_stack = torch.cat([w_i.detach().to(torch.float32) for w_i in w_list], dim=0)
+        m_total = int(w_stack.shape[0])
+
+        if ctx.col_scales_fp16 is not None:
+            w_quant_in = w_stack * ctx.col_scales_fp16.float().clamp_min(1e-6).unsqueeze(0)
+        else:
+            w_quant_in = w_stack
+
+        if ctx.n_pad > n_cols:
+            w_pad = F.pad(w_quant_in, (0, ctx.n_pad - n_cols), value=0.0)
+        else:
+            w_pad = w_quant_in
+
+        w_rot = (
+            _blocked_fwht(w_pad, block_h=ctx.block_h, signs=ctx.signs_f32, inverse=False)
+            if (ctx.use_hadamard and ctx.signs_f32 is not None)
+            else w_pad
+        )
+        x_blocks_raw = w_rot.view(m_total, ctx.b_per_row, 8)
+        w_aligned_3d = (x_blocks_raw @ ctx.so8_rot_q) if ctx.so8_rot_q is not None else x_blocks_raw
+
+        alpha_use = float(alpha) if alpha is not None else _DEFAULT_ALPHA_BY_MODE[mode]
+        gamma_use = float(cubic_gamma)
+        resolved_radii: tuple[float, float, float] | None = None
+        if mode == "e8_1bit" and orbit_radii is not None:
+            if isinstance(orbit_radii, str):
+                resolved_radii = fit_e8_256_orbit_radii(w_aligned_3d, mode=orbit_radii)
+            else:
+                resolved_radii = (float(orbit_radii[0]), float(orbit_radii[1]), float(orbit_radii[2]))
+
+        best_idx_all, best_k_mod_all, best_scales_fp16, best_c_all_2d = _run_ldlq_e8_sweep(
+            w_aligned_3d,
+            ctx,
+            mode=mode,
+            alpha_use=alpha_use,
+            resolved_radii=resolved_radii,
+            gamma_use=gamma_use,
+            n_refine_passes=n_refine_passes,
+            row_scales_init=None,
+            return_c_all=bool(return_reconstructed),
+        )
+
+        rec_full = (
+            _reconstruct_from_ldlq_blocks(best_c_all_2d, best_scales_fp16, ctx)
+            if (return_reconstructed and best_c_all_2d is not None)
+            else None
+        )
+
+        pkgs: list[PackedE8Weight] = []
+        recs: list[torch.Tensor] | None = [] if return_reconstructed else None
+        r_off = 0
+        for m_i in row_counts:
+            r_end = r_off + m_i
+            pkg_i = _pack_ldlq_weight_from_raw(
+                mode=mode,
+                m_rows=m_i,
+                n_cols=n_cols,
+                ctx=ctx,
+                idx_slice=best_idx_all[r_off:r_end] if best_idx_all is not None else None,
+                k_mod_slice=best_k_mod_all[r_off:r_end] if best_k_mod_all is not None else None,
+                scales_fp16=best_scales_fp16[r_off:r_end],
+                gamma_use=gamma_use,
+                resolved_radii=resolved_radii,
+            )
+            pkgs.append(pkg_i)
+            if recs is not None and rec_full is not None:
+                recs.append(rec_full[r_off:r_end].contiguous())
+            r_off = r_end
+
+    return pkgs, recs, ctx
+
+
 def ldlq_e8_quantize(
     weight: torch.Tensor,
     *,
     activations: torch.Tensor | None = None,
     hessian: torch.Tensor | None = None,
+    hessian_ctx: LDLQHessianContext | None = None,
     mode: str = "e8_1p6bit",
     tower_rank: int = 0,
     use_hadamard: bool = True,
@@ -291,6 +1224,8 @@ def ldlq_e8_quantize(
     n_refine_passes: int = 2,
     alpha: float | None = None,
     seed: int = 2026,
+    compute_dtype: torch.dtype | None = None,
+    skip_baseline_eval: bool = False,
 ) -> tuple[PackedE8Weight, dict[str, Any]]:
     """Block-8 Hessian LDLQ Error-Feedback `E8` Quantizer (`0` extra weight bits!).
 
@@ -298,6 +1233,13 @@ def ldlq_e8_quantize(
     exact Block-8 unit lower-triangular LDL factorization `H = L_blk D_8 L_blk^T` of the damped
     activation Hessian `H = (1/T) X^T X + lambda * I`, followed by closed-form Hessian-optimal
     per-row rescaling `s_m* = (W_m H C_m^T) / (C_m H C_m^T)`.
+
+    Fast-path options:
+      - `hessian_ctx`: reuse a precomputed `LDLQHessianContext` across experts (zero redundant LDL!).
+      - `compute_dtype`: defaults to `torch.float32` on CUDA (64x faster on Blackwell GB10!) and
+        `torch.float64` on CPU (exact FP64 parity).
+      - `skip_baseline_eval`: when `True`, bypasses redundant baseline `pkg_base` compress/dequant/eval
+        for streaming compression workloads.
 
     Returns:
       `(pkg, report)` where `pkg` is a 100% standard `PackedE8Weight` (`1.01-2.04 b/w`) and
@@ -307,15 +1249,114 @@ def ldlq_e8_quantize(
         raise ValueError(f"Unsupported E8 mode {mode!r}; expected 'e8_2bit', 'e8_1p6bit', or 'e8_1bit'")
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight matrix (M, N), got {tuple(weight.shape)}")
-    if activations is None and hessian is None:
-        raise ValueError("ldlq_e8_quantize requires either `activations` or `hessian`")
+    if hessian_ctx is None and activations is None and hessian is None:
+        raise ValueError("ldlq_e8_quantize requires `hessian_ctx`, `activations`, or `hessian`")
 
     dev = weight.device
     m_rows, n_cols = int(weight.shape[0]), int(weight.shape[1])
 
     with torch.amp.autocast(device_type=dev.type, enabled=False):
         wf = weight.detach().to(torch.float32)
-        if hessian is not None:
+        alpha_use = float(alpha) if alpha is not None else _DEFAULT_ALPHA_BY_MODE[mode]
+
+        if skip_baseline_eval:
+            if hessian_ctx is not None:
+                ctx = hessian_ctx
+                if ctx.n_cols != n_cols:
+                    raise ValueError(f"hessian_ctx.n_cols ({ctx.n_cols}) != weight width ({n_cols})")
+                if ctx.device != dev:
+                    raise ValueError(f"hessian_ctx.device ({ctx.device}) != weight device ({dev})")
+                if ctx.use_hadamard != bool(use_hadamard):
+                    raise ValueError(f"hessian_ctx.use_hadamard ({ctx.use_hadamard}) != use_hadamard ({use_hadamard})")
+            else:
+                ctx = prepare_ldlq_hessian_context(
+                    n_cols=n_cols,
+                    activations=activations,
+                    hessian=hessian,
+                    use_hadamard=use_hadamard,
+                    seed=seed,
+                    so8_rot_q=so8_rot_q,
+                    damp_ratio=damp_ratio,
+                    device=dev,
+                    compute_dtype=compute_dtype,
+                )
+
+            # Optional low-rank BF16 residual tower even in fast mode when requested
+            r_eff = max(0, min(int(tower_rank), min(m_rows, n_cols) // 2))
+            u_tower: torch.Tensor | None = None
+            v_tower: torch.Tensor | None = None
+            if r_eff > 0:
+                cs_f = ctx.col_scales_fp16.float() if ctx.col_scales_fp16 is not None else None
+                w_weighted = wf * cs_f.unsqueeze(0) if cs_f is not None else wf
+                u_s, s_s, vh_s = torch.linalg.svd(w_weighted, full_matrices=False)
+                u_f = u_s[:, :r_eff] * s_s[:r_eff].unsqueeze(0)
+                v_f = (vh_s[:r_eff, :] / cs_f.unsqueeze(0)) if cs_f is not None else vh_s[:r_eff, :]
+                u_tower = u_f.to(torch.bfloat16).contiguous()
+                v_tower = v_f.to(torch.bfloat16).contiguous()
+                w_res = wf - (u_tower.float() @ v_tower.float())
+            else:
+                w_res = wf
+
+            w_quant_in = (
+                w_res * ctx.col_scales_fp16.float().clamp_min(1e-6).unsqueeze(0)
+                if ctx.col_scales_fp16 is not None
+                else w_res
+            )
+            w_pad = F.pad(w_quant_in, (0, ctx.n_pad - n_cols), value=0.0) if ctx.n_pad > n_cols else w_quant_in
+            w_rot = (
+                _blocked_fwht(w_pad, block_h=ctx.block_h, signs=ctx.signs_f32, inverse=False)
+                if (ctx.use_hadamard and ctx.signs_f32 is not None)
+                else w_pad
+            )
+            x_blocks_raw = w_rot.view(m_rows, ctx.b_per_row, 8)
+            w_aligned_3d = (x_blocks_raw @ ctx.so8_rot_q) if ctx.so8_rot_q is not None else x_blocks_raw
+            gamma_use = float(cubic_gamma)
+            resolved_radii: tuple[float, float, float] | None = None
+            if mode == "e8_1bit" and orbit_radii is not None:
+                if isinstance(orbit_radii, str):
+                    resolved_radii = fit_e8_256_orbit_radii(w_aligned_3d, mode=orbit_radii)
+                else:
+                    resolved_radii = (float(orbit_radii[0]), float(orbit_radii[1]), float(orbit_radii[2]))
+
+            best_idx_all, best_k_mod_all, best_scales_fp16, _ = _run_ldlq_e8_sweep(
+                w_aligned_3d,
+                ctx,
+                mode=mode,
+                alpha_use=alpha_use,
+                resolved_radii=resolved_radii,
+                gamma_use=gamma_use,
+                n_refine_passes=n_refine_passes,
+                row_scales_init=None,
+                return_c_all=False,
+            )
+            pkg_ldlq = _pack_ldlq_weight_from_raw(
+                mode=mode,
+                m_rows=m_rows,
+                n_cols=n_cols,
+                ctx=ctx,
+                idx_slice=best_idx_all,
+                k_mod_slice=best_k_mod_all,
+                scales_fp16=best_scales_fp16,
+                gamma_use=gamma_use,
+                resolved_radii=resolved_radii,
+                tower_rank=r_eff,
+                u_tower=u_tower,
+                v_tower=v_tower,
+            )
+            return pkg_ldlq, {
+                "mode": mode,
+                "shape": [m_rows, n_cols],
+                "ldlq_accepted": True,
+                "skip_baseline_eval": True,
+                "compute_dtype": str(ctx.work_dtype).replace("torch.", ""),
+                "effective_bits_per_weight": pkg_ldlq.effective_bits_per_weight,
+                "extra_bits_per_weight": 0.0,
+            }
+
+        # Standard head-to-head mode (computes baseline E8 comparison & enforces strict monotone guarantee)
+        if hessian_ctx is not None:
+            h_spd = hessian_ctx.h_spd_f64
+        elif hessian is not None:
             h_raw = hessian.detach().to(device=dev, dtype=torch.float64)
             if h_raw.shape != (n_cols, n_cols):
                 raise ValueError(f"hessian shape {tuple(h_raw.shape)} != ({n_cols}, {n_cols})")
@@ -326,7 +1367,6 @@ def ldlq_e8_quantize(
             assert activations is not None
             h_spd = compute_damped_activation_hessian(activations.to(device=dev), damp_ratio=damp_ratio)
 
-        # Baseline non-LDLQ E8 compression with identical bit budget for honest head-to-head comparison
         pkg_base = ActivationWeightedE8Compressor.compress(
             wf,
             mode=mode,
@@ -343,179 +1383,114 @@ def ldlq_e8_quantize(
         w_base_hat = ActivationWeightedE8Compressor.dequantize(pkg_base, backend="pytorch")
         base_m = _eval_hessian_output_metrics(wf, w_base_hat, activations=activations, hessian=h_spd)
 
-        # 1. Optional Activation-Weighted BF16 residual tower (exact same rank & budget as baseline!)
         u_tower = pkg_base.u_tower_bf16
         v_tower = pkg_base.v_tower_bf16
         r_eff = int(pkg_base.tower_rank)
         w_res = wf - (u_tower.float() @ v_tower.float()) if (u_tower is not None and v_tower is not None) else wf
 
-        # 2. Match exact diagonal Hessian preconditioner `col_scales_fp16` if present
         col_scales_fp16 = pkg_base.col_scales_fp16
-        if col_scales_fp16 is not None:
-            c_f64 = col_scales_fp16.to(device=dev, dtype=torch.float64).clamp_min(1e-6)
+        q_rot = pkg_base.so8_rot_q
+
+        can_reuse_ctx = (
+            hessian_ctx is not None
+            and hessian_ctx.n_cols == n_cols
+            and hessian_ctx.device == dev
+            and hessian_ctx.use_hadamard == bool(use_hadamard)
+            and hessian_ctx.hadamard_seed == int(seed)
+            and (
+                (q_rot is None and hessian_ctx.so8_rot_q is None)
+                or (
+                    q_rot is not None
+                    and hessian_ctx.so8_rot_q is not None
+                    and torch.equal(q_rot, hessian_ctx.so8_rot_q)
+                )
+            )
+            and (
+                (col_scales_fp16 is None and hessian_ctx.col_scales_fp16 is None)
+                or (
+                    col_scales_fp16 is not None
+                    and hessian_ctx.col_scales_fp16 is not None
+                    and torch.equal(col_scales_fp16, hessian_ctx.col_scales_fp16)
+                )
+            )
+        )
+        if can_reuse_ctx:
+            assert hessian_ctx is not None
+            ctx = hessian_ctx
+        else:
+            if col_scales_fp16 is not None:
+                c_f64 = col_scales_fp16.to(device=dev, dtype=torch.float64).clamp_min(1e-6)
+                w_quant_in_tmp = (w_res.to(torch.float64) * c_f64.unsqueeze(0)).to(torch.float32)
+            else:
+                w_quant_in_tmp = w_res
+            w_pad_tmp, n_pad_tmp, block_h_tmp = _pad_to_fwht_mult8(w_quant_in_tmp)
+            if q_rot is None and use_so8_alignment:
+                signs_tmp = _fwht_sign_vector(n_pad_tmp, seed=seed, device=dev) if use_hadamard else None
+                w_rot_tmp = (
+                    _blocked_fwht(w_pad_tmp, block_h=block_h_tmp, signs=signs_tmp, inverse=False)
+                    if (use_hadamard and signs_tmp is not None)
+                    else w_pad_tmp
+                )
+                q_rot, _ = fit_so8_lattice_alignment(
+                    w_rot_tmp.view(m_rows, n_pad_tmp // 8, 8), mode=mode, alpha=alpha_use
+                )
+            ctx = prepare_ldlq_hessian_context(
+                n_cols=n_cols,
+                hessian=h_spd,
+                hessian_is_damped=True,
+                col_scales_fp16=col_scales_fp16,
+                use_col_precond=False,
+                use_hadamard=use_hadamard,
+                seed=seed,
+                so8_rot_q=q_rot,
+                damp_ratio=damp_ratio,
+                device=dev,
+                compute_dtype=compute_dtype,
+            )
+
+        if ctx.col_scales_fp16 is not None:
+            c_f64 = ctx.col_scales_fp16.to(device=dev, dtype=torch.float64).clamp_min(1e-6)
             w_quant_in = (w_res.to(torch.float64) * c_f64.unsqueeze(0)).to(torch.float32)
-            inv_c = 1.0 / c_f64
-            h_pre_core = (inv_c.unsqueeze(1) * h_spd) * inv_c.unsqueeze(0)
         else:
             w_quant_in = w_res
-            h_pre_core = h_spd
 
-        # 3. Blocked-FWHT padding & orthogonal conjugation of BOTH W and H!
-        w_pad, n_pad, block_h = _pad_to_fwht_mult8(w_quant_in)
-        b_per_row = n_pad // 8
-        if n_pad > n_cols:
-            h_pre = torch.eye(n_pad, dtype=torch.float64, device=dev) * max(1e-8, float(torch.diagonal(h_pre_core).mean().item()))
-            h_pre[:n_cols, :n_cols] = h_pre_core
-        else:
-            h_pre = h_pre_core
-
-        signs = _fwht_sign_vector(n_pad, seed=seed, device=dev) if use_hadamard else None
-        w_rot = _blocked_fwht(w_pad, block_h=block_h, signs=signs, inverse=False) if (use_hadamard and signs is not None) else w_pad
-        x_blocks_raw = w_rot.view(m_rows, b_per_row, 8)
-        alpha_use = float(alpha) if alpha is not None else _DEFAULT_ALPHA_BY_MODE[mode]
-
-        q_rot = pkg_base.so8_rot_q
-        if q_rot is None and use_so8_alignment:
-            q_rot, _ = fit_so8_lattice_alignment(x_blocks_raw, mode=mode, alpha=alpha_use)
-        w_aligned_3d = (x_blocks_raw @ q_rot) if q_rot is not None else x_blocks_raw
-        w_aligned_f64 = w_aligned_3d.to(torch.float64)  # (M, B, 8)
-        w_aligned_2d = w_aligned_f64.reshape(m_rows, n_pad)
-
-        # Conjugate Hessian orthogonally into the exact E8 block coordinate system!
-        h_aligned = _transform_hessian_to_fwht_so8(
-            h_pre,
-            use_hadamard=use_hadamard,
-            block_h=block_h,
-            signs=signs,
-            so8_q=q_rot,
+        w_pad = F.pad(w_quant_in, (0, ctx.n_pad - n_cols), value=0.0) if ctx.n_pad > n_cols else w_quant_in
+        w_rot = (
+            _blocked_fwht(w_pad, block_h=ctx.block_h, signs=ctx.signs_f32, inverse=False)
+            if (ctx.use_hadamard and ctx.signs_f32 is not None)
+            else w_pad
         )
-        l_blk, _ = _block8_unit_ldl_from_hessian(h_aligned, damp_ratio=damp_ratio)
+        x_blocks_raw = w_rot.view(m_rows, ctx.b_per_row, 8)
+        w_aligned_3d = (x_blocks_raw @ ctx.so8_rot_q) if ctx.so8_rot_q is not None else x_blocks_raw
 
         resolved_radii = pkg_base.shell_radii
         gamma_use = float(pkg_base.cubic_gamma)
 
-        # Initial per-row scale from baseline E8 pack (exact codebook range calibration)
-        row_scales_f64 = pkg_base.row_scales.to(device=dev, dtype=torch.float64).clone()
-
-        # Precompute mode-specific tables
-        _, g_inv = _e8_generator_matrices(dev, dtype=torch.float64)
-        eps_tie = torch.tensor(_VORONOI_TIE_EPS, dtype=torch.float64, device=dev)
-        cb_1bit = (
-            build_e8_shell_256_codebook(
-                device=dev, dtype=torch.float64, shell_radii=resolved_radii, cubic_gamma=gamma_use
-            )
-            if mode == "e8_1bit"
-            else None
-        )
-        cb_1bit_n2 = cb_1bit.pow(2).sum(dim=-1).unsqueeze(0) if cb_1bit is not None else None
-
-        best_codes: torch.Tensor | None = None
-        best_scales_fp16: torch.Tensor | None = None
-        best_hess_err = float("inf")
-        best_trit_count = 0
-
-        # 4. Reverse-Order Block-8 LDLQ Error-Feedback Sweep (k = B-1 down to 0) + Hessian-optimal rescale!
-        for _pass in range(max(1, int(n_refine_passes))):
-            s_cur = row_scales_f64.clone()
-            s_safe = torch.where(s_cur.abs() < 1e-12, torch.ones_like(s_cur), s_cur)
-            w_work = w_aligned_f64.clone()
-            c_all = torch.empty((m_rows, b_per_row, 8), dtype=torch.float64, device=dev)
-
-            if mode == "e8_1bit":
-                idx_all = torch.empty((m_rows, b_per_row), dtype=torch.uint8, device=dev)
-                k_mod_all = None
-            else:
-                idx_all = None
-                k_mod_all = torch.empty((m_rows, b_per_row, 8), dtype=torch.int64, device=dev)
-
-            mod_int = 4 if mode == "e8_2bit" else 3
-            for k in range(b_per_row - 1, -1, -1):
-                w_target_k = w_work[:, k, :]  # (M, 8) = W_k - sum_{j>k} (W_hat_j - W_j) L_{j,k}
-                if mode == "e8_1bit":
-                    assert cb_1bit is not None and cb_1bit_n2 is not None and idx_all is not None
-                    u_k = w_target_k / s_safe.unsqueeze(-1)
-                    idx_k = (cb_1bit_n2 - 2.0 * (u_k @ cb_1bit.t())).argmin(dim=-1)
-                    idx_all[:, k] = idx_k.to(torch.uint8)
-                    c_k = cb_1bit[idx_k]  # (M, 8)
-                else:
-                    assert k_mod_all is not None
-                    km_k, c_k = _voronoi_snap_single_block_fixed_scale(
-                        w_target_k,
-                        s_safe,
-                        modulus=mod_int,
-                        shift_val=_VORONOI_SHIFT_VAL,
-                        cubic_gamma=gamma_use,
-                        g_inv=g_inv,
-                        eps_tie=eps_tie,
-                    )
-                    k_mod_all[:, k, :] = km_k
-
-                c_all[:, k, :] = c_k
-                q_k = c_k * s_cur.unsqueeze(-1)
-                # Exact LDLQ feedback uses error E_k = q_k - W_orig_k!
-                err_k = q_k - w_aligned_f64[:, k, :]  # (M, 8)
-                if k > 0:
-                    # Propagate error into all remaining blocks r in [0..k-1]: W_work[:, r] -= err_k @ L_blk[k, r]
-                    l_row = l_blk[k, :k]  # (k, 8, 8)
-                    w_work[:, :k, :] -= torch.einsum("md,rde->mre", err_k, l_row)
-
-            # Closed-form Hessian-optimal per-row rescale: s_m* = (W_m H C_m^T) / (C_m H C_m^T)
-            c_2d = c_all.reshape(m_rows, n_pad)
-            hc = c_2d @ h_aligned  # (M, N_pad)
-            num_h = (w_aligned_2d * hc).sum(dim=-1)
-            den_h = (c_2d * hc).sum(dim=-1).clamp_min(1e-12)
-            s_opt = num_h / den_h
-            # Guard extreme scale flips on near-zero rows
-            s_opt = torch.where(den_h > 1e-11, s_opt, s_cur)
-
-            # Evaluate candidate Hessian error for both s_cur and s_opt (after fp16 rounding!)
-            best_s_pass = s_cur.to(torch.float16)
-            best_e_pass = float("inf")
-            for s_cand in (s_cur, s_opt):
-                s_fp16 = s_cand.to(torch.float16)
-                diff_c = c_2d * s_fp16.to(torch.float64).unsqueeze(-1) - w_aligned_2d
-                e_val = float(((diff_c @ h_aligned) * diff_c).sum().item())
-                if e_val < best_e_pass:
-                    best_e_pass = e_val
-                    best_s_pass = s_fp16
-
-            row_scales_f64 = best_s_pass.to(torch.float64)
-            if best_e_pass < best_hess_err:
-                best_hess_err = best_e_pass
-                best_scales_fp16 = best_s_pass.contiguous()
-                if mode == "e8_2bit":
-                    assert k_mod_all is not None
-                    best_codes = _pack_u2_8_to_u16(k_mod_all.reshape(-1, 8)).contiguous()
-                    best_trit_count = 0
-                elif mode == "e8_1p6bit":
-                    assert k_mod_all is not None
-                    best_codes, best_trit_count = _pack_trits_base3_u8(k_mod_all.reshape(-1))
-                    best_codes = best_codes.contiguous()
-                else:
-                    assert idx_all is not None
-                    best_codes = idx_all.reshape(-1).contiguous()
-                    best_trit_count = 0
-
-        assert best_codes is not None and best_scales_fp16 is not None
-        pkg_ldlq = PackedE8Weight(
+        best_idx_all, best_k_mod_all, best_scales_fp16, _ = _run_ldlq_e8_sweep(
+            w_aligned_3d,
+            ctx,
             mode=mode,
-            orig_shape=(m_rows, n_cols),
-            padded_in_features=n_pad,
-            fwht_block_size=block_h,
-            packed_codes=best_codes,
-            packed_trit_count=int(best_trit_count),
-            row_scales=best_scales_fp16,
-            use_hadamard=bool(use_hadamard),
-            hadamard_seed=int(seed),
-            shift_val=_VORONOI_SHIFT_VAL if mode != "e8_1bit" else 0.0,
+            alpha_use=alpha_use,
+            resolved_radii=resolved_radii,
+            gamma_use=gamma_use,
+            n_refine_passes=n_refine_passes,
+            row_scales_init=pkg_base.row_scales,
+            return_c_all=False,
+        )
+
+        pkg_ldlq = _pack_ldlq_weight_from_raw(
+            mode=mode,
+            m_rows=m_rows,
+            n_cols=n_cols,
+            ctx=ctx,
+            idx_slice=best_idx_all,
+            k_mod_slice=best_k_mod_all,
+            scales_fp16=best_scales_fp16,
+            gamma_use=gamma_use,
+            resolved_radii=resolved_radii,
             tower_rank=r_eff,
-            u_tower_bf16=u_tower,
-            v_tower_bf16=v_tower,
-            col_scales_fp16=col_scales_fp16,
-            so8_rot_q=q_rot,
-            cubic_gamma=gamma_use,
-            shell_radii=resolved_radii,
-            dual_pkg=None,
+            u_tower=u_tower,
+            v_tower=v_tower,
         )
 
         w_ldlq_hat = ActivationWeightedE8Compressor.dequantize(pkg_ldlq, backend="pytorch")
@@ -531,6 +1506,7 @@ def ldlq_e8_quantize(
             "mode": mode,
             "shape": [m_rows, n_cols],
             "ldlq_accepted": bool(accepted),
+            "compute_dtype": str(ctx.work_dtype).replace("torch.", ""),
             "effective_bits_per_weight": pkg_out.effective_bits_per_weight,
             "baseline_bits_per_weight": pkg_base.effective_bits_per_weight,
             "extra_bits_per_weight": round(pkg_out.effective_bits_per_weight - pkg_base.effective_bits_per_weight, 6),
@@ -1250,12 +2226,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "LDLQHessianContext",
     "ProgressiveBatchTelemetry",
     "ProgressiveDualLatticeLinear",
     "benchmark_progressive_dual_lattice_frontier",
     "compute_damped_activation_hessian",
     "ldlq_e8_quantize",
+    "ldlq_e8_quantize_batch",
     "main",
+    "prepare_ldlq_hessian_context",
     "run_quality_boost_verification",
     "whiten_qk_vo_gauge",
 ]

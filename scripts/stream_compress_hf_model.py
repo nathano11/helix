@@ -90,7 +90,11 @@ from qwen_learning.leech24_tans_codec import (
     decompress_leech24_with_tans,
 )
 from qwen_learning.pass10_impossible_shatter import PackedBitNet158Weight
-from qwen_learning.quality_boost_compression import ldlq_e8_quantize
+from qwen_learning.quality_boost_compression import (
+    ldlq_e8_quantize,
+    ldlq_e8_quantize_batch,
+    prepare_ldlq_hessian_context,
+)
 from qwen_learning.tans_lattice_codec import (
     PackedTANSE8Weight,
     PackedTANSStream,
@@ -1992,47 +1996,68 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
             gen_h = torch.Generator(device="cpu").manual_seed(int(seed) + 313)
             xf = torch.randn((max(16, min(64, n)), n), generator=gen_h, dtype=torch.float32).to(dev)
 
-        # Pass 3: per-expert core + Block-8 Hessian LDLQ E8 + lossless 32-way tANS!
+        # Pass 3: shared projection (H, L_blk) + batched multi-expert Block-8 LDLQ E8 + lossless 32-way tANS!
+        group_hadamard_seed = int(seed) + 12_000
+        h_ctx = prepare_ldlq_hessian_context(
+            n_cols=n,
+            activations=xf,
+            use_hadamard=True,
+            seed=group_hadamard_seed,
+            device=dev,
+        )
+        # Bound peak batch memory (~128 MiB FP32 on GPU -> 32 experts for 512x2048; ~16 MiB on CPU)
+        max_batch_elems = 33_554_432 if dev.type == "cuda" else 4_194_304
+        batch_experts = max(1, min(len(ids), 64, max_batch_elems // max(1, m * n)))
+
         packed_map: dict[int, PackedColdTANSE8Expert] = {}
         w_cos_list: list[float] = []
         o_cos_list: list[float] = []
-        for pos, eid in enumerate(ids):
-            w_e = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32)
-            delta = w_e - w_mean_rec
-            proj = (u_f.T @ delta) @ v_f
+        for b0 in range(0, len(ids), batch_experts):
+            batch_ids = ids[b0 : b0 + batch_experts]
+            w_e_batch = torch.stack(
+                [get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) for eid in batch_ids],
+                dim=0,
+            )  # (B_e, m, n)
+            delta_batch = w_e_batch - w_mean_rec.unsqueeze(0)
+            proj_batch = torch.matmul(torch.matmul(u_f.T.unsqueeze(0), delta_batch), v_f.unsqueeze(0))
             if core_mode == "diagonal":
-                c_bf16 = torch.diagonal(proj).to(torch.bfloat16).contiguous()
-                shared_part = (u_f * c_bf16.float().unsqueeze(0)) @ v_f.T
+                c_bf16_batch = torch.diagonal(proj_batch, dim1=-2, dim2=-1).to(torch.bfloat16).contiguous()
+                shared_batch = torch.matmul(u_f.unsqueeze(0) * c_bf16_batch.float().unsqueeze(1), v_f.T.unsqueeze(0))
             else:
-                c_bf16 = proj.to(torch.bfloat16).contiguous()
-                shared_part = (u_f @ c_bf16.float()) @ v_f.T
-            residual = delta - shared_part
-            p_ldlq, _ = ldlq_e8_quantize(
-                residual,
-                activations=xf,
+                c_bf16_batch = proj_batch.to(torch.bfloat16).contiguous()
+                shared_batch = torch.matmul(torch.matmul(u_f.unsqueeze(0), c_bf16_batch.float()), v_f.T.unsqueeze(0))
+            res_batch = delta_batch - shared_batch
+
+            pkgs_batch, res_rec_batch, _ = ldlq_e8_quantize_batch(
+                res_batch,
+                hessian_ctx=h_ctx,
                 mode=e8_mode,
-                tower_rank=0,
                 use_hadamard=True,
-                seed=int(seed) + 12_000 + pos,
+                seed=group_hadamard_seed,
+                return_reconstructed=True,
             )
-            # tANS is 100% lossless on packed_codes; dequantize p_ldlq directly on `dev` (50x faster on GPU!)
-            res_rec = ActivationWeightedE8Compressor.dequantize(p_ldlq)
-            p_tans = compress_e8_weight_with_tans(p_ldlq)
-            if dev.type != "cpu":
-                p_tans = _offload_to_cpu(p_tans)
-            w_rec = w_mean_rec + shared_part + res_rec
-            w_cos = _cosine_flat(w_rec, w_e)
-            o_cos = _cosine_flat(xf @ w_rec.T, xf @ w_e.T)
-            w_cos_list.append(w_cos)
-            o_cos_list.append(o_cos)
-            packed_map[eid] = PackedColdTANSE8Expert(
-                expert_id=eid,
-                core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
-                residual_tans_e8=p_tans,
-                weight_cosine=round(w_cos, 6),
-                activation_output_cosine=round(o_cos, 6),
-            )
-            del w_e, delta, proj, shared_part, residual, p_ldlq, res_rec, w_rec, c_bf16
+            assert res_rec_batch is not None
+
+            for bi, eid in enumerate(batch_ids):
+                p_ldlq = pkgs_batch[bi]
+                res_rec = res_rec_batch[bi]
+                p_tans = compress_e8_weight_with_tans(p_ldlq)
+                if dev.type != "cpu":
+                    p_tans = _offload_to_cpu(p_tans)
+                w_rec = w_mean_rec + shared_batch[bi] + res_rec
+                w_cos = _cosine_flat(w_rec, w_e_batch[bi])
+                o_cos = _cosine_flat(xf @ w_rec.T, xf @ w_e_batch[bi].T)
+                w_cos_list.append(w_cos)
+                o_cos_list.append(o_cos)
+                c_bf16 = c_bf16_batch[bi].clone().contiguous()
+                packed_map[eid] = PackedColdTANSE8Expert(
+                    expert_id=eid,
+                    core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
+                    residual_tans_e8=p_tans,
+                    weight_cosine=round(w_cos, 6),
+                    activation_output_cosine=round(o_cos, 6),
+                )
+            del w_e_batch, delta_batch, proj_batch, c_bf16_batch, shared_batch, res_batch, pkgs_batch, res_rec_batch
 
         shared_bytes = (
             w_mean_pkg["packed_u8"].numel()
@@ -2048,7 +2073,7 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
             w_mean_pkg = _offload_to_cpu(w_mean_pkg)
             u_bf16 = _offload_to_cpu(u_bf16)
             v_bf16 = _offload_to_cpu(v_bf16)
-        del w_mean_rec, u_f, v_f, xf
+        del w_mean_rec, u_f, v_f, xf, h_ctx
 
         return PackedColdTANSE8MoEGroup(
             shape=(m, n),

@@ -1343,4 +1343,58 @@ def test_14_device_resolution_auto_cpu_cuda_passthrough_and_hero_svd_rank_32(
     assert scm.verify_compressed_checkpoint(dst_stack)["ok"] is True
 
 
+def test_15_batched_cached_ldlq_cold_group_single_ldl_and_exact_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify StreamingCrossExpertE8TANSLDLQCompressor computes Block-8 LDL ONCE per projection & preserves exact parity."""
+    import qwen_learning.quality_boost_compression as qbc
 
+    torch.manual_seed(202615)
+    e_cnt, m_rows, n_cols = 12, 32, 64
+    base_w = torch.randn(m_rows, n_cols) * 0.08
+    u_true = torch.randn(m_rows, 4) * 0.04
+    v_true = torch.randn(n_cols, 4) * 0.04
+    experts = {
+        eid: base_w + (u_true * torch.randn(1, 4)) @ v_true.T + torch.randn(m_rows, n_cols) * 0.015
+        for eid in range(e_cnt)
+    }
+    x_cal = (torch.randn(96, 8) @ torch.randn(8, n_cols)) * 0.5 + torch.randn(96, n_cols) * 0.1
+
+    for e8_mode, core_mode in (("e8_1p6bit", "diagonal"), ("e8_1bit", "tucker")):
+        ldl_calls = 0
+        orig_ldl = qbc._block8_unit_ldl_from_hessian
+
+        def _spy_ldl(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            nonlocal ldl_calls
+            ldl_calls += 1
+            return orig_ldl(*args, **kwargs)
+
+        monkeypatch.setattr(qbc, "_block8_unit_ldl_from_hessian", _spy_ldl)
+        grp = scm.StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
+            list(range(e_cnt)),
+            lambda eid: experts[eid],
+            shared_rank=4,
+            core_mode=core_mode,
+            e8_mode=e8_mode,
+            activations=x_cal,
+            seed=2026,
+            device="cpu",
+        )
+        monkeypatch.undo()
+
+        # Exactly ONE Block-8 LDL factorization for all 12 experts (NOT 12x!)
+        assert ldl_calls == 1, f"{e8_mode}/{core_mode}: expected 1 LDL call for {e_cnt} experts, got {ldl_calls}"
+        assert grp.mean_weight_cosine > 0.96
+        assert grp.mean_activation_output_cosine > 0.96
+
+        # Verify fast return_reconstructed matches exact tANS+E8 reconstruct_expert & zero aliased col_scales!
+        col_ptrs = {
+            pe.residual_tans_e8.e8_template.col_scales_fp16.data_ptr()
+            for pe in grp.experts.values()
+            if pe.residual_tans_e8.e8_template.col_scales_fp16 is not None
+        }
+        assert len(col_ptrs) == e_cnt, "Each packed expert must own unaliased col_scales storage for safetensors"
+        for eid in (0, 5, e_cnt - 1):
+            w_rec = scm.StreamingCrossExpertE8TANSLDLQCompressor.reconstruct_expert(grp, eid)
+            w_cos_check = scm._cosine_flat(w_rec, experts[eid])
+            assert abs(w_cos_check - grp.experts[eid].weight_cosine) < 1e-4

@@ -14,23 +14,38 @@ Verifies all 3 quality-boosting compression mechanisms strictly on CPU (RTX 5090
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import ast
 import io
 import json
 import math
+from pathlib import Path
+import re
 
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, E8LatticeLinear
+from qwen_learning.e8_lattice_compressor import (
+    ActivationWeightedE8Compressor,
+    E8LatticeLinear,
+    _VORONOI_SHIFT_VAL,
+    _e8_generator_matrices,
+    _voronoi_decode_e8,
+)
+import qwen_learning.quality_boost_compression as qbc
 from qwen_learning.quality_boost_compression import (
+    LDLQHessianContext,
     ProgressiveDualLatticeLinear,
     _block8_unit_ldl_from_hessian,
+    _get_voronoi_coset_lut,
+    _voronoi_snap_single_block_fixed_scale,
     benchmark_progressive_dual_lattice_frontier,
     compute_damped_activation_hessian,
     ldlq_e8_quantize,
+    ldlq_e8_quantize_batch,
     main as quality_boost_cli_main,
+    prepare_ldlq_hessian_context,
     whiten_qk_vo_gauge,
 )
 
@@ -329,3 +344,209 @@ def test_progressive_dual_lattice_anytime_routing_pareto_frontier_and_cli(
     assert rep["ldlq_e8_1p6bit"]["ldlq_accepted"] is True
     assert rep["attention_gauge_whitening"]["extra_bits_per_weight"] == 0.0
     assert len(rep["progressive_dual_lattice_frontier"]) == 4
+
+
+def _cpu_mirror_triton_voronoi_snap(
+    w_target: torch.Tensor,
+    w_orig: torch.Tensor,
+    s_cur: torch.Tensor,
+    s_safe: torch.Tensor,
+    *,
+    modulus: int,
+    max_pullback: int = 20,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact CPU mirror of `_triton_voronoi_snap_e8_block_impl` (closed-form G^-1 + LUT + 0-sync pullback)."""
+    lut, _ = _get_voronoi_coset_lut(modulus, torch.device("cpu"), torch.float32)
+
+    def _d8(xs: list[torch.Tensor]) -> list[torch.Tensor]:
+        fs = [torch.floor(x + 0.5) for x in xs]
+        p_sum = sum(f.to(torch.int32) for f in fs)
+        odd = (p_sum & 1) != 0
+        ds = [xs[i] - fs[i] for i in range(8)]
+        as_ = [d.abs() for d in ds]
+        best_a = as_[0].clone()
+        best_i = torch.zeros_like(p_sum)
+        for i in range(1, 8):
+            cond = as_[i] > best_a
+            best_a = torch.where(cond, as_[i], best_a)
+            best_i = torch.where(cond, torch.full_like(best_i, i), best_i)
+        return [
+            torch.where(odd & (best_i == i), fs[i] + torch.where(ds[i] >= 0.0, 1.0, -1.0), fs[i])
+            for i in range(8)
+        ]
+
+    def _e8(xs: list[torch.Tensor]) -> list[torch.Tensor]:
+        a = _d8(xs)
+        b = [v + 0.5 for v in _d8([x - 0.5 for x in xs])]
+        da = sum((xs[i] - a[i]) ** 2 for i in range(8))
+        db = sum((xs[i] - b[i]) ** 2 for i in range(8))
+        pick_a = da <= db
+        return [torch.where(pick_a, a[i], b[i]) for i in range(8)]
+
+    inv_s = 1.0 / s_safe.float()
+    u = [(w_target[:, i].float() * inv_s - _VORONOI_SHIFT_VAL).clamp(-1e5, 1e5) for i in range(8)]
+    m_rows = int(w_target.shape[0])
+    need_snap = torch.ones((m_rows,), dtype=torch.bool)
+    km = [torch.zeros((m_rows,), dtype=torch.int32) for _ in range(8)]
+    cr = [torch.zeros((m_rows,), dtype=torch.float32) for _ in range(8)]
+
+    for _ in range(max_pullback + 1):
+        q = _e8(u)
+        k7 = torch.floor(2.0 * q[7] + 0.5).to(torch.int32)
+        k6 = torch.floor((q[6] - q[7]) + 0.5).to(torch.int32)
+        k5 = torch.floor((q[5] - q[7]) + 0.5).to(torch.int32) + k6
+        k4 = torch.floor((q[4] - q[7]) + 0.5).to(torch.int32) + k5
+        k3 = torch.floor((q[3] - q[7]) + 0.5).to(torch.int32) + k4
+        k2 = torch.floor((q[2] - q[7]) + 0.5).to(torch.int32) + k3
+        k1 = torch.floor((q[1] - q[7]) + 0.5).to(torch.int32) + k2
+        k0 = torch.floor(0.5 * (q[0] - q[7] + k1.float()) + 0.5).to(torch.int32)
+        ks = [k0, k1, k2, k3, k4, k5, k6, k7]
+        ms = [((k % modulus) + modulus) % modulus for k in ks]
+        lut_idx = ms[7]
+        for i in range(6, -1, -1):
+            lut_idx = ms[i] + modulus * lut_idx
+        lv = lut[lut_idx.to(torch.int64)]
+        max_diff = torch.stack([(lv[:, i] - q[i]).abs() for i in range(8)], dim=-1).amax(dim=-1)
+        ok = need_snap & (max_diff <= 0.1)
+        for i in range(8):
+            km[i] = torch.where(ok, ms[i], km[i])
+            cr[i] = torch.where(ok, lv[:, i], cr[i])
+        still_out = need_snap & (max_diff > 0.1)
+        u = [torch.where(still_out, u[i] * 0.92, u[i]) for i in range(8)]
+        need_snap = still_out
+
+    km_out = torch.stack(km, dim=-1).to(torch.uint8)
+    c_out = torch.stack([cr[i] + _VORONOI_SHIFT_VAL for i in range(8)], dim=-1)
+    err_out = c_out * s_cur.float().unsqueeze(-1) - w_orig.float()
+    return km_out, c_out, err_out
+
+
+def test_ldlq_cached_hessian_fp32_batched_triton_mirror_and_ast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify reusable LDLQHessianContext, FP32 fast parity, bit-exact multi-expert batching, Triton mirror & AST."""
+    torch.manual_seed(554)
+    n_cols, n_tok = 96, 256
+    x_corr = (torch.randn(n_tok, 12) @ torch.randn(12, n_cols)) * 0.65 + torch.randn(n_tok, n_cols) * 0.12
+    experts = [torch.randn(32, n_cols) * 0.1 for _ in range(4)]
+    experts[2][0].zero_()  # exact zero-row guard inside a batched expert
+
+    # 1. Precompute LDLQHessianContext ONCE and prove ZERO redundant Block-8 LDL calls across all experts!
+    ldl_calls = 0
+    orig_ldl = qbc._block8_unit_ldl_from_hessian
+
+    def _spy_ldl(*args: object, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal ldl_calls
+        ldl_calls += 1
+        return orig_ldl(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(qbc, "_block8_unit_ldl_from_hessian", _spy_ldl)
+
+    ctx_f32 = prepare_ldlq_hessian_context(
+        n_cols=n_cols, activations=x_corr, use_hadamard=True, seed=2026, compute_dtype=torch.float32
+    )
+    assert isinstance(ctx_f32, LDLQHessianContext)
+    assert ctx_f32.work_dtype == torch.float32
+    assert ldl_calls == 1
+
+    # 2. Bit-exact multi-expert batching equivalence across all 3 modes (plus zero shared storage pointers!)
+    for mode in ("e8_1bit", "e8_1p6bit", "e8_2bit"):
+        pkgs_batch, recs_batch, ctx_ret = ldlq_e8_quantize_batch(
+            experts, hessian_ctx=ctx_f32, mode=mode, use_hadamard=True, seed=2026, return_reconstructed=True
+        )
+        assert ctx_ret is ctx_f32
+        assert ldl_calls == 1, f"Expected 0 extra LDL calls in batched {mode}, got {ldl_calls}"
+        assert recs_batch is not None and len(pkgs_batch) == 4 and len(recs_batch) == 4
+
+        # Distinct storage pointers (safetensors.save_file safety!)
+        assert len({p.packed_codes.data_ptr() for p in pkgs_batch}) == 4
+        assert len({p.row_scales.data_ptr() for p in pkgs_batch}) == 4
+        assert len({p.col_scales_fp16.data_ptr() for p in pkgs_batch if p.col_scales_fp16 is not None}) == 4
+
+        for ei, w_e in enumerate(experts):
+            pkg_single, rep_single = ldlq_e8_quantize(
+                w_e, hessian_ctx=ctx_f32, mode=mode, use_hadamard=True, seed=2026, skip_baseline_eval=True
+            )
+            assert rep_single["skip_baseline_eval"] is True
+            assert rep_single["compute_dtype"] == "float32"
+            assert torch.equal(pkgs_batch[ei].packed_codes, pkg_single.packed_codes), f"{mode} expert {ei} code drift"
+            assert torch.equal(pkgs_batch[ei].row_scales, pkg_single.row_scales), f"{mode} expert {ei} scale drift"
+
+            # Fast zero-FP64-decode reconstruction matches ActivationWeightedE8Compressor.dequantize cleanly!
+            w_deq = ActivationWeightedE8Compressor.dequantize(pkgs_batch[ei], backend="pytorch")
+            assert torch.isfinite(recs_batch[ei]).all()
+            assert float((recs_batch[ei] - w_deq).abs().max().item()) < 5e-5
+    assert ldl_calls == 1
+    monkeypatch.undo()
+
+    # 3. FP32 fast sweep vs FP64 quality parity (correlated activations, all 3 modes!)
+    for mode in ("e8_1bit", "e8_1p6bit", "e8_2bit"):
+        _, rep_64 = ldlq_e8_quantize(experts[0], activations=x_corr, mode=mode, seed=2026, compute_dtype=torch.float64)
+        _, rep_32 = ldlq_e8_quantize(experts[0], activations=x_corr, mode=mode, seed=2026, compute_dtype=torch.float32)
+        assert rep_64["compute_dtype"] == "float64" and rep_32["compute_dtype"] == "float32"
+        assert rep_32["ldlq_accepted"] is True
+        assert rep_32["mse_reduction_pct"] > 20.0
+        assert rep_32["snr_gain_db"] > 1.0
+        assert abs(rep_32["ldlq_out_cosine"] - rep_64["ldlq_out_cosine"]) < 0.002
+
+    # 4. Non-multiple-of-8 width batching + error guards
+    w_odd_list = [torch.randn(16, 61) * 0.1, torch.randn(20, 61) * 0.1]
+    x_odd = torch.randn(64, 61)
+    pkgs_odd, recs_odd, _ = ldlq_e8_quantize_batch(
+        w_odd_list, activations=x_odd, mode="e8_1p6bit", compute_dtype=torch.float32, return_reconstructed=True
+    )
+    assert recs_odd is not None and pkgs_odd[0].orig_shape == (16, 61) and pkgs_odd[1].orig_shape == (20, 61)
+    assert float((recs_odd[1] - ActivationWeightedE8Compressor.dequantize(pkgs_odd[1], backend="pytorch")).abs().max().item()) < 5e-5
+
+    with pytest.raises(ValueError):
+        prepare_ldlq_hessian_context(n_cols=64)
+    with pytest.raises(ValueError):
+        ldlq_e8_quantize_batch([], activations=x_corr)
+    with pytest.raises(ValueError):
+        ldlq_e8_quantize(experts[0], hessian_ctx=ctx_f32, use_hadamard=False, skip_baseline_eval=True)
+
+    # 5. Exact CPU mirror of fused `@triton.jit` Voronoi coset-snap + pullback kernel (bulk + tail + 1e4 outliers!)
+    w_probe = torch.randn(256, 8, dtype=torch.float32) * 1.4
+    w_probe[:8] *= 12.0   # radial pullback required
+    w_probe[8:12] = 1e4   # extreme outlier fallback -> (km=0, c_raw=0.0)
+    w_orig = torch.randn(256, 8, dtype=torch.float32)
+    s_cur = torch.rand(256, dtype=torch.float32) * 0.5 + 0.1
+    s_cur[12] = 0.0
+    s_safe = torch.where(s_cur.abs() < 1e-12, torch.ones_like(s_cur), s_cur)
+
+    for mod_int in (3, 4):
+        _, g_inv32 = _e8_generator_matrices(torch.device("cpu"), dtype=torch.float32)
+        km_ref, c_ref = _voronoi_snap_single_block_fixed_scale(
+            w_probe, s_safe, modulus=mod_int, shift_val=_VORONOI_SHIFT_VAL, cubic_gamma=0.0, g_inv=g_inv32
+        )
+        km_sim, c_sim, err_sim = _cpu_mirror_triton_voronoi_snap(w_probe, w_orig, s_cur, s_safe, modulus=mod_int)
+        assert torch.equal(km_sim.to(torch.int64), km_ref), f"Triton mirror km mismatch for M={mod_int}"
+        assert float((c_sim - c_ref).abs().max().item()) == 0.0, f"Triton mirror c mismatch for M={mod_int}"
+        assert float((err_sim - (c_ref * s_cur.unsqueeze(-1) - w_orig)).abs().max().item()) < 1e-6
+        # Verify LUT-decoded centroids match canonical FP64 `_voronoi_decode_e8`!
+        c_fp64_dec = _voronoi_decode_e8(
+            km_sim.to(torch.int64).unsqueeze(1), torch.ones(256, dtype=torch.float32), modulus=mod_int
+        ).squeeze(1)
+        assert float((c_sim - c_fp64_dec).abs().max().item()) == 0.0
+
+    # 6. Static AST audit of `@triton.jit` kernel + strict LF & zero unregistered HELIX_* tokens
+    src_path = Path(__file__).resolve().parents[1] / "qwen_learning" / "quality_boost_compression.py"
+    test_path = Path(__file__).resolve()
+    for p in (src_path, test_path):
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"{p.name} contains CRLF"
+        assert raw.endswith(b"\n"), f"{p.name} missing trailing LF"
+        tokens = re.findall(r"HELIX_[A-Z0-9_]+", raw.decode("utf-8"))
+        assert tokens == [], f"{p.name} contains unregistered HELIX_* tokens: {tokens}"
+
+    src_text = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src_text)
+    fns = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert "_triton_voronoi_snap_e8_block_impl" in fns
+    ksrc = ast.get_source_segment(src_text, fns["_triton_voronoi_snap_e8_block_impl"]) or ""
+    assert "tl.int64" in ksrc
+    assert "tl.zeros((), dtype=tl.int64)" in ksrc
+    assert "MODULUS: tl.constexpr" in ksrc
+    assert "MAX_PULLBACK: tl.constexpr" in ksrc
+    assert "BLOCK_M: tl.constexpr" in ksrc
+    assert "hasattr(" not in ksrc

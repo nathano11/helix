@@ -1239,6 +1239,78 @@ class OmniHarnessOrchestrator:
         }
         return out
 
+    def ingest_media(
+        self,
+        data_base64: str,
+        *,
+        filename: str | None = None,
+        mime_type: str | None = None,
+        kind: str | None = None,
+        max_frames: int = 6,
+        transcribe: bool = True,
+        perceive_with_brain: bool = False,
+    ) -> dict[str, Any]:
+        """Listen to uploaded music/audio or watch uploaded video, optionally routing through the ONE linked brain."""
+        from .omni_media_ingest import (  # noqa: PLC0415
+            decode_base64_payload,
+            decode_wav_bytes_to_pcm,
+            ingest_media_bytes,
+        )
+
+        raw_bytes, mime_hint = decode_base64_payload(data_base64)
+        res = ingest_media_bytes(
+            raw_bytes,
+            filename=filename,
+            mime_type=mime_type or mime_hint,
+            kind=kind,
+            max_frames=max_frames,
+            transcribe=transcribe,
+        )
+        if perceive_with_brain and self.checkpoint._ensure_loaded() and self.checkpoint._model is not None:
+            vid_t = None
+            aud_t = None
+            kfs = (res.get("video") or {}).get("keyframes") or []
+            if kfs:
+                from PIL import Image  # noqa: PLC0415
+                import io as _io  # noqa: PLC0415
+
+                fr_list = []
+                for kf in kfs[:6]:
+                    im = Image.open(_io.BytesIO(base64.b64decode(kf["base64"]))).convert("RGB").resize((64, 64))
+                    arr = np.asarray(im, dtype=np.float32).transpose(2, 0, 1) / 255.0
+                    fr_list.append(torch.from_numpy(arr))
+                if fr_list:
+                    vid_t = torch.stack(fr_list, dim=0).unsqueeze(0)
+            if res.get("kind") == "audio" and res.get("mime_type") == "audio/wav":
+                pcm_np, sr_in = decode_wav_bytes_to_pcm(raw_bytes)
+                if pcm_np.size > 0:
+                    max_in = int(sr_in * 4)
+                    aud_raw = torch.from_numpy(pcm_np[:, :max_in]).unsqueeze(0)  # (1, C, T)
+                    if sr_in != 16000 and aud_raw.shape[-1] >= 16:
+                        target_t = max(16, int(round(aud_raw.shape[-1] * 16000.0 / float(sr_in))))
+                        aud_raw = torch.nn.functional.interpolate(aud_raw, size=target_t, mode="linear", align_corners=False)
+                    aud_t = aud_raw
+            if vid_t is not None or aud_t is not None:
+                with self.checkpoint._lock, torch.no_grad():
+                    perc = self.checkpoint._model.perceive_media(
+                        video_frames=vid_t,
+                        audio_pcm=aud_t,
+                        remember_in_4m=True,
+                    )
+                res["omni_brain_perception"] = {
+                    "single_linked_brain": True,
+                    "selected_lobe": perc["selected_lobe"],
+                    "lobe_confidence": perc["lobe_confidence"],
+                    "selected_arm": perc["selected_arm"],
+                    "video_frames_encoded": perc["video_frames_encoded"],
+                    "audio_samples_encoded": perc["audio_samples_encoded"],
+                    "video_latent_motion": perc["video_latent_motion"],
+                    "video_neural_dynamics": perc.get("video_neural_dynamics"),
+                    "music_neural_perception": perc.get("music_neural_perception"),
+                    "context_4m_stored": perc.get("context_4m_stored"),
+                }
+        return res
+
     def dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Execute a gated Omni or Round 28/29 Math Surgeon tool with fail-closed verification."""
         t0 = time.perf_counter()
@@ -1908,8 +1980,9 @@ def create_omni_http_handler(
             if length < 0:
                 self._send_json(400, {"error": "Negative Content-Length"})
                 return
-            if length > 16 * 1024 * 1024:
-                self._send_json(413, {"error": "Payload exceeds 16 MiB"})
+            max_body = 24 * 1024 * 1024 if path == "/api/omni/ingest" else 16 * 1024 * 1024
+            if length > max_body:
+                self._send_json(413, {"error": f"Payload exceeds {max_body // (1024 * 1024)} MiB"})
                 return
             try:
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -1955,6 +2028,22 @@ def create_omni_http_handler(
                             modalities=mods,
                             omni_controls=oc_raw,
                             context_tokens_used=ctx_used,
+                        ),
+                    )
+                elif path == "/api/omni/ingest":
+                    b64 = str(body.get("data_base64") or "")
+                    if not b64:
+                        raise ValueError("data_base64 is required")
+                    self._send_json(
+                        200,
+                        orch.ingest_media(
+                            b64,
+                            filename=body.get("filename"),
+                            mime_type=body.get("mime_type"),
+                            kind=body.get("kind"),
+                            max_frames=int(body.get("max_frames", 6)),
+                            transcribe=bool(body.get("transcribe", True)),
+                            perceive_with_brain=bool(body.get("perceive_with_brain", False)),
                         ),
                     )
                 elif path == "/api/omni/dispatch":

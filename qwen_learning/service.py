@@ -19,6 +19,7 @@ from .client import MAX_PROMPT_CHARS
 from .research_scheduler import ResearchBusy, ResearchScheduler
 
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
+MAX_INGEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB JSON body for up to 16 MiB audio/video uploads on /api/omni/ingest
 import re as _re
 _CHAT_ID_RE = _re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # A chat message is a command only when it starts (after any leading spaces)
@@ -49,7 +50,7 @@ def _script_json(value):
 
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
                              "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
-                             "/api/omni/generate", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
+                             "/api/omni/generate", "/api/omni/ingest", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
                              "/api/chat-stop", "/api/autonomy", "/api/team",
                              "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
 
@@ -69,7 +70,7 @@ MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tool
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
                           "/api/company", "/api/team", "/api/autonomy", "/api/tool-policy", "/api/geometry",
-                          "/api/omni/chat", "/api/omni/generate"})
+                          "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
 MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
@@ -87,7 +88,7 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
-              "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate",
+              "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest",
               "/api/settings", "/api/company", "/api/team", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -480,7 +481,8 @@ class ServiceApp:
             return self._json(404, {"error": "Unknown endpoint"})
         if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self._json(415, {"error": "Use application/json"})
-        if len(body) > MAX_BODY_BYTES:
+        body_limit = MAX_INGEST_BODY_BYTES if path == "/api/omni/ingest" else MAX_BODY_BYTES
+        if len(body) > body_limit:
             return self._json(413, {"error": "Request body too large"})
         # Research controls have their own lock and must work while a chat
         # stream or solve job is in progress, including an immediate stop.
@@ -559,17 +561,18 @@ class ServiceApp:
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "use_research",
+                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "media", "use_research",
                                  "omni_controls", "spark_profile", "web_search"},
-                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "use_research",
+                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "media", "use_research",
                                         "thinking", "tools", "web_search", "omni_controls", "spark_profile"},
                    "/api/chat-stop": {"stream"},
-                   "/api/omni/chat": {"prompt", "messages", "attachments", "model", "chat_id", "temperature",
+                   "/api/omni/chat": {"prompt", "messages", "attachments", "media", "model", "chat_id", "temperature",
                                       "spark_profile", "context_tokens_used", "max_output_tokens",
                                       "max_tool_rounds", "llama_native", "stream", "images",
                                       "thinking", "tools", "web_search", "use_research", "prefer_local_omni",
                                       "omni_controls"},
                    "/api/omni/generate": {"prompt", "modalities", "omni_controls", "context_tokens_used"},
+                   "/api/omni/ingest": {"filename", "mime_type", "data_base64", "kind", "max_frames", "transcribe"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -809,6 +812,8 @@ class ServiceApp:
             return self._omni_chat_request(payload, headers, remote)
         if path == "/api/omni/generate":
             return self._omni_generate_request(payload, headers, remote)
+        if path == "/api/omni/ingest":
+            return self._omni_ingest_request(payload, headers, remote)
         return self._chat_request(path, payload, headers, remote)
 
     @staticmethod
@@ -906,12 +911,29 @@ class ServiceApp:
         latest = messages[-1]
         submitted = latest["content"] if latest["role"] == "user" else ""
         self._enforce_chat_rate(identity, remote)
-        if "images" in payload:
+        has_media = "media" in payload and payload["media"] is not None
+        if "images" in payload or has_media:
             if latest["role"] != "user":
-                raise ValueError("Image attachments require a final user message")
-            from .vision import chat_image_parts
-            parts = chat_image_parts(payload["images"], submitted)
-            messages = [*messages[:-1], {"role": "user", "content": parts}]
+                raise ValueError("Media and image attachments require a final user message")
+            media_summary = ""
+            media_image_parts = []
+            if has_media:
+                from .omni_media_ingest import validate_chat_media_items
+                media_summary, media_image_parts = validate_chat_media_items(payload["media"])
+            combined_text = (submitted + "\n\n" + media_summary) if (submitted and media_summary) else (media_summary or submitted)
+            parts = []
+            if "images" in payload:
+                from .vision import chat_image_parts
+                parts = chat_image_parts(payload["images"], combined_text)
+            if media_image_parts:
+                if not parts:
+                    parts = [{"type": "text", "text": combined_text}]
+                max_extra = max(0, 8 - max(0, len(parts) - 1))
+                parts.extend(media_image_parts[:max_extra])
+            if parts:
+                messages = [*messages[:-1], {"role": "user", "content": parts}]
+            else:
+                messages = [*messages[:-1], {"role": "user", "content": combined_text}]
         elif _COMMAND_RE.match(submitted):
             command = self._submitted_command(submitted, identity, headers)
             if command is not None:
@@ -929,7 +951,7 @@ class ServiceApp:
         state_dir = self._state_path()
         # Feature flag: when `omni_chat` (HELIX_OMNI_CHAT) is enabled, route UI/gateway chat turns
         # through the dedicated Omni inference service (/api/omni/chat)!
-        if self._omni_chat_enabled(state_dir) and "images" not in payload:
+        if self._omni_chat_enabled(state_dir) and "images" not in payload and not has_media:
             omni_payload = {
                 "messages": messages,
                 "chat_id": chat_id,
@@ -1194,6 +1216,12 @@ class ServiceApp:
                     break
         if isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
             prompt_text = payload["prompt"].strip()
+        media_image_parts = []
+        if "media" in payload and payload["media"] is not None:
+            from .omni_media_ingest import validate_chat_media_items
+            media_summary, media_image_parts = validate_chat_media_items(payload["media"])
+            if media_summary:
+                prompt_text = (prompt_text + "\n\n" + media_summary) if prompt_text else media_summary
         if not prompt_text:
             raise ValueError("prompt or user message is required")
 
@@ -1310,6 +1338,10 @@ class ServiceApp:
 
         client = self._client_for("/api/chat", payload)
         messages = list(controlled_payload["messages"])
+        if media_image_parts and messages and messages[-1].get("role") == "user":
+            last_c = messages[-1].get("content")
+            if isinstance(last_c, str):
+                messages[-1] = {"role": "user", "content": [{"type": "text", "text": last_c}, *media_image_parts]}
         tools = controlled_payload["tools"]
         extra_knobs = {
             k: controlled_payload[k]
@@ -1437,6 +1469,39 @@ class ServiceApp:
         )
         res["user"] = identity["name"]
         res["routed_via"] = "in_process"
+        return res
+
+    def _omni_ingest_request(self, payload, headers, remote):
+        """Zero-torch audio/music & video ingestion (`POST /api/omni/ingest`) under full auth/rate-limit discipline."""
+        identity = self._require_identity(headers)
+        self._enforce_chat_rate(identity, remote)
+        data_b64 = payload.get("data_base64")
+        if type(data_b64) is not str or not data_b64.strip():
+            raise ValueError("data_base64 must be a non-empty base64 string")
+        filename = payload.get("filename")
+        if filename is not None and (type(filename) is not str or len(filename) > 256):
+            raise ValueError("filename must be a string of at most 256 characters")
+        mime_type = payload.get("mime_type")
+        if mime_type is not None and (type(mime_type) is not str or len(mime_type) > 128):
+            raise ValueError("mime_type must be a string of at most 128 characters")
+        kind = payload.get("kind")
+        if kind is not None and (type(kind) is not str or kind.strip().lower() not in {"audio", "video", "auto"}):
+            raise ValueError("kind must be 'audio', 'video', or 'auto'")
+        max_frames = self._integer(payload.get("max_frames", 6), "max_frames", 1, 8)
+        transcribe = payload.get("transcribe", True)
+        if type(transcribe) is not bool:
+            raise ValueError("transcribe must be true or false")
+
+        from .omni_media_ingest import ingest_media_base64
+        res = ingest_media_base64(
+            data_b64,
+            filename=filename,
+            mime_type=mime_type,
+            kind=(None if kind in (None, "auto") else kind.strip().lower()),
+            max_frames=max_frames,
+            transcribe=transcribe,
+        )
+        res["user"] = identity["name"]
         return res
 
     def _chat_stop(self, headers, payload):
@@ -1594,6 +1659,8 @@ class ServiceApp:
             "omni_planner": omni_planner,
             "omni_controls": True,
             "omni_generate": True,
+            "media_ingest": True,
+            "media_ingest_max_bytes": 16 * 1024 * 1024,
             "omni_gateway_configured": omni_gw,
         }
 
@@ -3736,7 +3803,8 @@ def make_handler(app):
                 return
             try:
                 size = int(lengths[0])
-                if size < 0 or size > MAX_BODY_BYTES:
+                body_limit = MAX_INGEST_BODY_BYTES if urlsplit(self.path).path == "/api/omni/ingest" else MAX_BODY_BYTES
+                if size < 0 or size > body_limit:
                     self._body_error(413, "Request body too large")
                     return
                 body = self.rfile.read(size)

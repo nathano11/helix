@@ -568,6 +568,158 @@ class NativeAudioWaveformDecoder(nn.Module):
         return (wav / peak) * 0.9
 
 
+MUSIC_KEY_NAMES_24: tuple[str, ...] = tuple(
+    f"{pitch} {mode}"
+    for mode in ("major", "minor")
+    for pitch in ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+)
+
+
+class NativeVideoTemporalEncoder(nn.Module):
+    """Connected Video Watching Cortex inside the ONE brain.
+
+    Takes per-frame spatial patch tokens `(B, F, N_p, d_model)` emitted by `NativeVisionPatchEncoder`,
+    adds learned temporal positions, encodes inter-frame optical/latent motion via `motion_proj`,
+    runs temporal 1D convolutions across frames, attention-pools key action frames into a compact
+    spatial-temporal patch grid plus a dedicated `[MOTION]` token `(B, N_p + 1, d_model)`, AND
+    predicts continuous video dynamics `[motion_intensity, scene_change_rate, smoothness, flux]`.
+    """
+
+    def __init__(self, d_model: int, max_frames: int = 16) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.max_frames = max(4, int(max_frames))
+        hidden = max(32, self.d_model // 2)
+        self.temporal_pos = nn.Parameter(torch.randn(1, self.max_frames, 1, self.d_model) * 0.02)
+        self.motion_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.temporal_conv = nn.Sequential(
+            nn.Conv1d(self.d_model, hidden, kernel_size=3, padding=1),
+            nn.SiLU(),
+            nn.Conv1d(hidden, self.d_model, kernel_size=3, padding=1),
+        )
+        self.frame_gate = nn.Linear(self.d_model, 1)
+        self.motion_head = nn.Linear(self.d_model, 4)
+        self.norm = _RMSNorm(self.d_model)
+
+    def _pos_for_frames(self, n_frames: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        pos = self.temporal_pos.to(device=device, dtype=dtype)
+        if n_frames <= self.max_frames:
+            return pos[:, :n_frames, :, :]
+        # Linearly interpolate temporal position embeddings cleanly for long clips
+        p_t = pos.squeeze(2).transpose(1, 2)  # (1, D, max_frames)
+        p_up = F.interpolate(p_t, size=n_frames, mode="linear", align_corners=False)
+        return p_up.transpose(1, 2).unsqueeze(2)  # (1, F, 1, D)
+
+    def forward(self, per_frame_tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse `(B, F, N_p, d_model)` -> `(video_tokens: (B, N_p + 1, d_model), dynamics: (B, 4))`."""
+        w_dtype = self.motion_proj.weight.dtype
+        x = per_frame_tokens.to(dtype=w_dtype)
+        b_sz, n_f, _n_p, _d = x.shape
+        x = x + self._pos_for_frames(n_f, dtype=w_dtype, device=x.device)
+
+        frame_pooled = x.mean(dim=2)  # (B, F, D)
+        t_conv = self.temporal_conv(frame_pooled.transpose(1, 2)).transpose(1, 2)  # (B, F, D)
+        frame_ctx = self.norm(frame_pooled + t_conv)
+
+        if n_f >= 2:
+            frame_diffs = (x[:, 1:] - x[:, :-1]).mean(dim=2)  # (B, F-1, D)
+            motion_vec = self.motion_proj(frame_diffs).mean(dim=1)  # (B, D)
+        else:
+            motion_vec = self.motion_proj(torch.zeros_like(frame_pooled[:, 0]))
+
+        gate_w = torch.softmax(self.frame_gate(frame_ctx).squeeze(-1).float(), dim=1).to(dtype=w_dtype)  # (B, F)
+        fused_patches = torch.einsum("bf,bfpd->bpd", gate_w, x)  # (B, N_p, D)
+        motion_summary = self.norm(frame_ctx.mean(dim=1) + motion_vec)  # (B, D)
+        dynamics = torch.sigmoid(self.motion_head(motion_summary.to(dtype=self.motion_head.weight.dtype)).float())
+        video_tokens = self.norm(torch.cat([fused_patches, motion_summary.unsqueeze(1)], dim=1))
+        return video_tokens, dynamics
+
+
+class NativeMusicPerceptionEncoder(nn.Module):
+    """Connected Stereo Music Listening Cortex inside the ONE brain.
+
+    Encodes BOTH mid `0.5*(L+R)` and side `0.5*(L-R)` log-mel spectrograms through a stereo
+    acoustic bridge and multi-scale dilated beat/bar rhythm convolutions directly into the shared
+    `d_model` transformer token stream, while jointly predicting musical tempo (BPM), 24-key
+    tonality, 12-pitch-class chroma, and stereo/energy dynamics from the SAME connected weights.
+    """
+
+    def __init__(self, d_model: int, n_mels: int = 80, sample_rate: int = 16000, max_tokens: int = 64) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_mels = int(n_mels)
+        self.sample_rate = int(sample_rate)
+        self.max_tokens = max(8, int(max_tokens))
+        hidden = max(32, self.d_model // 2)
+        self.in_norm = nn.LayerNorm(self.n_mels * 2)
+        self.stereo_bridge = nn.Sequential(
+            nn.Linear(self.n_mels * 2, hidden),
+            nn.SiLU(),
+            nn.Linear(hidden, self.d_model),
+        )
+        self.beat_conv = nn.Sequential(
+            nn.Conv1d(self.d_model, hidden, kernel_size=3, stride=2, padding=1),
+            nn.SiLU(),
+        )
+        self.bar_conv = nn.Sequential(
+            nn.Conv1d(hidden, self.d_model, kernel_size=3, stride=2, padding=2, dilation=2),
+            nn.SiLU(),
+        )
+        self.music_pool = nn.Linear(self.d_model, 1)
+        self.bpm_head = nn.Linear(self.d_model, 1)
+        self.key_head = nn.Linear(self.d_model, 24)
+        self.chroma_head = nn.Linear(self.d_model, 12)
+        self.dynamics_head = nn.Linear(self.d_model, 3)
+        self.norm = _RMSNorm(self.d_model)
+
+    def forward(
+        self,
+        mid_mel: torch.Tensor,
+        side_mel: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Encode `(mid_mel, side_mel)` `(B, T_m, n_mels)` -> `(music_tokens: (B, T_tok, D), attrs)`."""
+        if side_mel is None:
+            side_mel = torch.full_like(mid_mel, math.log(1e-5))
+        w_dtype = self.in_norm.weight.dtype
+        ms = torch.cat([mid_mel, side_mel], dim=-1).to(dtype=w_dtype)  # (B, T_m, 2*n_mels)
+        h = self.stereo_bridge(self.in_norm(ms))  # (B, T_m, D)
+        h_c = self.bar_conv(self.beat_conv(h.transpose(1, 2)))  # (B, D, T_tok)
+        if h_c.shape[-1] > self.max_tokens:
+            h_c = F.adaptive_avg_pool1d(h_c, self.max_tokens)
+        seq = self.norm(h_c.transpose(1, 2))  # (B, T_tok, D)
+        attn_w = torch.softmax(self.music_pool(seq).squeeze(-1).float(), dim=1).to(dtype=seq.dtype)
+        summary = torch.einsum("bt,btd->bd", attn_w, seq)  # (B, D)
+        s_f = summary.to(dtype=self.bpm_head.weight.dtype)
+        bpm = 40.0 + 180.0 * torch.sigmoid(self.bpm_head(s_f).float()).squeeze(-1)  # (B,)
+        key_logits = self.key_head(s_f).float()  # (B, 24)
+        chroma_logits = self.chroma_head(s_f).float()  # (B, 12)
+        dynamics = torch.sigmoid(self.dynamics_head(s_f).float())  # (B, 3)
+        return seq, {
+            "bpm": bpm,
+            "key_logits": key_logits,
+            "chroma_logits": chroma_logits,
+            "dynamics": dynamics,
+            "summary": summary,
+        }
+
+    def forward_pcm(
+        self,
+        pcm: torch.Tensor,
+        waveform_to_log_mel: Any,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Accept raw mono `(B, T)` or stereo `(B, 2, T)` / `(B, C, T)` waveforms."""
+        if pcm.ndim == 1:
+            pcm = pcm.unsqueeze(0)
+        if pcm.ndim == 3:
+            if pcm.shape[1] >= 2:
+                mid = 0.5 * (pcm[:, 0] + pcm[:, 1])
+                side = 0.5 * (pcm[:, 0] - pcm[:, 1])
+                return self.forward(waveform_to_log_mel(mid), waveform_to_log_mel(side))
+            mid = pcm[:, 0]
+            return self.forward(waveform_to_log_mel(mid), None)
+        return self.forward(waveform_to_log_mel(pcm), None)
+
+
 class NativeSpatial3DCodec(nn.Module):
     """Built-in Spatial-3D Point/Normal Encoder & Decoder: `(B, N_pts, 6) <-> (B, N_pts, d_model)`."""
 
@@ -758,9 +910,11 @@ class UnifiedOmniBrainModel(nn.Module):
 
         # Native Built-In Sensory Encoders, Motor Decoders (Picture, Video, Speech, Stereo Music, 3D), and 4M Context Engine!
         self.vision_encoder = NativeVisionPatchEncoder(d_model, cfg.image_size, cfg.patch_size)
+        self.video_encoder = NativeVideoTemporalEncoder(d_model, max_frames=max(16, int(cfg.video_default_frames) * 2))
         self.image_decoder = NativeImagePixelDecoder(d_model, cfg.image_size)
         self.video_decoder = NativeVideoLatentDecoder(d_model, cfg.image_size, cfg.video_default_frames)
         self.audio_encoder = NativeAudioWaveformEncoder(d_model, cfg.audio_n_mels, cfg.audio_sample_rate)
+        self.music_encoder = NativeMusicPerceptionEncoder(d_model, cfg.audio_n_mels, cfg.audio_sample_rate)
         self.audio_decoder = NativeAudioWaveformDecoder(d_model, cfg.audio_n_mels, cfg.audio_out_frames, cfg.audio_sample_rate)
         self.music_decoder = NativeMusicSynthesisDecoder(d_model, cfg.audio_n_mels, cfg.music_out_frames, cfg.audio_sample_rate)
         self.spatial_3d = NativeSpatial3DCodec(d_model, cfg.spatial_num_points)
@@ -820,23 +974,30 @@ class UnifiedOmniBrainModel(nn.Module):
         out = self.backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=labels)
         return out["hidden_states"], out["logits"], out.get("loss")
 
-    def build_unified_inputs(
+    def _build_unified_inputs_with_aux(
         self,
         *,
         input_ids: torch.Tensor | None = None,
         rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
         dino_features: torch.Tensor | None = None,
         audio_pcm: torch.Tensor | None = None,
         audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]]]:
-        """Fuse ALL active modalities into ONE unified token embedding stream `(B, T_total, d_model)`."""
-        ref_t = next(t for t in (input_ids, rgb_images, dino_features, audio_pcm, audio_mel, spatial_3d) if t is not None)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]], dict[str, Any]]:
+        """Fuse ALL active modalities (including multi-frame video & stereo music) into ONE unified stream."""
+        ref_t = next(
+            t
+            for t in (input_ids, rgb_images, video_frames, dino_features, audio_pcm, audio_mel, music_pcm, spatial_3d)
+            if t is not None
+        )
         b_sz = int(ref_t.shape[0])
         dev = ref_t.device
         segments: list[torch.Tensor] = []
         spans: dict[str, tuple[int, int]] = {}
+        aux: dict[str, Any] = {}
         cursor = 0
 
         def _append(name: str, tok: torch.Tensor, mod_id: int, delim: nn.Parameter | None = None) -> None:
@@ -854,13 +1015,37 @@ class UnifiedOmniBrainModel(nn.Module):
             cursor += int(t_f.shape[1])
             segments.append(t_f)
 
-        if rgb_images is not None:
+        if video_frames is not None:
+            vf = video_frames.to(device=dev, dtype=torch.float32)
+            if vf.ndim == 4:
+                vf = vf.unsqueeze(0)
+            if vf.ndim != 5 or vf.shape[2] != 3:
+                raise ValueError(f"Expected video_frames (B, F, 3, H, W), got {tuple(vf.shape)}")
+            vb, n_f, _, h_im, w_im = vf.shape
+            b_sz = int(vb)
+            flat_vis = self.vision_encoder(vf.reshape(vb * n_f, 3, h_im, w_im))
+            per_frame = flat_vis.view(vb, n_f, flat_vis.shape[1], flat_vis.shape[2])
+            vid_tokens, vid_dyn = self.video_encoder(per_frame)
+            aux["video_dynamics"] = vid_dyn
+            aux["video_frames_encoded"] = int(n_f)
+            if n_f >= 2:
+                aux["video_latent_motion"] = round(float((per_frame[:, 1:] - per_frame[:, :-1]).abs().mean().item()), 5)
+            else:
+                aux["video_latent_motion"] = 0.0
+            _append("video", vid_tokens, self.MODALITY_VISION, self.vis_delim)
+        elif rgb_images is not None:
             _append("vision", self.vision_encoder(rgb_images), self.MODALITY_VISION, self.vis_delim)
         elif dino_features is not None:
             _append("vision", self.cortex.see(dino_features), self.MODALITY_VISION, self.vis_delim)
 
         if audio_pcm is not None or audio_mel is not None:
             _append("audio", self.audio_encoder(pcm=audio_pcm, mel=audio_mel), self.MODALITY_AUDIO, self.aud_delim)
+
+        if music_pcm is not None:
+            mp = music_pcm.to(device=dev, dtype=torch.float32)
+            mus_tokens, mus_attrs = self.music_encoder.forward_pcm(mp, self.audio_encoder.waveform_to_log_mel)
+            aux["music_perception"] = mus_attrs
+            _append("music", mus_tokens, self.MODALITY_AUDIO, self.aud_delim)
 
         if spatial_3d is not None:
             _append("spatial_3d", self.spatial_3d.encode(spatial_3d), self.MODALITY_SPATIAL_3D, self.geo_delim)
@@ -879,6 +1064,33 @@ class UnifiedOmniBrainModel(nn.Module):
                 fused_labels = torch.cat([ign, labels.to(device=dev)], dim=1)
             else:
                 fused_labels = labels.to(device=dev)
+        return fused, attn_mask, fused_labels, spans, aux
+
+    def build_unified_inputs(
+        self,
+        *,
+        input_ids: torch.Tensor | None = None,
+        rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
+        dino_features: torch.Tensor | None = None,
+        audio_pcm: torch.Tensor | None = None,
+        audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
+        spatial_3d: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]]]:
+        """Fuse ALL active modalities into ONE unified token embedding stream `(B, T_total, d_model)`."""
+        fused, attn_mask, fused_labels, spans, _aux = self._build_unified_inputs_with_aux(
+            input_ids=input_ids,
+            rgb_images=rgb_images,
+            video_frames=video_frames,
+            dino_features=dino_features,
+            audio_pcm=audio_pcm,
+            audio_mel=audio_mel,
+            music_pcm=music_pcm,
+            spatial_3d=spatial_3d,
+            labels=labels,
+        )
         return fused, attn_mask, fused_labels, spans
 
     def forward_omni(
@@ -886,20 +1098,24 @@ class UnifiedOmniBrainModel(nn.Module):
         *,
         input_ids: torch.Tensor | None = None,
         rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
         dino_features: torch.Tensor | None = None,
         audio_pcm: torch.Tensor | None = None,
         audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         decode_modalities: bool = True,
     ) -> dict[str, Any]:
         """ONE unified multimodal forward pass across ALL sensory inputs & ALL motor/output heads."""
-        fused_emb, attn_mask, fused_labels, spans = self.build_unified_inputs(
+        fused_emb, attn_mask, fused_labels, spans, aux = self._build_unified_inputs_with_aux(
             input_ids=input_ids,
             rgb_images=rgb_images,
+            video_frames=video_frames,
             dino_features=dino_features,
             audio_pcm=audio_pcm,
             audio_mel=audio_mel,
+            music_pcm=music_pcm,
             spatial_3d=spatial_3d,
             labels=labels,
         )
@@ -918,6 +1134,10 @@ class UnifiedOmniBrainModel(nn.Module):
             "route": route_out,
             "modality_spans": spans,
         }
+        if "video_dynamics" in aux:
+            out["video_dynamics"] = aux["video_dynamics"]
+        if "music_perception" in aux:
+            out["music_perception"] = aux["music_perception"]
         if decode_modalities:
             out["imagery_metaquery_2560d"] = self.cortex.imagine(h_f32)
             out["native_rgb_64x64"] = self.image_decoder(h_pool)
@@ -1158,6 +1378,129 @@ class UnifiedOmniBrainModel(nn.Module):
             "artifacts": artifacts,
         }
 
+    def perceive_media(
+        self,
+        *,
+        video_frames: torch.Tensor | None = None,
+        audio_pcm: torch.Tensor | None = None,
+        input_ids: torch.Tensor | None = None,
+        remember_in_4m: bool = False,
+        start_pos: int | None = None,
+    ) -> dict[str, Any]:
+        """Natively WATCH video keyframes `(B, F, 3, H, W)` and LISTEN to music/audio PCM `(B, C, T)` / `(B, T)`
+        through the EXACT same ONE linked brain (`vision_encoder`, `video_encoder`, `audio_encoder`,
+        `music_encoder`, `backbone`, `cortex`, `context_4m`) — all connected trainable weights!"""
+        if video_frames is None and audio_pcm is None and input_ids is None:
+            raise ValueError("Provide at least one of video_frames, audio_pcm, or input_ids")
+
+        dev = next(self.backbone.parameters()).device
+        vf_in = None
+        if video_frames is not None:
+            vf_in = video_frames.to(device=dev, dtype=torch.float32)
+            if vf_in.ndim == 4:
+                vf_in = vf_in.unsqueeze(0)
+
+        pcm_mono = None
+        pcm_music = None
+        samples_encoded = 0
+        if audio_pcm is not None:
+            pcm = audio_pcm.to(device=dev, dtype=torch.float32)
+            if pcm.ndim == 1:
+                pcm_mono = pcm.unsqueeze(0)        # (1, T)
+                pcm_music = pcm_mono               # (1, T)
+            elif pcm.ndim == 3:
+                pcm_music = pcm                    # (B, C, T) preserves stereo L/R!
+                pcm_mono = pcm.mean(dim=1)         # (B, T) mono mix for speech/audio_encoder
+            elif pcm.ndim == 2:
+                # Disambiguate single stereo clip `(2, T)` vs batched mono `(B, T)`
+                expected_b = int(vf_in.shape[0]) if vf_in is not None else (int(input_ids.shape[0]) if input_ids is not None else None)
+                is_single_stereo = (
+                    pcm.shape[0] == 2
+                    and pcm.shape[1] > 16
+                    and (expected_b is None or expected_b == 1)
+                )
+                if is_single_stereo:
+                    pcm_music = pcm.unsqueeze(0)             # (1, 2, T) full stereo!
+                    pcm_mono = pcm.mean(dim=0, keepdim=True) # (1, T)
+                else:
+                    pcm_mono = pcm
+                    pcm_music = pcm
+            else:
+                raise ValueError(f"Expected audio_pcm 1D/2D/3D tensor, got {tuple(pcm.shape)}")
+            samples_encoded = int(pcm_mono.shape[-1])
+
+        ids_in = input_ids.to(device=dev) if input_ids is not None else None
+        fused, attn_mask, _lbl, spans, aux = self._build_unified_inputs_with_aux(
+            input_ids=ids_in,
+            video_frames=vf_in,
+            audio_pcm=pcm_mono,
+            music_pcm=pcm_music,
+        )
+        hidden, _logits, _ = self._backbone_forward_embeds(fused, attn_mask, None)
+        h_f32 = hidden.float()
+        h_pool = h_f32.mean(dim=1)
+        route = self.cortex.route(h_pool)
+        joint_embed = F.normalize(self.contrastive_proj(h_pool), dim=-1, eps=1e-6)
+        lobe_probs = torch.softmax(route["lobe_logits"][0].float(), dim=-1)
+        arm_probs = torch.softmax(route["arm_logits"][0].float(), dim=-1)
+        lobe_idx = int(torch.argmax(lobe_probs).item())
+        arm_idx = int(torch.argmax(arm_probs).item())
+
+        ctx_info = None
+        if remember_in_4m:
+            with torch.no_grad():
+                ctx_info = self.context_4m.append_hidden(h_f32, start_pos=start_pos)
+
+        vid_dyn_t = aux.get("video_dynamics")
+        vid_dyn_summary = None
+        if vid_dyn_t is not None:
+            vd = vid_dyn_t[0].detach().cpu().tolist()
+            vid_dyn_summary = {
+                "motion_intensity": round(float(vd[0]), 4),
+                "scene_change_rate": round(float(vd[1]), 4),
+                "temporal_smoothness": round(float(vd[2]), 4),
+                "brightness_flux": round(float(vd[3]), 4),
+            }
+
+        mus_attrs = aux.get("music_perception")
+        mus_summary = None
+        if mus_attrs is not None:
+            key_probs = torch.softmax(mus_attrs["key_logits"][0].detach().float(), dim=-1)
+            key_idx = int(torch.argmax(key_probs).item())
+            chroma_probs = torch.softmax(mus_attrs["chroma_logits"][0].detach().float(), dim=-1)
+            top_c = torch.topk(chroma_probs, k=3).indices.cpu().tolist()
+            pitch_names = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+            md = mus_attrs["dynamics"][0].detach().cpu().tolist()
+            mus_summary = {
+                "predicted_bpm": round(float(mus_attrs["bpm"][0].detach().item()), 1),
+                "predicted_key": MUSIC_KEY_NAMES_24[key_idx] if key_idx < len(MUSIC_KEY_NAMES_24) else str(key_idx),
+                "key_confidence": round(float(key_probs[key_idx].item()), 4),
+                "predicted_chroma_top3": [pitch_names[int(i)] for i in top_c],
+                "predicted_energy": round(float(md[0]), 4),
+                "predicted_brightness": round(float(md[1]), 4),
+                "predicted_stereo_width": round(float(md[2]), 4),
+            }
+
+        return {
+            "ok": True,
+            "single_linked_brain": True,
+            "pooled_hidden": h_pool,
+            "joint_embed": joint_embed,
+            "route": route,
+            "selected_lobe": CORTICAL_LOBES[lobe_idx] if lobe_idx < len(CORTICAL_LOBES) else str(lobe_idx),
+            "lobe_confidence": round(float(lobe_probs[lobe_idx].item()), 4),
+            "selected_arm": OMNI_ARMS_V3[arm_idx] if arm_idx < len(OMNI_ARMS_V3) else str(arm_idx),
+            "modality_spans": spans,
+            "video_frames_encoded": int(aux.get("video_frames_encoded", 0)),
+            "audio_samples_encoded": samples_encoded,
+            "video_latent_motion": float(aux.get("video_latent_motion", 0.0)),
+            "video_dynamics_tensor": vid_dyn_t,
+            "video_neural_dynamics": vid_dyn_summary,
+            "music_perception_tensors": mus_attrs,
+            "music_neural_perception": mus_summary,
+            "context_4m_stored": ctx_info,
+        }
+
     @torch.no_grad()
     def generate_omni(
         self,
@@ -1165,8 +1508,10 @@ class UnifiedOmniBrainModel(nn.Module):
         prompt: str,
         *,
         rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
         audio_pcm: torch.Tensor | None = None,
         audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
         max_new_tokens: int = 64,
         system: str = "You are HELIX-Unified-Omni, a single multimodal model.",
@@ -1177,7 +1522,7 @@ class UnifiedOmniBrainModel(nn.Module):
         omni_controls: OmniGenerationControls | dict[str, Any] | None = None,
         generate_modalities: tuple[str, ...] | list[str] = (),
     ) -> dict[str, Any]:
-        """True single-model multimodal generation: fuses vision/audio/3D + text and emits text + media + arm route!
+        """True single-model multimodal generation: fuses vision/video/audio/music/3D + text and emits text + media + arm route!
 
         Accepts optional `planner_controls` (from `apply_planner_controls_to_request`) and per-modality
         `omni_controls` (`OmniGenerationControls`) so every lobe of the ONE linked brain can be fine-tuned.
@@ -1218,8 +1563,10 @@ class UnifiedOmniBrainModel(nn.Module):
         fused_emb, attn_mask, _lbl, spans = self.build_unified_inputs(
             input_ids=ids,
             rgb_images=rgb_images.to(dev) if rgb_images is not None else None,
+            video_frames=video_frames.to(dev) if video_frames is not None else None,
             audio_pcm=audio_pcm.to(dev) if audio_pcm is not None else None,
             audio_mel=audio_mel.to(dev) if audio_mel is not None else None,
+            music_pcm=music_pcm.to(dev) if music_pcm is not None else None,
             spatial_3d=spatial_3d.to(dev) if spatial_3d is not None else None,
         )
         # 1. Unified sensory+text forward pass for routing & native media decoding
@@ -1306,8 +1653,10 @@ class UnifiedOmniBrainModel(nn.Module):
         *,
         input_ids: torch.Tensor | None = None,
         rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
         audio_pcm: torch.Tensor | None = None,
         audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
         start_pos: int | None = None,
     ) -> dict[str, Any]:
@@ -1316,8 +1665,10 @@ class UnifiedOmniBrainModel(nn.Module):
         out = self.forward_omni(
             input_ids=input_ids,
             rgb_images=rgb_images,
+            video_frames=video_frames,
             audio_pcm=audio_pcm,
             audio_mel=audio_mel,
+            music_pcm=music_pcm,
             spatial_3d=spatial_3d,
             decode_modalities=False,
         )
@@ -1331,8 +1682,10 @@ class UnifiedOmniBrainModel(nn.Module):
         *,
         input_ids: torch.Tensor | None = None,
         rgb_images: torch.Tensor | None = None,
+        video_frames: torch.Tensor | None = None,
         audio_pcm: torch.Tensor | None = None,
         audio_mel: torch.Tensor | None = None,
+        music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
         position: int = 4_194_300,
         tile_size: int = 128,
@@ -1343,8 +1696,10 @@ class UnifiedOmniBrainModel(nn.Module):
         out = self.forward_omni(
             input_ids=input_ids,
             rgb_images=rgb_images,
+            video_frames=video_frames,
             audio_pcm=audio_pcm,
             audio_mel=audio_mel,
+            music_pcm=music_pcm,
             spatial_3d=spatial_3d,
             decode_modalities=False,
         )
@@ -1379,9 +1734,9 @@ class UnifiedOmniBrainModel(nn.Module):
         backbone_p = sum(p.numel() for p in self.backbone.parameters())
         cortex_p = sum(p.numel() for p in self.cortex.parameters())
         native_vis_p = sum(p.numel() for p in self.vision_encoder.parameters()) + sum(p.numel() for p in self.image_decoder.parameters())
-        native_vid_p = sum(p.numel() for p in self.video_decoder.parameters())
+        native_vid_p = sum(p.numel() for p in self.video_encoder.parameters()) + sum(p.numel() for p in self.video_decoder.parameters())
         native_aud_p = sum(p.numel() for p in self.audio_encoder.parameters()) + sum(p.numel() for p in self.audio_decoder.parameters())
-        native_mus_p = sum(p.numel() for p in self.music_decoder.parameters())
+        native_mus_p = sum(p.numel() for p in self.music_encoder.parameters()) + sum(p.numel() for p in self.music_decoder.parameters())
         native_3d_p = sum(p.numel() for p in self.spatial_3d.parameters())
         ctx_4m_p = sum(p.numel() for p in self.context_4m.parameters())
         fusion_p = (
@@ -1582,8 +1937,8 @@ class UnifiedOmniBrainModel(nn.Module):
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
-        # Backward-compat: checkpoints exported prior to native video/music heads may omit those two prefixes
-        compat_optional = ("video_decoder.", "music_decoder.")
+        # Backward-compat: checkpoints exported prior to native video/music encoder/decoder lobes may omit those prefixes
+        compat_optional = ("video_decoder.", "music_decoder.", "video_encoder.", "music_encoder.")
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))
             missing, unexpected = model.load_state_dict(sd, strict=False)

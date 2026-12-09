@@ -52,6 +52,11 @@ from .omni_media_heads import (
     rgb_tensor_to_png_bytes,
     video_frames_to_gif_bytes,
 )
+from .omni_wild_brain_cortex import (
+    MATH_TRIAGE_ARMS,
+    OmniWildBrainCortex,
+    extract_number_synesthesia_features,
+)
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _HF_CACHE_SNAPSHOT_RE = re.compile(
@@ -385,7 +390,8 @@ class UnifiedOmniConfig:
     meta_queries: int = 16
     rvq_codebooks: int = 4
     rvq_vocab: int = 256
-    version: str = "helix-unified-omni-v1-4m"
+    enable_wild_cortex: bool = True
+    version: str = "helix-unified-omni-v2-4m-wild"
 
 
 class _RMSNorm(nn.Module):
@@ -919,6 +925,24 @@ class UnifiedOmniBrainModel(nn.Module):
         self.music_decoder = NativeMusicSynthesisDecoder(d_model, cfg.audio_n_mels, cfg.music_out_frames, cfg.audio_sample_rate)
         self.spatial_3d = NativeSpatial3DCodec(d_model, cfg.spatial_num_points)
         self.context_4m = Native4MContextModule(d_model, cfg)
+        self.wild_cortex = OmniWildBrainCortex(
+            d_model=d_model,
+            task_names=(
+                "text_lm",
+                "route",
+                "picture_rgb",
+                "video_mse",
+                "audio_mel",
+                "music_mel",
+                "spatial_3d",
+                "contrastive",
+                "cycle",
+                "wild_cortex",
+            ),
+            num_math_arms=len(MATH_TRIAGE_ARMS),
+        )
+        # Step-0 exact identity gate so pre-Phase-4C checkpoints load with 0.000000 output drift!
+        self.wild_cortex_gate = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
         # Modality-type embeddings + RMS-calibrated scales + learned boundary tokens (zero-corrupt text!)
         self.modality_embed = nn.Embedding(4, d_model)
@@ -985,12 +1009,23 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]], dict[str, Any]]:
-        """Fuse ALL active modalities (including multi-frame video & stereo music) into ONE unified stream."""
+        """Fuse ALL active modalities (including video, stereo music & NumberSynesthesia) into ONE stream."""
         ref_t = next(
             t
-            for t in (input_ids, rgb_images, video_frames, dino_features, audio_pcm, audio_mel, music_pcm, spatial_3d)
+            for t in (
+                input_ids,
+                rgb_images,
+                video_frames,
+                dino_features,
+                audio_pcm,
+                audio_mel,
+                music_pcm,
+                spatial_3d,
+                number_features,
+            )
             if t is not None
         )
         b_sz = int(ref_t.shape[0])
@@ -1050,6 +1085,15 @@ class UnifiedOmniBrainModel(nn.Module):
         if spatial_3d is not None:
             _append("spatial_3d", self.spatial_3d.encode(spatial_3d), self.MODALITY_SPATIAL_3D, self.geo_delim)
 
+        if number_features is not None:
+            nf = number_features.to(device=dev, dtype=torch.float32)
+            if nf.ndim == 1:
+                nf = nf.unsqueeze(0)
+            b_sz = int(nf.shape[0])
+            num_out = self.wild_cortex.number_cortex(nf)
+            aux["number_synesthesia"] = num_out
+            _append("number_synesthesia", num_out["sensory_tokens"], self.MODALITY_SPATIAL_3D, self.geo_delim)
+
         prefix_len = cursor
         if input_ids is not None:
             txt_emb = self._backbone_embed_tokens(input_ids).float()
@@ -1077,6 +1121,7 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]]]:
         """Fuse ALL active modalities into ONE unified token embedding stream `(B, T_total, d_model)`."""
@@ -1089,6 +1134,7 @@ class UnifiedOmniBrainModel(nn.Module):
             audio_mel=audio_mel,
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
+            number_features=number_features,
             labels=labels,
         )
         return fused, attn_mask, fused_labels, spans
@@ -1104,10 +1150,14 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         decode_modalities: bool = True,
+        apply_wild_cortex: bool = False,
+        wild_skill: str | None = None,
+        phase_hint: torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        """ONE unified multimodal forward pass across ALL sensory inputs & ALL motor/output heads."""
+        """ONE unified multimodal forward pass across ALL sensory inputs, Wild Brain cortex & motor heads."""
         fused_emb, attn_mask, fused_labels, spans, aux = self._build_unified_inputs_with_aux(
             input_ids=input_ids,
             rgb_images=rgb_images,
@@ -1117,11 +1167,29 @@ class UnifiedOmniBrainModel(nn.Module):
             audio_mel=audio_mel,
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
+            number_features=number_features,
             labels=labels,
         )
         hidden, lm_logits, lm_loss = self._backbone_forward_embeds(fused_emb, attn_mask, fused_labels)
         h_f32 = hidden.float()
         h_pool = h_f32.mean(dim=1)
+
+        wild_out: dict[str, Any] | None = None
+        run_wild = bool(
+            apply_wild_cortex
+            or wild_skill is not None
+            or phase_hint is not None
+            or number_features is not None
+        )
+        if run_wild and self.cfg.enable_wild_cortex:
+            wild_out = self.wild_cortex(
+                h_f32,
+                skill=wild_skill or ("math" if number_features is not None else "music" if music_pcm is not None else "video" if video_frames is not None else "code"),
+                phase_hint=phase_hint,
+                number_features=None,  # Already embedded cleanly into inputs_embeds above!
+            )
+            h_pool = h_pool + torch.tanh(self.wild_cortex_gate).float() * wild_out["pooled_hidden"].float()
+
         route_out = self.cortex.route(h_pool)
         joint_embed = F.normalize(self.contrastive_proj(h_pool), dim=-1, eps=1e-6)
 
@@ -1138,6 +1206,10 @@ class UnifiedOmniBrainModel(nn.Module):
             out["video_dynamics"] = aux["video_dynamics"]
         if "music_perception" in aux:
             out["music_perception"] = aux["music_perception"]
+        if "number_synesthesia" in aux:
+            out["number_synesthesia"] = aux["number_synesthesia"]
+        if wild_out is not None:
+            out["wild_cortex"] = wild_out
         if decode_modalities:
             out["imagery_metaquery_2560d"] = self.cortex.imagine(h_f32)
             out["native_rgb_64x64"] = self.image_decoder(h_pool)
@@ -1149,6 +1221,45 @@ class UnifiedOmniBrainModel(nn.Module):
             out["native_music_harmony"] = music_harmony
             out["native_spatial_3d"] = self.spatial_3d.decode(h_pool)
         return out
+
+    def perceive_math_integer(
+        self,
+        integers: int | list[int],
+        *,
+        input_ids: torch.Tensor | None = None,
+        kleinjung_alpha: float = 0.0,
+        skew_log: float = 0.0,
+        budget_s: float = 60.0,
+    ) -> dict[str, Any]:
+        """Natively sense arbitrary-precision integers (up to 4,096+ bits) via `NumberSynesthesiaCortex` + ONE brain!"""
+        dev = next(self.backbone.parameters()).device
+        int_list = [int(integers)] if isinstance(integers, int) else [int(x) for x in integers]
+        mat = np.stack(
+            [
+                extract_number_synesthesia_features(
+                    n, kleinjung_alpha=kleinjung_alpha, skew_log=skew_log, budget_s=budget_s
+                )
+                for n in int_list
+            ],
+            axis=0,
+        )
+        nf = torch.from_numpy(mat).to(device=dev)
+        out = self.forward_omni(
+            input_ids=input_ids.to(dev) if input_ids is not None else None,
+            number_features=nf,
+            decode_modalities=False,
+            apply_wild_cortex=True,
+            wild_skill="math",
+        )
+        num_o = out["number_synesthesia"]
+        probs = torch.softmax(num_o["arm_logits"][0].detach().float(), dim=-1)
+        arm_i = int(torch.argmax(probs).item())
+        return {
+            **out,
+            "predicted_math_arm": MATH_TRIAGE_ARMS[arm_i] if arm_i < len(MATH_TRIAGE_ARMS) else str(arm_i),
+            "predicted_math_arm_confidence": round(float(probs[arm_i].item()), 4),
+            "predicted_log_runtime_s": round(float(num_o["pred_log_runtime"][0].detach().item()), 4),
+        }
 
     @staticmethod
     def _coerce_controls(controls: OmniGenerationControls | dict[str, Any] | None) -> OmniGenerationControls:
@@ -1739,6 +1850,7 @@ class UnifiedOmniBrainModel(nn.Module):
         native_mus_p = sum(p.numel() for p in self.music_encoder.parameters()) + sum(p.numel() for p in self.music_decoder.parameters())
         native_3d_p = sum(p.numel() for p in self.spatial_3d.parameters())
         ctx_4m_p = sum(p.numel() for p in self.context_4m.parameters())
+        wild_p = sum(p.numel() for p in self.wild_cortex.parameters()) + self.wild_cortex_gate.numel()
         fusion_p = (
             sum(p.numel() for p in self.modality_embed.parameters())
             + self.modality_scales.numel()
@@ -1757,9 +1869,10 @@ class UnifiedOmniBrainModel(nn.Module):
             "native_music_codec_params": native_mus_p,
             "native_spatial_3d_codec_params": native_3d_p,
             "native_4m_context_bridge_params": ctx_4m_p,
+            "wild_cortex_params": wild_p,
             "fusion_contrastive_params": fusion_p,
             "total_single_model_params": (
-                backbone_p + cortex_p + native_vis_p + native_vid_p + native_aud_p + native_mus_p + native_3d_p + ctx_4m_p + fusion_p
+                backbone_p + cortex_p + native_vis_p + native_vid_p + native_aud_p + native_mus_p + native_3d_p + ctx_4m_p + wild_p + fusion_p
             ),
         }
 
@@ -1836,7 +1949,7 @@ class UnifiedOmniBrainModel(nn.Module):
             nv_cos: list[float] = []
             for k, t in self.omni_cortical_state_dict().items():
                 tf = t.float()
-                if tf.ndim == 2 and min(tf.shape) >= 64 and (tf.shape[1] % 16) == 0:
+                if tf.ndim == 2 and min(tf.shape) >= 64 and (tf.shape[1] % 16) == 0 and float(tf.abs().max().item()) > 1e-8:
                     pkg = BlackwellNVFP4Microscaler.pack_nvfp4(tf, block_size=16, use_hadamard=True)
                     rec = BlackwellNVFP4Microscaler.unpack_nvfp4(pkg)
                     nv_cos.append(float(F.cosine_similarity(rec.reshape(-1), tf.reshape(-1), dim=0).item()))
@@ -1932,13 +2045,21 @@ class UnifiedOmniBrainModel(nn.Module):
             meta_queries=int(cfg_raw.get("meta_queries", 16)),
             rvq_codebooks=int(cfg_raw.get("rvq_codebooks", 4)),
             rvq_vocab=int(cfg_raw.get("rvq_vocab", 256)),
+            enable_wild_cortex=bool(cfg_raw.get("enable_wild_cortex", True)),
         )
         model = cls(backbone, cfg).to(device)
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
-        # Backward-compat: checkpoints exported prior to native video/music encoder/decoder lobes may omit those prefixes
-        compat_optional = ("video_decoder.", "music_decoder.", "video_encoder.", "music_encoder.")
+        # Backward-compat: checkpoints exported prior to video/music/wild_cortex lobes may omit those prefixes
+        compat_optional = (
+            "video_decoder.",
+            "music_decoder.",
+            "video_encoder.",
+            "music_encoder.",
+            "wild_cortex.",
+            "wild_cortex_gate",
+        )
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))
             missing, unexpected = model.load_state_dict(sd, strict=False)

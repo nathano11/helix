@@ -436,7 +436,11 @@ def test_live_http_csp_allows_one_brain_studio_media_and_honest_abstention() -> 
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            with urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+            from urllib.request import ProxyHandler, Request, build_opener
+
+            opener = build_opener(ProxyHandler({}))
+            req = Request(f"http://127.0.0.1:{port}/health", headers={"Connection": "close"})
+            with opener.open(req, timeout=5) as resp:
                 csp = resp.headers.get("Content-Security-Policy", "")
                 assert "img-src 'self' data: blob:" in csp, f"CSP missing img-src data/blob: {csp}"
                 assert "media-src 'self' blob: data:" in csp, f"CSP missing media-src data: {csp}"
@@ -450,3 +454,173 @@ def test_live_http_csp_allows_one_brain_studio_media_and_honest_abstention() -> 
         assert code == 400
         code, _ct, _raw = app.handle("POST", "/api/omni/generate", hdrs, json.dumps({"prompt": "x", "omni_controls": ["bad"]}).encode())
         assert code == 400
+
+
+def test_phase4c_wild_cortex_fused_in_unified_omni_step0_compat_and_math_perception() -> None:
+    """Verify `self.wild_cortex` fused inside ONE `UnifiedOmniBrainModel` + step-0 gate + legacy compat + NVFP4."""
+    from safetensors.torch import load_file, save_file
+    from qwen_learning.omni_wild_brain_cortex import MATH_TRIAGE_ARMS
+
+    model, bb, _tok = _build_small_omni(d_model=128)
+    ids = torch.tensor([[5, 11, 19, 29, 37, 43]], dtype=torch.long)
+
+    # 1. Step-0 exact identity: `wild_cortex_gate == 0.0` guarantees 0.000000 drift on pooled_hidden!
+    model.eval()
+    with torch.no_grad():
+        o_base = model.forward_omni(input_ids=ids, decode_modalities=False, apply_wild_cortex=False)
+        o_wild = model.forward_omni(input_ids=ids, decode_modalities=False, apply_wild_cortex=True, wild_skill="math")
+    assert "wild_cortex" in o_wild
+    assert torch.allclose(o_base["pooled_hidden"], o_wild["pooled_hidden"], atol=1e-6)
+    assert model.parameter_summary()["wild_cortex_params"] > 0
+
+    # 2. Native 127-bit & 4096-bit integer perception through ONE linked brain!
+    p127 = model.perceive_math_integer((1 << 127) - 1, input_ids=ids)
+    assert p127["predicted_math_arm"] in MATH_TRIAGE_ARMS
+    assert "number_synesthesia" in p127["modality_spans"]
+    p4096 = model.perceive_math_integer((1 << 4095) + 987654321)
+    assert torch.isfinite(p4096["pooled_hidden"]).all()
+
+    # 3. ONE linked gradient graph flows through backbone + video/music encoders + ALL wild_cortex lobes!
+    model.train()
+    model.wild_cortex_gate.data.fill_(0.25)
+    vf = torch.rand(1, 4, 3, 32, 32)
+    pcm = torch.randn(1, 2, 3200) * 0.2
+    nf = p127["number_synesthesia"]["arm_logits"].new_zeros(1, 96)
+    out = model.forward_omni(
+        input_ids=ids,
+        video_frames=vf,
+        music_pcm=pcm,
+        number_features=nf,
+        decode_modalities=False,
+        apply_wild_cortex=True,
+        wild_skill="video",
+        phase_hint=torch.tensor([1.0]),
+    )
+    loss, _ = model.wild_cortex.crystallizer.combine_losses({
+        "text_lm": out["pooled_hidden"].pow(2).mean(),
+        "route": out["route"]["arm_logits"].pow(2).mean(),
+        "picture_rgb": out["video_dynamics"].pow(2).mean(),
+        "video_mse": out["music_perception"]["bpm"].pow(2).mean() * 1e-4,
+        "audio_mel": out["wild_cortex"]["phasor"]["hidden"].pow(2).mean(),
+        "music_mel": out["number_synesthesia"]["arm_logits"].pow(2).mean(),
+        "spatial_3d": out["number_synesthesia"]["pred_log_runtime"].pow(2).mean(),
+        "contrastive": out["joint_embed"].pow(2).mean(),
+        "cycle": out["wild_cortex"]["eq_prop_lobe_logits"].pow(2).mean(),
+        "wild_cortex": out["wild_cortex"]["pooled_hidden"].pow(2).mean(),
+    })
+    model.zero_grad(set_to_none=True)
+    loss.backward()
+    for name, mod in (
+        ("backbone.proj", bb.proj),
+        ("vision_encoder", model.vision_encoder),
+        ("video_encoder", model.video_encoder),
+        ("music_encoder", model.music_encoder),
+        ("wild_cortex.clocked_cortex", model.wild_cortex.clocked_cortex),
+        ("wild_cortex.phasor_space", model.wild_cortex.phasor_space),
+        ("wild_cortex.superposition", model.wild_cortex.superposition),
+        ("wild_cortex.crystallizer", model.wild_cortex.crystallizer),
+        ("wild_cortex.number_cortex", model.wild_cortex.number_cortex),
+    ):
+        g_sum = sum(float(p.grad.abs().sum().item()) for p in mod.parameters() if p.grad is not None)
+        assert g_sum > 0.0, f"{name} received zero linked gradient!"
+    assert model.wild_cortex_gate.grad is not None and abs(float(model.wild_cortex_gate.grad.item())) > 0.0
+
+    # 4. Single-checkpoint BF16 + NVFP4 round-trip & legacy checkpoint compat (stripped wild_cortex.*)!
+    with tempfile.TemporaryDirectory() as td:
+        ckpt_dir = Path(td) / "fused_ckpt"
+        rep = model.save_unified_checkpoint(ckpt_dir, include_full_backbone=True, export_nvfp4_cortical=True)
+        assert rep["portable_checkpoint"] is True
+        assert rep["cortical_nvfp4_mean_cosine"] >= 0.99
+
+        nv_sd = unpack_nvfp4_cortical_state_dict(ckpt_dir / "omni_cortical_modules_nvfp4.safetensors")
+        assert all(torch.isfinite(t).all() for t in nv_sd.values())
+        reloaded = UnifiedOmniBrainModel.load_unified_checkpoint(
+            ckpt_dir, _TinyGenerativeBackbone(d_model=128, vocab_size=256), load_full_weights=True
+        )
+        assert abs(float(reloaded.wild_cortex_gate.item()) - 0.25) < 1e-2
+
+        # Strip wild_cortex.* & wild_cortex_gate to prove legacy checkpoints still load cleanly!
+        leg_dir = Path(td) / "legacy_pre4c"
+        leg_dir.mkdir()
+        (leg_dir / "unified_omni_config.json").write_text(
+            (ckpt_dir / "unified_omni_config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        sd_cort = load_file(str(ckpt_dir / "omni_cortical_modules_bf16.safetensors"))
+        sd_leg = {k: v for k, v in sd_cort.items() if not k.startswith(("wild_cortex.", "wild_cortex_gate"))}
+        save_file(sd_leg, str(leg_dir / "omni_cortical_modules_bf16.safetensors"))
+        leg_model = UnifiedOmniBrainModel.load_unified_checkpoint(
+            leg_dir, _CorticalServingBackbone(d_model=128, vocab_size=256), load_full_weights=False
+        )
+        assert float(leg_model.wild_cortex_gate.item()) == 0.0
+
+
+def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
+    """Verify Phase 4C turbo trainer (BlackwellMuonAdamWHybrid + BatchedMultimodalVectorizer +
+    ChunkedVocabCrossEntropy + WildBrainCortex + real disk WAV/GIF + verified Round-31 math JSONL)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "train_unified_omni_rtx5090_4c", REPO_ROOT / "scripts" / "train_unified_omni_rtx5090.py"
+    )
+    assert spec is not None and spec.loader is not None
+    trainer_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(trainer_mod)
+
+    model, _bb, tok = _build_small_omni(d_model=128)
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        media_dir = root / "real_media"
+        media_dir.mkdir()
+        (media_dir / "real_track.wav").write_bytes(
+            trainer_mod._synth_bootstrap_wav_bytes(120.0, (220.0, 261.63, 329.63), (220.0, 329.63, 440.0), sr=16000, dur_s=1.25)
+        )
+        (media_dir / "real_clip.gif").write_bytes(
+            trainer_mod._synth_bootstrap_gif_bytes(9, (40, 220, 180), width=32, height=32, n_frames=5)
+        )
+
+        st_dir = root / "state"
+        st_dir.mkdir()
+        ep_rows = [
+            {"verified": True, "n": str((1 << 89) - 1), "arm": "frontier:mersenne_ibdwt", "elapsed_s": 0.01},
+            {"verified": True, "n": str(104729 * 104743), "arm": "frontier:siqs_gpu", "elapsed_s": 0.4},
+        ]
+        (st_dir / "frontier-episodes.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in ep_rows) + "\n", encoding="utf-8"
+        )
+
+        media_loaded = trainer_mod.load_real_media_distillation_samples(
+            media_dir=media_dir, image_size=32, max_frames=4, audio_sr=16000
+        )
+        assert any(s["source"] == "disk_media" for s in media_loaded["audio"])
+        assert any(s["source"] == "disk_media" for s in media_loaded["video"])
+
+        math_loaded = trainer_mod.load_verified_math_synesthesia_episodes(state_dir=st_dir, max_items=36)
+        assert any(m["source"] == "frontier-episodes.jsonl" for m in math_loaded)
+
+        rep = trainer_mod.train_unified_omni_joint(
+            model,
+            tok,
+            steps=6,
+            lr=3e-3,
+            device=torch.device("cpu"),
+            use_turbo=True,
+            use_wild_brain=True,
+            media_dir=media_dir,
+            state_dir=st_dir,
+        )
+        assert rep["use_turbo"] is True and rep["use_wild_brain"] is True
+        assert rep["turbo_optimizer"]["muon_params"] > 0
+        assert rep["turbo_optimizer"]["state_memory_savings_pct"] > 0.0
+        assert len(rep["homoscedastic_precision_weights"]) == 10
+        assert rep["sleep_dendritic_crystallization"]["crystallized_episodes"] == 1.0
+        assert rep["sleep_dendritic_crystallization"]["measured_anchor_drift"] < 1e-4
+        ev_after = rep["frozen_eval_after"]
+        for key in (
+            "fused_lm_loss",
+            "math_synesthesia_arm_acc",
+            "eq_prop_lobe_acc",
+            "video_perception_dyn_mae",
+            "music_perception_bpm_mae",
+        ):
+            assert key in ev_after and ev_after[key] is not None
+

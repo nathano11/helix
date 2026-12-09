@@ -124,13 +124,17 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
     assert payload["model_server"]["url"] == "http://127.0.0.1:8000"
     assert payload["model_server"]["health_url"] == "http://127.0.0.1:8000/health"
     assert payload["model_server"]["kv_mode"] == "fractal100m"
-    assert any("serve_compressed_5090.py" in str(a) for a in payload["model_server"]["args"])
+    assert payload["model_server"]["kv_tier"] == "1b"
+    args_default = [str(a) for a in payload["model_server"]["args"]]
+    assert any("serve_compressed_5090.py" in a for a in args_default)
+    assert "--kv-tier" in args_default
+    assert args_default[args_default.index("--kv-tier") + 1] == "1b"
     assert payload["ui_server"]["module"] == "qwen_learning"
     assert payload["ui_server"]["url"] == "http://127.0.0.1:8094/"
     assert payload["ui_server"]["health_url"] == "http://127.0.0.1:8094/health"
     assert payload["open_browser"] is True
 
-    # Custom flags -DryRun
+    # Custom flags -DryRun (including -KvTier 100m)
     res2 = subprocess.run(
         [
             ps,
@@ -145,6 +149,8 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
             "8099",
             "-KvMode",
             "e8kv",
+            "-KvTier",
+            "100m",
             "-Device",
             "cpu",
             "-AdaptiveRouter",
@@ -160,8 +166,12 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
     payload2 = json.loads(res2.stdout)
     assert payload2["model_server"]["url"] == "http://127.0.0.1:8010"
     assert payload2["model_server"]["kv_mode"] == "e8kv"
+    assert payload2["model_server"]["kv_tier"] == "100m"
     assert payload2["model_server"]["device"] == "cpu"
-    assert "--adaptive-router" in payload2["model_server"]["args"]
+    args_custom = [str(a) for a in payload2["model_server"]["args"]]
+    assert "--kv-tier" in args_custom
+    assert args_custom[args_custom.index("--kv-tier") + 1] == "100m"
+    assert "--adaptive-router" in args_custom
     assert payload2["ui_server"]["url"] == "http://127.0.0.1:8099/"
     assert payload2["open_browser"] is False
 

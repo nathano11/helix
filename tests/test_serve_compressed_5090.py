@@ -65,12 +65,18 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
     th.start()
     base = f"http://127.0.0.1:{port}"
     try:
-        # 1. GET /health & GET /v1/models
+        # 1. GET /health & GET /v1/models (default kv_tier == "1b" -> BillionTokenKVPyramid)
         st_h, _, health = _http_json(f"{base}/health")
         assert st_h == 200
         assert health["status"] == "ok"
         assert health["model_id"] == "qwen4-35b-a3b-e8-test"
         assert health["kv_mode"] == "fractal100m"
+        assert health["kv_tier"] == "1b"
+        assert health["kv_engine"] == "BillionTokenKVPyramid"
+        assert health["max_context_tokens"] == 1_000_000_000
+        assert health["kv_pyramid"]["levels"] == 4
+        assert health["kv_pyramid"]["ram_bytes"] == 0
+        assert health["kv_pyramid"]["total_tokens_indexed"] == 0
         assert health["num_layers"] == 2
         assert health["ple_shards_loaded"] == 1
         assert health["omni_attached"] is False
@@ -80,6 +86,13 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert st_m == 200
         assert models["object"] == "list"
         assert models["data"][0]["id"] == "qwen4-35b-a3b-e8-test"
+        assert models["data"][0]["max_context_tokens"] == 1_000_000_000
+        assert models["data"][0]["kv_tier"] == "1b"
+        assert models["data"][0]["kv_engine"] == "BillionTokenKVPyramid"
+        assert models["data"][0]["helix"]["kv_tier"] == "1b"
+        assert models["data"][0]["helix"]["kv_engine"] == "BillionTokenKVPyramid"
+        assert models["data"][0]["helix"]["max_context_tokens"] == 1_000_000_000
+        assert models["data"][0]["helix"]["kv_pyramid"]["levels"] == 4
 
         # 2. Non-streaming POST /v1/chat/completions (including bench_qwen4_modelcard chat_template_kwargs + list content)
         chat_payload = {
@@ -114,10 +127,24 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert kd["triton_fused_tans_e8_gemv"] > 0
         assert kd["xnor_shortlist_lm_head"] == resp1["usage"]["completion_tokens"]
         assert kd["ple_e8_tans_lookup"] == resp1["usage"]["completion_tokens"]
-        assert kd["kv_fractal100m"] == 2 * resp1["usage"]["completion_tokens"]
+        assert kd["kv_billion_1b"] == 2 * resp1["usage"]["completion_tokens"]
+        assert kd["kv_fractal100m"] == 0
         assert kd["kv_e8_flash_decode"] == 0
+        assert tel["kv_tier"] == "1b"
+        assert tel["kv_engine"] == "BillionTokenKVPyramid"
+        assert tel["max_context_tokens"] == 1_000_000_000
+        assert tel["kv_pyramid"]["levels"] == 4
+        assert tel["kv_pyramid"]["ram_bytes"] > 0
+        assert tel["kv_pyramid"]["total_tokens_indexed"] >= resp1["usage"]["prompt_tokens"]
         assert tel["tok_per_s"] > 0.0
         assert 0.0 <= tel["xnor_skip_fraction"] <= 1.0
+
+        # Live KV pyramid telemetry updated in /health and /v1/models after generation!
+        st_h2, _, health2 = _http_json(f"{base}/health")
+        assert st_h2 == 200
+        assert health2["kv_pyramid"]["ram_bytes"] > 0
+        assert health2["kv_pyramid"]["total_tokens_indexed"] >= resp1["usage"]["prompt_tokens"]
+        assert health2["kv_pyramid"]["levels"] == 4
         # Verify XNORShortlistLMHead achieves >= 90% vocab skip on high-margin aligned hidden states
         assert rt.lm_head_raw is not None
         h_aligned = rt.lm_head_raw[3:4].detach().to(device=rt.device, dtype=torch.float32)
@@ -342,13 +369,39 @@ def test_3_security_guards_auth_body_limits_path_traversal_and_error_json(tmp_pa
 
 
 def test_4_cli_self_test_and_bench_synthetic_json_contract(capsys: pytest.CaptureFixture[str]) -> None:
-    """CLI `--self-test` (both KV modes) and `--bench-synthetic` emit strict finite JSON receipts."""
-    for kv_mode in ("fractal100m", "e8kv"):
-        rc = s5.main(["--self-test", "--device", "cpu", "--kv-mode", kv_mode, "--json"])
+    """CLI `--self-test` (1b default, 100m tier, e8kv) and `--bench-synthetic` emit strict finite JSON receipts."""
+    # Default (--kv-tier omitted -> 1b BillionTokenKVPyramid)
+    rc_def = s5.main(["--self-test", "--device", "cpu", "--json"])
+    assert rc_def == 0
+    rep_def = json.loads(capsys.readouterr().out)
+    assert rep_def["ok"] is True
+    assert rep_def["kv_mode"] == "fractal100m"
+    assert rep_def["kv_tier"] == "1b"
+    assert rep_def["kv_engine"] == "BillionTokenKVPyramid"
+    assert rep_def["max_context_tokens"] == 1_000_000_000
+    assert rep_def["kv_pyramid"]["levels"] == 4
+    assert rep_def["kv_pyramid"]["ram_bytes"] > 0
+    assert rep_def["kv_pyramid"]["total_tokens_indexed"] > 0
+    assert rep_def["kernel_dispatch"]["kv_billion_1b"] > 0
+    assert rep_def["kernel_dispatch"]["kv_fractal100m"] == 0
+    json.dumps(rep_def, allow_nan=False)
+
+    # Explicit --kv-tier 100m (FractalKV100M) and --kv-mode e8kv
+    for cli_args, exp_mode, exp_tier, exp_engine, exp_ctx, exp_levels in (
+        (["--kv-mode", "fractal100m", "--kv-tier", "100m"], "fractal100m", "100m", "FractalKV100M", 100_000_000, 3),
+        (["--kv-mode", "e8kv"], "e8kv", "1b", "Blackwell4MHadamardCache", 4_000_000, 1),
+    ):
+        rc = s5.main(["--self-test", "--device", "cpu", *cli_args, "--json"])
         assert rc == 0
         rep = json.loads(capsys.readouterr().out)
         assert rep["ok"] is True
-        assert rep["kv_mode"] == kv_mode
+        assert rep["kv_mode"] == exp_mode
+        assert rep["kv_tier"] == exp_tier
+        assert rep["kv_engine"] == exp_engine
+        assert rep["max_context_tokens"] == exp_ctx
+        assert rep["kv_pyramid"]["levels"] == exp_levels
+        assert rep["kv_pyramid"]["ram_bytes"] > 0
+        assert rep["kv_pyramid"]["total_tokens_indexed"] > 0
         assert rep["non_stream_tokens"] > 0
         assert rep["sse_chunks"] >= 2
         assert 0.0 <= rep["xnor_skip_fraction"] <= 1.0
@@ -358,10 +411,79 @@ def test_4_cli_self_test_and_bench_synthetic_json_contract(capsys: pytest.Captur
     assert rc_b == 0
     brep = json.loads(capsys.readouterr().out)
     assert brep["ok"] is True
+    assert brep["kv_tier"] == "1b"
+    assert brep["kv_engine"] == "BillionTokenKVPyramid"
+    assert brep["max_context_tokens"] == 1_000_000_000
+    assert brep["kv_pyramid"]["levels"] == 4
     assert brep["direct_tok_per_s"] > 0.0
     assert brep["http_tok_per_s"] > 0.0
     assert 0.0 <= brep["xnor_skip_fraction"] <= 1.0
     assert brep["kv_resident_bytes"] > 0
+    assert brep["kernel_dispatch"]["kv_billion_1b"] > 0
     assert brep["kernel_dispatch"]["triton_fused_tans_e8_gemv"] > 0
     assert brep["kernel_dispatch"]["xnor_shortlist_lm_head"] > 0
     json.dumps(brep, allow_nan=False)
+
+
+def test_5_kv_tier_1b_default_vs_100m_explicit_endpoints_and_engine_selection(tmp_path: Path) -> None:
+    """Verify both `kv_tier='1b'` (`BillionTokenKVPyramid`) and `kv_tier='100m'` (`FractalKV100M`) end-to-end."""
+    ckpt_dir = s5.build_synthetic_compressed_checkpoint(
+        tmp_path / "ckpt_tiers",
+        num_layers=2,
+        num_experts=8,
+        d_model=64,
+        h_inter=64,
+        vocab_size=264,
+        cold_e8_mode="e8_1bit",
+        include_ple=False,
+        device="cpu",
+        seed=2029,
+    )
+
+    # 1b tier (default)
+    rt_1b = s5.CompressedModelRuntime(ckpt_dir, device="cpu", nvme_dir=tmp_path / "nvme_1b", verify_checkpoint=True)
+    assert rt_1b.kv_tier == "1b"
+    assert rt_1b.kv_engine == "BillionTokenKVPyramid"
+    assert rt_1b.max_context_tokens == 1_000_000_000
+    res_1b = rt_1b.generate("Billion-token pyramid check.", max_tokens=4, temperature=0.0, seed=7)
+    assert res_1b.kv_tier == "1b"
+    assert res_1b.kv_engine == "BillionTokenKVPyramid"
+    assert res_1b.max_context_tokens == 1_000_000_000
+    assert res_1b.kv_pyramid["levels"] == 4
+    assert res_1b.kv_pyramid["ram_bytes"] > 0
+    assert res_1b.kv_pyramid["total_tokens_indexed"] >= res_1b.prompt_tokens
+    assert res_1b.kernel_dispatch["kv_billion_1b"] == 2 * res_1b.completion_tokens
+    assert res_1b.kernel_dispatch["kv_fractal100m"] == 0
+
+    # 100m tier (explicit)
+    rt_100m = s5.CompressedModelRuntime(
+        ckpt_dir, device="cpu", kv_mode="fractal100m", kv_tier="100m", nvme_dir=tmp_path / "nvme_100m", verify_checkpoint=True,
+    )
+    h100 = rt_100m.health_payload()
+    m100 = rt_100m.models_payload()["data"][0]
+    assert h100["kv_tier"] == "100m"
+    assert h100["kv_engine"] == "FractalKV100M"
+    assert h100["max_context_tokens"] == 100_000_000
+    assert h100["kv_pyramid"]["levels"] == 3
+    assert m100["kv_tier"] == "100m"
+    assert m100["kv_engine"] == "FractalKV100M"
+    assert m100["max_context_tokens"] == 100_000_000
+    assert m100["helix"]["kv_pyramid"]["levels"] == 3
+
+    res_100m = rt_100m.generate("100M fractal pyramid check.", max_tokens=4, temperature=0.0, seed=7)
+    assert res_100m.kv_tier == "100m"
+    assert res_100m.kv_engine == "FractalKV100M"
+    assert res_100m.max_context_tokens == 100_000_000
+    assert res_100m.kv_pyramid["levels"] == 3
+    assert res_100m.kv_pyramid["ram_bytes"] > 0
+    assert res_100m.kv_pyramid["total_tokens_indexed"] >= res_100m.prompt_tokens
+    assert res_100m.kernel_dispatch["kv_fractal100m"] == 2 * res_100m.completion_tokens
+    assert res_100m.kernel_dispatch["kv_billion_1b"] == 0
+
+    h100_after = rt_100m.health_payload()
+    assert h100_after["kv_pyramid"]["ram_bytes"] > 0
+    assert h100_after["kv_pyramid"]["total_tokens_indexed"] >= res_100m.prompt_tokens
+
+    # Reject invalid kv_tier cleanly
+    with pytest.raises(ValueError, match="Unsupported kv_tier"):
+        s5.CompressedModelRuntime(ckpt_dir, device="cpu", kv_tier="10b", verify_checkpoint=True)

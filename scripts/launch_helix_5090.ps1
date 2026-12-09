@@ -16,6 +16,8 @@ param(
     [string]$OmniCheckpoint = "",
     [ValidateSet("fractal100m", "e8kv")]
     [string]$KvMode = "fractal100m",
+    [ValidateSet("1b", "100m")]
+    [string]$KvTier = "1b",
     [string]$Device = "auto",
     [string]$ModelHost = "127.0.0.1",
     [int]$ModelPort = 8000,
@@ -75,6 +77,7 @@ $ModelArgs = @(
     "--port", "$ModelPort",
     "--device", $Device,
     "--kv-mode", $KvMode,
+    "--kv-tier", $KvTier,
     "--model-id", $ModelId
 )
 if ($OmniCheckpoint) {
@@ -114,6 +117,7 @@ if ($DryRun) {
             model_dir_exists = (Test-Path -LiteralPath $ModelDir -PathType Container)
             omni_checkpoint = $OmniCheckpoint
             kv_mode = $KvMode
+            kv_tier = $KvTier
             device = $Device
             model_id = $ModelId
         }
@@ -171,7 +175,7 @@ $ModelProc = $null
 $UiProc = $null
 
 try {
-    Write-Host "[helix-5090] Starting compressed model server on $ModelUrl (kv=$KvMode, device=$Device) ..." -ForegroundColor Cyan
+    Write-Host "[helix-5090] Starting compressed model server on $ModelUrl (kv=$KvMode, tier=$KvTier, device=$Device) ..." -ForegroundColor Cyan
     $ModelProc = Start-Process -FilePath $PythonExe -ArgumentList $ModelArgs -WorkingDirectory $RepoRoot -PassThru -NoNewWindow
     Wait-HttpHealth -Url $ModelHealthUrl -Process $ModelProc -Label "compressed model server" -TimeoutSec $HealthTimeoutSec | Out-Null
     Write-Host "[helix-5090] Model server ready (PID $($ModelProc.Id)): $ModelHealthUrl" -ForegroundColor Green

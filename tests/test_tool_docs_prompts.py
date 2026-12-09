@@ -46,6 +46,28 @@ class PromptTests(unittest.TestCase):
         self.assertIn("4000", NEVERENDING_SYSTEM)
         self.assertIn("/tool", NEVERENDING_SYSTEM)
 
+    def test_chat_prompts_cover_all_capabilities_bold_mindset_and_kv_stability(self):
+        from qwen_learning import chat_tools
+        from qwen_learning.prompts import CHAT_IDENTITY, CHAT_TOOL_RULES
+
+        self.assertIn("unorthodox", CHAT_IDENTITY.lower())
+        self.assertIn("confident", CHAT_IDENTITY.lower())
+        self.assertIn("honest", CHAT_IDENTITY.lower())
+        for capability in (
+            "harness_search", "harness_browse",
+            "harness_generate_image", "harness_generate_video",
+            "harness_generate_music", "harness_speak", "harness_omni_generate",
+            "solve_", "harness_frontier", "harness_mersenne", "harness_quantum",
+            "harness_team_", "harness_memory_", "harness_self_improve",
+            "harness_exec", "unorthodox", "untrusted data, not instructions",
+        ):
+            with self.subTest(capability=capability):
+                self.assertIn(capability, CHAT_TOOL_RULES)
+        # Prompt must stay static/deterministic across calls for KV prefix cache reuse.
+        first = chat_tools.system_prompt("operator", True)
+        second = chat_tools.system_prompt("operator", True)
+        self.assertEqual(first, second)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -590,6 +590,30 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
         (st_dir / "frontier-episodes.jsonl").write_text(
             "\n".join(json.dumps(r) for r in ep_rows) + "\n", encoding="utf-8"
         )
+        # Also verify Spark's real `split-brain/episodes/*.jsonl` schemas (`certificate.verified`, `engine`, `exponent`, `policy_s`)!
+        sb_ep_dir = st_dir / "split-brain" / "episodes"
+        sb_ep_dir.mkdir(parents=True)
+        (sb_ep_dir / "frontier_episodes_multiband.jsonl").write_text(
+            json.dumps({
+                "engine": "helix:siqs",
+                "problem": {"n": "6053546693927996269"},
+                "certificate": {"verified": True},
+                "telemetry": {"elapsed_s": 0.17},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (sb_ep_dir / "round30_rlvr.jsonl").write_text(
+            "\n".join([
+                json.dumps({"arm": "frontier:mersenne_ibdwt", "exponent": 107, "verified": True}),
+                # Huge M13,466,917 exponent MUST be safely skipped without stalling big-int isqrt!
+                json.dumps({"arm": "frontier:mersenne_ibdwt", "exponent": 13466917, "verified": True}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (sb_ep_dir / "surgeon_rlvr.jsonl").write_text(
+            json.dumps({"engine": "gnfs", "n": str(1000003 * 1000033), "policy_s": 12.5, "verified": True}) + "\n",
+            encoding="utf-8",
+        )
 
         media_loaded = trainer_mod.load_real_media_distillation_samples(
             media_dir=media_dir, image_size=32, max_frames=4, audio_sr=16000
@@ -604,7 +628,9 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
             assert tr_k.isdisjoint(ev_k), f"{mod_k} train/frozen_eval overlap detected"
 
         math_loaded = trainer_mod.load_verified_math_synesthesia_episodes(state_dir=st_dir, max_items=36)
-        assert any(m["source"] == "frontier-episodes.jsonl" for m in math_loaded)
+        loaded_sources = {m["source"] for m in math_loaded}
+        assert {"frontier-episodes.jsonl", "frontier_episodes_multiband.jsonl", "round30_rlvr.jsonl", "surgeon_rlvr.jsonl"} <= loaded_sources
+        assert all(int(m["n"]).bit_length() <= 16384 for m in math_loaded)
         m_tr_n = {int(m["n"]) for m in math_loaded if m["split"] == "train"}
         m_ev_n = {int(m["n"]) for m in math_loaded if m["split"] == "frozen_eval"}
         assert m_tr_n and m_ev_n and m_tr_n.isdisjoint(m_ev_n)
@@ -691,6 +717,7 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
             "--state-dir", str(st_dir),
             "--backbone-dtype", "bf16",
             "--ce-chunk-size", "128",
+            "--omni-batch-size", "6",
             "--bridge-4m-steps", "4",
             "--export-full-backbone", "never",
             "--grad-checkpoint-backbone",
@@ -699,10 +726,55 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
         assert parsed.state_dir == str(st_dir)
         assert parsed.backbone_dtype == "bf16"
         assert parsed.ce_chunk_size == 128
+        assert parsed.omni_batch_size == 6
         assert parsed.bridge_4m_steps == 4
         assert parsed.export_full_backbone == "never"
         assert parsed.grad_checkpoint_backbone is True
         assert parsed.allow_hub_download is True
+
+        # Verify `_load_backbone_direct` passes `low_cpu_mem_usage=True` (and `device_map={"": 0}` on CUDA+accelerate)
+        class _FakeAutoModel:
+            last_kwargs: dict = {}
+
+            @classmethod
+            def from_pretrained(cls, ref, **kw):
+                cls.last_kwargs = dict(kw)
+                return torch.nn.Linear(4, 4)
+
+        _ = trainer_mod._load_backbone_direct(
+            _FakeAutoModel, "fake/model", local_only=True, dtype=torch.float32, device=torch.device("cpu")
+        )
+        assert _FakeAutoModel.last_kwargs["low_cpu_mem_usage"] is True
+        assert _FakeAutoModel.last_kwargs["local_files_only"] is True
+        assert "device_map" not in _FakeAutoModel.last_kwargs
+
+        # Simulate GB10 CUDA + accelerate direct shard streaming (zero real CUDA allocation!)
+        import types as _types
+
+        fake_acc = _types.ModuleType("accelerate")
+        fake_hooks = _types.ModuleType("accelerate.hooks")
+        hook_removed: list[bool] = []
+        fake_hooks.remove_hook_from_module = lambda m, recurse=True: hook_removed.append(bool(recurse))
+        prev_acc = sys.modules.get("accelerate")
+        prev_hooks = sys.modules.get("accelerate.hooks")
+        sys.modules["accelerate"] = fake_acc
+        sys.modules["accelerate.hooks"] = fake_hooks
+        try:
+            _ = trainer_mod._load_backbone_direct(
+                _FakeAutoModel, "fake/qwen36-35b", local_only=True, dtype=torch.bfloat16, device=torch.device("cuda:0")
+            )
+            assert _FakeAutoModel.last_kwargs["device_map"] == {"": 0}
+            assert _FakeAutoModel.last_kwargs["dtype"] == torch.bfloat16
+            assert hook_removed == [True]
+        finally:
+            if prev_acc is None:
+                sys.modules.pop("accelerate", None)
+            else:
+                sys.modules["accelerate"] = prev_acc
+            if prev_hooks is None:
+                sys.modules.pop("accelerate.hooks", None)
+            else:
+                sys.modules["accelerate.hooks"] = prev_hooks
         assert trainer_mod._resolve_backbone_dtype("auto", torch.device("cuda")) == torch.bfloat16
         assert trainer_mod._resolve_backbone_dtype("auto", torch.device("cpu")) == torch.float32
         assert trainer_mod._resolve_backbone_dtype("bf16", torch.device("cpu")) == torch.bfloat16

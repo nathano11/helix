@@ -721,7 +721,16 @@ def load_verified_math_synesthesia_episodes(
 
     if state_dir is not None:
         sd = Path(state_dir)
-        for rel in ("frontier-episodes.jsonl", "team-episodes.jsonl", "omni-brain/hippocampus.jsonl"):
+        ep_rel_paths = (
+            "frontier-episodes.jsonl",
+            "team-episodes.jsonl",
+            "omni-brain/hippocampus.jsonl",
+            "omni-brain/hippocampus_replay.jsonl",
+            "split-brain/episodes/frontier_episodes_multiband.jsonl",
+            "split-brain/episodes/round30_rlvr.jsonl",
+            "split-brain/episodes/surgeon_rlvr.jsonl",
+        )
+        for rel in ep_rel_paths:
             fp = sd / rel
             if not fp.is_file():
                 continue
@@ -730,20 +739,35 @@ def load_verified_math_synesthesia_episodes(
                     if not line.strip():
                         continue
                     obj = json.loads(line)
-                    if not isinstance(obj, dict) or not obj.get("verified"):
+                    if not isinstance(obj, dict):
                         continue
-                    raw_n = obj.get("n") or (obj.get("problem") or {}).get("n")
-                    if raw_n is None or not str(raw_n).strip().isdigit():
+                    cert = obj.get("certificate") if isinstance(obj.get("certificate"), dict) else {}
+                    if not (obj.get("verified") or cert.get("verified")):
                         continue
-                    n_val = int(str(raw_n).strip())
-                    if n_val < 4 or n_val in seen_n:
+                    prob = obj.get("problem") if isinstance(obj.get("problem"), dict) else {}
+                    raw_n = obj.get("n") if obj.get("n") is not None else prob.get("n")
+                    n_val: int | None = None
+                    if raw_n is not None and str(raw_n).strip().isdigit():
+                        n_val = int(str(raw_n).strip())
+                    elif obj.get("exponent") is not None and str(obj.get("exponent")).strip().isdigit():
+                        exp_v = int(str(obj.get("exponent")).strip())
+                        if 3 <= exp_v <= 16384:
+                            n_val = (1 << exp_v) - 1
+                    if n_val is None or n_val < 4 or n_val.bit_length() > 16384 or n_val in seen_n:
                         continue
-                    arm_txt = str(obj.get("arm") or obj.get("domain") or "").lower()
+                    arm_txt = str(obj.get("arm") or obj.get("engine") or obj.get("domain") or "").lower()
                     arm_idx = next((v for k, v in arm_map.items() if k in arm_txt), None)
                     if arm_idx is None:
                         continue
                     tel = obj.get("telemetry") if isinstance(obj.get("telemetry"), dict) else {}
-                    el_s = float(tel.get("elapsed_s") or tel.get("total_s") or obj.get("elapsed_s") or 0.5)
+                    el_s = float(
+                        tel.get("elapsed_s")
+                        or tel.get("total_s")
+                        or obj.get("policy_s")
+                        or obj.get("elapsed_s")
+                        or obj.get("baseline_s")
+                        or 0.5
+                    )
                     seen_n.add(n_val)
                     rows.append({
                         "n": n_val,
@@ -816,6 +840,7 @@ def train_unified_omni_joint(
     media_dir: Path | str | None = None,
     state_dir: Path | str | None = None,
     ce_chunk_size: int = 256,
+    batch_size: int = 0,
 ) -> dict[str, Any]:
     """TRUE Single-Model Joint Multimodal + Wild-Brain Fusion Trainer (Wave 4 Phase 4C).
 
@@ -996,7 +1021,8 @@ def train_unified_omni_joint(
         omni.train()
         omni.backbone.eval()
         opt.zero_grad(set_to_none=True)
-        picked = [rng.choice(by_cid[c]) for c in cids]
+        step_cids = rng.sample(cids, int(batch_size)) if (0 < int(batch_size) < len(cids)) else cids
+        picked = [rng.choice(by_cid[c]) for c in step_cids]
         batch = pad_multimodal_batch(picked, pad_token_id=pad_id, device=device)
 
         with blackwell_precision_context(device, prec_cfg):
@@ -1408,6 +1434,39 @@ def _resolve_backbone_dtype(dtype_name: str, device: torch.device) -> torch.dtyp
     return torch.bfloat16 if device.type == "cuda" else torch.float32
 
 
+def _load_backbone_direct(
+    auto_model_cls: Any,
+    model_ref: str,
+    *,
+    local_only: bool,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> nn.Module:
+    """Stream HF CausalLM shards directly onto `device` to avoid 2x CPU+GPU doubling on GB10 unified RAM."""
+    kwargs: dict[str, Any] = {
+        "local_files_only": bool(local_only),
+        "dtype": dtype,
+        "low_cpu_mem_usage": True,
+    }
+    if device.type == "cuda":
+        dev_idx = 0 if device.index is None else int(device.index)
+        try:
+            import accelerate  # noqa: F401, PLC0415
+
+            kwargs["device_map"] = {"": dev_idx}
+            bb = auto_model_cls.from_pretrained(model_ref, **kwargs)
+            try:
+                from accelerate.hooks import remove_hook_from_module  # noqa: PLC0415
+
+                remove_hook_from_module(bb, recurse=True)
+            except Exception:
+                pass
+            return bb
+        except ImportError:
+            pass
+    return auto_model_cls.from_pretrained(model_ref, **kwargs).to(device)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backbone-dir", default=None, help="Local HF model path or HF repo ID (with --allow-hub-download)")
@@ -1415,6 +1474,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", default="state/release/helix-unified-omni-1.5b")
     parser.add_argument("--backbone-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Backbone weight precision (auto=bf16 on CUDA, fp32 on CPU)")
     parser.add_argument("--ce-chunk-size", type=int, default=256, help="Chunk size for ChunkedVocabCrossEntropy (saves GBs on 152k-248k Qwen vocabs)")
+    parser.add_argument("--omni-batch-size", type=int, default=0, help="Concepts per joint step (0 = all 12 concepts; set 4-6 if memory is tight)")
     parser.add_argument("--bridge-4m-steps", type=int, default=120, help="Needle-in-4M bridge training steps")
     parser.add_argument("--export-full-backbone", choices=("auto", "always", "never"), default="auto", help="Whether to pack backbone weights alongside cortical weights (auto: <=2.5B)")
     parser.add_argument("--grad-checkpoint-backbone", action="store_true", help="Enable non-reentrant gradient checkpointing on frozen large (14B/35B) backbones")
@@ -1480,11 +1540,13 @@ def main() -> int:
     tokenizer = AutoTokenizer.from_pretrained(model_ref, local_files_only=local_only)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    backbone = AutoModelForCausalLM.from_pretrained(
+    backbone = _load_backbone_direct(
+        AutoModelForCausalLM,
         model_ref,
-        local_files_only=local_only,
+        local_only=local_only,
         dtype=bb_dtype,
-    ).to(dev)
+        device=dev,
+    )
     backbone.eval()
     if args.grad_checkpoint_backbone and hasattr(backbone, "gradient_checkpointing_enable"):
         try:
@@ -1714,6 +1776,7 @@ def main() -> int:
             media_dir=args.media_dir,
             state_dir=state_dir,
             ce_chunk_size=max(32, int(args.ce_chunk_size)),
+            batch_size=max(0, int(args.omni_batch_size)),
         )
 
     # Train Native4MContextModule on live 4,194,304-position Needle-in-4M Multimodal Retrieval!
@@ -1733,6 +1796,10 @@ def main() -> int:
         include_full_backbone=include_full,
         export_nvfp4_cortical=True,
     )
+
+    # Disable training gradient checkpointing before KV-cached inference verification!
+    if hasattr(backbone, "gradient_checkpointing_disable"):
+        backbone.gradient_checkpointing_disable()
 
     # Cold-reload proof + live simultaneous Vision + Audio + 3D + Text `generate_omni` on UNSEEN frozen_eval sample!
     all_ev = [

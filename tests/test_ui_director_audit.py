@@ -59,7 +59,7 @@ def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
     html_part, js_part = txt.split("<script>", 1)
 
     symbols = set(re.findall(r'<symbol id="i-([^"]+)"', html_part))
-    assert len(symbols) >= 35
+    assert len(symbols) >= 34
 
     used_icons = set(re.findall(r'href="#i-([^"]+)"', html_part))
     used_icons |= set(re.findall(r"icon\(['\"]([a-z0-9_-]+)['\"]", js_part))
@@ -75,12 +75,57 @@ def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
     assert missing == [], f"Referenced SVG symbols not defined in #sprite: {missing}"
     assert unused == [], f"Unused SVG symbols in #sprite: {unused}"
 
-    # Key navigation chrome carries crisp inline SVG icons
+    # Key navigation chrome carries crisp inline SVG icons; top-bar HELIX brand has NO icon next to it
     assert 'id="navToggle"' in html_part and '#i-sidebar' in html_part
     assert 'id="menuBtn"' in html_part and '#i-menu' in html_part
     assert 'id="micon"' in html_part and 'id="mpopout"' in html_part
+    m_brand = re.search(r'<button[^>]*id="brand"[^>]*>(.*?)</button>', html_part, re.S)
+    assert m_brand is not None and "<svg" not in m_brand.group(1)
+    assert '<template id="dnaMark">' in html_part and "dnaMark()" in js_part
     assert "if (spec.icon) item.append(icon(spec.icon));" in js_part
     assert "if (item.ic) button.append(icon(item.ic));" in js_part
+
+
+def test_wave2_uncapped_max_tokens_minimal_home_and_web_search_toggle() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Regression A fixed: text_max_tokens is unset/auto by default (never silently 2048)
+    assert "text_max_tokens:''" in js_part
+    assert 'id="omniTextMaxTokens"' in html_part and 'placeholder="Auto (uncapped)"' in html_part
+    assert "['omniTextMaxTokens','text_max_tokens','optint']" in js_part
+    assert "omni_planner:{" in js_part
+
+    # Execute buildOmniPayload() under Node to prove default omits text_max_tokens and explicit positive sets it
+    node = shutil.which("node")
+    if node:
+        harness = """
+const assert = require('node:assert/strict');
+const prefs = {temperature:'', thinking:'', omniControls:''};
+const wantsThinking = () => prefs.thinking !== 'false';
+""" + re.search(r"const OMNI_DEFAULTS = \{.*?\nfunction buildOmniPayload\(\) \{.*?\n\}", js_part, re.S).group(0) + """
+const d = buildOmniPayload();
+assert.equal('text_max_tokens' in d, false, 'default buildOmniPayload must omit text_max_tokens');
+prefs.omniControls = JSON.stringify({text_max_tokens: 0});
+assert.equal('text_max_tokens' in buildOmniPayload(), false, '0 must omit text_max_tokens');
+prefs.omniControls = JSON.stringify({text_max_tokens: 4096});
+assert.equal(buildOmniPayload().text_max_tokens, 4096, 'explicit cap must pass through');
+"""
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+    # 2. Home-page flavor text and composer shortcut hint removed
+    for forbidden in (
+        'id="heroKicker"', 'id="heroSub"', 'id="suggest"', 'id="keyHint"',
+        "Self-hosted intelligence", "Sign in to start.", "Enter to send", "What can you do?",
+    ):
+        assert forbidden not in txt, f"Unexpected home flavor text still present: {forbidden}"
+
+    # 3. Composer Web Search toggle wired cleanly and synced with Settings
+    assert 'id="webBtn"' in html_part and '#i-globe' in html_part
+    assert 'id="prefWeb"' in html_part
+    assert "if (features.web_search) payload.web_search = wantsWeb();" in js_part
+    assert "$('webBtn').hidden = !features.web_search;" in js_part
 
 
 def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:

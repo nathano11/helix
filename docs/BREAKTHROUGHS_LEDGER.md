@@ -90,7 +90,7 @@
   from qwen_learning.blackwell_triton_train_kernels import TritonExactAdjointWYDeltaNet
 
   loss = chunked_cross_entropy(hidden, lm_head.weight, labels, shift_labels=True, prefer_triton=True)
-  model_qat = convert_linear_to_e8_ste(model, mode="e8_1p6bit", learn_so8=True)
+  n_converted = convert_linear_to_e8_ste(model, cayley_rank=8, use_local_so8=True)  # mutates in-place, returns int
   ```
 
 #### 4. Entropy-Adaptive MoE & Zero-MMAP Streaming Compressor (`ec0b787`, `c9f7b09`)

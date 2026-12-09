@@ -61,36 +61,54 @@ from .leech24_tans_codec import (
 VERSION = "helix-fractal-kv-100m-v1"
 _E8_K_SHIFT = 0.25
 
-# Cached per-device float32 decode constants (bit-identical to `_triton_e8_kv_flash_decode_impl`!)
+# Cached per-device float32 decode, POPCNT LUT, and sign-pack constants (zero per-call Python allocations!)
 _F32_DEC_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_POPCNT_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_SIGN_WEIGHTS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_cached_popcnt_lut(device: torch.device) -> torch.Tensor:
+    lut = _POPCNT_LUT_CACHE.get(device)
+    if lut is None:
+        lut = _byte_popcnt_lut(device)
+        _POPCNT_LUT_CACHE[device] = lut
+    return lut
+
+
+def _fast_pack_sign_bits_u8(x: torch.Tensor) -> torch.Tensor:
+    """Bit-exact cached-weight replacement for `pack_sign_bits_u8` (zero per-call weight allocation!)."""
+    w = _SIGN_WEIGHTS_CACHE.get(x.device)
+    if w is None:
+        w = torch.tensor((1, 2, 4, 8, 16, 32, 64, 128), dtype=torch.uint8, device=x.device)
+        _SIGN_WEIGHTS_CACHE[x.device] = w
+    bits = (x >= 0.0).to(torch.uint8).reshape(*x.shape[:-1], x.shape[-1] // 8, 8)
+    return (bits * w).sum(dim=-1, dtype=torch.uint8).contiguous()
 
 
 def _get_e8_f32_decode_consts(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     pair = _F32_DEC_CACHE.get(device)
     if pair is None:
         eps = torch.tensor(_VORONOI_TIE_EPS, dtype=torch.float32, device=device)
+        # 243 x 5 exact float32 base-3 unpack LUT (4.8 KB — eliminates int32 div + mod + cast!)
+        vals = torch.arange(243, dtype=torch.int32, device=device)
         divs = torch.tensor((1, 3, 9, 27, 81), dtype=torch.int32, device=device)
-        pair = (eps, divs)
+        trit5_lut = ((vals.unsqueeze(-1) // divs) % 3).to(torch.float32).contiguous()
+        pair = (eps, trit5_lut)
         _F32_DEC_CACHE[device] = pair
     return pair
 
 
 def _fast_unpack_k_e8_1p6bit(k_trits: torch.Tensor, k_scales: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """Bit-exact float32 `E8/(3*E8)` Voronoi Key unpack (`0.0` max abs diff vs `unpack_k_e8_1p6bit`, batched D8!)."""
-    eps, divs = _get_e8_f32_decode_consts(k_trits.device)
+    """Bit-exact float32 `E8/(3*E8)` Voronoi Key unpack (`0.0` max abs diff vs `unpack_k_e8_1p6bit`, LUT-243 + batched D8!)."""
+    eps, trit5_lut = _get_e8_f32_decode_consts(k_trits.device)
     lead = k_trits.shape[:-1]
-    tr = ((k_trits.to(torch.int32).unsqueeze(-1) // divs) % 3).reshape(*lead, -1)[..., :head_dim]
-    kf = tr.reshape(-1, 8).to(torch.float32)
+    kf = trit5_lut[k_trits.to(torch.long)].reshape(*lead, -1)[..., :head_dim].reshape(-1, 8)
     k7h = 0.5 * kf[:, 7:8]
-    z = torch.cat(
-        [
-            2.0 * kf[:, 0:1] - kf[:, 1:2] + k7h,
-            kf[:, 1:6] - kf[:, 2:7] + k7h,
-            kf[:, 6:7] + k7h,
-            k7h,
-        ],
-        dim=-1,
-    )
+    z = torch.empty_like(kf)
+    z[:, 0] = 2.0 * kf[:, 0] - kf[:, 1] + k7h[:, 0]
+    z[:, 1:6] = kf[:, 1:6] - kf[:, 2:7] + k7h
+    z[:, 6] = kf[:, 6] + k7h[:, 0]
+    z[:, 7] = k7h[:, 0]
     # Single batched Conway-Sloane E8 = D8 U (D8 + 0.5) snap (1 kernel pass instead of 2!)
     u = (z + eps) * (1.0 / 3.0)
     u2 = torch.stack((u, u - 0.5), dim=0)  # (2, N, 8)
@@ -359,9 +377,9 @@ def fractal_l2_xnor_score(
         )
         return out, "triton_cuda"
 
-    lut = _byte_popcnt_lut(q_signs_u8.device)
+    lut = _get_cached_popcnt_lut(q_signs_u8.device)
     q_grp = q_signs_u8.view(h_kv, int(gqa_group), 1, d_bytes)
-    xor_b = torch.bitwise_xor(q_grp, l2_signs_u8.unsqueeze(1)).to(torch.int32)
+    xor_b = torch.bitwise_xor(q_grp, l2_signs_u8.unsqueeze(1)).to(torch.long)
     hamming = lut[xor_b].sum(dim=-1, dtype=torch.int32)
     return (d - hamming).reshape(h_q, n_blk), "pytorch_lut256"
 
@@ -934,25 +952,35 @@ class FractalLambda24KVPyramid:
             self._l2_signs_chunks = [self._l2_signs_cat]
         return self._l2_signs_cat
 
-    def _get_l2_centroids_for_pages(self, page_ids: list[int]) -> dict[int, torch.Tensor]:
-        """Decompress ONLY the `Lambda_24-tANS` L2 tiles needed for XNOR-selected candidate `page_ids`!"""
+    def _get_l2_centroids_slab(self, uniq_cand_t: torch.Tensor) -> torch.Tensor:
+        """Vectorized gather of ONLY the `Lambda_24-tANS` L2 centroids for `uniq_cand_t` (zero 48-way stack!)."""
         tile_sz = self.cfg.l2_leech_tile_blocks
         n_flushed = sum(self._l2_tile_counts)
-        out: dict[int, torch.Tensor] = {}
-        needed_tiles: dict[int, list[tuple[int, int]]] = {}
-        for pid in page_ids:
+        u_len = int(uniq_cand_t.numel())
+        out = torch.empty((self.cfg.num_kv_heads, u_len, self.cfg.head_dim), dtype=torch.float32, device=self.device)
+        pids = uniq_cand_t.tolist()
+
+        needed_tiles: dict[int, tuple[list[int], list[int]]] = {}
+        pend_dst: list[int] = []
+        pend_src: list[int] = []
+        for dst_i, pid in enumerate(pids):
             if pid >= n_flushed:
                 local_i = pid - n_flushed
                 if 0 <= local_i < len(self._l2_pending_centroids):
-                    out[pid] = self._l2_pending_centroids[local_i]
+                    pend_dst.append(dst_i)
+                    pend_src.append(local_i)
             else:
                 tid = pid // tile_sz
-                local_i = pid - tid * tile_sz
-                needed_tiles.setdefault(tid, []).append((pid, local_i))
+                entry = needed_tiles.get(tid)
+                if entry is None:
+                    needed_tiles[tid] = ([dst_i], [pid - tid * tile_sz])
+                else:
+                    entry[0].append(dst_i)
+                    entry[1].append(pid - tid * tile_sz)
 
-        for tid, items in needed_tiles.items():
-            if tid in self._l2_decoded_tile_cache:
-                tile_t = self._l2_decoded_tile_cache[tid]
+        for tid, (dst_list, src_list) in needed_tiles.items():
+            tile_t = self._l2_decoded_tile_cache.get(tid)
+            if tile_t is not None:
                 self._l2_decoded_tile_cache.move_to_end(tid)
             else:
                 pkg = self._l2_leech_tiles[tid]
@@ -963,8 +991,11 @@ class FractalLambda24KVPyramid:
                 self._l2_decoded_tile_cache[tid] = tile_t
                 if len(self._l2_decoded_tile_cache) > self._l2_decoded_cache_max:
                     self._l2_decoded_tile_cache.popitem(last=False)
-            for pid, local_i in items:
-                out[pid] = tile_t[:, local_i, :]
+            out[:, dst_list, :] = tile_t[:, src_list, :]
+
+        if pend_dst:
+            pend_mat = torch.stack(self._l2_pending_centroids, dim=1)
+            out[:, pend_dst, :] = pend_mat[:, pend_src, :]
         return out
 
     @torch.no_grad()
@@ -992,9 +1023,9 @@ class FractalLambda24KVPyramid:
         dev = self.device
         inv_sqrt_d = 1.0 / math.sqrt(float(d))
 
-        # 0. Single forward FWHT on query + 1-bit sign pack
+        # 0. Single forward FWHT on query + cached-weight 1-bit sign pack
         q_rot = fwht_torch(q_2d.to(device=dev, dtype=torch.float32))
-        q_signs = pack_sign_bits_u8(q_rot)
+        q_signs = _fast_pack_sign_bits_u8(q_rot)
 
         hot_kt = torch.cat(self._hot_k_trits, dim=1) if len(self._hot_k_trits) > 1 else self._hot_k_trits[0]
         hot_ks = torch.cat(self._hot_k_scales, dim=1) if len(self._hot_k_scales) > 1 else self._hot_k_scales[0]
@@ -1033,14 +1064,12 @@ class FractalLambda24KVPyramid:
             )
             _, cand_l2_idx = torch.topk(l2_xnor_scores, k=k_l2_xnor, dim=-1, largest=True, sorted=False)
 
-            # --- Stage 2: Level L2 `Lambda_24-tANS` Centroid Fine Refine (vectorized zero-Python-loop gather!) ---
+            # --- Stage 2: Level L2 `Lambda_24-tANS` Centroid Fine Refine (vectorized zero-stack gather!) ---
             uniq_cand_t, cand_local = torch.unique(cand_l2_idx, return_inverse=True)
-            uniq_cand = uniq_cand_t.tolist()
-            l2_cent_map = self._get_l2_centroids_for_pages(uniq_cand)
-            l2_cent_slab = torch.stack([l2_cent_map[pid] for pid in uniq_cand], dim=1)  # (H_kv, U, D)
+            l2_cent_slab = self._get_l2_centroids_slab(uniq_cand_t)  # (H_kv, U, D)
 
             q_grp = q_rot.view(h_kv, gqa, d)
-            l2_dots = torch.einsum("hgd,hud->hgu", q_grp, l2_cent_slab).reshape(h_q, len(uniq_cand)) * inv_sqrt_d
+            l2_dots = torch.bmm(q_grp, l2_cent_slab.transpose(1, 2)).reshape(h_q, int(uniq_cand_t.numel())) * inv_sqrt_d
             cand_dots = torch.gather(l2_dots, dim=1, index=cand_local)
             _, top_l2_pos = torch.topk(cand_dots, k=k_l2_use, dim=-1, largest=True, sorted=False)
             top_l2_pages = torch.gather(cand_l2_idx, dim=1, index=top_l2_pos)  # (H_q, k_l2_use)
@@ -1064,7 +1093,6 @@ class FractalLambda24KVPyramid:
                 p_ks_list: list[torch.Tensor] = []
                 p_vc_list: list[torch.Tensor] = []
                 p_vs_list: list[torch.Tensor] = []
-                paged_global_ids: list[int] = []
 
                 for pid in paged_page_ids:
                     kt_p, ks_p, vc_p, vs_p, l1s_p = nvme_pages[pid]
@@ -1072,7 +1100,6 @@ class FractalLambda24KVPyramid:
                     p_ks_list.append(ks_p)
                     p_vc_list.append(vc_p)
                     p_vs_list.append(vs_p)
-                    paged_global_ids.extend(range(pid * l2_blk, (pid + 1) * l2_blk))
                     l1_sign_slabs.append(l1s_p)
 
                     warm_entry = self._l1_warm_lru.get(pid)
@@ -1090,7 +1117,7 @@ class FractalLambda24KVPyramid:
                 if all_warm_fp16 and l1_fp16_slabs:
                     l1_cat = torch.cat(l1_fp16_slabs, dim=1)  # (H_kv, P*16, D)
                     n_l1_avail = int(l1_cat.shape[1])
-                    l1_scores = torch.einsum("hgd,hmd->hgm", q_grp, l1_cat).reshape(h_q, n_l1_avail) * inv_sqrt_d
+                    l1_scores = torch.bmm(q_grp, l1_cat.transpose(1, 2)).reshape(h_q, n_l1_avail) * inv_sqrt_d
                 else:
                     l1_signs_cat = torch.cat(l1_sign_slabs, dim=1)  # (H_kv, P*16, D//8)
                     n_l1_avail = int(l1_signs_cat.shape[1])
@@ -1100,7 +1127,7 @@ class FractalLambda24KVPyramid:
                 eff_k_l1 = min(n_l1_avail, max(1, k_l1_use))
                 _, top_l1_ids = torch.topk(l1_scores, k=eff_k_l1, dim=-1, largest=True, sorted=False)  # (H_q, eff_k_l1)
 
-                # Expand selected L1 micro-blocks -> ONLY decode the tiny unique subset of exact E8-1.6bit keys!
+                # Expand selected L1 micro-blocks -> ONE single batched E8 unpack across per-KV-head unique tokens!
                 sub_offs = torch.arange(l1_blk, device=dev, dtype=torch.long)
                 cand_tok_buf = (top_l1_ids.unsqueeze(-1) * l1_blk + sub_offs.view(1, 1, l1_blk)).reshape(h_q, eff_k_l1 * l1_blk)
 
@@ -1108,27 +1135,49 @@ class FractalLambda24KVPyramid:
                 p_ks_all = torch.cat(p_ks_list, dim=1)
                 p_vc_all = torch.cat(p_vc_list, dim=1)
                 p_vs_all = torch.cat(p_vs_list, dim=1)
-                glob_t = torch.tensor(paged_global_ids, dtype=torch.long, device=dev)
+                pid_t = torch.tensor(paged_page_ids, dtype=torch.long, device=dev)
+                glob_t = (pid_t.unsqueeze(1) * l2_blk + torch.arange(l2_blk, device=dev, dtype=torch.long).unsqueeze(0)).reshape(-1)
 
-                # Deduplicate across GQA heads so every candidate token is unpacked ONCE (50x fewer E8 decodes!)
-                uniq_cand_buf, inv_cand = torch.unique(cand_tok_buf, return_inverse=True)  # (U_tok,), (H_q, M_cand)
-                dist_kt_u = p_kt_all[:, uniq_cand_buf].contiguous()
-                dist_ks_u = p_ks_all[:, uniq_cand_buf].contiguous()
-                dist_vc_u = p_vc_all[:, uniq_cand_buf].contiguous()
-                dist_vs_u = p_vs_all[:, uniq_cand_buf].contiguous()
-                dist_kf_u = _fast_unpack_k_e8_1p6bit(dist_kt_u, dist_ks_u, d)           # (H_kv, U_tok, D)
-                dist_vf_u = unpack_v_e8_phi_shell(dist_vc_u, dist_vs_u, self.v_codebook)  # (H_kv, U_tok, D)
+                m_cand = int(cand_tok_buf.shape[1])
+                eff_b = min(m_cand, b_dist)
+                per_kv_u: list[torch.Tensor] = []
+                per_kv_inv: list[torch.Tensor] = []
+                per_kv_cb: list[torch.Tensor] = []
+                max_u = 0
+                for kv_i in range(h_kv):
+                    q_lo = kv_i * gqa
+                    cb_g = cand_tok_buf[q_lo : q_lo + gqa]
+                    u_g, inv_g = torch.unique(cb_g, return_inverse=True)
+                    u_n = int(u_g.numel())
+                    if u_n > max_u:
+                        max_u = u_n
+                    per_kv_u.append(u_g)
+                    per_kv_inv.append(inv_g)
+                    per_kv_cb.append(cb_g)
 
-                # Exact token-level dot product inside Hadamard domain (masking out already-attended sinks!)
-                u_scores = torch.einsum("hgd,hud->hgu", q_grp, dist_kf_u).reshape(h_q, int(uniq_cand_buf.numel())) * inv_sqrt_d
-                tok_scores = torch.gather(u_scores, dim=1, index=inv_cand)
+                # Gather unique per-KV-head packed slabs -> ONE batched _fast_unpack_k_e8_1p6bit & unpack_v call!
+                dist_kt_u = torch.zeros((h_kv, max_u, self.cfg.e8_k_bytes), dtype=torch.uint8, device=dev)
+                dist_ks_u = torch.zeros((h_kv, max_u, 1), dtype=torch.float16, device=dev)
+                dist_vc_u = torch.zeros((h_kv, max_u, self.cfg.e8_v_bytes), dtype=torch.uint8, device=dev)
+                dist_vs_u = torch.zeros((h_kv, max_u, 1), dtype=torch.float16, device=dev)
+                for kv_i in range(h_kv):
+                    u_g = per_kv_u[kv_i]
+                    u_n = int(u_g.numel())
+                    dist_kt_u[kv_i, :u_n] = p_kt_all[kv_i, u_g]
+                    dist_ks_u[kv_i, :u_n] = p_ks_all[kv_i, u_g]
+                    dist_vc_u[kv_i, :u_n] = p_vc_all[kv_i, u_g]
+                    dist_vs_u[kv_i, :u_n] = p_vs_all[kv_i, u_g]
+
+                dist_kf_u = _fast_unpack_k_e8_1p6bit(dist_kt_u, dist_ks_u, d)           # (H_kv, max_u, D)
+                dist_vf_u = unpack_v_e8_phi_shell(dist_vc_u, dist_vs_u, self.v_codebook)  # (H_kv, max_u, D)
+
+                u_scores = torch.bmm(q_grp, dist_kf_u.transpose(1, 2)).reshape(h_q, max_u) * inv_sqrt_d
+                inv_all = torch.cat(per_kv_inv, dim=0)                                  # (H_q, m_cand)
+                tok_scores = torch.gather(u_scores, dim=1, index=inv_all)
                 if n_sinks_excl > 0:
-                    cand_glob = glob_t[cand_tok_buf]
-                    tok_scores = torch.where(cand_glob < n_sinks_excl, torch.full_like(tok_scores, -1e9), tok_scores)
-
-                eff_b = min(int(cand_tok_buf.shape[1]), b_dist)
+                    tok_scores = torch.where(glob_t[cand_tok_buf] < n_sinks_excl, torch.full_like(tok_scores, -1e9), tok_scores)
                 _, top_b_pos = torch.topk(tok_scores, k=eff_b, dim=-1, largest=True, sorted=False)
-                sel_dist_local = torch.gather(inv_cand, dim=1, index=top_b_pos)          # indices into dist_*_u!
+                sel_dist_local = torch.gather(inv_all, dim=1, index=top_b_pos)
                 sel_dist_buf = torch.gather(cand_tok_buf, dim=1, index=top_b_pos)
                 selected_distant_global_ids = glob_t[sel_dist_buf].tolist()
 

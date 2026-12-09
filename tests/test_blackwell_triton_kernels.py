@@ -29,10 +29,12 @@ from qwen_learning.blackwell_triton_kernels import (
     main as cli_main,
     run_kernel_benchmark,
     triton_bitnet158_lut243_gemv,
+    triton_fwht_e8_gemv,
     triton_fwht_nvfp4_lorc_gemv,
     triton_hierarchical_xnor_k4v2_flash_decode,
     triton_signed_fwht,
 )
+from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, _blocked_fwht
 from qwen_learning.pass10_impossible_shatter import HadamardTernaryBitNet158
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -352,3 +354,86 @@ def test_cuda_triton_live_parity_on_spark_gb10() -> None:
     assert tel_full["hierarchical_used"] is True
     assert tel_full["triton_xnor_used"] is True
     assert tel_full["triton_flash_decode_used"] is True
+
+
+def test_blocked_signed_fwht_zero_pad_llm_widths() -> None:
+    torch.manual_seed(801)
+    # Native zero-pad LLM widths: 192 (blk=64), 1536, 5120, 7168, 18432 (blk=256)
+    for width, blk in ((192, 64), (1536, 256), (5120, 256), (7168, 256), (18432, 256)):
+        x = torch.randn((2, width), dtype=torch.float32)
+        signs_full = torch.randint(0, 2, (width,), dtype=torch.float32) * 2.0 - 1.0
+        y_fwd = triton_signed_fwht(x, signs=signs_full, block_size=blk, inverse=False, force_torch=True)
+        y_ref = _blocked_fwht(x, block_h=blk, signs=signs_full, inverse=False)
+        assert float((y_fwd - y_ref).abs().max().item()) < 1e-5
+
+        x_rt = triton_signed_fwht(y_fwd, signs=signs_full, block_size=blk, inverse=True, force_torch=True)
+        assert float((x_rt - x).abs().max().item()) < 1e-5
+
+    # Per-block broadcast signs of shape (block_size,) also round-trip cleanly
+    x_b = torch.randn((3, 1536), dtype=torch.float32)
+    signs_blk = torch.randint(0, 2, (256,), dtype=torch.float32) * 2.0 - 1.0
+    yb = triton_signed_fwht(x_b, signs=signs_blk, block_size=256, inverse=False, force_torch=True)
+    xb_rt = triton_signed_fwht(yb, signs=signs_blk, block_size=256, inverse=True, force_torch=True)
+    assert float((xb_rt - x_b).abs().max().item()) < 1e-5
+
+    with pytest.raises(ValueError, match="divisible"):
+        triton_signed_fwht(torch.randn(2, 300), block_size=256)
+
+
+def test_triton_fwht_e8_gemv_exact_parity_all_modes_and_ast() -> None:
+    import ast
+
+    torch.manual_seed(802)
+    # Test zero-pad non-power-of-2 width 192 AND non-multiple-of-8 width 130 across all 3 E8 modes
+    for m, n in ((96, 192), (72, 130)):
+        w = torch.randn((m, n), dtype=torch.float32) * 0.05
+        act = torch.randn((32, n), dtype=torch.float32)
+        act[:, :4] *= 5.0
+        bias = torch.randn((m,), dtype=torch.float32) * 0.01
+        x1 = torch.randn((n,), dtype=torch.float32)
+        x3 = torch.randn((2, 3, n), dtype=torch.float32)
+
+        for mode in ("e8_2bit", "e8_1p6bit", "e8_1bit"):
+            pkg = ActivationWeightedE8Compressor.compress(
+                w,
+                mode=mode,
+                tower_rank=8,
+                activations=act,
+                use_so8_alignment=(mode == "e8_2bit"),
+                cubic_gamma=0.03 if mode != "e8_1bit" else 0.02,
+                orbit_radii="auto" if mode == "e8_1bit" else None,
+                dual_lattice_mode="e8_1bit" if (mode == "e8_1bit" and n == 192) else None,
+                seed=2026,
+            )
+            w_deq = ActivationWeightedE8Compressor.dequantize(pkg, backend="pytorch")
+
+            y1_fused = triton_fwht_e8_gemv(x1, pkg, bias=bias, force_torch=True)
+            y1_ref = F.linear(x1, w_deq, bias)
+            assert y1_fused.shape == (m,)
+            assert float((y1_fused - y1_ref).abs().max().item()) < 1e-4
+
+            y3_fused = triton_fwht_e8_gemv(x3, pkg, bias=bias, force_torch=True)
+            y3_ref = F.linear(x3, w_deq, bias)
+            assert y3_fused.shape == (2, 3, m)
+            assert float((y3_fused - y3_ref).abs().max().item()) < 1e-4
+
+            # ActivationWeightedE8Compressor.linear_forward routes through triton_fwht_e8_gemv
+            y3_lf = ActivationWeightedE8Compressor.linear_forward(x3, pkg, bias=bias, backend="pytorch")
+            assert float((y3_lf - y3_ref).abs().max().item()) < 1e-4
+
+    # Verify all Sprint 3 Triton kernels are defined cleanly in blackwell_triton_kernels.py
+    tree = ast.parse((REPO_ROOT / "qwen_learning" / "blackwell_triton_kernels.py").read_text(encoding="utf-8"))
+    jit_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and any(isinstance(d, ast.Attribute) and d.attr == "jit" for d in node.decorator_list)
+    }
+    for req in (
+        "_triton_blocked_signed_fwht_kernel",
+        "_triton_e8_2bit_gemv_kernel",
+        "_triton_e8_1p6bit_gemv_kernel",
+        "_triton_e8_1bit_gemv_kernel",
+    ):
+        assert req in jit_names, f"Missing Triton kernel {req}"
+

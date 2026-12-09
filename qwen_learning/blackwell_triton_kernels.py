@@ -108,6 +108,8 @@ if hasattr(torch, "float8_e4m3fn"):
     _TORCH_TO_TRITON_DTYPE[torch.float8_e4m3fn] = "*fp8e4nv"
 if hasattr(torch, "float8_e5m2"):
     _TORCH_TO_TRITON_DTYPE[torch.float8_e5m2] = "*fp8e5"
+if hasattr(torch, "uint16"):
+    _TORCH_TO_TRITON_DTYPE[torch.uint16] = "*u16"
 if hasattr(torch, "uint32"):
     _TORCH_TO_TRITON_DTYPE[torch.uint32] = "*u32"
 if hasattr(torch, "uint64"):
@@ -850,6 +852,274 @@ if TRITON_AVAILABLE:
             v_full = v_full * inv_sqrt_d
         tl.store(out_ptr + pid_h * HEAD_DIM + tl.arange(0, HEAD_DIM), v_full)
 
+    @triton.jit
+    def _triton_blocked_signed_fwht_kernel(
+        x_ptr,
+        signs_ptr,
+        out_ptr,
+        stride_xb,
+        stride_ob,
+        n_blocks,
+        sign_stride_blk,
+        HAS_SIGNS: tl.constexpr,
+        INVERSE: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        LOG2_B: tl.constexpr,
+        INV_SQRT_B: tl.constexpr,
+    ):
+        """Blocked in-register constant-geometry Pease FWHT (zero-pad for 1536, 5120, 7168, 18432!)."""
+        pid_row = tl.program_id(0)
+        pid_blk = tl.program_id(1)
+        offs = tl.arange(0, BLOCK_H)
+        blk_off = pid_blk * BLOCK_H + offs
+        v = tl.load(x_ptr + pid_row * stride_xb + blk_off).to(tl.float32)
+        if HAS_SIGNS and not INVERSE:
+            s = tl.load(signs_ptr + pid_blk * sign_stride_blk + offs).to(tl.float32)
+            v = v * s
+        for _ in tl.static_range(0, LOG2_B):
+            v2 = tl.reshape(v, (BLOCK_H // 2, 2))
+            a, b = tl.split(v2)
+            v = tl.reshape(tl.trans(tl.join(a + b, a - b)), (BLOCK_H,))
+        v = v * INV_SQRT_B
+        if HAS_SIGNS and INVERSE:
+            s = tl.load(signs_ptr + pid_blk * sign_stride_blk + offs).to(tl.float32)
+            v = v * s
+        tl.store(out_ptr + pid_row * stride_ob + blk_off, v)
+
+    @triton.jit
+    def _triton_e8_d8_snap(x, offs_8):
+        """Exact Conway-Sloane O(1) D8 nearest-point snap on a `(BLOCK_M, 8)` register tile."""
+        f = tl.floor(x + 0.5)
+        diff = x - f
+        parity = (tl.sum(f.to(tl.int32), axis=1) & 1) != 0
+        worst_idx = tl.argmax(tl.abs(diff), axis=1)
+        is_worst = offs_8[None, :] == worst_idx[:, None]
+        step = tl.where(diff >= 0.0, 1.0, -1.0)
+        return tl.where(parity[:, None] & is_worst, f + step, f)
+
+    @triton.jit
+    def _triton_e8_voronoi_snap_inline(z, offs_8, INV_MOD: tl.constexpr, MOD_F: tl.constexpr):
+        """Exact prime-tie-broken Conway-Sloane Voronoi projection `z - M * Phi_E8((z + eps) / M)`."""
+        eps = tl.where(
+            offs_8 == 0, 1.1e-5,
+            tl.where(offs_8 == 1, 2.3e-5,
+            tl.where(offs_8 == 2, 3.7e-5,
+            tl.where(offs_8 == 3, 5.3e-5,
+            tl.where(offs_8 == 4, 7.1e-5,
+            tl.where(offs_8 == 5, 8.9e-5,
+            tl.where(offs_8 == 6, 10.7e-5, 13.1e-5))))))
+        )[None, :]
+        q_in = (z + eps) * INV_MOD
+        c0 = _triton_e8_d8_snap(q_in, offs_8)
+        c1 = _triton_e8_d8_snap(q_in - 0.5, offs_8) + 0.5
+        d0 = tl.sum((q_in - c0) * (q_in - c0), axis=1)
+        d1 = tl.sum((q_in - c1) * (q_in - c1), axis=1)
+        q_e8 = tl.where((d0 <= d1)[:, None], c0, c1)
+        return z - MOD_F * q_e8
+
+    @triton.jit
+    def _triton_e8_2bit_gemv_kernel(
+        codes_ptr,        # (M, B_per_row) uint16/int16
+        row_scales_ptr,   # (M,) fp16/fp32
+        x_rot_ptr,        # (B, N_pad) float32 (already preconditioned + blocked-FWHT + SO(8) rotated!)
+        u_tower_ptr,      # (M, R) bf16/fp32 (dummy if not HAS_TOWER)
+        z_tower_ptr,      # (B, R) float32 = x @ V^T (dummy if not HAS_TOWER)
+        bias_ptr,         # (M,) float32 (dummy if not HAS_BIAS)
+        y_ptr,            # (B, M) float32
+        M,
+        b_per_row,
+        R,
+        shift_val,
+        cubic_gamma,
+        stride_cm,
+        stride_xb,
+        stride_um,
+        stride_zb,
+        stride_yb,
+        BLOCK_M: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_TOWER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """Fused register-only ZERO-LUT `e8_2bit` (`k @ G - 4*Phi_E8`) GEMV + BF16 tower epilogue (zero HBM W!)."""
+        pid_m = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        offs_8 = tl.arange(0, 8)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for v in range(0, b_per_row):
+            code16 = tl.load(
+                codes_ptr + offs_m * stride_cm + v,
+                mask=mask_m,
+                other=0,
+            ).to(tl.int32) & 0xFFFF
+            k_cur = ((code16[:, None] >> (2 * offs_8[None, :])) & 3).to(tl.float32)
+            k_next = ((code16[:, None] >> (2 * tl.minimum(offs_8[None, :] + 1, 7))) & 3).to(tl.float32)
+            k7 = ((code16 >> 14) & 3).to(tl.float32)[:, None]
+
+            z = tl.where(
+                offs_8[None, :] == 0,
+                2.0 * k_cur - k_next,
+                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+            ) + 0.5 * k7
+            c_vor = _triton_e8_voronoi_snap_inline(z, offs_8, 0.25, 4.0) + shift_val
+            if HAS_CUBIC:
+                c_vor = c_vor * (1.0 + cubic_gamma * c_vor * c_vor)
+            x8 = tl.load(x_rot_ptr + pid_b * stride_xb + v * 8 + offs_8).to(tl.float32)
+            acc += tl.sum(c_vor * x8[None, :], axis=1)
+
+        r_scale = tl.load(row_scales_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * r_scale
+        if HAS_TOWER:
+            offs_r = tl.arange(0, BLOCK_R)
+            mask_r = offs_r < R
+            z_vec = tl.load(z_tower_ptr + pid_b * stride_zb + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+            u_tile = tl.load(
+                u_tower_ptr + offs_m[:, None] * stride_um + offs_r[None, :],
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(u_tile * z_vec[None, :], axis=1)
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_b * stride_yb + offs_m, acc, mask=mask_m)
+
+    @triton.jit
+    def _triton_e8_1p6bit_gemv_kernel(
+        packed_b3_ptr,    # flat uint8 stream (5 trits/byte across M * B_per_row * 8 trits)
+        row_scales_ptr,   # (M,) fp16/fp32
+        x_rot_ptr,        # (B, N_pad) float32
+        u_tower_ptr,      # (M, R) bf16/fp32
+        z_tower_ptr,      # (B, R) float32
+        bias_ptr,         # (M,) float32
+        y_ptr,            # (B, M) float32
+        M,
+        b_per_row,
+        R,
+        shift_val,
+        cubic_gamma,
+        stride_xb,
+        stride_um,
+        stride_zb,
+        stride_yb,
+        BLOCK_M: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_TOWER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """Fused register-only ZERO-LUT `e8_1p6bit` (5 trits/byte + `k @ G - 3*Phi_E8`) GEMV + tower epilogue."""
+        pid_m = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        offs_8 = tl.arange(0, 8)
+        offs_next = tl.minimum(offs_8 + 1, 7)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for v in range(0, b_per_row):
+            base_t = (offs_m.to(tl.int64) * b_per_row + v) * 8
+            t_cur = base_t[:, None] + offs_8[None, :]
+            b_cur = t_cur // 5
+            s_cur = (t_cur - b_cur * 5).to(tl.int32)
+            p_cur = tl.where(s_cur == 0, 1, tl.where(s_cur == 1, 3, tl.where(s_cur == 2, 9, tl.where(s_cur == 3, 27, 81))))
+            k_cur = ((tl.load(packed_b3_ptr + b_cur, mask=mask_m[:, None], other=0).to(tl.int32) // p_cur) % 3).to(tl.float32)
+
+            t_nxt = base_t[:, None] + offs_next[None, :]
+            b_nxt = t_nxt // 5
+            s_nxt = (t_nxt - b_nxt * 5).to(tl.int32)
+            p_nxt = tl.where(s_nxt == 0, 1, tl.where(s_nxt == 1, 3, tl.where(s_nxt == 2, 9, tl.where(s_nxt == 3, 27, 81))))
+            k_next = ((tl.load(packed_b3_ptr + b_nxt, mask=mask_m[:, None], other=0).to(tl.int32) // p_nxt) % 3).to(tl.float32)
+
+            t_k7 = base_t + 7
+            b_k7 = t_k7 // 5
+            s_k7 = (t_k7 - b_k7 * 5).to(tl.int32)
+            p_k7 = tl.where(s_k7 == 0, 1, tl.where(s_k7 == 1, 3, tl.where(s_k7 == 2, 9, tl.where(s_k7 == 3, 27, 81))))
+            k7 = ((tl.load(packed_b3_ptr + b_k7, mask=mask_m, other=0).to(tl.int32) // p_k7) % 3).to(tl.float32)[:, None]
+
+            z = tl.where(
+                offs_8[None, :] == 0,
+                2.0 * k_cur - k_next,
+                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+            ) + 0.5 * k7
+            c_vor = _triton_e8_voronoi_snap_inline(z, offs_8, 1.0 / 3.0, 3.0) + shift_val
+            if HAS_CUBIC:
+                c_vor = c_vor * (1.0 + cubic_gamma * c_vor * c_vor)
+            x8 = tl.load(x_rot_ptr + pid_b * stride_xb + v * 8 + offs_8).to(tl.float32)
+            acc += tl.sum(c_vor * x8[None, :], axis=1)
+
+        r_scale = tl.load(row_scales_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * r_scale
+        if HAS_TOWER:
+            offs_r = tl.arange(0, BLOCK_R)
+            mask_r = offs_r < R
+            z_vec = tl.load(z_tower_ptr + pid_b * stride_zb + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+            u_tile = tl.load(
+                u_tower_ptr + offs_m[:, None] * stride_um + offs_r[None, :],
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(u_tile * z_vec[None, :], axis=1)
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_b * stride_yb + offs_m, acc, mask=mask_m)
+
+    @triton.jit
+    def _triton_e8_1bit_gemv_kernel(
+        codes_u8_ptr,     # (M, B_per_row) uint8 (1 byte per 8 weights!)
+        codebook_ptr,     # (256, 8) float32 (8 KB L1/SMEM LUT with orbit radii + cubic blend baked in!)
+        row_scales_ptr,   # (M,) fp16/fp32
+        x_rot_ptr,        # (B, N_pad) float32
+        u_tower_ptr,      # (M, R) bf16/fp32
+        z_tower_ptr,      # (B, R) float32
+        bias_ptr,         # (M,) float32
+        y_ptr,            # (B, M) float32
+        M,
+        b_per_row,
+        R,
+        stride_cm,
+        stride_xb,
+        stride_um,
+        stride_zb,
+        stride_yb,
+        BLOCK_M: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_TOWER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """Fused 256-entry SMEM/L1 LUT `e8_1bit` (E8-Shell-256 + multi-radius/cubic) GEMV + tower epilogue."""
+        pid_m = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        offs_8 = tl.arange(0, 8)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for v in range(0, b_per_row):
+            code = tl.load(codes_u8_ptr + offs_m * stride_cm + v, mask=mask_m, other=0).to(tl.int32)
+            c_vec = tl.load(codebook_ptr + code[:, None] * 8 + offs_8[None, :], mask=mask_m[:, None], other=0.0).to(tl.float32)
+            x8 = tl.load(x_rot_ptr + pid_b * stride_xb + v * 8 + offs_8).to(tl.float32)
+            acc += tl.sum(c_vec * x8[None, :], axis=1)
+
+        r_scale = tl.load(row_scales_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * r_scale
+        if HAS_TOWER:
+            offs_r = tl.arange(0, BLOCK_R)
+            mask_r = offs_r < R
+            z_vec = tl.load(z_tower_ptr + pid_b * stride_zb + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+            u_tile = tl.load(
+                u_tower_ptr + offs_m[:, None] * stride_um + offs_r[None, :],
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(u_tile * z_vec[None, :], axis=1)
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_b * stride_yb + offs_m, acc, mask=mask_m)
+
 
 # =============================================================================
 # Public API #0: Fused Signed In-Register FWHT
@@ -858,17 +1128,84 @@ def triton_signed_fwht(
     x: torch.Tensor,
     signs: torch.Tensor | None = None,
     *,
+    block_size: int | None = None,
+    inverse: bool = False,
     force_torch: bool = False,
 ) -> torch.Tensor:
-    """Apply fused `(signs * x)` + normalized natural-order FWHT along last dim (power-of-2).
+    """Apply fused signed normalized natural-order FWHT along last dim (full power-of-2 OR blocked).
 
-    Dispatches to `_triton_signed_fwht_kernel` on CUDA+Triton for power-of-2 `N <= 4096`;
-    falls back cleanly to exact `fwht_torch` on CPU, `N > 4096`, or `force_torch=True`.
+    When `block_size` is provided (power-of-2 in `[2, 4096]` dividing `x.shape[-1]`), applies
+    zero-pad blocked FWHT natively across non-power-of-2 LLM widths (`192, 1536, 5120, 7168, 18432`).
+    `inverse=False` computes `FWHT(signs * x)`; `inverse=True` computes `signs * FWHT(x)`.
     """
     d = int(x.shape[-1])
-    if d < 1 or (d & (d - 1)) != 0:
-        raise ValueError(f"triton_signed_fwht requires power-of-2 last dim, got {d}")
     orig_shape = x.shape
+
+    if block_size is not None:
+        blk = int(block_size)
+        if blk < 2 or (blk & (blk - 1)) != 0:
+            raise ValueError(f"triton_signed_fwht block_size must be a power of 2 >= 2, got {blk}")
+        if d < blk or (d % blk) != 0:
+            raise ValueError(f"triton_signed_fwht last dim {d} must be divisible by block_size {blk}")
+        n_blocks = d // blk
+        x2d = x.reshape(-1, d).contiguous()
+        has_signs = signs is not None
+        sign_stride_blk = 0
+        if has_signs:
+            assert signs is not None
+            s_flat = signs.reshape(-1)
+            if int(s_flat.numel()) == d:
+                sign_stride_blk = blk
+            elif int(s_flat.numel()) == blk:
+                sign_stride_blk = 0
+            else:
+                raise ValueError(f"signs numel {s_flat.numel()} must equal last dim {d} or block_size {blk}")
+        if (
+            not force_torch
+            and TRITON_AVAILABLE
+            and x2d.is_cuda
+            and blk <= 4096
+            and x2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and get_triton_backend_mode() != "unavailable"
+        ):
+            b_rows = int(x2d.shape[0])
+            out = torch.empty((b_rows, d), dtype=torch.float32, device=x2d.device)
+            s_t = signs.reshape(-1).contiguous().to(device=x2d.device, dtype=torch.float32) if has_signs else x2d  # type: ignore[union-attr]
+            log2_b = int(round(math.log2(blk)))
+            _launch_triton_kernel(
+                _triton_blocked_signed_fwht_kernel,
+                (b_rows, n_blocks),
+                x2d,
+                s_t,
+                out,
+                x2d.stride(0),
+                out.stride(0),
+                n_blocks,
+                sign_stride_blk,
+                HAS_SIGNS=has_signs,
+                INVERSE=bool(inverse),
+                BLOCK_H=blk,
+                LOG2_B=log2_b,
+                INV_SQRT_B=1.0 / math.sqrt(float(blk)),
+                num_warps=4,
+            )
+            return out.reshape(orig_shape).to(dtype=x.dtype)
+
+        xf = x2d.to(torch.float32)
+        if has_signs:
+            assert signs is not None
+            s_vec = signs.reshape(-1).to(device=xf.device, dtype=torch.float32)
+            s_full = s_vec.repeat(n_blocks) if int(s_vec.numel()) == blk else s_vec
+            if not inverse:
+                y = fwht_torch((xf * s_full.unsqueeze(0)).view(-1, n_blocks, blk)).reshape(-1, d)
+            else:
+                y = fwht_torch(xf.view(-1, n_blocks, blk)).reshape(-1, d) * s_full.unsqueeze(0)
+        else:
+            y = fwht_torch(xf.view(-1, n_blocks, blk)).reshape(-1, d)
+        return y.reshape(orig_shape).to(dtype=x.dtype)
+
+    if d < 1 or (d & (d - 1)) != 0:
+        raise ValueError(f"triton_signed_fwht requires power-of-2 last dim (or explicit block_size), got {d}")
     x2d = x.reshape(-1, d).contiguous()
     if (
         not force_torch
@@ -877,6 +1214,7 @@ def triton_signed_fwht(
         and 2 <= d <= 4096
         and x2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and get_triton_backend_mode() != "unavailable"
+        and not inverse
     ):
         b_rows = int(x2d.shape[0])
         out = torch.empty((b_rows, d), dtype=torch.float32, device=x2d.device)
@@ -901,7 +1239,10 @@ def triton_signed_fwht(
 
     xf = x2d.to(torch.float32)
     if signs is not None:
-        xf = xf * signs.to(device=xf.device, dtype=torch.float32).reshape(1, d)
+        s_row = signs.to(device=xf.device, dtype=torch.float32).reshape(1, d)
+        if not inverse:
+            return fwht_torch(xf * s_row).reshape(orig_shape).to(dtype=x.dtype)
+        return (fwht_torch(xf) * s_row).reshape(orig_shape).to(dtype=x.dtype)
     return fwht_torch(xf).reshape(orig_shape).to(dtype=x.dtype)
 
 
@@ -1663,6 +2004,315 @@ def triton_hierarchical_xnor_k4v2_flash_decode(
 
 
 # =============================================================================
+# Public API #4: Fused Register-Only Blocked-FWHT + E8 Lattice (+ Tower) GEMV
+# =============================================================================
+def _build_effective_e8_1bit_codebook(
+    device: torch.device,
+    *,
+    shell_radii: tuple[float, float, float] | None = None,
+    cubic_gamma: float = 0.0,
+) -> torch.Tensor:
+    """Return `(256, 8)` float32 E8-Shell-256 LUT with optional 3-orbit radii & cubic blend baked in."""
+    from .e8_lattice_compressor import build_e8_shell_256_codebook
+
+    cb = build_e8_shell_256_codebook(device=device, dtype=torch.float32).clone()
+    if shell_radii is not None:
+        r_a, r_b, r_axis = float(shell_radii[0]), float(shell_radii[1]), float(shell_radii[2])
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        cb[:112].mul_(r_a * inv_sqrt2)
+        cb[112:240].mul_(r_b * inv_sqrt2)
+        cb[240:256].mul_(r_axis * 0.5)
+    g = float(cubic_gamma)
+    if g != 0.0:
+        cb = cb * (1.0 + g * cb * cb)
+    return cb.contiguous()
+
+
+def _e8_single_stage_gemv(
+    x_rot_2d: torch.Tensor,
+    pkg: Any,
+    *,
+    x_orig_2d: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    include_tower: bool = True,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """Execute one E8 lattice GEMV stage on already-FWHT-rotated `(B, N_pad)` activations (zero HBM W!)."""
+    from .e8_lattice_compressor import (
+        _unpack_trits_base3_u8,
+        _unpack_u16_to_u2_8,
+        _voronoi_decode_e8,
+    )
+
+    m_rows = int(pkg.orig_shape[0])
+    n_pad = int(pkg.padded_in_features)
+    b_per_row = n_pad // 8
+    b_rows = int(x_rot_2d.shape[0])
+    dev = x_rot_2d.device
+    mode = str(pkg.mode)
+    cubic_gamma = float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
+    so8_rot_q = getattr(pkg, "so8_rot_q", None)
+    shell_radii = getattr(pkg, "shell_radii", None)
+
+    # Apply optional Kabsch-Procrustes SO(8) lattice rotation directly to tiny activations (0 weight bits!)
+    if so8_rot_q is not None:
+        q8 = so8_rot_q.to(device=dev, dtype=torch.float32)
+        x_aligned = (x_rot_2d.view(b_rows, b_per_row, 8) @ q8).reshape(b_rows, n_pad).contiguous()
+    else:
+        x_aligned = x_rot_2d.contiguous()
+
+    u_tower = pkg.u_tower_bf16 if include_tower else None
+    v_tower = pkg.v_tower_bf16 if include_tower else None
+    has_tower = (u_tower is not None) and (v_tower is not None) and (x_orig_2d is not None)
+    has_bias = bias is not None
+
+    use_triton = (
+        not force_torch
+        and TRITON_AVAILABLE
+        and x_aligned.is_cuda
+        and pkg.packed_codes.is_cuda
+        and pkg.row_scales.is_cuda
+        and get_triton_backend_mode() != "unavailable"
+    )
+
+    if use_triton:
+        if has_tower:
+            assert u_tower is not None and v_tower is not None and x_orig_2d is not None
+            r_rank = int(u_tower.shape[1])
+            z_t = (x_orig_2d @ v_tower.to(device=dev, dtype=torch.float32).t()).contiguous()
+            u_c = u_tower.contiguous().to(device=dev)
+            block_r = 1 << max(4, (r_rank - 1).bit_length())
+        else:
+            r_rank = 0
+            z_t = x_aligned
+            u_c = x_aligned
+            block_r = 16
+        bias_c = bias.contiguous().to(device=dev, dtype=torch.float32) if has_bias else x_aligned  # type: ignore[union-attr]
+        y_out = torch.empty((b_rows, m_rows), dtype=torch.float32, device=dev)
+        block_m = 16 if m_rows <= 512 else 32
+        grid = (triton.cdiv(m_rows, block_m), b_rows)
+        scales_c = pkg.row_scales.contiguous()
+        has_cubic = cubic_gamma != 0.0
+
+        if mode == "e8_2bit":
+            codes_2d = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            _launch_triton_kernel(
+                _triton_e8_2bit_gemv_kernel,
+                grid,
+                codes_2d,
+                scales_c,
+                x_aligned,
+                u_c,
+                z_t,
+                bias_c,
+                y_out,
+                m_rows,
+                b_per_row,
+                r_rank,
+                float(pkg.shift_val),
+                cubic_gamma,
+                codes_2d.stride(0),
+                x_aligned.stride(0),
+                u_c.stride(0) if has_tower else 0,
+                z_t.stride(0) if has_tower else 0,
+                y_out.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_R=block_r,
+                HAS_TOWER=has_tower,
+                HAS_BIAS=has_bias,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            return y_out
+        if mode == "e8_1p6bit":
+            codes_flat = pkg.packed_codes.contiguous().reshape(-1)
+            _launch_triton_kernel(
+                _triton_e8_1p6bit_gemv_kernel,
+                grid,
+                codes_flat,
+                scales_c,
+                x_aligned,
+                u_c,
+                z_t,
+                bias_c,
+                y_out,
+                m_rows,
+                b_per_row,
+                r_rank,
+                float(pkg.shift_val),
+                cubic_gamma,
+                x_aligned.stride(0),
+                u_c.stride(0) if has_tower else 0,
+                z_t.stride(0) if has_tower else 0,
+                y_out.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_R=block_r,
+                HAS_TOWER=has_tower,
+                HAS_BIAS=has_bias,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            return y_out
+        if mode == "e8_1bit":
+            codes_2d = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
+            cb_eff = _build_effective_e8_1bit_codebook(dev, shell_radii=shell_radii, cubic_gamma=cubic_gamma)
+            _launch_triton_kernel(
+                _triton_e8_1bit_gemv_kernel,
+                grid,
+                codes_2d,
+                cb_eff,
+                scales_c,
+                x_aligned,
+                u_c,
+                z_t,
+                bias_c,
+                y_out,
+                m_rows,
+                b_per_row,
+                r_rank,
+                codes_2d.stride(0),
+                x_aligned.stride(0),
+                u_c.stride(0) if has_tower else 0,
+                z_t.stride(0) if has_tower else 0,
+                y_out.stride(0),
+                BLOCK_M=block_m,
+                BLOCK_R=block_r,
+                HAS_TOWER=has_tower,
+                HAS_BIAS=has_bias,
+                num_warps=4,
+            )
+            return y_out
+        raise ValueError(f"Unsupported E8 mode {mode!r}")
+
+    # Zero-(M, N)-HBM chunked PyTorch reference (exact algebraic match to dequantize(pkg) @ x)
+    x_v8 = x_aligned.view(b_rows, b_per_row, 8)
+    y_out = torch.empty((b_rows, m_rows), dtype=torch.float32, device=dev)
+    scales_f = pkg.row_scales.to(device=dev, dtype=torch.float32)
+    codes_dev = pkg.packed_codes.to(device=dev)
+    cb_eff_ref = (
+        _build_effective_e8_1bit_codebook(dev, shell_radii=shell_radii, cubic_gamma=cubic_gamma)
+        if mode == "e8_1bit"
+        else None
+    )
+
+    chunk_rows = 256
+    for r0 in range(0, m_rows, chunk_rows):
+        r1 = min(m_rows, r0 + chunk_rows)
+        n_c = r1 - r0
+        sc_c = scales_f[r0:r1]
+        if mode == "e8_2bit":
+            c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].reshape(-1)
+            k_mod = _unpack_u16_to_u2_8(c_slice).view(n_c, b_per_row, 8)
+            c_dec = _voronoi_decode_e8(k_mod, torch.ones_like(sc_c), modulus=4, shift_val=float(pkg.shift_val))
+            if cubic_gamma != 0.0:
+                c_dec = c_dec * (1.0 + cubic_gamma * c_dec * c_dec)
+            c_scaled = c_dec * sc_c.view(n_c, 1, 1)
+        elif mode == "e8_1p6bit":
+            t0 = r0 * b_per_row * 8
+            t1 = r1 * b_per_row * 8
+            b_start = t0 // 5
+            b_end = (t1 + 4) // 5
+            off = t0 - b_start * 5
+            trits_chunk = _unpack_trits_base3_u8(codes_dev[b_start:b_end], off + (t1 - t0))[off:]
+            k_mod = trits_chunk.view(n_c, b_per_row, 8)
+            c_dec = _voronoi_decode_e8(k_mod, torch.ones_like(sc_c), modulus=3, shift_val=float(pkg.shift_val))
+            if cubic_gamma != 0.0:
+                c_dec = c_dec * (1.0 + cubic_gamma * c_dec * c_dec)
+            c_scaled = c_dec * sc_c.view(n_c, 1, 1)
+        elif mode == "e8_1bit":
+            assert cb_eff_ref is not None
+            c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].to(torch.long)
+            c_scaled = cb_eff_ref[c_slice] * sc_c.view(n_c, 1, 1)
+        else:
+            raise ValueError(f"Unsupported E8 mode {mode!r}")
+        y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_v8, c_scaled)
+
+    if has_tower:
+        assert u_tower is not None and v_tower is not None and x_orig_2d is not None
+        z_t = x_orig_2d @ v_tower.to(device=dev, dtype=torch.float32).t()
+        y_out = y_out + z_t @ u_tower.to(device=dev, dtype=torch.float32).t()
+    if has_bias:
+        assert bias is not None
+        y_out = y_out + bias.to(device=dev, dtype=torch.float32).unsqueeze(0)
+    return y_out
+
+
+def triton_fwht_e8_gemv(
+    x: torch.Tensor,
+    pkg: Any,
+    *,
+    bias: torch.Tensor | None = None,
+    force_torch: bool = False,
+) -> torch.Tensor:
+    """Fused register-only Blocked-FWHT + `E8` Lattice GEMV (+ optional `SO(8)` / Cubic / Dual-Lattice / BF16 Tower).
+
+    Supports `e8_2bit` (zero-LUT `k @ G - 4*Phi_E8`), `e8_1p6bit` (base-3 zero-LUT `k @ G - 3*Phi_E8`),
+    and `e8_1bit` (256-entry SMEM/L1 LUT with multi-radius `phi`-spaced orbit shells) with ZERO
+    `(M, N)` dense weight HBM materialization. Accepts 1D `(N,)`, 2D `(B, N)`, or ND `(..., N)`.
+    """
+    from .e8_lattice_compressor import _fwht_sign_vector
+
+    m_rows, n_cols = int(pkg.orig_shape[0]), int(pkg.orig_shape[1])
+    n_pad = int(pkg.padded_in_features)
+    squeeze_1d = x.ndim == 1
+    if int(x.shape[-1]) != n_cols:
+        raise ValueError(f"Activation last dim {x.shape[-1]} != E8 weight in_features {n_cols}")
+    orig_prefix = x.shape[:-1]
+    out_dtype = x.dtype
+    dev = x.device
+    x2d = x.reshape(-1, n_cols).to(torch.float32)
+
+    # 1. Activation Hessian diagonal preconditioner: W_hat = W_quant / col_scales -> W_hat x = W_quant (x / col_scales)
+    if pkg.col_scales_fp16 is not None:
+        inv_c = 1.0 / pkg.col_scales_fp16.to(device=dev, dtype=torch.float32).clamp_min(1e-6)
+        x_pre = x2d * inv_c.unsqueeze(0)
+    else:
+        x_pre = x2d
+
+    if n_pad > n_cols:
+        x_pre = F.pad(x_pre, (0, n_pad - n_cols), value=0.0)
+
+    # 2. Native zero-pad Blocked Signed FWHT (single transform on activation replaces M row inverse FWHTs!)
+    if pkg.use_hadamard:
+        signs = _fwht_sign_vector(n_pad, seed=int(pkg.hadamard_seed), device=dev)
+        x_rot = triton_signed_fwht(
+            x_pre,
+            signs=signs,
+            block_size=int(pkg.fwht_block_size),
+            inverse=False,
+            force_torch=force_torch,
+        )
+    else:
+        x_rot = x_pre
+
+    # 3. Primary E8 lattice GEMV + fused BF16 residual tower epilogue + bias
+    y = _e8_single_stage_gemv(
+        x_rot,
+        pkg,
+        x_orig_2d=x2d,
+        bias=bias,
+        include_tower=True,
+        force_torch=force_torch,
+    )
+
+    # 4. Optional Golden-Angle Dual-Lattice residual stage (`L_1 + R_gold * L_2`, zero HBM W!)
+    dual_pkg = getattr(pkg, "dual_pkg", None)
+    if dual_pkg is not None:
+        y = y + _e8_single_stage_gemv(
+            x_rot,
+            dual_pkg,
+            x_orig_2d=None,
+            bias=None,
+            include_tower=False,
+            force_torch=force_torch,
+        )
+
+    if squeeze_1d:
+        return y.squeeze(0).to(dtype=out_dtype)
+    return y.reshape(*orig_prefix, m_rows).to(dtype=out_dtype)
+
+
+# =============================================================================
 # CLI Benchmark & Parity Harness (Safe for CPU or DGX Spark GB10 sm_121)
 # =============================================================================
 def run_kernel_benchmark(*, device: str | None = None, warmup: int = 10, iters: int = 50) -> dict[str, Any]:
@@ -1799,6 +2449,7 @@ __all__ = [
     "get_triton_backend_mode",
     "run_kernel_benchmark",
     "triton_bitnet158_lut243_gemv",
+    "triton_fwht_e8_gemv",
     "triton_fwht_nvfp4_lorc_gemv",
     "triton_hierarchical_xnor_k4v2_flash_decode",
     "triton_signed_fwht",

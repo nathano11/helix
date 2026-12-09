@@ -27,6 +27,8 @@ import torch.nn.functional as F
 from qwen_learning.e8_lattice_compressor import (
     ActivationWeightedE8Compressor,
     E8LatticeLinear,
+    LeechGolay24Prototype,
+    PHI_GOLDEN,
     _TRITON_AVAILABLE,
     _choose_fwht_block_and_pad,
     _e8_generator_matrices,
@@ -36,12 +38,22 @@ from qwen_learning.e8_lattice_compressor import (
     _unpack_trits_base3_u8,
     _unpack_u16_to_u2_8,
     build_e8_shell_256_codebook,
+    build_extended_golay24_codewords,
+    build_extended_golay24_generator,
+    build_golden_angle_so8_rotation,
     compare_e8_vs_scalar_baselines,
+    cubic_compand_forward,
+    cubic_compand_inverse,
+    encode_golay24,
     estimate_spark_128gb_frontier_moe_budgets,
+    fit_e8_256_orbit_radii,
+    fit_so8_lattice_alignment,
     is_valid_e8_point,
+    is_valid_leech24_point,
     main as e8_cli_main,
     quantize_d8,
     quantize_e8,
+    quantize_leech24_golay,
 )
 
 
@@ -197,3 +209,109 @@ def test_spark_128gb_frontier_moe_budgets_triton_ast_and_verify_cli() -> None:
     assert rep["gaussian_head_to_head"]["e8_vs_scalar_2bit_snr_gain_db"] > 0.4
     assert rep["structured_llm_head_to_head"]["e8_2bit_plus_act_tower"]["act_out_cosine"] > 0.96
     assert rep["spark_128gb_frontier_budgets"]["all_fit_single_spark_128gb"] is True
+
+
+def test_sprint3_so8_alignment_phi_orbit_shells_cubic_blend_and_dual_lattice() -> None:
+    torch.manual_seed(531)
+
+    # 1. Kabsch-Procrustes SO(8) Lattice Alignment: det=+1, orthogonal, fast fit, strict MSE drop on rotated E8
+    r_true = build_golden_angle_so8_rotation(dtype=torch.float32)
+    assert abs(float(torch.linalg.det(r_true).item()) - 1.0) < 1e-5
+    assert float((r_true.t() @ r_true - torch.eye(8)).abs().max().item()) < 1e-5
+
+    cb = build_e8_shell_256_codebook(dtype=torch.float32)
+    base_pts = cb[torch.randint(0, 240, (64, 16))]
+    # Deliberately rotated off-lattice + light noise -> SO(8) Kabsch-Procrustes realigns to E8!
+    w_aniso = (base_pts @ r_true.t() + torch.randn_like(base_pts) * 0.12).reshape(64, 128)
+    q_fit, fit_meta = fit_so8_lattice_alignment(w_aniso.view(64, 16, 8), mode="e8_1bit")
+    assert abs(float(torch.linalg.det(q_fit).item()) - 1.0) < 1e-5
+    assert float((q_fit.t() @ q_fit - torch.eye(8)).abs().max().item()) < 1e-5
+    assert fit_meta["mse_gain_pct"] > 5.0
+    assert fit_meta["elapsed_ms"] < 250.0  # typically <0.5 ms warm on CPU
+
+    pkg_no_so8 = ActivationWeightedE8Compressor.compress(w_aniso, mode="e8_1bit", use_hadamard=False, use_so8_alignment=False)
+    pkg_so8 = ActivationWeightedE8Compressor.compress(w_aniso, mode="e8_1bit", use_hadamard=False, use_so8_alignment=True)
+    mse_no = float((w_aniso - ActivationWeightedE8Compressor.dequantize(pkg_no_so8)).pow(2).mean().item())
+    mse_so8 = float((w_aniso - ActivationWeightedE8Compressor.dequantize(pkg_so8)).pow(2).mean().item())
+    assert mse_so8 < mse_no
+    x_t = torch.randn((4, 128))
+    assert float((ActivationWeightedE8Compressor.linear_forward(x_t, pkg_so8) - F.linear(x_t, ActivationWeightedE8Compressor.dequantize(pkg_so8))).abs().max().item()) < 1e-4
+
+    # 2. Multi-Radius phi-spaced & Lloyd-Max E8-256 Orbit Shells (>= 15% MSE drop on heavy-tailed / spike-slab, 0 extra weight bits!)
+    w_heavy = torch.distributions.StudentT(df=2.5).sample((128, 128))
+    pkg_u = ActivationWeightedE8Compressor.compress(w_heavy, mode="e8_1bit", use_hadamard=False, orbit_radii=None)
+    pkg_orb = ActivationWeightedE8Compressor.compress(w_heavy, mode="e8_1bit", use_hadamard=False, orbit_radii="auto")
+    assert pkg_orb.total_bytes == pkg_u.total_bytes  # 0 extra weight bytes!
+    assert pkg_orb.shell_radii is not None and len(pkg_orb.shell_radii) == 3
+    mse_u = float((w_heavy - ActivationWeightedE8Compressor.dequantize(pkg_u)).pow(2).mean().item())
+    mse_orb = float((w_heavy - ActivationWeightedE8Compressor.dequantize(pkg_orb)).pow(2).mean().item())
+    assert (1.0 - mse_orb / mse_u) >= 0.15, f"Expected >=15% MSE drop, got {(1.0 - mse_orb / mse_u)*100:.2f}%"
+    phi_r = fit_e8_256_orbit_radii(w_heavy.view(128, 16, 8), mode="phi")
+    assert abs(phi_r[0] / phi_r[1] - PHI_GOLDEN) < 1e-3
+    assert abs(phi_r[2] / phi_r[0] - PHI_GOLDEN) < 1e-3
+
+    # 3. Parametric Cubic Blend `q * (1 + gamma * q^2)` exact invertibility & parity
+    t_vals = torch.linspace(-4.0, 4.0, 200, dtype=torch.float64)
+    for g in (0.0, 0.03, 0.08):
+        y_c = cubic_compand_forward(t_vals, g)
+        t_rec = cubic_compand_inverse(y_c, g)
+        assert float((t_rec - t_vals).abs().max().item()) < 1e-10
+    w_g = torch.randn((96, 128))
+    pkg_cub = ActivationWeightedE8Compressor.compress(w_g, mode="e8_2bit", cubic_gamma="auto", seed=2026)
+    y_cub_lf = ActivationWeightedE8Compressor.linear_forward(x_t, pkg_cub)
+    y_cub_ref = F.linear(x_t, ActivationWeightedE8Compressor.dequantize(pkg_cub))
+    assert float((y_cub_lf - y_cub_ref).abs().max().item()) < 1e-4
+
+    # 4. Golden-Angle Dual-Lattice (L_1 + R_gold * L_2) huge SNR gain + zero-HBM forward parity
+    pkg_s1 = ActivationWeightedE8Compressor.compress(w_g, mode="e8_1bit", seed=2026)
+    pkg_dual = ActivationWeightedE8Compressor.compress(w_g, mode="e8_1bit", dual_lattice_mode="e8_1bit", seed=2026)
+    assert pkg_dual.dual_pkg is not None
+    w_s1 = ActivationWeightedE8Compressor.dequantize(pkg_s1)
+    w_dual = ActivationWeightedE8Compressor.dequantize(pkg_dual)
+    snr_s1 = 10.0 * float(torch.log10(w_g.pow(2).sum() / (w_g - w_s1).pow(2).sum()).item())
+    snr_dual = 10.0 * float(torch.log10(w_g.pow(2).sum() / (w_g - w_dual).pow(2).sum()).item())
+    assert snr_dual - snr_s1 > 3.5, f"Expected >3.5 dB dual-lattice gain, got {snr_dual - snr_s1:.2f} dB"
+    assert float((ActivationWeightedE8Compressor.linear_forward(x_t, pkg_dual) - F.linear(x_t, w_dual)).abs().max().item()) < 1e-4
+
+
+def test_sprint3_leech24_golay_exact_codewords_membership_and_prototype() -> None:
+    from collections import Counter
+
+    torch.manual_seed(532)
+    # 1. Self-dual [24, 12, 8] extended binary Golay code exact structure
+    g_mat = build_extended_golay24_generator()
+    assert g_mat.shape == (12, 24)
+    assert int(((g_mat @ g_mat.t()) & 1).sum().item()) == 0
+    cw = build_extended_golay24_codewords()
+    assert cw.shape == (4096, 24)
+    wt_dist = dict(Counter(cw.sum(dim=-1).tolist()))
+    assert wt_dist == {0: 1, 8: 759, 12: 2576, 16: 759, 24: 1}
+    assert torch.equal(encode_golay24(torch.arange(16)), cw[:16])
+
+    # 2. Exact Lambda_24 membership on Type-1, Type-2, Type-3 minimal kissing vectors (||v||^2 = 32)
+    v_type1 = torch.zeros(24)
+    v_type1[0] = 4.0
+    v_type1[1] = -4.0
+    octad = cw[cw.sum(dim=-1) == 8][0]
+    v_type2 = octad.float() * 2.0  # sum = 16 == 0 (mod 8), ||v||^2 = 32
+    v_type3 = torch.ones(24)
+    v_type3[0] = -3.0  # sum = 20 == 4 (mod 8), ||v||^2 = 32
+    v_bad = v_type3.clone()
+    v_bad[0] = 3.0  # invalid mod-4 / Golay weight 1!
+    checks = is_valid_leech24_point(torch.stack([v_type1, v_type2, v_type3, v_bad]))
+    assert checks.tolist() == [True, True, True, False]
+
+    # 3. Quantizer produces 100% valid Lambda_24 points on random 24-D vectors
+    x24 = torch.randn((128, 24), dtype=torch.float32) * 3.5
+    q24, meta = quantize_leech24_golay(x24, top_k_candidates=32)
+    assert q24.shape == (128, 24)
+    assert bool(is_valid_leech24_point(q24).all().item())
+    assert meta["golay_codeword_id"].shape == (128,)
+
+    # 4. LeechGolay24Prototype compress / dequantize / benchmark_vs_e8 hook
+    w = torch.randn((48, 96), dtype=torch.float32)
+    rep = LeechGolay24Prototype.benchmark_vs_e8(w, seed=2026)
+    assert rep["leech24_valid_lattice_fraction"] == 1.0
+    assert rep["leech24_kissing_number"] == 196_560
+    assert rep["leech24_metrics"]["weight_cosine"] > 0.85
+

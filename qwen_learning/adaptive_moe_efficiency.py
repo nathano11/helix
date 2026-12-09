@@ -68,6 +68,12 @@ import torch
 import torch.nn.functional as F
 
 from .blackwell_final_horizons import BlackwellNVFP4Microscaler
+from .blackwell_triton_kernels import (
+    triton_bitnet158_lut243_gemv,
+    triton_fwht_e8_gemv,
+    triton_fwht_nvfp4_lorc_gemv,
+)
+from .e8_lattice_compressor import ActivationWeightedE8Compressor, PackedE8Weight
 from .matrix_shortcuts import randomized_svd_fast
 from .pass10_impossible_shatter import HadamardTernaryBitNet158, PackedBitNet158Weight
 from .pass11_hero_draft_and_holographic_kv import (
@@ -632,10 +638,27 @@ class ActivationWeightedHessianSVDTower:
         return pkg.lr_b_bf16.float() @ pkg.lr_a_bf16.float() + q_res
 
     @staticmethod
-    def matmul(pkg: PackedHessianSVDNVFP4, x: torch.Tensor) -> torch.Tensor:
-        """Execute ``x @ W_hat^T`` cleanly for batched activations."""
-        w_rec = ActivationWeightedHessianSVDTower.reconstruct(pkg)
-        return F.linear(x.to(torch.float32), w_rec).to(dtype=x.dtype)
+    def matmul(pkg: PackedHessianSVDNVFP4, x: torch.Tensor, *, force_torch: bool = False) -> torch.Tensor:
+        """Execute fused `x @ W_hat^T` via `triton_fwht_nvfp4_lorc_gemv` (ZERO dense `(M, N)` materialization!)."""
+        n_in = int(pkg.shape[1])
+        xf = x.to(torch.float32)
+        if pkg.pad_cols > 0:
+            x_in = F.pad(xf, (0, int(pkg.pad_cols)), value=0.0)
+            lr_a_in = F.pad(pkg.lr_a_bf16.to(device=xf.device), (0, int(pkg.pad_cols)), value=0.0)
+        else:
+            x_in = xf
+            lr_a_in = pkg.lr_a_bf16.to(device=xf.device)
+        if int(xf.shape[-1]) != n_in:
+            raise ValueError(f"Expected activation last dim {n_in}, got {xf.shape[-1]}")
+        y = triton_fwht_nvfp4_lorc_gemv(
+            x_in,
+            pkg.residual_nvfp4,
+            lr_a=lr_a_in,
+            lr_b=pkg.lr_b_bf16.to(device=xf.device),
+            prefer_fp8_scales=True,
+            force_torch=force_torch,
+        )
+        return y.to(dtype=x.dtype)
 
 
 # =============================================================================
@@ -644,16 +667,21 @@ class ActivationWeightedHessianSVDTower:
 
 @dataclass
 class PackedColdExpert:
-    """One Cold MoE expert encoded as shared-basis coefficients + 1.58b Hadamard ternary residual."""
+    """One Cold MoE expert encoded as shared-basis coefficients + BitNet-1.58b or E8 lattice residual."""
 
     expert_id: int
-    core_bf16: torch.Tensor                 # (r_s,) diagonal OR (r_s, r_s) Tucker core in bf16
-    residual_bitnet: PackedBitNet158Weight  # 5 trits/byte (~1.61 b/w)
+    core_bf16: torch.Tensor                        # (r_s,) diagonal OR (r_s, r_s) Tucker core in bf16
+    residual_bitnet: PackedBitNet158Weight | None  # 5 trits/byte (~1.61 b/w) when residual_codec=="bitnet158"
     weight_cosine: float
     activation_output_cosine: float
+    residual_e8: PackedE8Weight | None = None      # E8 lattice residual when residual_codec in ("e8_1bit","e8_1p6bit","e8_2bit")
+    residual_codec: str = "bitnet158"
 
     @property
     def per_expert_bytes(self) -> int:
+        if self.residual_e8 is not None:
+            return self.core_bf16.numel() * 2 + self.residual_e8.total_bytes
+        assert self.residual_bitnet is not None
         return (
             self.core_bf16.numel() * 2
             + self.residual_bitnet.packed_u8.numel()
@@ -681,6 +709,7 @@ class PackedColdMoEGroup:
     mean_weight_cosine: float
     min_weight_cosine: float
     mean_activation_output_cosine: float
+    residual_codec: str = "bitnet158"
 
 
 class CrossExpertSharedBasisCompressor:
@@ -730,6 +759,8 @@ class CrossExpertSharedBasisCompressor:
         idx_v = torch.tensor(order_v, dtype=torch.long, device=v_raw.device)
         return u_raw.index_select(1, idx_u).contiguous(), v_raw.index_select(1, idx_v).contiguous()
 
+    SUPPORTED_RESIDUAL_CODECS: tuple[str, ...] = ("bitnet158", "e8_1bit", "e8_1p6bit", "e8_2bit")
+
     @classmethod
     def compress_experts(
         cls,
@@ -738,15 +769,23 @@ class CrossExpertSharedBasisCompressor:
         *,
         shared_rank: int = 16,
         core_mode: str = "diagonal",
+        residual_codec: str = "bitnet158",
+        e8_use_so8_alignment: bool = False,
+        e8_orbit_radii: str | tuple[float, float, float] | None = None,
+        e8_cubic_gamma: float | str = 0.0,
         activations: torch.Tensor | None = None,
         seed: int = 2026,
     ) -> PackedColdMoEGroup:
-        """Stream over Cold experts to fit shared mean + paired basis + 1.58b residuals."""
+        """Stream over Cold experts to fit shared mean + paired basis + BitNet-1.58b or E8 lattice residuals."""
         ids = [int(e) for e in expert_ids]
         if not ids:
             raise ValueError("expert_ids must be non-empty")
         if core_mode not in ("diagonal", "tucker"):
             raise ValueError(f"core_mode must be 'diagonal' or 'tucker', got {core_mode!r}")
+        if residual_codec not in cls.SUPPORTED_RESIDUAL_CODECS:
+            raise ValueError(
+                f"residual_codec must be one of {cls.SUPPORTED_RESIDUAL_CODECS}, got {residual_codec!r}"
+            )
 
         first = get_expert_weight(ids[0]).detach().to(torch.float32)
         if first.ndim != 2:
@@ -849,10 +888,25 @@ class CrossExpertSharedBasisCompressor:
                 c_bf16 = proj.to(torch.bfloat16).contiguous()
                 shared_part = (u_f @ c_bf16.float()) @ v_f.T
             residual = delta - shared_part
-            p_res = HadamardTernaryBitNet158.quantize_pack(
-                residual, use_hadamard=True, seed=int(seed) + 10_000 + pos,
-            )
-            res_rec = HadamardTernaryBitNet158.dequantize(p_res)
+            p_res_bn: PackedBitNet158Weight | None = None
+            p_res_e8: PackedE8Weight | None = None
+            if residual_codec == "bitnet158":
+                p_res_bn = HadamardTernaryBitNet158.quantize_pack(
+                    residual, use_hadamard=True, seed=int(seed) + 10_000 + pos,
+                )
+                res_rec = HadamardTernaryBitNet158.dequantize(p_res_bn)
+            else:
+                p_res_e8 = ActivationWeightedE8Compressor.compress(
+                    residual,
+                    mode=residual_codec,
+                    tower_rank=0,
+                    use_hadamard=True,
+                    seed=int(seed) + 10_000 + pos,
+                    use_so8_alignment=e8_use_so8_alignment,
+                    orbit_radii=e8_orbit_radii if residual_codec == "e8_1bit" else None,
+                    cubic_gamma=e8_cubic_gamma,
+                )
+                res_rec = ActivationWeightedE8Compressor.dequantize(p_res_e8)
             w_rec = w_mean_rec + shared_part + res_rec
 
             w_cos = _cosine_flat(w_rec, w_e)
@@ -862,9 +916,11 @@ class CrossExpertSharedBasisCompressor:
             packed_map[eid] = PackedColdExpert(
                 expert_id=eid,
                 core_bf16=c_bf16,
-                residual_bitnet=p_res,
+                residual_bitnet=p_res_bn,
                 weight_cosine=round(w_cos, 6),
                 activation_output_cosine=round(o_cos, 6),
+                residual_e8=p_res_e8,
+                residual_codec=residual_codec,
             )
             del w_e, delta, proj, shared_part, residual, res_rec, w_rec
 
@@ -895,11 +951,12 @@ class CrossExpertSharedBasisCompressor:
             mean_weight_cosine=round(float(np.mean(w_cos_list)), 6),
             min_weight_cosine=round(float(np.min(w_cos_list)), 6),
             mean_activation_output_cosine=round(float(np.mean(o_cos_list)), 6),
+            residual_codec=residual_codec,
         )
 
     @staticmethod
     def reconstruct_expert(group: PackedColdMoEGroup, expert_id: int) -> torch.Tensor:
-        """Reconstruct one Cold expert ``W_mean + U_shared core V_shared^T + BitNet158(Delta_e)``."""
+        """Reconstruct one Cold expert `W_mean + U_shared core V_shared^T + Residual(Delta_e)`."""
         if expert_id not in group.experts:
             raise KeyError(f"expert_id {expert_id} not in PackedColdMoEGroup")
         _, n = group.shape
@@ -911,8 +968,59 @@ class CrossExpertSharedBasisCompressor:
             shared_part = (u_f * pe.core_bf16.float().unsqueeze(0)) @ v_f.T
         else:
             shared_part = (u_f @ pe.core_bf16.float()) @ v_f.T
-        res = HadamardTernaryBitNet158.dequantize(pe.residual_bitnet)
+        if pe.residual_e8 is not None:
+            res = ActivationWeightedE8Compressor.dequantize(pe.residual_e8)
+        else:
+            assert pe.residual_bitnet is not None
+            res = HadamardTernaryBitNet158.dequantize(pe.residual_bitnet)
         return w_mean + shared_part + res
+
+    @staticmethod
+    def matmul_expert(
+        group: PackedColdMoEGroup,
+        expert_id: int,
+        x: torch.Tensor,
+        *,
+        w_mean_out: torch.Tensor | None = None,
+        v_proj: torch.Tensor | None = None,
+        force_torch: bool = False,
+    ) -> torch.Tensor:
+        """Execute fused Cold expert `x @ W_e^T` via Blackwell Triton kernels (ZERO dense `(M, N)` HBM!).
+
+        Dispatches:
+          - `W_mean @ x` via `triton_fwht_nvfp4_lorc_gemv` (or reuses amortized `w_mean_out`),
+          - `U_shared core (V_shared^T x)` strictly in rank-`r_s` low-rank form,
+          - Residual `Delta_e @ x` via `triton_bitnet158_lut243_gemv` OR `triton_fwht_e8_gemv`.
+        """
+        if expert_id not in group.experts:
+            raise KeyError(f"expert_id {expert_id} not in PackedColdMoEGroup")
+        pe = group.experts[expert_id]
+        xf = x.to(torch.float32)
+        dev = xf.device
+
+        if w_mean_out is not None:
+            y_mean = w_mean_out.to(device=dev, dtype=torch.float32)
+        else:
+            x_pad = F.pad(xf, (0, int(group.w_mean_pad_cols)), value=0.0) if group.w_mean_pad_cols > 0 else xf
+            y_mean = triton_fwht_nvfp4_lorc_gemv(
+                x_pad, group.w_mean_nvfp4, prefer_fp8_scales=True, force_torch=force_torch
+            )
+
+        u_f = group.u_shared_bf16.to(device=dev, dtype=torch.float32)
+        z_v = v_proj.to(device=dev, dtype=torch.float32) if v_proj is not None else (xf @ group.v_shared_bf16.to(device=dev, dtype=torch.float32))
+        c_f = pe.core_bf16.to(device=dev, dtype=torch.float32)
+        if group.core_mode == "diagonal":
+            y_shared = (z_v * c_f.unsqueeze(0)) @ u_f.t()
+        else:
+            y_shared = (z_v @ c_f.t()) @ u_f.t()
+
+        if pe.residual_e8 is not None:
+            y_res = triton_fwht_e8_gemv(xf, pe.residual_e8, force_torch=force_torch)
+        else:
+            assert pe.residual_bitnet is not None
+            y_res = triton_bitnet158_lut243_gemv(xf, pe.residual_bitnet, force_torch=force_torch)
+
+        return (y_mean + y_shared + y_res).to(dtype=x.dtype)
 
 
 # =============================================================================
@@ -976,8 +1084,16 @@ class CompressedMoELayer:
         *,
         router: EntropyAdaptiveMoERouter | None = None,
         top_k: int = 8,
+        use_fused_kernels: bool = True,
+        force_torch: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Execute MoE forward through compressed Hero/Cold experts with optional EntropyAdaptiveMoERouter."""
+        """Execute MoE forward through Hero/Cold experts via fused Blackwell Triton kernels + EntropyAdaptiveMoERouter.
+
+        When `use_fused_kernels=True` (default), dispatches Hero experts to `triton_fwht_nvfp4_lorc_gemv`
+        and Cold experts to amortized shared `W_mean` (`triton_fwht_nvfp4_lorc_gemv`) + low-rank
+        `(U_shared, V_shared)` + `triton_bitnet158_lut243_gemv` or `triton_fwht_e8_gemv` with ZERO
+        dense `(H, D)` / `(D, H)` weight materialization!
+        """
         orig_shape = hidden.shape
         d_model = int(hidden.shape[-1])
         x_flat = hidden.to(torch.float32).reshape(-1, d_model)
@@ -1004,6 +1120,9 @@ class CompressedMoELayer:
                 "active_expert_reduction_x": 1.0,
             }
 
+        dispatch_counts = {"nvfp4_lorc": 0, "bitnet158_lut243": 0, "e8_lattice": 0}
+        route_meta["kernel_dispatch"] = {"fused_kernels_used": bool(use_fused_kernels), **dispatch_counts}
+
         out = torch.zeros_like(x_flat)
         active_mask = w_flat > 0.0
         if not bool(active_mask.any().item()):
@@ -1011,19 +1130,99 @@ class CompressedMoELayer:
         tok_ids, slot_ids = torch.nonzero(active_mask, as_tuple=True)
         exp_ids = idx_flat[tok_ids, slot_ids]
         slot_w = w_flat[tok_ids, slot_ids]
+        unique_eids = torch.unique(exp_ids).tolist()
 
-        for eid in torch.unique(exp_ids).tolist():
+        if not use_fused_kernels:
+            for eid in unique_eids:
+                sel = exp_ids == eid
+                t_sel = tok_ids[sel]
+                w_sel = slot_w[sel].unsqueeze(-1)
+                x_e = x_flat.index_select(0, t_sel)
+                up, dn, gt = self.reconstruct_expert_mats(eid)
+                if gt is not None:
+                    h_e = F.silu(F.linear(x_e, gt)) * F.linear(x_e, up)
+                else:
+                    h_e = F.silu(F.linear(x_e, up))
+                y_e = F.linear(h_e, dn)
+                out.index_add_(0, t_sel, y_e * w_sel)
+            return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
+
+        # Pre-amortize shared Cold W_mean and V_shared projections ONCE across all tokens routed to Cold experts!
+        cold_up_mean_all: torch.Tensor | None = None
+        cold_up_v_all: torch.Tensor | None = None
+        cold_gt_mean_all: torch.Tensor | None = None
+        cold_gt_v_all: torch.Tensor | None = None
+        has_active_cold = self.cold_up is not None and any(eid in self.cold_up.experts for eid in unique_eids)
+        if has_active_cold and self.cold_up is not None:
+            x_pad_u = F.pad(x_flat, (0, int(self.cold_up.w_mean_pad_cols)), value=0.0) if self.cold_up.w_mean_pad_cols > 0 else x_flat
+            cold_up_mean_all = triton_fwht_nvfp4_lorc_gemv(
+                x_pad_u, self.cold_up.w_mean_nvfp4, prefer_fp8_scales=True, force_torch=force_torch
+            )
+            cold_up_v_all = x_flat @ self.cold_up.v_shared_bf16.to(device=x_flat.device, dtype=torch.float32)
+            dispatch_counts["nvfp4_lorc"] += 1
+            if self.cold_gate is not None:
+                x_pad_g = F.pad(x_flat, (0, int(self.cold_gate.w_mean_pad_cols)), value=0.0) if self.cold_gate.w_mean_pad_cols > 0 else x_flat
+                cold_gt_mean_all = triton_fwht_nvfp4_lorc_gemv(
+                    x_pad_g, self.cold_gate.w_mean_nvfp4, prefer_fp8_scales=True, force_torch=force_torch
+                )
+                cold_gt_v_all = x_flat @ self.cold_gate.v_shared_bf16.to(device=x_flat.device, dtype=torch.float32)
+                dispatch_counts["nvfp4_lorc"] += 1
+
+        for eid in unique_eids:
             sel = exp_ids == eid
             t_sel = tok_ids[sel]
             w_sel = slot_w[sel].unsqueeze(-1)
             x_e = x_flat.index_select(0, t_sel)
-            up, dn, gt = self.reconstruct_expert_mats(eid)
-            if gt is not None:
-                h_e = F.silu(F.linear(x_e, gt)) * F.linear(x_e, up)
+
+            if eid in self.hero_up:
+                up_out = ActivationWeightedHessianSVDTower.matmul(self.hero_up[eid], x_e, force_torch=force_torch)
+                dispatch_counts["nvfp4_lorc"] += 1
+                if eid in self.hero_gate:
+                    gt_out = ActivationWeightedHessianSVDTower.matmul(self.hero_gate[eid], x_e, force_torch=force_torch)
+                    dispatch_counts["nvfp4_lorc"] += 1
+                    h_e = F.silu(gt_out) * up_out
+                else:
+                    h_e = F.silu(up_out)
+                y_e = ActivationWeightedHessianSVDTower.matmul(self.hero_down[eid], h_e, force_torch=force_torch)
+                dispatch_counts["nvfp4_lorc"] += 1
+            elif self.cold_up is not None and eid in self.cold_up.experts:
+                assert self.cold_down is not None
+                up_out = CrossExpertSharedBasisCompressor.matmul_expert(
+                    self.cold_up,
+                    eid,
+                    x_e,
+                    w_mean_out=cold_up_mean_all.index_select(0, t_sel) if cold_up_mean_all is not None else None,
+                    v_proj=cold_up_v_all.index_select(0, t_sel) if cold_up_v_all is not None else None,
+                    force_torch=force_torch,
+                )
+                res_key_u = "e8_lattice" if self.cold_up.experts[eid].residual_e8 is not None else "bitnet158_lut243"
+                dispatch_counts[res_key_u] += 1
+                if self.cold_gate is not None:
+                    gt_out = CrossExpertSharedBasisCompressor.matmul_expert(
+                        self.cold_gate,
+                        eid,
+                        x_e,
+                        w_mean_out=cold_gt_mean_all.index_select(0, t_sel) if cold_gt_mean_all is not None else None,
+                        v_proj=cold_gt_v_all.index_select(0, t_sel) if cold_gt_v_all is not None else None,
+                        force_torch=force_torch,
+                    )
+                    res_key_g = "e8_lattice" if self.cold_gate.experts[eid].residual_e8 is not None else "bitnet158_lut243"
+                    dispatch_counts[res_key_g] += 1
+                    h_e = F.silu(gt_out) * up_out
+                else:
+                    h_e = F.silu(up_out)
+                y_e = CrossExpertSharedBasisCompressor.matmul_expert(
+                    self.cold_down, eid, h_e, force_torch=force_torch
+                )
+                dispatch_counts["nvfp4_lorc"] += 1  # cold_down W_mean
+                res_key_d = "e8_lattice" if self.cold_down.experts[eid].residual_e8 is not None else "bitnet158_lut243"
+                dispatch_counts[res_key_d] += 1
             else:
-                h_e = F.silu(F.linear(x_e, up))
-            y_e = F.linear(h_e, dn)
+                raise KeyError(f"expert_id {eid} missing from CompressedMoELayer {self.layer_idx}")
+
             out.index_add_(0, t_sel, y_e * w_sel)
+
+        route_meta["kernel_dispatch"] = {"fused_kernels_used": True, **dispatch_counts}
         return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
 
 
@@ -1045,6 +1244,7 @@ class StreamingZeroLossMoECompressor:
         hero_svd_rank: int = 16,
         cold_shared_rank: int = 16,
         cold_core_mode: str = "diagonal",
+        cold_residual_codec: str = "bitnet158",
         use_full_hessian: bool = False,
         min_hero_cosine: float = 0.9990,
         min_cold_cosine: float = 0.85,
@@ -1059,6 +1259,12 @@ class StreamingZeroLossMoECompressor:
         self.hero_svd_rank = max(1, int(hero_svd_rank))
         self.cold_shared_rank = max(1, int(cold_shared_rank))
         self.cold_core_mode = str(cold_core_mode)
+        if cold_residual_codec not in CrossExpertSharedBasisCompressor.SUPPORTED_RESIDUAL_CODECS:
+            raise ValueError(
+                f"cold_residual_codec must be one of {CrossExpertSharedBasisCompressor.SUPPORTED_RESIDUAL_CODECS}, "
+                f"got {cold_residual_codec!r}"
+            )
+        self.cold_residual_codec = str(cold_residual_codec)
         self.use_full_hessian = bool(use_full_hessian)
         self.min_hero_cosine = float(min_hero_cosine)
         self.min_cold_cosine = float(min_cold_cosine)
@@ -1188,6 +1394,7 @@ class StreamingZeroLossMoECompressor:
                 lambda idx: layer.experts_up[idx],
                 shared_rank=self.cold_shared_rank,
                 core_mode=self.cold_core_mode,
+                residual_codec=self.cold_residual_codec,
                 activations=x_cal,
                 seed=self.seed + layer.layer_idx * 2027,
             )
@@ -1197,6 +1404,7 @@ class StreamingZeroLossMoECompressor:
                 lambda idx: layer.experts_down[idx],
                 shared_rank=self.cold_shared_rank,
                 core_mode=self.cold_core_mode,
+                residual_codec=self.cold_residual_codec,
                 activations=None,
                 seed=self.seed + layer.layer_idx * 2027 + 1,
             )
@@ -1207,6 +1415,7 @@ class StreamingZeroLossMoECompressor:
                     lambda idx: layer.experts_gate[idx],  # type: ignore[index]
                     shared_rank=self.cold_shared_rank,
                     core_mode=self.cold_core_mode,
+                    residual_codec=self.cold_residual_codec,
                     activations=x_cal,
                     seed=self.seed + layer.layer_idx * 2027 + 2,
                 )
@@ -1400,6 +1609,7 @@ class StreamingZeroLossMoECompressor:
                 "hero_svd_rank": self.hero_svd_rank,
                 "cold_shared_rank": self.cold_shared_rank,
                 "cold_core_mode": self.cold_core_mode,
+                "cold_residual_codec": self.cold_residual_codec,
                 "min_hero_cosine": self.min_hero_cosine,
                 "min_cold_cosine": self.min_cold_cosine,
                 "min_layer_output_cosine": self.min_layer_output_cosine,

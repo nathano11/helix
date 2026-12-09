@@ -373,3 +373,84 @@ def test_7_analytical_qwen4_spark_gb10_projection() -> None:
     assert proj["spark_free_headroom_gib"] > 110.0
     assert proj["active_expert_reduction_x"] > 1.5
     assert proj["active_decode_bw_reduction_x"] > 4.0
+
+
+def test_8_fused_blackwell_triton_moe_dispatch_and_e8_cold_residual_codecs(tmp_path: Path) -> None:
+    g = torch.Generator().manual_seed(533)
+    n_cold, m, n, r_true = 24, 96, 128, 8
+    w_mean = torch.randn((m, n), generator=g) * 0.10
+    u_true, _ = torch.linalg.qr(torch.randn((m, r_true), generator=g))
+    v_true, _ = torch.linalg.qr(torch.randn((n, r_true), generator=g))
+    experts = [
+        w_mean + (u_true * (torch.randn((r_true,), generator=g) * 0.7).unsqueeze(0)) @ v_true.T
+        + torch.randn((m, n), generator=g) * 0.03
+        for _ in range(n_cold)
+    ]
+    x_probe = torch.randn((6, n), generator=g)
+
+    # 1. CrossExpertSharedBasisCompressor with residual_codec="bitnet158", "e8_1bit", "e8_1p6bit"
+    grp_bn = ame.CrossExpertSharedBasisCompressor.compress_experts(
+        list(range(n_cold)), lambda i: experts[i], shared_rank=r_true, core_mode="diagonal", residual_codec="bitnet158", seed=2026
+    )
+    grp_e8_1b = ame.CrossExpertSharedBasisCompressor.compress_experts(
+        list(range(n_cold)), lambda i: experts[i], shared_rank=r_true, core_mode="diagonal", residual_codec="e8_1bit", seed=2026
+    )
+    grp_e8_16 = ame.CrossExpertSharedBasisCompressor.compress_experts(
+        list(range(n_cold)), lambda i: experts[i], shared_rank=r_true, core_mode="tucker", residual_codec="e8_1p6bit", seed=2026
+    )
+
+    assert grp_e8_1b.residual_codec == "e8_1bit"
+    assert grp_e8_16.residual_codec == "e8_1p6bit"
+    assert grp_e8_1b.effective_bits_per_weight < grp_bn.effective_bits_per_weight
+    assert grp_e8_1b.effective_bits_per_weight <= 1.8
+    assert grp_e8_1b.mean_weight_cosine >= 0.96
+    assert grp_e8_16.effective_bits_per_weight <= 2.4
+    assert grp_e8_16.mean_weight_cosine >= 0.97
+
+    # Exact matmul_expert parity vs dense reconstruct_expert across all 3 residual codecs (diagonal + tucker!)
+    for grp in (grp_bn, grp_e8_1b, grp_e8_16):
+        y_fused = ame.CrossExpertSharedBasisCompressor.matmul_expert(grp, 0, x_probe, force_torch=True)
+        y_dense = F.linear(x_probe, ame.CrossExpertSharedBasisCompressor.reconstruct_expert(grp, 0))
+        assert float((y_fused - y_dense).abs().max().item()) < 1e-4
+
+    # 2. CompressedMoELayer.forward_moe stacked with EntropyAdaptiveMoERouter across BitNet & E8 cold codecs
+    layers, lm_head, targets = _make_synthetic_moe_layers(n_layers=1, e_cnt=16, d_model=64, h_inter=128, seed=534)
+    # Add SwiGLU gate projection to test all 3 projections (up, gate, down) through fused dispatch!
+    layers[0].experts_gate = layers[0].experts_up * 0.9 + 0.01
+    router = ame.EntropyAdaptiveMoERouter(tiers=(2, 4, 8), entropy_thresholds=(0.45, 0.78), min_mass_floor=0.90)
+
+    for codec, expected_key in (("bitnet158", "bitnet158_lut243"), ("e8_1p6bit", "e8_lattice"), ("e8_1bit", "e8_lattice")):
+        comp = ame.StreamingZeroLossMoECompressor(
+            top_m_hero=4,
+            hero_svd_rank=12,
+            cold_shared_rank=8,
+            cold_residual_codec=codec,
+            min_hero_cosine=0.9990,
+            min_cold_cosine=0.90,
+            min_layer_output_cosine=0.990,
+            max_ppl_ratio=1.02,
+            max_ram_gib=10.0,
+            auto_escalate=True,
+            fail_closed=True,
+        )
+        res = comp.compress_stream(
+            iter(layers), top_k=8, lm_head=lm_head, target_ids=targets, retain_layers=True,
+            state_dir=tmp_path, run_id=f"sprint3-{codec}",
+        )
+        assert res["receipt"]["config"]["cold_residual_codec"] == codec
+        assert res["receipt"]["gate_passed"] is True
+        cmp_layer = res["layers"][0]
+
+        y_fused, meta_f = cmp_layer.forward_moe(
+            layers[0].calibration_hidden, router=router, use_fused_kernels=True, force_torch=True
+        )
+        y_dense, meta_d = cmp_layer.forward_moe(
+            layers[0].calibration_hidden, router=router, use_fused_kernels=False, force_torch=True
+        )
+        assert float((y_fused - y_dense).abs().max().item()) < 1e-4
+        assert meta_f["adaptive"] is True
+        assert meta_f["kernel_dispatch"]["fused_kernels_used"] is True
+        assert meta_f["kernel_dispatch"]["nvfp4_lorc"] > 0
+        assert meta_f["kernel_dispatch"][expected_key] > 0
+        assert meta_d["kernel_dispatch"]["fused_kernels_used"] is False
+

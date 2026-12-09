@@ -69,14 +69,33 @@ from qwen_learning.adaptive_moe_efficiency import (
     StreamingZeroLossMoECompressor,
     _compute_ppl_from_logits,
     _cosine_flat,
+    _pad_cols_for_nvfp4,
     _relative_l2_drift,
 )
 from qwen_learning.blackwell_final_horizons import BlackwellNVFP4Microscaler
+from qwen_learning.e8_lattice_compressor import (
+    ActivationWeightedE8Compressor,
+    PackedE8Weight,
+)
 from qwen_learning.pass10_impossible_shatter import PackedBitNet158Weight
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+
+COLD_CODECS: tuple[str, ...] = ("bitnet158", "e8_1bit", "e8_1p6bit", "e8_2bit")
+WARM_CODECS: tuple[str, ...] = ("nvfp4_lorc", "e8_2bit", "e8_1p6bit")
+_COLD_PAYLOAD_BPW: dict[str, float] = {
+    "bitnet158": 1.61,
+    "e8_1bit": 1.00,
+    "e8_1p6bit": 1.60,
+    "e8_2bit": 2.00,
+}
+_WARM_PAYLOAD_BPW: dict[str, float] = {
+    "nvfp4_lorc": 4.50,
+    "e8_2bit": 2.00,
+    "e8_1p6bit": 1.60,
+}
 
 _MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap
 
@@ -93,6 +112,12 @@ _SAFETENSORS_DTYPES: dict[str, tuple[torch.dtype, int]] = {
     "U8": (torch.uint8, 1),
     "BOOL": (torch.bool, 1),
 }
+if hasattr(torch, "uint16"):
+    _SAFETENSORS_DTYPES["U16"] = (torch.uint16, 2)
+if hasattr(torch, "uint32"):
+    _SAFETENSORS_DTYPES["U32"] = (torch.uint32, 4)
+if hasattr(torch, "uint64"):
+    _SAFETENSORS_DTYPES["U64"] = (torch.uint64, 8)
 if hasattr(torch, "float8_e4m3fn"):
     _SAFETENSORS_DTYPES["F8_E4M3"] = (torch.float8_e4m3fn, 1)
 if hasattr(torch, "float8_e5m2"):
@@ -681,12 +706,84 @@ def parse_hf_moe_config(cfg_raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_codec_options(
+    *,
+    cold_codec: str = "bitnet158",
+    warm_codec: str = "nvfp4_lorc",
+    stack_shared_basis: bool | None = None,
+    top_m_hero: int = 16,
+    top_m_warm: int = -1,
+    num_experts: int = 0,
+    min_warm_cosine: float | None = None,
+    min_cold_cosine: float | None = None,
+    min_hero_cosine: float = 0.9990,
+) -> dict[str, Any]:
+    """Validate and resolve 3-tier Hero/Warm/Cold codec settings cleanly."""
+    if cold_codec not in COLD_CODECS:
+        raise ValueError(f"Unsupported cold_codec {cold_codec!r}; expected one of {COLD_CODECS}")
+    if warm_codec not in WARM_CODECS:
+        raise ValueError(f"Unsupported warm_codec {warm_codec!r}; expected one of {WARM_CODECS}")
+    use_shared = (cold_codec == "bitnet158") if stack_shared_basis is None else bool(stack_shared_basis)
+    if cold_codec == "bitnet158" and not use_shared:
+        raise ValueError(
+            "cold_codec='bitnet158' requires shared-basis stacking (--stack-shared-basis); "
+            "use e8_1bit, e8_1p6bit, or e8_2bit for unstacked cold codecs"
+        )
+    if num_experts > 0:
+        m_hero = max(1, min(int(top_m_hero), int(num_experts)))
+        rem = max(0, int(num_experts) - m_hero)
+        if int(top_m_warm) < 0:
+            if warm_codec == "nvfp4_lorc":
+                m_warm = 0
+            else:
+                m_warm = min(rem, max(m_hero, int(num_experts) // 8))
+        else:
+            m_warm = min(rem, max(0, int(top_m_warm)))
+        m_cold = max(0, rem - m_warm)
+    else:
+        m_hero, m_warm, m_cold = 0, 0, 0
+
+    if min_warm_cosine is None:
+        if warm_codec == "nvfp4_lorc":
+            eff_warm_cos = float(min_hero_cosine)
+        elif warm_codec == "e8_2bit":
+            eff_warm_cos = 0.980
+        else:
+            eff_warm_cos = 0.960
+    else:
+        eff_warm_cos = float(min_warm_cosine)
+
+    if min_cold_cosine is None:
+        if cold_codec == "e8_1bit" and not use_shared:
+            eff_cold_cos = 0.78
+        else:
+            eff_cold_cos = 0.85
+    else:
+        eff_cold_cos = float(min_cold_cosine)
+
+    return {
+        "cold_codec": cold_codec,
+        "warm_codec": warm_codec,
+        "stack_shared_basis": use_shared,
+        "m_hero": m_hero,
+        "m_warm": m_warm,
+        "m_cold": m_cold,
+        "min_warm_cosine": eff_warm_cos,
+        "min_cold_cosine": eff_cold_cos,
+    }
+
+
 def estimate_hf_model_spark_budget(
     cfg_raw: dict[str, Any],
     *,
     top_m_hero: int = 16,
+    top_m_warm: int = -1,
     hero_svd_rank: int = 16,
+    warm_tower_rank: int = 16,
     cold_shared_rank: int = 16,
+    warm_codec: str = "nvfp4_lorc",
+    cold_codec: str = "bitnet158",
+    stack_shared_basis: bool | None = None,
     compress_embeddings: bool = False,
     mean_adaptive_k: float | None = None,
     spark_bandwidth_gbs: float = 273.0,
@@ -707,6 +804,16 @@ def estimate_hf_model_spark_budget(
     h_shared = spec["shared_expert_intermediate_size"]
     if n_layers <= 0 or d <= 0:
         raise ValueError(f"Invalid HF config dimensions: num_layers={n_layers}, hidden_size={d}")
+
+    opts = _resolve_codec_options(
+        cold_codec=cold_codec,
+        warm_codec=warm_codec,
+        stack_shared_basis=stack_shared_basis,
+        top_m_hero=top_m_hero,
+        top_m_warm=top_m_warm,
+        num_experts=e_cnt,
+    )
+    use_shared = bool(opts["stack_shared_basis"])
 
     # Parameter accounting (3 SwiGLU projections per expert/MLP, 4*D^2 attention/DeltaNet backbone)
     embed_mult = 1 if spec["tie_word_embeddings"] else 2
@@ -730,6 +837,7 @@ def estimate_hf_model_spark_budget(
 
     # Hero / Backbone storage rate: NVFP4 (4.5 b/w) + rank-r BF16 SVD residual tower
     r_hero = max(1, int(hero_svd_rank))
+    r_warm = max(0, int(warm_tower_rank))
     r_cold = max(1, int(cold_shared_rank))
     if expert_mat_elems > 0:
         hero_bytes_per_mat = int(4.5 * expert_mat_elems / 8.0) + (d + h_moe) * r_hero * 2
@@ -749,44 +857,73 @@ def estimate_hf_model_spark_budget(
     else:
         embed_bytes = embed_params * 2  # lossless BF16 protects logits & ΔPPL
 
-    # MoE Experts: Top-M Hero (NVFP4+SVD) + Remaining Cold (Shared-Basis + BitNet-1.58b 1.61 b/w)
+    # 3-Tier MoE Experts: Top-M Hero (NVFP4+SVD) + Warm (`warm_codec`) + Cold (`cold_codec` +/- shared-basis)
     if n_moe > 0 and e_cnt > 0:
-        m_hero = max(1, min(int(top_m_hero), e_cnt))
-        m_cold = max(0, e_cnt - m_hero)
+        m_hero = int(opts["m_hero"])
+        m_warm = int(opts["m_warm"])
+        m_cold = int(opts["m_cold"])
         hero_expert_bytes = n_moe * m_hero * 3 * hero_bytes_per_mat
+
+        if m_warm > 0:
+            if warm_codec == "nvfp4_lorc":
+                warm_bytes_per_mat = int(4.5 * expert_mat_elems / 8.0) + (d + h_moe) * max(1, r_warm) * 2
+            else:
+                warm_pay_bpw = _WARM_PAYLOAD_BPW[warm_codec]
+                # E8 payload + fp16 row/col scales + optional Activation-Weighted BF16 SVD residual tower
+                warm_bytes_per_mat = (
+                    int(warm_pay_bpw * expert_mat_elems / 8.0)
+                    + (d + h_moe) * 2
+                    + ((d + h_moe) * r_warm * 2 if r_warm > 0 else 0)
+                )
+            warm_expert_bytes = n_moe * m_warm * 3 * warm_bytes_per_mat
+            warm_bpw = 8.0 * warm_bytes_per_mat / float(expert_mat_elems)
+        else:
+            warm_expert_bytes = 0
+            warm_bpw = 0.0
+
         if m_cold > 0:
-            shared_per_mat = int(4.5 * expert_mat_elems / 8.0) + (d + h_moe) * r_cold * 2
-            per_cold_mat = int(1.61 * expert_mat_elems / 8.0) + r_cold * 2 + (max(d, h_moe) // 8)
-            cold_layer_bytes = 3 * (shared_per_mat + m_cold * per_cold_mat)
+            cold_pay_bpw = _COLD_PAYLOAD_BPW[cold_codec]
+            if use_shared:
+                shared_per_mat = int(4.5 * expert_mat_elems / 8.0) + (d + h_moe) * r_cold * 2
+                scale_extra = (max(d, h_moe) // 8) if cold_codec == "bitnet158" else (max(d, h_moe) * 2)
+                per_cold_mat = int(cold_pay_bpw * expert_mat_elems / 8.0) + r_cold * 2 + scale_extra
+                cold_layer_bytes = 3 * (shared_per_mat + m_cold * per_cold_mat)
+            else:
+                # Direct per-expert E8 (or standalone BitNet) without shared-basis overhead
+                per_cold_mat = int(cold_pay_bpw * expert_mat_elems / 8.0) + max(d, h_moe) * 2
+                cold_layer_bytes = 3 * (m_cold * per_cold_mat)
             cold_expert_bytes = n_moe * cold_layer_bytes
             cold_bpw = 8.0 * cold_layer_bytes / float(m_cold * expert_params_per_e)
         else:
             cold_expert_bytes = 0
             cold_bpw = 0.0
     else:
-        m_hero = 0
-        m_cold = 0
+        m_hero, m_warm, m_cold = 0, 0, 0
         hero_expert_bytes = 0
+        warm_expert_bytes = 0
         cold_expert_bytes = 0
+        warm_bpw = 0.0
         cold_bpw = 0.0
 
-    total_compressed_bytes = embed_bytes + backbone_bytes + router_bytes + hero_expert_bytes + cold_expert_bytes
+    total_compressed_bytes = (
+        embed_bytes + backbone_bytes + router_bytes + hero_expert_bytes + warm_expert_bytes + cold_expert_bytes
+    )
     total_compressed_gib = total_compressed_bytes / float(1024 ** 3)
     blended_bpw = 8.0 * total_compressed_bytes / max(1.0, float(total_params))
     compression_x = full_bf16_gib / max(1e-6, total_compressed_gib)
 
     # Peak streaming RAM during O(1)-expert compression:
-    # 1 dense expert (3 matrices in fp32) + 1 packed layer shard + randomized sketch + Python overhead
     one_expert_fp32_bytes = 3 * expert_mat_elems * 4 if e_cnt > 0 else 3 * d * h_dense * 4
     one_compressed_layer_bytes = (
-        (backbone_bytes + router_bytes + hero_expert_bytes + cold_expert_bytes) // max(1, n_layers)
+        (backbone_bytes + router_bytes + hero_expert_bytes + warm_expert_bytes + cold_expert_bytes)
+        // max(1, n_layers)
     )
-    sketch_bytes = (d + h_moe) * (r_cold + 8) * 4 * 2
+    sketch_bytes = ((d + h_moe) * (r_cold + 8) * 4 * 2) if use_shared else 0
     est_stream_peak_ram_gib = (
         one_expert_fp32_bytes * 2 + one_compressed_layer_bytes * 2 + sketch_bytes + 256 * 1024 * 1024
     ) / float(1024 ** 3)
 
-    # Active decode bandwidth per token (BF16 static Top-K vs Hybrid Compressed + Entropy-Adaptive Top-k)
+    # Active decode bandwidth per token (BF16 static Top-K vs 3-Tier Hybrid + Entropy-Adaptive Top-k)
     eff_adaptive_k = float(mean_adaptive_k) if mean_adaptive_k is not None else max(2.0, top_k * 0.525)
     eff_adaptive_k = min(float(top_k), max(1.0, eff_adaptive_k))
     active_static_bf16_bytes = (
@@ -794,10 +931,15 @@ def estimate_hf_model_spark_budget(
         + router_params * 2
         + (n_moe * top_k * expert_params_per_e * 2 if n_moe > 0 else 0)
     )
-    # Mix of active experts (approx proportional share of Hero vs Cold active reads)
     if e_cnt > 0:
-        hero_frac = min(1.0, max(0.25, float(m_hero) / float(e_cnt) * 2.5))
-        active_expert_bpw = hero_frac * hero_bpw + (1.0 - hero_frac) * (cold_bpw if m_cold > 0 else hero_bpw)
+        hero_frac = min(0.65, max(0.15, float(m_hero) / float(e_cnt) * 2.5))
+        warm_frac = min(1.0 - hero_frac, float(m_warm) / float(e_cnt) * 1.8) if m_warm > 0 else 0.0
+        cold_frac = max(0.0, 1.0 - hero_frac - warm_frac)
+        active_expert_bpw = (
+            hero_frac * hero_bpw
+            + warm_frac * (warm_bpw if m_warm > 0 else hero_bpw)
+            + cold_frac * (cold_bpw if m_cold > 0 else hero_bpw)
+        )
     else:
         active_expert_bpw = backbone_bpw
     active_adapt_comp_bytes = (
@@ -820,6 +962,7 @@ def estimate_hf_model_spark_budget(
         over = total_compressed_gib - usable_ram
         fit_verdict = f"EXCEEDS_128GB_BY_{over:.1f}_GiB (requires Cold-expert NVMe streaming or multi-Spark)"
 
+    cold_scheme = f"{cold_codec}+shared_basis" if use_shared else cold_codec
     return {
         "schema": "helix.spark_moe_budget.v1",
         "model_name": spec["model_name"],
@@ -831,8 +974,15 @@ def estimate_hf_model_spark_budget(
         "top_k_static": top_k,
         "mean_adaptive_k": round(eff_adaptive_k, 3),
         "top_m_hero": m_hero,
+        "top_m_warm": m_warm,
         "cold_experts_per_layer": m_cold,
+        "hero_codec": "nvfp4_lorc",
+        "warm_codec": warm_codec,
+        "cold_codec": cold_codec,
+        "cold_scheme": cold_scheme,
+        "stack_shared_basis": use_shared,
         "hero_svd_rank": r_hero,
+        "warm_tower_rank": r_warm,
         "cold_shared_rank": r_cold,
         "compress_embeddings": bool(compress_embeddings),
         "total_params_b": round(total_params / 1e9, 3),
@@ -842,6 +992,7 @@ def estimate_hf_model_spark_budget(
         "compressed_total_gib": round(total_compressed_gib, 3),
         "compression_vs_bf16_x": round(compression_x, 3),
         "hero_bits_per_weight": round(hero_bpw, 4),
+        "warm_bits_per_weight": round(warm_bpw, 4),
         "cold_bits_per_weight": round(cold_bpw, 4),
         "blended_bits_per_weight": round(blended_bpw, 4),
         "estimated_streaming_peak_ram_gib": round(est_stream_peak_ram_gib, 3),
@@ -858,18 +1009,54 @@ def estimate_hf_model_spark_budget(
     }
 
 
+def build_spark_frontier_budget_rows(
+    *,
+    spark_bandwidth_gbs: float = 273.0,
+    spark_total_ram_gib: float = 128.0,
+) -> list[dict[str, Any]]:
+    """Build canonical Spark 128 GB comparison rows spanning Qwen4-35B -> DeepSeek-671B."""
+    configs: list[tuple[str, dict[str, Any]]] = [
+        ("qwen4-35b-a3b", {"top_m_hero": 16, "top_m_warm": 0, "warm_codec": "nvfp4_lorc", "cold_codec": "bitnet158", "stack_shared_basis": True}),
+        ("qwen4-35b-a3b", {"top_m_hero": 16, "top_m_warm": 32, "warm_codec": "e8_2bit", "cold_codec": "e8_1p6bit", "stack_shared_basis": True}),
+        ("qwen4-35b-a3b", {"top_m_hero": 16, "top_m_warm": 32, "warm_codec": "e8_1p6bit", "cold_codec": "e8_1bit", "stack_shared_basis": True, "compress_embeddings": True}),
+        ("glm-355b-moe", {"top_m_hero": 16, "top_m_warm": 24, "warm_codec": "e8_2bit", "cold_codec": "e8_1p6bit", "stack_shared_basis": True}),
+        ("qwen-397b-moe", {"top_m_hero": 16, "top_m_warm": 32, "warm_codec": "e8_2bit", "cold_codec": "e8_1p6bit", "stack_shared_basis": True}),
+        ("deepseek-v3-671b", {"top_m_hero": 16, "top_m_warm": 0, "warm_codec": "nvfp4_lorc", "cold_codec": "bitnet158", "stack_shared_basis": True}),
+        ("deepseek-v3-671b", {"top_m_hero": 8, "top_m_warm": 32, "warm_codec": "e8_1p6bit", "cold_codec": "e8_1bit", "stack_shared_basis": False, "compress_embeddings": True}),
+        ("deepseek-v3-671b", {"top_m_hero": 8, "top_m_warm": 32, "warm_codec": "e8_1p6bit", "cold_codec": "e8_1bit", "stack_shared_basis": True, "compress_embeddings": True}),
+    ]
+    rows: list[dict[str, Any]] = []
+    for preset_name, kw in configs:
+        cfg = dict(SPARK_MOE_PRESETS[preset_name])
+        cfg["_name_or_path"] = preset_name
+        rows.append(estimate_hf_model_spark_budget(
+            cfg,
+            spark_bandwidth_gbs=spark_bandwidth_gbs,
+            spark_total_ram_gib=spark_total_ram_gib,
+            **kw,
+        ))
+    return rows
+
+
 def format_budget_table(b: dict[str, Any]) -> str:
+    tier_str = f"Hero={b['top_m_hero']}"
+    if int(b.get("top_m_warm", 0)) > 0:
+        tier_str += f", Warm={b['top_m_warm']}({b['warm_codec']})"
+    tier_str += f", Cold={b['cold_experts_per_layer']}({b.get('cold_scheme', b['cold_codec'])})"
+    bpw_str = f"Hero {b['hero_bits_per_weight']:.3f}"
+    if int(b.get("top_m_warm", 0)) > 0:
+        bpw_str += f" | Warm {b['warm_bits_per_weight']:.3f}"
+    bpw_str += f" | Cold {b['cold_bits_per_weight']:.3f}"
     lines = [
-        "=" * 76,
+        "=" * 78,
         f"HELIX Spark GB10 Streaming MoE Compression Budget — {b['model_name']} ({b['model_type']})",
-        "=" * 76,
+        "=" * 78,
         f"  Architecture         : {b['num_layers']} layers ({b['moe_layers']} MoE + {b['dense_layers']} dense) | "
-        f"E={b['num_experts']} (Hero={b['top_m_hero']}, Cold={b['cold_experts_per_layer']}) | Top-{b['top_k_static']}",
+        f"E={b['num_experts']} ({tier_str}) | Top-{b['top_k_static']}",
         f"  Total Parameters     : {b['total_params_b']:.2f}B ({b['expert_params_b']:.2f}B MoE + {b['backbone_params_b']:.2f}B backbone/embed)",
         f"  BF16 Footprint       : {b['full_bf16_gib']:.2f} GiB",
         f"  Compressed Footprint : {b['compressed_total_gib']:.2f} GiB  ({b['compression_vs_bf16_x']:.2f}x smaller vs BF16)",
-        f"  Effective Precision  : {b['blended_bits_per_weight']:.3f} b/w blended "
-        f"(Hero {b['hero_bits_per_weight']:.3f} b/w | Cold {b['cold_bits_per_weight']:.3f} b/w)",
+        f"  Effective Precision  : {b['blended_bits_per_weight']:.3f} b/w blended ({bpw_str} b/w)",
         f"  Stream Peak RAM Est. : {b['estimated_streaming_peak_ram_gib']:.2f} GiB  "
         f"[{'OK < 10 GiB' if b['streaming_fits_under_10gb'] else 'OVER 10 GiB'}]",
         f"  Spark 128 GiB Fit    : {b['spark_fit_verdict']}",
@@ -877,8 +1064,28 @@ def format_budget_table(b: dict[str, Any]) -> str:
         f"(adaptive Top-{b['mean_adaptive_k']:.2f} vs Top-{b['top_k_static']} = {b['active_expert_reduction_x']:.2f}x experts)",
         f"  Spark Decode Ceiling : {b['est_spark_decode_tok_s_bf16_ceiling']:.1f} tok/s (BF16) -> "
         f"{b['est_spark_decode_tok_s_compressed_adaptive_ceiling']:.1f} tok/s (Hybrid + Adaptive @ {b['spark_bandwidth_gbs']:.0f} GB/s)",
-        "=" * 76,
+        "=" * 78,
     ]
+    return "\n".join(lines)
+
+
+def format_budget_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
+    hdr = (
+        f"{'Model':<18} | {'Warm':<10} | {'Cold Scheme':<22} | {'BF16 GiB':>8} | "
+        f"{'Comp GiB':>8} | {'b/w':>5} | {'Stream':>6} | {'Free':>6} | {'Fit':<4} | {'tok/s':>6}"
+    )
+    sep = "-" * len(hdr)
+    lines = ["=" * len(hdr), "HELIX Spark 128 GB Compounding E8 + Shared-Basis MoE Budget Matrix", "=" * len(hdr), hdr, sep]
+    for b in rows:
+        fit = "YES" if b["spark_fits_128gb_resident"] else "NO"
+        lines.append(
+            f"{b['model_name']:<18} | {b['warm_codec']:<10} | {b['cold_scheme']:<22} | "
+            f"{b['full_bf16_gib']:>8.1f} | {b['compressed_total_gib']:>8.2f} | "
+            f"{b['blended_bits_per_weight']:>5.2f} | {b['estimated_streaming_peak_ram_gib']:>5.2f}G | "
+            f"{b['spark_free_headroom_gib']:>5.1f}G | {fit:<4} | "
+            f"{b['est_spark_decode_tok_s_compressed_adaptive_ceiling']:>6.1f}"
+        )
+    lines.append("=" * len(hdr))
     return "\n".join(lines)
 
 
@@ -1096,6 +1303,674 @@ def _unpack_cold_group_from_dict(
     )
 
 
+@dataclass
+class PackedColdE8Expert:
+    """One Cold MoE expert encoded as shared-basis core + Gosset `E8` lattice residual."""
+
+    expert_id: int
+    core_bf16: torch.Tensor        # (r_s,) diagonal OR (r_s, r_s) Tucker core in bf16
+    residual_e8: PackedE8Weight    # e8_1bit (1.0 b/w) | e8_1p6bit (1.6 b/w) | e8_2bit (2.0 b/w)
+    weight_cosine: float
+    activation_output_cosine: float
+
+    @property
+    def per_expert_bytes(self) -> int:
+        return int(self.core_bf16.numel() * 2 + self.residual_e8.total_bytes)
+
+
+@dataclass
+class PackedColdE8MoEGroup:
+    """Compounding Cold MoE group: `W_mean(NVFP4) + U_shared core_e V_shared^T + Q_E8(Delta_e)`."""
+
+    shape: tuple[int, int]
+    shared_rank: int
+    core_mode: str
+    e8_mode: str                   # "e8_1bit" | "e8_1p6bit" | "e8_2bit"
+    w_mean_nvfp4: dict[str, Any]
+    w_mean_pad_cols: int
+    u_shared_bf16: torch.Tensor
+    v_shared_bf16: torch.Tensor
+    experts: dict[int, PackedColdE8Expert]
+    shared_overhead_bytes: int
+    total_packed_bytes: int
+    bf16_bytes: int
+    effective_bits_per_weight: float
+    compression_vs_bf16_x: float
+    mean_weight_cosine: float
+    min_weight_cosine: float
+    mean_activation_output_cosine: float
+
+
+class StreamingCrossExpertE8Compressor:
+    """O(1)-expert streaming Cross-Expert Shared-Basis stacked with Gosset `E8` lattice residuals."""
+
+    @classmethod
+    def compress_experts(
+        cls,
+        expert_ids: Sequence[int],
+        get_expert_weight: Callable[[int], torch.Tensor],
+        *,
+        e8_mode: str = "e8_1p6bit",
+        shared_rank: int = 16,
+        core_mode: str = "diagonal",
+        activations: torch.Tensor | None = None,
+        seed: int = 2026,
+    ) -> PackedColdE8MoEGroup:
+        if e8_mode not in ActivationWeightedE8Compressor.SUPPORTED_MODES:
+            raise ValueError(f"Unsupported E8 mode {e8_mode!r}")
+        ids = [int(e) for e in expert_ids]
+        if not ids:
+            raise ValueError("expert_ids must be non-empty")
+        if core_mode not in ("diagonal", "tucker"):
+            raise ValueError(f"core_mode must be 'diagonal' or 'tucker', got {core_mode!r}")
+
+        first = get_expert_weight(ids[0]).detach().to(torch.float32)
+        if first.ndim != 2:
+            raise ValueError(f"Expected 2D expert matrix, got {tuple(first.shape)}")
+        m, n = int(first.shape[0]), int(first.shape[1])
+        dev = first.device
+        r_eff = max(1, min(int(shared_rank), m, n))
+
+        # Streaming Pass 1: exact cross-expert mean W_mean (O(1) expert resident)
+        w_sum = torch.zeros((m, n), dtype=torch.float32, device=dev)
+        for eid in ids:
+            w_sum.add_(get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32))
+        w_mean = w_sum / float(len(ids))
+        del w_sum
+
+        mean_padded, mean_pad = _pad_cols_for_nvfp4(w_mean, block_size=16)
+        w_mean_pkg = BlackwellNVFP4Microscaler.pack_nvfp4(
+            mean_padded, block_size=16, use_hadamard=True, seed=seed,
+        )
+        w_mean_rec = BlackwellNVFP4Microscaler.unpack_nvfp4(w_mean_pkg)[:, :n]
+        del w_mean, mean_padded
+
+        # Streaming Pass 2: exact Gram (<=1024) or randomized range sketch (>1024)
+        if m <= 1024 and n <= 1024:
+            cov_row = torch.zeros((m, m), dtype=torch.float32, device=dev)
+            cov_col = torch.zeros((n, n), dtype=torch.float32, device=dev)
+            for eid in ids:
+                delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
+                cov_row.addmm_(delta, delta.T, beta=1.0, alpha=1.0 / float(len(ids)))
+                cov_col.addmm_(delta.T, delta, beta=1.0, alpha=1.0 / float(len(ids)))
+                del delta
+            _, eig_u = torch.linalg.eigh(0.5 * (cov_row + cov_row.T))
+            _, eig_v = torch.linalg.eigh(0.5 * (cov_col + cov_col.T))
+            u_raw = eig_u[:, -r_eff:].flip(dims=[1]).contiguous()
+            v_raw = eig_v[:, -r_eff:].flip(dims=[1]).contiguous()
+            del cov_row, cov_col, eig_u, eig_v
+        else:
+            p_dim = min(m, n, r_eff + 8)
+            gen = torch.Generator(device="cpu").manual_seed(int(seed) + 77)
+            omega_r = torch.randn((n, p_dim), generator=gen, dtype=torch.float32).to(dev)
+            omega_c = torch.randn((m, p_dim), generator=gen, dtype=torch.float32).to(dev)
+            probe_w = torch.randn((len(ids), p_dim), generator=gen, dtype=torch.float32).to(dev) / math.sqrt(float(len(ids)))
+            sketch_u = torch.zeros((m, p_dim), dtype=torch.float32, device=dev)
+            sketch_v = torch.zeros((n, p_dim), dtype=torch.float32, device=dev)
+            for idx_i, eid in enumerate(ids):
+                delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
+                pw = probe_w[idx_i].unsqueeze(0)
+                sketch_u.add_((delta @ omega_r) * pw)
+                sketch_v.add_((delta.T @ omega_c) * pw)
+                del delta
+            q_u, _ = torch.linalg.qr(sketch_u, mode="reduced")
+            q_v, _ = torch.linalg.qr(sketch_v, mode="reduced")
+            u_raw = q_u[:, :r_eff].contiguous()
+            v_raw = q_v[:, :r_eff].contiguous()
+            del sketch_u, sketch_v, q_u, q_v, probe_w
+
+        if core_mode == "diagonal" and r_eff > 1:
+            energy = torch.zeros((r_eff, r_eff), dtype=torch.float32, device=dev)
+            for eid in ids:
+                delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
+                energy.add_(((u_raw.T @ delta) @ v_raw).pow(2))
+                del delta
+            u_shared, v_shared = CrossExpertSharedBasisCompressor._pair_orthonormal_atoms(u_raw, v_raw, energy)
+            del energy
+        else:
+            u_shared, v_shared = u_raw, v_raw
+
+        u_bf16 = u_shared.to(torch.bfloat16).contiguous()
+        v_bf16 = v_shared.to(torch.bfloat16).contiguous()
+        u_f = u_bf16.float()
+        v_f = v_bf16.float()
+
+        xf = (
+            activations.detach().to(device=dev, dtype=torch.float32).reshape(-1, n)
+            if activations is not None
+            else None
+        )
+
+        # Streaming Pass 3: per-expert core + Gosset E8 lattice residual (O(1) expert RAM)
+        packed_map: dict[int, PackedColdE8Expert] = {}
+        w_cos_list: list[float] = []
+        o_cos_list: list[float] = []
+        for pos, eid in enumerate(ids):
+            w_e = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32)
+            delta = w_e - w_mean_rec
+            proj = (u_f.T @ delta) @ v_f
+            if core_mode == "diagonal":
+                c_bf16 = torch.diagonal(proj).to(torch.bfloat16).contiguous()
+                shared_part = (u_f * c_bf16.float().unsqueeze(0)) @ v_f.T
+            else:
+                c_bf16 = proj.to(torch.bfloat16).contiguous()
+                shared_part = (u_f @ c_bf16.float()) @ v_f.T
+            residual = delta - shared_part
+            p_e8 = ActivationWeightedE8Compressor.compress(
+                residual,
+                mode=e8_mode,
+                tower_rank=0,
+                use_hadamard=True,
+                seed=int(seed) + 10_000 + pos,
+            )
+            res_rec = ActivationWeightedE8Compressor.dequantize(p_e8)
+            w_rec = w_mean_rec + shared_part + res_rec
+            w_cos = _cosine_flat(w_rec, w_e)
+            o_cos = _cosine_flat(xf @ w_rec.T, xf @ w_e.T) if xf is not None else w_cos
+            w_cos_list.append(w_cos)
+            o_cos_list.append(o_cos)
+            packed_map[eid] = PackedColdE8Expert(
+                expert_id=eid,
+                core_bf16=c_bf16,
+                residual_e8=p_e8,
+                weight_cosine=round(w_cos, 6),
+                activation_output_cosine=round(o_cos, 6),
+            )
+            del w_e, delta, proj, shared_part, residual, res_rec, w_rec
+
+        shared_bytes = (
+            w_mean_pkg["packed_u8"].numel()
+            + w_mean_pkg["block_scales_f32"].numel()
+            + (u_bf16.numel() + v_bf16.numel()) * 2
+        )
+        per_exp_bytes = sum(pe.per_expert_bytes for pe in packed_map.values())
+        total_bytes = shared_bytes + per_exp_bytes
+        bf16_bytes = len(ids) * m * n * 2
+        total_weights = len(ids) * m * n
+
+        return PackedColdE8MoEGroup(
+            shape=(m, n),
+            shared_rank=r_eff,
+            core_mode=core_mode,
+            e8_mode=e8_mode,
+            w_mean_nvfp4=w_mean_pkg,
+            w_mean_pad_cols=mean_pad,
+            u_shared_bf16=u_bf16,
+            v_shared_bf16=v_bf16,
+            experts=packed_map,
+            shared_overhead_bytes=shared_bytes,
+            total_packed_bytes=total_bytes,
+            bf16_bytes=bf16_bytes,
+            effective_bits_per_weight=round(8.0 * total_bytes / float(total_weights), 4),
+            compression_vs_bf16_x=round(bf16_bytes / max(1.0, float(total_bytes)), 3),
+            mean_weight_cosine=round(float(np.mean(w_cos_list)), 6),
+            min_weight_cosine=round(float(np.min(w_cos_list)), 6),
+            mean_activation_output_cosine=round(float(np.mean(o_cos_list)), 6),
+        )
+
+    @staticmethod
+    def reconstruct_expert(group: PackedColdE8MoEGroup, expert_id: int) -> torch.Tensor:
+        if expert_id not in group.experts:
+            raise KeyError(f"expert_id {expert_id} not in PackedColdE8MoEGroup")
+        _, n = group.shape
+        pe = group.experts[expert_id]
+        w_mean = BlackwellNVFP4Microscaler.unpack_nvfp4(group.w_mean_nvfp4)[:, :n]
+        u_f = group.u_shared_bf16.float()
+        v_f = group.v_shared_bf16.float()
+        if group.core_mode == "diagonal":
+            shared_part = (u_f * pe.core_bf16.float().unsqueeze(0)) @ v_f.T
+        else:
+            shared_part = (u_f @ pe.core_bf16.float()) @ v_f.T
+        res = ActivationWeightedE8Compressor.dequantize(pe.residual_e8)
+        return w_mean + shared_part + res
+
+
+class HybridE8CompressedMoELayer(CompressedMoELayer):
+    """3-tier Hero (NVFP4+LoRC) + Warm (`e8_lattice` / `nvfp4_lorc`) + Cold (`bitnet158` / `e8_*`) layer."""
+
+    def __init__(
+        self,
+        *,
+        warm_expert_ids: list[int] | None = None,
+        warm_codec: str = "nvfp4_lorc",
+        cold_codec: str = "bitnet158",
+        stack_shared_basis: bool = True,
+        warm_up: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] | None = None,
+        warm_down: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] | None = None,
+        warm_gate: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] | None = None,
+        cold_e8_up: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None,
+        cold_e8_down: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None,
+        cold_e8_gate: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None,
+        **base_kwargs: Any,
+    ) -> None:
+        super().__init__(**base_kwargs)
+        self.warm_expert_ids: list[int] = list(warm_expert_ids or [])
+        self.warm_codec: str = str(warm_codec)
+        self.cold_codec: str = str(cold_codec)
+        self.stack_shared_basis: bool = bool(stack_shared_basis)
+        self.warm_up: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = dict(warm_up or {})
+        self.warm_down: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = dict(warm_down or {})
+        self.warm_gate: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = dict(warm_gate or {})
+        self.cold_e8_up = cold_e8_up
+        self.cold_e8_down = cold_e8_down
+        self.cold_e8_gate = cold_e8_gate
+
+    @staticmethod
+    def _reconstruct_any_mat(pkg: PackedE8Weight | PackedHessianSVDNVFP4) -> torch.Tensor:
+        if isinstance(pkg, PackedE8Weight):
+            return ActivationWeightedE8Compressor.dequantize(pkg)
+        return ActivationWeightedHessianSVDTower.reconstruct(pkg)
+
+    def reconstruct_expert_mats(self, expert_id: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if expert_id in self.hero_up:
+            return super().reconstruct_expert_mats(expert_id)
+        if expert_id in self.warm_up:
+            up = self._reconstruct_any_mat(self.warm_up[expert_id])
+            dn = self._reconstruct_any_mat(self.warm_down[expert_id])
+            gt = self._reconstruct_any_mat(self.warm_gate[expert_id]) if expert_id in self.warm_gate else None
+            return up, dn, gt
+        if isinstance(self.cold_e8_up, PackedColdE8MoEGroup) and expert_id in self.cold_e8_up.experts:
+            up = StreamingCrossExpertE8Compressor.reconstruct_expert(self.cold_e8_up, expert_id)
+            dn = StreamingCrossExpertE8Compressor.reconstruct_expert(self.cold_e8_down, expert_id)  # type: ignore[arg-type]
+            gt = (
+                StreamingCrossExpertE8Compressor.reconstruct_expert(self.cold_e8_gate, expert_id)
+                if isinstance(self.cold_e8_gate, PackedColdE8MoEGroup)
+                else None
+            )
+            return up, dn, gt
+        if isinstance(self.cold_e8_up, dict) and expert_id in self.cold_e8_up:
+            up = ActivationWeightedE8Compressor.dequantize(self.cold_e8_up[expert_id])
+            dn = ActivationWeightedE8Compressor.dequantize(self.cold_e8_down[expert_id])  # type: ignore[index]
+            gt = (
+                ActivationWeightedE8Compressor.dequantize(self.cold_e8_gate[expert_id])
+                if isinstance(self.cold_e8_gate, dict) and expert_id in self.cold_e8_gate
+                else None
+            )
+            return up, dn, gt
+        return super().reconstruct_expert_mats(expert_id)
+
+    @staticmethod
+    def _matmul_cold_e8_group(
+        group: PackedColdE8MoEGroup,
+        expert_id: int,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Factored `x @ (W_mean + U core V^T + Q_E8(Delta_e))^T` without materializing dense cold weights."""
+        _, n = group.shape
+        xf = x.to(torch.float32)
+        pe = group.experts[expert_id]
+        w_mean = BlackwellNVFP4Microscaler.unpack_nvfp4(group.w_mean_nvfp4)[:, :n].to(device=xf.device, dtype=torch.float32)
+        u_f = group.u_shared_bf16.to(device=xf.device, dtype=torch.float32)
+        v_f = group.v_shared_bf16.to(device=xf.device, dtype=torch.float32)
+        v_proj = xf @ v_f
+        if group.core_mode == "diagonal":
+            shared_out = (v_proj * pe.core_bf16.to(device=xf.device, dtype=torch.float32).unsqueeze(0)) @ u_f.T
+        else:
+            shared_out = (v_proj @ pe.core_bf16.to(device=xf.device, dtype=torch.float32).T) @ u_f.T
+        res_out = ActivationWeightedE8Compressor.linear_forward(xf, pe.residual_e8)
+        return F.linear(xf, w_mean) + shared_out + res_out
+
+    def forward_moe(
+        self,
+        hidden: torch.Tensor,
+        *,
+        router: EntropyAdaptiveMoERouter | None = None,
+        top_k: int = 8,
+        use_fused_kernels: bool = True,
+        force_torch: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Execute 3-tier Hero/Warm/Cold MoE forward compatible with fused kernel dispatch."""
+        if not use_fused_kernels:
+            return super().forward_moe(
+                hidden, router=router, top_k=top_k, use_fused_kernels=False, force_torch=force_torch,
+            )
+
+        orig_shape = hidden.shape
+        d_model = int(hidden.shape[-1])
+        x_flat = hidden.to(torch.float32).reshape(-1, d_model)
+        logits = F.linear(x_flat, self.router_gate_bf16.to(device=x_flat.device, dtype=torch.float32))
+
+        if router is not None:
+            rt = router.route(logits)
+            idx_flat = rt.topk_indices
+            w_flat = rt.topk_weights
+            route_meta: dict[str, Any] = {
+                "adaptive": True,
+                "mean_active_k": rt.mean_active_k,
+                "active_expert_reduction_x": rt.active_expert_reduction_x,
+                "tier_counts": rt.tier_counts,
+            }
+        else:
+            k_cap = min(int(top_k), self.num_experts)
+            probs = F.softmax(logits, dim=-1)
+            vals, idx_flat = torch.topk(probs, k=k_cap, dim=-1, sorted=True)
+            w_flat = vals / vals.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            route_meta = {
+                "adaptive": False,
+                "mean_active_k": float(k_cap),
+                "active_expert_reduction_x": 1.0,
+            }
+
+        dispatch_counts = {"nvfp4_lorc": 0, "bitnet158_lut243": 0, "e8_lattice": 0}
+        out = torch.zeros_like(x_flat)
+        active_mask = w_flat > 0.0
+        if not bool(active_mask.any().item()):
+            route_meta["kernel_dispatch"] = {"fused_kernels_used": True, **dispatch_counts}
+            return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
+
+        tok_ids, slot_ids = torch.nonzero(active_mask, as_tuple=True)
+        exp_ids = idx_flat[tok_ids, slot_ids]
+        slot_w = w_flat[tok_ids, slot_ids]
+
+        def _mm_hero(pkg: PackedHessianSVDNVFP4, x_in: torch.Tensor) -> torch.Tensor:
+            dispatch_counts["nvfp4_lorc"] += 1
+            try:
+                return ActivationWeightedHessianSVDTower.matmul(pkg, x_in, force_torch=force_torch)  # type: ignore[call-arg]
+            except TypeError:
+                return ActivationWeightedHessianSVDTower.matmul(pkg, x_in)
+
+        def _mm_warm(pkg: PackedE8Weight | PackedHessianSVDNVFP4, x_in: torch.Tensor) -> torch.Tensor:
+            if isinstance(pkg, PackedE8Weight):
+                dispatch_counts["e8_lattice"] += 1
+                return ActivationWeightedE8Compressor.linear_forward(x_in, pkg)
+            return _mm_hero(pkg, x_in)
+
+        for eid in torch.unique(exp_ids).tolist():
+            sel = exp_ids == eid
+            t_sel = tok_ids[sel]
+            w_sel = slot_w[sel].unsqueeze(-1)
+            x_e = x_flat.index_select(0, t_sel)
+
+            if eid in self.hero_up:
+                up_out = _mm_hero(self.hero_up[eid], x_e)
+                if eid in self.hero_gate:
+                    h_e = F.silu(_mm_hero(self.hero_gate[eid], x_e)) * up_out
+                else:
+                    h_e = F.silu(up_out)
+                y_e = _mm_hero(self.hero_down[eid], h_e)
+            elif eid in self.warm_up:
+                up_out = _mm_warm(self.warm_up[eid], x_e)
+                if eid in self.warm_gate:
+                    h_e = F.silu(_mm_warm(self.warm_gate[eid], x_e)) * up_out
+                else:
+                    h_e = F.silu(up_out)
+                y_e = _mm_warm(self.warm_down[eid], h_e)
+            elif isinstance(self.cold_e8_up, PackedColdE8MoEGroup) and eid in self.cold_e8_up.experts:
+                assert isinstance(self.cold_e8_down, PackedColdE8MoEGroup)
+                up_out = self._matmul_cold_e8_group(self.cold_e8_up, eid, x_e)
+                dispatch_counts["e8_lattice"] += 1
+                if isinstance(self.cold_e8_gate, PackedColdE8MoEGroup):
+                    h_e = F.silu(self._matmul_cold_e8_group(self.cold_e8_gate, eid, x_e)) * up_out
+                    dispatch_counts["e8_lattice"] += 1
+                else:
+                    h_e = F.silu(up_out)
+                y_e = self._matmul_cold_e8_group(self.cold_e8_down, eid, h_e)
+                dispatch_counts["e8_lattice"] += 1
+            elif isinstance(self.cold_e8_up, dict) and eid in self.cold_e8_up:
+                assert isinstance(self.cold_e8_down, dict)
+                up_out = ActivationWeightedE8Compressor.linear_forward(x_e, self.cold_e8_up[eid])
+                dispatch_counts["e8_lattice"] += 1
+                if isinstance(self.cold_e8_gate, dict) and eid in self.cold_e8_gate:
+                    h_e = F.silu(ActivationWeightedE8Compressor.linear_forward(x_e, self.cold_e8_gate[eid])) * up_out
+                    dispatch_counts["e8_lattice"] += 1
+                else:
+                    h_e = F.silu(up_out)
+                y_e = ActivationWeightedE8Compressor.linear_forward(h_e, self.cold_e8_down[eid])
+                dispatch_counts["e8_lattice"] += 1
+            elif self.cold_up is not None and eid in self.cold_up.experts:
+                up, dn, gt = super().reconstruct_expert_mats(eid)
+                h_e = F.silu(F.linear(x_e, gt)) * F.linear(x_e, up) if gt is not None else F.silu(F.linear(x_e, up))
+                y_e = F.linear(h_e, dn)
+                dispatch_counts["bitnet158_lut243"] += 3 if gt is not None else 2
+            else:
+                raise KeyError(f"expert_id {eid} missing from HybridE8CompressedMoELayer {self.layer_idx}")
+
+            out.index_add_(0, t_sel, y_e * w_sel)
+
+        route_meta["kernel_dispatch"] = {"fused_kernels_used": True, **dispatch_counts}
+        return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
+
+
+def _pack_e8_weight_into_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    pkg: PackedE8Weight,
+    *,
+    weight_cosine: float | None = None,
+    activation_output_cosine: float | None = None,
+) -> dict[str, Any]:
+    tensors[f"{prefix}.packed_codes"] = pkg.packed_codes.detach().to("cpu").contiguous()
+    tensors[f"{prefix}.row_scales"] = pkg.row_scales.detach().to("cpu", dtype=torch.float16).contiguous()
+    has_tower = pkg.u_tower_bf16 is not None and pkg.v_tower_bf16 is not None
+    if has_tower:
+        tensors[f"{prefix}.u_tower"] = pkg.u_tower_bf16.detach().to("cpu", dtype=torch.bfloat16).contiguous()  # type: ignore[union-attr]
+        tensors[f"{prefix}.v_tower"] = pkg.v_tower_bf16.detach().to("cpu", dtype=torch.bfloat16).contiguous()  # type: ignore[union-attr]
+    has_col_scales = pkg.col_scales_fp16 is not None
+    if has_col_scales:
+        tensors[f"{prefix}.col_scales"] = pkg.col_scales_fp16.detach().to("cpu", dtype=torch.float16).contiguous()  # type: ignore[union-attr]
+    return {
+        "kind": "e8_lattice",
+        "mode": str(pkg.mode),
+        "orig_shape": [int(pkg.orig_shape[0]), int(pkg.orig_shape[1])],
+        "padded_in_features": int(pkg.padded_in_features),
+        "fwht_block_size": int(pkg.fwht_block_size),
+        "packed_trit_count": int(pkg.packed_trit_count),
+        "use_hadamard": bool(pkg.use_hadamard),
+        "hadamard_seed": int(pkg.hadamard_seed),
+        "shift_val": float(pkg.shift_val),
+        "tower_rank": int(pkg.tower_rank),
+        "has_tower": has_tower,
+        "has_col_scales": has_col_scales,
+        "total_bytes": int(pkg.total_bytes),
+        "effective_bits_per_weight": float(pkg.effective_bits_per_weight),
+        "weight_cosine": float(weight_cosine) if weight_cosine is not None else None,
+        "activation_output_cosine": float(activation_output_cosine) if activation_output_cosine is not None else None,
+    }
+
+
+def _unpack_e8_weight_from_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    meta: dict[str, Any],
+) -> PackedE8Weight:
+    m, n = int(meta["orig_shape"][0]), int(meta["orig_shape"][1])
+    u_t = tensors[f"{prefix}.u_tower"].to(torch.bfloat16) if meta.get("has_tower") else None
+    v_t = tensors[f"{prefix}.v_tower"].to(torch.bfloat16) if meta.get("has_tower") else None
+    c_s = tensors[f"{prefix}.col_scales"].to(torch.float16) if meta.get("has_col_scales") else None
+    return PackedE8Weight(
+        mode=str(meta["mode"]),
+        orig_shape=(m, n),
+        padded_in_features=int(meta["padded_in_features"]),
+        fwht_block_size=int(meta["fwht_block_size"]),
+        packed_codes=tensors[f"{prefix}.packed_codes"].contiguous(),
+        packed_trit_count=int(meta["packed_trit_count"]),
+        row_scales=tensors[f"{prefix}.row_scales"].to(torch.float16).contiguous(),
+        use_hadamard=bool(meta["use_hadamard"]),
+        hadamard_seed=int(meta["hadamard_seed"]),
+        shift_val=float(meta["shift_val"]),
+        tower_rank=int(meta["tower_rank"]),
+        u_tower_bf16=u_t,
+        v_tower_bf16=v_t,
+        col_scales_fp16=c_s,
+    )
+
+
+def _pack_cold_e8_group_into_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    grp: PackedColdE8MoEGroup,
+) -> dict[str, Any]:
+    mean_meta = _pack_nvfp4_into_dict(tensors, f"{prefix}.mean", grp.w_mean_nvfp4)
+    tensors[f"{prefix}.u_shared"] = grp.u_shared_bf16.detach().to("cpu", dtype=torch.bfloat16).contiguous()
+    tensors[f"{prefix}.v_shared"] = grp.v_shared_bf16.detach().to("cpu", dtype=torch.bfloat16).contiguous()
+
+    ordered_ids = sorted(grp.experts.keys())
+    first_e8 = grp.experts[ordered_ids[0]].residual_e8
+    cores = torch.stack([grp.experts[eid].core_bf16.detach().to("cpu", dtype=torch.bfloat16) for eid in ordered_ids])
+    codes = torch.stack([grp.experts[eid].residual_e8.packed_codes.detach().to("cpu") for eid in ordered_ids])
+    row_scales = torch.stack([
+        grp.experts[eid].residual_e8.row_scales.detach().to("cpu", dtype=torch.float16)
+        for eid in ordered_ids
+    ])
+    tensors[f"{prefix}.cold_cores"] = cores.contiguous()
+    tensors[f"{prefix}.cold_e8_codes"] = codes.contiguous()
+    tensors[f"{prefix}.cold_e8_row_scales"] = row_scales.contiguous()
+
+    return {
+        "kind": "cold_shared_basis_e8",
+        "e8_mode": str(grp.e8_mode),
+        "shape": [int(grp.shape[0]), int(grp.shape[1])],
+        "padded_in_features": int(first_e8.padded_in_features),
+        "fwht_block_size": int(first_e8.fwht_block_size),
+        "packed_trit_count": int(first_e8.packed_trit_count),
+        "use_hadamard": bool(first_e8.use_hadamard),
+        "shift_val": float(first_e8.shift_val),
+        "hadamard_seeds": [int(grp.experts[eid].residual_e8.hadamard_seed) for eid in ordered_ids],
+        "shared_rank": int(grp.shared_rank),
+        "core_mode": str(grp.core_mode),
+        "w_mean_pad_cols": int(grp.w_mean_pad_cols),
+        "expert_ids": ordered_ids,
+        "mean": mean_meta,
+        "shared_overhead_bytes": int(grp.shared_overhead_bytes),
+        "total_packed_bytes": int(grp.total_packed_bytes),
+        "bf16_bytes": int(grp.bf16_bytes),
+        "effective_bits_per_weight": float(grp.effective_bits_per_weight),
+        "compression_vs_bf16_x": float(grp.compression_vs_bf16_x),
+        "mean_weight_cosine": float(grp.mean_weight_cosine),
+        "min_weight_cosine": float(grp.min_weight_cosine),
+        "mean_activation_output_cosine": float(grp.mean_activation_output_cosine),
+        "per_expert_cosines": {
+            str(eid): [float(grp.experts[eid].weight_cosine), float(grp.experts[eid].activation_output_cosine)]
+            for eid in ordered_ids
+        },
+    }
+
+
+def _unpack_cold_e8_group_from_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    meta: dict[str, Any],
+) -> PackedColdE8MoEGroup:
+    m, n = int(meta["shape"][0]), int(meta["shape"][1])
+    w_mean_pkg = _unpack_nvfp4_from_dict(tensors, f"{prefix}.mean", meta["mean"])
+    u_bf16 = tensors[f"{prefix}.u_shared"].to(torch.bfloat16)
+    v_bf16 = tensors[f"{prefix}.v_shared"].to(torch.bfloat16)
+    cores = tensors[f"{prefix}.cold_cores"].to(torch.bfloat16)
+    codes = tensors[f"{prefix}.cold_e8_codes"]
+    row_scales = tensors[f"{prefix}.cold_e8_row_scales"].to(torch.float16)
+
+    ordered_ids = [int(e) for e in meta["expert_ids"]]
+    seeds = [int(s) for s in meta["hadamard_seeds"]]
+    cos_map = meta.get("per_expert_cosines", {})
+    experts: dict[int, PackedColdE8Expert] = {}
+    for pos, eid in enumerate(ordered_ids):
+        pe8 = PackedE8Weight(
+            mode=str(meta["e8_mode"]),
+            orig_shape=(m, n),
+            padded_in_features=int(meta["padded_in_features"]),
+            fwht_block_size=int(meta["fwht_block_size"]),
+            packed_codes=codes[pos].contiguous(),
+            packed_trit_count=int(meta["packed_trit_count"]),
+            row_scales=row_scales[pos].contiguous(),
+            use_hadamard=bool(meta["use_hadamard"]),
+            hadamard_seed=seeds[pos],
+            shift_val=float(meta["shift_val"]),
+            tower_rank=0,
+        )
+        c_pair = cos_map.get(str(eid), [float(meta["mean_weight_cosine"]), float(meta["mean_activation_output_cosine"])])
+        experts[eid] = PackedColdE8Expert(
+            expert_id=eid,
+            core_bf16=cores[pos],
+            residual_e8=pe8,
+            weight_cosine=float(c_pair[0]),
+            activation_output_cosine=float(c_pair[1]),
+        )
+
+    return PackedColdE8MoEGroup(
+        shape=(m, n),
+        shared_rank=int(meta["shared_rank"]),
+        core_mode=str(meta["core_mode"]),
+        e8_mode=str(meta["e8_mode"]),
+        w_mean_nvfp4=w_mean_pkg,
+        w_mean_pad_cols=int(meta["w_mean_pad_cols"]),
+        u_shared_bf16=u_bf16,
+        v_shared_bf16=v_bf16,
+        experts=experts,
+        shared_overhead_bytes=int(meta["shared_overhead_bytes"]),
+        total_packed_bytes=int(meta["total_packed_bytes"]),
+        bf16_bytes=int(meta["bf16_bytes"]),
+        effective_bits_per_weight=float(meta["effective_bits_per_weight"]),
+        compression_vs_bf16_x=float(meta["compression_vs_bf16_x"]),
+        mean_weight_cosine=float(meta["mean_weight_cosine"]),
+        min_weight_cosine=float(meta["min_weight_cosine"]),
+        mean_activation_output_cosine=float(meta["mean_activation_output_cosine"]),
+    )
+
+
+def _pack_cold_e8_bank_into_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    bank: dict[int, PackedE8Weight],
+) -> dict[str, Any]:
+    ordered_ids = sorted(bank.keys())
+    first_e8 = bank[ordered_ids[0]]
+    codes = torch.stack([bank[eid].packed_codes.detach().to("cpu") for eid in ordered_ids])
+    row_scales = torch.stack([bank[eid].row_scales.detach().to("cpu", dtype=torch.float16) for eid in ordered_ids])
+    tensors[f"{prefix}.e8_codes"] = codes.contiguous()
+    tensors[f"{prefix}.e8_row_scales"] = row_scales.contiguous()
+    has_col = first_e8.col_scales_fp16 is not None
+    if has_col:
+        col_scales = torch.stack([
+            bank[eid].col_scales_fp16.detach().to("cpu", dtype=torch.float16)  # type: ignore[union-attr]
+            for eid in ordered_ids
+        ])
+        tensors[f"{prefix}.e8_col_scales"] = col_scales.contiguous()
+    return {
+        "kind": "e8_lattice",
+        "bank": True,
+        "e8_mode": str(first_e8.mode),
+        "orig_shape": [int(first_e8.orig_shape[0]), int(first_e8.orig_shape[1])],
+        "padded_in_features": int(first_e8.padded_in_features),
+        "fwht_block_size": int(first_e8.fwht_block_size),
+        "packed_trit_count": int(first_e8.packed_trit_count),
+        "use_hadamard": bool(first_e8.use_hadamard),
+        "shift_val": float(first_e8.shift_val),
+        "has_col_scales": has_col,
+        "expert_ids": ordered_ids,
+        "hadamard_seeds": [int(bank[eid].hadamard_seed) for eid in ordered_ids],
+    }
+
+
+def _unpack_cold_e8_bank_from_dict(
+    tensors: dict[str, torch.Tensor],
+    prefix: str,
+    meta: dict[str, Any],
+) -> dict[int, PackedE8Weight]:
+    m, n = int(meta["orig_shape"][0]), int(meta["orig_shape"][1])
+    codes = tensors[f"{prefix}.e8_codes"]
+    row_scales = tensors[f"{prefix}.e8_row_scales"].to(torch.float16)
+    col_scales = tensors[f"{prefix}.e8_col_scales"].to(torch.float16) if meta.get("has_col_scales") else None
+    ordered_ids = [int(e) for e in meta["expert_ids"]]
+    seeds = [int(s) for s in meta["hadamard_seeds"]]
+    out: dict[int, PackedE8Weight] = {}
+    for pos, eid in enumerate(ordered_ids):
+        out[eid] = PackedE8Weight(
+            mode=str(meta["e8_mode"]),
+            orig_shape=(m, n),
+            padded_in_features=int(meta["padded_in_features"]),
+            fwht_block_size=int(meta["fwht_block_size"]),
+            packed_codes=codes[pos].contiguous(),
+            packed_trit_count=int(meta["packed_trit_count"]),
+            row_scales=row_scales[pos].contiguous(),
+            use_hadamard=bool(meta["use_hadamard"]),
+            hadamard_seed=seeds[pos],
+            shift_val=float(meta["shift_val"]),
+            tower_rank=0,
+            col_scales_fp16=col_scales[pos].contiguous() if col_scales is not None else None,
+        )
+    return out
+
+
 def serialize_compressed_layer(
     compressed: CompressedMoELayer,
     *,
@@ -1104,8 +1979,9 @@ def serialize_compressed_layer(
     passthrough_tensors: dict[str, torch.Tensor],
     layer_kind: str = "moe",
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
-    """Convert a `CompressedMoELayer` + pass-through weights into flat `.safetensors` tensors + spec."""
+    """Convert a `CompressedMoELayer` (or `HybridE8CompressedMoELayer`) into flat `.safetensors` tensors + spec."""
     tensors: dict[str, torch.Tensor] = {}
+    is_hybrid = isinstance(compressed, HybridE8CompressedMoELayer)
     spec: dict[str, Any] = {
         "schema": INDEX_FORMAT,
         "layer_kind": layer_kind,
@@ -1114,11 +1990,18 @@ def serialize_compressed_layer(
         "router_key": router_key,
         "num_experts": int(compressed.num_experts),
         "hero_expert_ids": [int(i) for i in compressed.hero_expert_ids],
+        "warm_expert_ids": [int(i) for i in compressed.warm_expert_ids] if is_hybrid else [],
         "cold_expert_ids": [int(i) for i in compressed.cold_expert_ids],
+        "warm_codec": compressed.warm_codec if is_hybrid else "nvfp4_lorc",
+        "cold_codec": compressed.cold_codec if is_hybrid else "bitnet158",
+        "stack_shared_basis": bool(compressed.stack_shared_basis) if is_hybrid else True,
         "backbone": {},
         "hero_up": {},
         "hero_down": {},
         "hero_gate": {},
+        "warm_up": {},
+        "warm_down": {},
+        "warm_gate": {},
         "cold_up": None,
         "cold_down": None,
         "cold_gate": None,
@@ -1138,12 +2021,45 @@ def serialize_compressed_layer(
         if eid in compressed.hero_gate:
             spec["hero_gate"][str(eid)] = _pack_hero_tower_into_dict(tensors, f"{p}.gate", compressed.hero_gate[eid])
 
+    if is_hybrid:
+        for eid in sorted(compressed.warm_up.keys()):
+            p = f"{layer_prefix}.__helix_moe.warm.{eid}"
+            for slot_name, mapping in (
+                ("warm_up", compressed.warm_up),
+                ("warm_down", compressed.warm_down),
+                ("warm_gate", compressed.warm_gate),
+            ):
+                if eid not in mapping:
+                    continue
+                item = mapping[eid]
+                suffix = slot_name.split("_", 1)[1]
+                if isinstance(item, PackedE8Weight):
+                    spec[slot_name][str(eid)] = _pack_e8_weight_into_dict(tensors, f"{p}.{suffix}", item)
+                else:
+                    spec[slot_name][str(eid)] = _pack_hero_tower_into_dict(tensors, f"{p}.{suffix}", item)
+
+    # Cold tier: BitNet-1.58b shared-basis OR E8 shared-basis (`cold_shared_basis_e8`) OR unstacked `e8_lattice` bank
     if compressed.cold_up is not None:
         spec["cold_up"] = _pack_cold_group_into_dict(tensors, f"{layer_prefix}.__helix_moe.cold.up", compressed.cold_up)
     if compressed.cold_down is not None:
         spec["cold_down"] = _pack_cold_group_into_dict(tensors, f"{layer_prefix}.__helix_moe.cold.down", compressed.cold_down)
     if compressed.cold_gate is not None:
         spec["cold_gate"] = _pack_cold_group_into_dict(tensors, f"{layer_prefix}.__helix_moe.cold.gate", compressed.cold_gate)
+
+    if is_hybrid:
+        for slot_name, obj in (
+            ("cold_up", compressed.cold_e8_up),
+            ("cold_down", compressed.cold_e8_down),
+            ("cold_gate", compressed.cold_e8_gate),
+        ):
+            if obj is None:
+                continue
+            suffix = slot_name.split("_", 1)[1]
+            p = f"{layer_prefix}.__helix_moe.cold.{suffix}"
+            if isinstance(obj, PackedColdE8MoEGroup):
+                spec[slot_name] = _pack_cold_e8_group_into_dict(tensors, p, obj)
+            elif isinstance(obj, dict):
+                spec[slot_name] = _pack_cold_e8_bank_into_dict(tensors, p, obj)
 
     for pt_key, pt_val in sorted(passthrough_tensors.items()):
         tensors[pt_key] = pt_val.detach().to("cpu").contiguous()
@@ -1180,38 +2096,79 @@ def load_compressed_layer_from_shard(shard_path: Path) -> tuple[CompressedMoELay
         if eid_s in spec.get("hero_gate", {}):
             hero_gate[eid] = _unpack_hero_tower_from_dict(tensors, f"{p}.gate", spec["hero_gate"][eid_s])
 
-    cold_up = (
-        _unpack_cold_group_from_dict(tensors, f"{layer_prefix}.__helix_moe.cold.up", spec["cold_up"])
-        if spec.get("cold_up") is not None
-        else None
-    )
-    cold_down = (
-        _unpack_cold_group_from_dict(tensors, f"{layer_prefix}.__helix_moe.cold.down", spec["cold_down"])
-        if spec.get("cold_down") is not None
-        else None
-    )
-    cold_gate = (
-        _unpack_cold_group_from_dict(tensors, f"{layer_prefix}.__helix_moe.cold.gate", spec["cold_gate"])
-        if spec.get("cold_gate") is not None
-        else None
-    )
+    warm_up: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
+    warm_down: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
+    warm_gate: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
+    for eid_s, w_meta in spec.get("warm_up", {}).items():
+        eid = int(eid_s)
+        p = f"{layer_prefix}.__helix_moe.warm.{eid}"
+        for slot_name, target in (
+            ("warm_up", warm_up),
+            ("warm_down", warm_down),
+            ("warm_gate", warm_gate),
+        ):
+            slot_map = spec.get(slot_name, {})
+            if eid_s not in slot_map:
+                continue
+            item_meta = slot_map[eid_s]
+            suffix = slot_name.split("_", 1)[1]
+            if item_meta.get("kind") == "e8_lattice":
+                target[eid] = _unpack_e8_weight_from_dict(tensors, f"{p}.{suffix}", item_meta)
+            else:
+                target[eid] = _unpack_hero_tower_from_dict(tensors, f"{p}.{suffix}", item_meta)
+
+    def _unpack_cold_slot(slot_key: str) -> tuple[PackedColdMoEGroup | None, PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None]:
+        c_meta = spec.get(slot_key)
+        if c_meta is None:
+            return None, None
+        suffix = slot_key.split("_", 1)[1]
+        p = f"{layer_prefix}.__helix_moe.cold.{suffix}"
+        kind = str(c_meta.get("kind", "cold_shared_basis_bitnet158"))
+        if kind == "cold_shared_basis_bitnet158":
+            return _unpack_cold_group_from_dict(tensors, p, c_meta), None
+        if kind == "cold_shared_basis_e8":
+            return None, _unpack_cold_e8_group_from_dict(tensors, p, c_meta)
+        if kind == "e8_lattice":
+            return None, _unpack_cold_e8_bank_from_dict(tensors, p, c_meta)
+        raise ValueError(f"Unsupported cold slot kind {kind!r} in {shard_path}")
+
+    cold_up, cold_e8_up = _unpack_cold_slot("cold_up")
+    cold_down, cold_e8_down = _unpack_cold_slot("cold_down")
+    cold_gate, cold_e8_gate = _unpack_cold_slot("cold_gate")
     passthrough = {k: tensors[k] for k in spec.get("passthrough_keys", []) if k in tensors}
 
-    layer = CompressedMoELayer(
-        layer_idx=int(spec["layer_idx"]),
-        num_experts=int(spec["num_experts"]),
-        hero_expert_ids=[int(i) for i in spec["hero_expert_ids"]],
-        cold_expert_ids=[int(i) for i in spec["cold_expert_ids"]],
-        router_gate_bf16=router_bf16,
-        backbone_packed=backbone_packed,
-        hero_up=hero_up,
-        hero_down=hero_down,
-        hero_gate=hero_gate,
-        cold_up=cold_up,
-        cold_down=cold_down,
-        cold_gate=cold_gate,
-        layer_report=dict(spec.get("layer_report", {})),
-    )
+    needs_hybrid = bool(warm_up or cold_e8_up is not None or spec.get("warm_expert_ids"))
+    base_kwargs = {
+        "layer_idx": int(spec["layer_idx"]),
+        "num_experts": int(spec["num_experts"]),
+        "hero_expert_ids": [int(i) for i in spec["hero_expert_ids"]],
+        "cold_expert_ids": [int(i) for i in spec["cold_expert_ids"]],
+        "router_gate_bf16": router_bf16,
+        "backbone_packed": backbone_packed,
+        "hero_up": hero_up,
+        "hero_down": hero_down,
+        "hero_gate": hero_gate,
+        "cold_up": cold_up,
+        "cold_down": cold_down,
+        "cold_gate": cold_gate,
+        "layer_report": dict(spec.get("layer_report", {})),
+    }
+    if needs_hybrid:
+        layer: CompressedMoELayer = HybridE8CompressedMoELayer(
+            warm_expert_ids=[int(i) for i in spec.get("warm_expert_ids", [])],
+            warm_codec=str(spec.get("warm_codec", "nvfp4_lorc")),
+            cold_codec=str(spec.get("cold_codec", "bitnet158")),
+            stack_shared_basis=bool(spec.get("stack_shared_basis", True)),
+            warm_up=warm_up,
+            warm_down=warm_down,
+            warm_gate=warm_gate,
+            cold_e8_up=cold_e8_up,
+            cold_e8_down=cold_e8_down,
+            cold_e8_gate=cold_e8_gate,
+            **base_kwargs,
+        )
+    else:
+        layer = CompressedMoELayer(**base_kwargs)
     return layer, passthrough, spec
 
 
@@ -1383,6 +2340,45 @@ def _build_lazy_expert_reader(
 # 6. Streaming Layer Compressor, Resume State & Full Checkpoint Verifier
 # =============================================================================
 
+def _compress_warm_e8_matrix(
+    w: torch.Tensor,
+    activations: torch.Tensor | None,
+    *,
+    mode: str,
+    tower_rank: int,
+    min_cosine: float,
+    auto_escalate: bool,
+    seed: int,
+) -> tuple[PackedE8Weight, float, float]:
+    """Compress one Warm expert matrix via `ActivationWeightedE8Compressor` with optional rank escalation."""
+    wf = w.detach().to(torch.float32)
+    m, n = int(wf.shape[0]), int(wf.shape[1])
+    xf = activations.detach().to(dtype=torch.float32).reshape(-1, n) if activations is not None else None
+
+    def _fit(r: int) -> tuple[PackedE8Weight, float, float]:
+        pkg = ActivationWeightedE8Compressor.compress(
+            wf, mode=mode, tower_rank=r, activations=xf, use_hadamard=True, seed=seed,
+        )
+        rec = ActivationWeightedE8Compressor.dequantize(pkg)
+        w_cos = _cosine_flat(rec, wf)
+        o_cos = _cosine_flat(xf @ rec.T, xf @ wf.T) if xf is not None else w_cos
+        return pkg, w_cos, o_cos
+
+    pkg, w_cos, o_cos = _fit(max(0, int(tower_rank)))
+    if auto_escalate and o_cos < min_cosine:
+        max_r = max(1, min(m, n) // 2)
+        base_r = max(8, int(tower_rank))
+        for cand_r in (min(max_r, base_r * 2), min(max_r, base_r * 4), max_r):
+            if cand_r <= pkg.tower_rank:
+                continue
+            cand_pkg, cand_w, cand_o = _fit(cand_r)
+            if cand_o > o_cos:
+                pkg, w_cos, o_cos = cand_pkg, cand_w, cand_o
+            if o_cos >= min_cosine:
+                break
+    return pkg, w_cos, o_cos
+
+
 def _compress_single_layer_streaming(
     store: StreamingCheckpointStore,
     layout: _LayerLayout,
@@ -1391,6 +2387,13 @@ def _compress_single_layer_streaming(
     top_k: int,
     cal_tokens: int,
     hidden_size: int,
+    warm_codec: str = "nvfp4_lorc",
+    cold_codec: str = "bitnet158",
+    stack_shared_basis: bool | None = None,
+    top_m_warm: int = -1,
+    warm_tower_rank: int = 16,
+    min_warm_cosine: float | None = None,
+    min_cold_cosine: float | None = None,
     attribution_scores: list[float] | None = None,
     lm_head: torch.Tensor | None = None,
     target_ids: torch.Tensor | None = None,
@@ -1426,6 +2429,21 @@ def _compress_single_layer_streaming(
         router_gate = torch.empty((0, hidden_size), dtype=torch.float32)
         n_exp, d_model = 0, hidden_size
 
+    opts = _resolve_codec_options(
+        cold_codec=cold_codec,
+        warm_codec=warm_codec,
+        stack_shared_basis=stack_shared_basis,
+        top_m_hero=compressor.top_m_hero,
+        top_m_warm=top_m_warm,
+        num_experts=n_exp,
+        min_warm_cosine=min_warm_cosine,
+        min_cold_cosine=min_cold_cosine if min_cold_cosine is not None else compressor.min_cold_cosine,
+        min_hero_cosine=compressor.min_hero_cosine,
+    )
+    use_shared = bool(opts["stack_shared_basis"])
+    eff_warm_cos_gate = float(opts["min_warm_cosine"])
+    eff_cold_cos_gate = float(opts["min_cold_cosine"])
+
     gen = torch.Generator(device="cpu").manual_seed(compressor.seed + layout.layer_idx * 97)
     x_cal = torch.randn((max(4, int(cal_tokens)), d_model), generator=gen, dtype=torch.float32)
 
@@ -1448,16 +2466,25 @@ def _compress_single_layer_streaming(
         packed_bytes += int(pkg.packed_bytes)
         del b_w
 
-    # 2. MoE Experts (strictly O(1) expert resident at a time!)
+    # 2. 3-Tier MoE Experts (strictly O(1) expert resident at a time!)
     hero_ids: list[int] = []
+    warm_ids: list[int] = []
     cold_ids: list[int] = []
     hero_up: dict[int, PackedHessianSVDNVFP4] = {}
     hero_down: dict[int, PackedHessianSVDNVFP4] = {}
     hero_gate: dict[int, PackedHessianSVDNVFP4] = {}
+    warm_up: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
+    warm_down: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
+    warm_gate: dict[int, PackedE8Weight | PackedHessianSVDNVFP4] = {}
     cold_up: PackedColdMoEGroup | None = None
     cold_down: PackedColdMoEGroup | None = None
     cold_gate: PackedColdMoEGroup | None = None
+    cold_e8_up: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None
+    cold_e8_down: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None
+    cold_e8_gate: PackedColdE8MoEGroup | dict[int, PackedE8Weight] | None = None
+    warm_cosines: list[float] = []
     cold_cosines: list[float] = []
+    cold_bpw_vals: list[float] = []
     layer_out_cos = 1.0
     layer_out_drift = 0.0
     ppl_ref: float | None = None
@@ -1474,7 +2501,8 @@ def _compress_single_layer_streaming(
                     f"found {len(actual_eids)} experts"
                 )
         get_exp = _build_lazy_expert_reader(store, layout, d_model)
-        m_hero = min(compressor.top_m_hero, n_exp)
+        m_hero = int(opts["m_hero"])
+        m_warm = int(opts["m_warm"])
         if attribution_scores is not None:
             if len(attribution_scores) != n_exp:
                 raise ValueError(
@@ -1485,8 +2513,9 @@ def _compress_single_layer_streaming(
             norms = torch.linalg.vector_norm(router_gate, dim=-1)
             order = sorted(range(n_exp), key=lambda i: (-float(norms[i].item()), i))
         hero_ids = order[:m_hero]
-        hero_set = set(hero_ids)
-        cold_ids = [i for i in range(n_exp) if i not in hero_set]
+        warm_ids = order[m_hero : m_hero + m_warm]
+        top_used = set(hero_ids) | set(warm_ids)
+        cold_ids = [i for i in range(n_exp) if i not in top_used]
 
         # 2a. Top-M Hero experts -> Activation-Weighted Hessian SVD + FWHT/NVFP4 (1 expert at a time)
         for pos, eid in enumerate(hero_ids):
@@ -1519,63 +2548,233 @@ def _compress_single_layer_streaming(
             packed_bytes += int(p_up.packed_bytes + p_dn.packed_bytes)
             del w_up, w_dn, w_gt, h_act
 
-        # 2b. Cold experts -> Streaming O(1)-expert Cross-Expert Shared-Basis + BitNet-1.58b
+        # 2b. Middle Warm experts -> `warm_codec` (`nvfp4_lorc` | `e8_2bit` | `e8_1p6bit`)
+        for pos, eid in enumerate(warm_ids):
+            w_up = get_exp("up_proj", eid)
+            w_dn = get_exp("down_proj", eid)
+            w_gt = get_exp("gate_proj", eid) if layout.has_gate_proj else None
+            exp_raw = int(w_up.numel() + w_dn.numel() + (w_gt.numel() if w_gt is not None else 0))
+            orig_bf16_bytes += exp_raw * 2
+            _track_bytes(packed_bytes + exp_raw * 4)
+
+            base_seed = compressor.seed + layout.layer_idx * 3037 + 500 + pos * 3
+            if warm_codec == "nvfp4_lorc":
+                p_up = compressor._compress_hero_matrix(w_up, x_cal, seed=base_seed)
+                if w_gt is not None:
+                    p_gt = compressor._compress_hero_matrix(w_gt, x_cal, seed=base_seed + 1)
+                    h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
+                    warm_gate[eid] = p_gt
+                    warm_cosines.append(p_gt.activation_output_cosine)
+                    packed_bytes += int(p_gt.packed_bytes)
+                else:
+                    h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
+                p_dn = compressor._compress_hero_matrix(w_dn, h_act, seed=base_seed + 2)
+                warm_up[eid] = p_up
+                warm_down[eid] = p_dn
+                warm_cosines.extend((p_up.activation_output_cosine, p_dn.activation_output_cosine))
+                packed_bytes += int(p_up.packed_bytes + p_dn.packed_bytes)
+            else:
+                e_up, _, o_up = _compress_warm_e8_matrix(
+                    w_up, x_cal, mode=warm_codec, tower_rank=warm_tower_rank,
+                    min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed,
+                )
+                if w_gt is not None:
+                    e_gt, _, o_gt = _compress_warm_e8_matrix(
+                        w_gt, x_cal, mode=warm_codec, tower_rank=warm_tower_rank,
+                        min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 1,
+                    )
+                    h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
+                    warm_gate[eid] = e_gt
+                    warm_cosines.append(o_gt)
+                    packed_bytes += int(e_gt.total_bytes)
+                else:
+                    h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
+                e_dn, _, o_dn = _compress_warm_e8_matrix(
+                    w_dn, h_act, mode=warm_codec, tower_rank=warm_tower_rank,
+                    min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 2,
+                )
+                warm_up[eid] = e_up
+                warm_down[eid] = e_dn
+                warm_cosines.extend((o_up, o_dn))
+                packed_bytes += int(e_up.total_bytes + e_dn.total_bytes)
+            del w_up, w_dn, w_gt, h_act
+
+        # 2c. Cold experts -> BitNet-1.58b shared-basis OR E8 shared-basis (`cold_shared_basis_e8`) OR direct E8
         if cold_ids:
-            cold_up = CrossExpertSharedBasisCompressor.compress_experts(
-                cold_ids,
-                lambda eid: get_exp("up_proj", eid),
-                shared_rank=compressor.cold_shared_rank,
-                core_mode=compressor.cold_core_mode,
-                activations=x_cal,
-                seed=compressor.seed + layout.layer_idx * 2027,
-            )
-            cold_cosines.append(cold_up.mean_activation_output_cosine)
-            orig_bf16_bytes += int(cold_up.bf16_bytes)
-            packed_bytes += int(cold_up.total_packed_bytes)
-            _track_bytes(packed_bytes + int(cold_up.shape[0] * cold_up.shape[1] * 4))
-
-            cold_down = CrossExpertSharedBasisCompressor.compress_experts(
-                cold_ids,
-                lambda eid: get_exp("down_proj", eid),
-                shared_rank=compressor.cold_shared_rank,
-                core_mode=compressor.cold_core_mode,
-                activations=None,
-                seed=compressor.seed + layout.layer_idx * 2027 + 1,
-            )
-            cold_cosines.append(cold_down.mean_weight_cosine)
-            orig_bf16_bytes += int(cold_down.bf16_bytes)
-            packed_bytes += int(cold_down.total_packed_bytes)
-            _track_bytes(packed_bytes + int(cold_down.shape[0] * cold_down.shape[1] * 4))
-
-            if layout.has_gate_proj:
-                cold_gate = CrossExpertSharedBasisCompressor.compress_experts(
+            if cold_codec == "bitnet158":
+                cold_up = CrossExpertSharedBasisCompressor.compress_experts(
                     cold_ids,
-                    lambda eid: get_exp("gate_proj", eid),
+                    lambda eid: get_exp("up_proj", eid),
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
-                    seed=compressor.seed + layout.layer_idx * 2027 + 2,
+                    seed=compressor.seed + layout.layer_idx * 2027,
                 )
-                cold_cosines.append(cold_gate.mean_activation_output_cosine)
-                orig_bf16_bytes += int(cold_gate.bf16_bytes)
-                packed_bytes += int(cold_gate.total_packed_bytes)
-                _track_bytes(packed_bytes + int(cold_gate.shape[0] * cold_gate.shape[1] * 4))
+                cold_cosines.append(cold_up.mean_activation_output_cosine)
+                cold_bpw_vals.append(cold_up.effective_bits_per_weight)
+                orig_bf16_bytes += int(cold_up.bf16_bytes)
+                packed_bytes += int(cold_up.total_packed_bytes)
+                _track_bytes(packed_bytes + int(cold_up.shape[0] * cold_up.shape[1] * 4))
 
-        compressed = CompressedMoELayer(
-            layer_idx=layout.layer_idx,
-            num_experts=n_exp,
-            hero_expert_ids=hero_ids,
-            cold_expert_ids=cold_ids,
-            router_gate_bf16=router_gate.to(torch.bfloat16).contiguous(),
-            backbone_packed=backbone_packed,
-            hero_up=hero_up,
-            hero_down=hero_down,
-            hero_gate=hero_gate,
-            cold_up=cold_up,
-            cold_down=cold_down,
-            cold_gate=cold_gate,
-            layer_report={},
-        )
+                cold_down = CrossExpertSharedBasisCompressor.compress_experts(
+                    cold_ids,
+                    lambda eid: get_exp("down_proj", eid),
+                    shared_rank=compressor.cold_shared_rank,
+                    core_mode=compressor.cold_core_mode,
+                    activations=None,
+                    seed=compressor.seed + layout.layer_idx * 2027 + 1,
+                )
+                cold_cosines.append(cold_down.mean_weight_cosine)
+                cold_bpw_vals.append(cold_down.effective_bits_per_weight)
+                orig_bf16_bytes += int(cold_down.bf16_bytes)
+                packed_bytes += int(cold_down.total_packed_bytes)
+                _track_bytes(packed_bytes + int(cold_down.shape[0] * cold_down.shape[1] * 4))
+
+                if layout.has_gate_proj:
+                    cold_gate = CrossExpertSharedBasisCompressor.compress_experts(
+                        cold_ids,
+                        lambda eid: get_exp("gate_proj", eid),
+                        shared_rank=compressor.cold_shared_rank,
+                        core_mode=compressor.cold_core_mode,
+                        activations=x_cal,
+                        seed=compressor.seed + layout.layer_idx * 2027 + 2,
+                    )
+                    cold_cosines.append(cold_gate.mean_activation_output_cosine)
+                    cold_bpw_vals.append(cold_gate.effective_bits_per_weight)
+                    orig_bf16_bytes += int(cold_gate.bf16_bytes)
+                    packed_bytes += int(cold_gate.total_packed_bytes)
+                    _track_bytes(packed_bytes + int(cold_gate.shape[0] * cold_gate.shape[1] * 4))
+            elif use_shared:
+                # Compounding `cold_shared_basis_e8`: W_mean(NVFP4) + U diag(c_e) V^T + Q_E8(Delta_e)
+                cold_e8_up = StreamingCrossExpertE8Compressor.compress_experts(
+                    cold_ids,
+                    lambda eid: get_exp("up_proj", eid),
+                    e8_mode=cold_codec,
+                    shared_rank=compressor.cold_shared_rank,
+                    core_mode=compressor.cold_core_mode,
+                    activations=x_cal,
+                    seed=compressor.seed + layout.layer_idx * 2027,
+                )
+                cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
+                cold_bpw_vals.append(cold_e8_up.effective_bits_per_weight)
+                orig_bf16_bytes += int(cold_e8_up.bf16_bytes)
+                packed_bytes += int(cold_e8_up.total_packed_bytes)
+                _track_bytes(packed_bytes + int(cold_e8_up.shape[0] * cold_e8_up.shape[1] * 4))
+
+                cold_e8_down = StreamingCrossExpertE8Compressor.compress_experts(
+                    cold_ids,
+                    lambda eid: get_exp("down_proj", eid),
+                    e8_mode=cold_codec,
+                    shared_rank=compressor.cold_shared_rank,
+                    core_mode=compressor.cold_core_mode,
+                    activations=None,
+                    seed=compressor.seed + layout.layer_idx * 2027 + 1,
+                )
+                cold_cosines.append(cold_e8_down.mean_weight_cosine)
+                cold_bpw_vals.append(cold_e8_down.effective_bits_per_weight)
+                orig_bf16_bytes += int(cold_e8_down.bf16_bytes)
+                packed_bytes += int(cold_e8_down.total_packed_bytes)
+                _track_bytes(packed_bytes + int(cold_e8_down.shape[0] * cold_e8_down.shape[1] * 4))
+
+                if layout.has_gate_proj:
+                    cold_e8_gate = StreamingCrossExpertE8Compressor.compress_experts(
+                        cold_ids,
+                        lambda eid: get_exp("gate_proj", eid),
+                        e8_mode=cold_codec,
+                        shared_rank=compressor.cold_shared_rank,
+                        core_mode=compressor.cold_core_mode,
+                        activations=x_cal,
+                        seed=compressor.seed + layout.layer_idx * 2027 + 2,
+                    )
+                    cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
+                    cold_bpw_vals.append(cold_e8_gate.effective_bits_per_weight)
+                    orig_bf16_bytes += int(cold_e8_gate.bf16_bytes)
+                    packed_bytes += int(cold_e8_gate.total_packed_bytes)
+                    _track_bytes(packed_bytes + int(cold_e8_gate.shape[0] * cold_e8_gate.shape[1] * 4))
+            else:
+                # Direct per-expert Gosset E8 (`e8_lattice`, O(1) expert resident, zero shared-basis overhead!)
+                bank_up: dict[int, PackedE8Weight] = {}
+                bank_dn: dict[int, PackedE8Weight] = {}
+                bank_gt: dict[int, PackedE8Weight] = {}
+                up_cos_l, dn_cos_l, gt_cos_l = [], [], []
+                c_orig, c_pack = 0, 0
+                for pos, eid in enumerate(cold_ids):
+                    w_up = get_exp("up_proj", eid).float()
+                    w_dn = get_exp("down_proj", eid).float()
+                    w_gt = get_exp("gate_proj", eid).float() if layout.has_gate_proj else None
+                    exp_raw = int(w_up.numel() + w_dn.numel() + (w_gt.numel() if w_gt is not None else 0))
+                    c_orig += exp_raw * 2
+                    _track_bytes(packed_bytes + c_pack + exp_raw * 4)
+
+                    s_base = compressor.seed + layout.layer_idx * 4099 + 1000 + pos * 3
+                    p_up = ActivationWeightedE8Compressor.compress(
+                        w_up, mode=cold_codec, tower_rank=0, use_hadamard=True, seed=s_base,
+                    )
+                    r_up = ActivationWeightedE8Compressor.dequantize(p_up)
+                    up_cos_l.append(_cosine_flat(x_cal @ r_up.T, x_cal @ w_up.T))
+                    bank_up[eid] = p_up
+                    c_pack += int(p_up.total_bytes)
+
+                    p_dn = ActivationWeightedE8Compressor.compress(
+                        w_dn, mode=cold_codec, tower_rank=0, use_hadamard=True, seed=s_base + 1,
+                    )
+                    r_dn = ActivationWeightedE8Compressor.dequantize(p_dn)
+                    dn_cos_l.append(_cosine_flat(r_dn, w_dn))
+                    bank_dn[eid] = p_dn
+                    c_pack += int(p_dn.total_bytes)
+
+                    if w_gt is not None:
+                        p_gt = ActivationWeightedE8Compressor.compress(
+                            w_gt, mode=cold_codec, tower_rank=0, use_hadamard=True, seed=s_base + 2,
+                        )
+                        r_gt = ActivationWeightedE8Compressor.dequantize(p_gt)
+                        gt_cos_l.append(_cosine_flat(x_cal @ r_gt.T, x_cal @ w_gt.T))
+                        bank_gt[eid] = p_gt
+                        c_pack += int(p_gt.total_bytes)
+                    del w_up, w_dn, w_gt, r_up, r_dn
+
+                cold_e8_up = bank_up
+                cold_e8_down = bank_dn
+                cold_e8_gate = bank_gt if layout.has_gate_proj else None
+                cold_cosines.extend((float(np.mean(up_cos_l)), float(np.mean(dn_cos_l))))
+                if gt_cos_l:
+                    cold_cosines.append(float(np.mean(gt_cos_l)))
+                orig_bf16_bytes += c_orig
+                packed_bytes += c_pack
+                cold_bpw_vals.append(round(8.0 * c_pack / max(1.0, float(c_orig // 2)), 4))
+
+        use_hybrid_cls = bool(warm_ids or cold_codec != "bitnet158")
+        base_kwargs = {
+            "layer_idx": layout.layer_idx,
+            "num_experts": n_exp,
+            "hero_expert_ids": hero_ids,
+            "cold_expert_ids": cold_ids,
+            "router_gate_bf16": router_gate.to(torch.bfloat16).contiguous(),
+            "backbone_packed": backbone_packed,
+            "hero_up": hero_up,
+            "hero_down": hero_down,
+            "hero_gate": hero_gate,
+            "cold_up": cold_up,
+            "cold_down": cold_down,
+            "cold_gate": cold_gate,
+            "layer_report": {},
+        }
+        if use_hybrid_cls:
+            compressed: CompressedMoELayer = HybridE8CompressedMoELayer(
+                warm_expert_ids=warm_ids,
+                warm_codec=warm_codec,
+                cold_codec=cold_codec,
+                stack_shared_basis=use_shared,
+                warm_up=warm_up,
+                warm_down=warm_down,
+                warm_gate=warm_gate,
+                cold_e8_up=cold_e8_up,
+                cold_e8_down=cold_e8_down,
+                cold_e8_gate=cold_e8_gate,
+                **base_kwargs,
+            )
+        else:
+            compressed = CompressedMoELayer(**base_kwargs)
 
         # 3. Independent Full-Layer Verification (O(1) expert resident!)
         router_logits = F.linear(x_cal.float(), router_gate.float())
@@ -1640,25 +2839,31 @@ def _compress_single_layer_streaming(
     eff_bpw = round(8.0 * packed_bytes / float(total_params), 4)
     min_hero_obs = float(min(hero_cosines)) if hero_cosines else 1.0
     mean_hero_obs = float(np.mean(hero_cosines)) if hero_cosines else 1.0
+    min_warm_obs = float(min(warm_cosines)) if warm_cosines else 1.0
     min_cold_obs = float(min(cold_cosines)) if cold_cosines else 1.0
 
     failures: list[str] = []
     if min_hero_obs < compressor.min_hero_cosine:
         failures.append(f"hero_cosine {min_hero_obs:.6f} < {compressor.min_hero_cosine:.6f}")
-    if cold_cosines and min_cold_obs < compressor.min_cold_cosine:
-        failures.append(f"cold_cosine {min_cold_obs:.6f} < {compressor.min_cold_cosine:.6f}")
+    if warm_cosines and min_warm_obs < eff_warm_cos_gate:
+        failures.append(f"warm_cosine {min_warm_obs:.6f} < {eff_warm_cos_gate:.6f}")
+    if cold_cosines and min_cold_obs < eff_cold_cos_gate:
+        failures.append(f"cold_cosine {min_cold_obs:.6f} < {eff_cold_cos_gate:.6f}")
     if layer_out_cos < compressor.min_layer_output_cosine:
         failures.append(f"layer_output_cosine {layer_out_cos:.6f} < {compressor.min_layer_output_cosine:.6f}")
     if ppl_ratio is not None and ppl_ratio > compressor.max_ppl_ratio:
         failures.append(f"ppl_ratio {ppl_ratio:.6f} > {compressor.max_ppl_ratio:.6f}")
 
-    cold_bpw_vals = [g.effective_bits_per_weight for g in (cold_up, cold_down, cold_gate) if g is not None]
     report = {
         "layer_idx": int(layout.layer_idx),
         "layer_kind": "moe" if is_moe else "dense",
         "expert_layout": layout.expert_layout,
+        "warm_codec": warm_codec,
+        "cold_codec": cold_codec,
+        "stack_shared_basis": use_shared,
         "num_experts": n_exp,
         "hero_count": len(hero_ids),
+        "warm_count": len(warm_ids),
         "cold_count": len(cold_ids),
         "backbone_matrices": len(backbone_packed),
         "orig_bf16_bytes": orig_bf16_bytes,
@@ -1668,6 +2873,7 @@ def _compress_single_layer_streaming(
         "compression_vs_bf16_x": round(orig_bf16_bytes / max(1.0, float(packed_bytes)), 3),
         "hero_min_cosine": round(min_hero_obs, 6),
         "hero_mean_cosine": round(mean_hero_obs, 6),
+        "warm_min_cosine": round(min_warm_obs, 6) if warm_cosines else None,
         "cold_min_cosine": round(min_cold_obs, 6) if cold_cosines else None,
         "layer_output_cosine": round(layer_out_cos, 6),
         "layer_output_drift": round(layer_out_drift, 6),
@@ -1713,12 +2919,18 @@ def compress_hf_model_streaming(
     output_dir: str | Path,
     *,
     top_m_hero: int = 16,
+    top_m_warm: int = -1,
     hero_svd_rank: int = 16,
+    warm_tower_rank: int = 16,
     cold_shared_rank: int = 16,
     cold_core_mode: str = "diagonal",
+    warm_codec: str = "nvfp4_lorc",
+    cold_codec: str = "bitnet158",
+    stack_shared_basis: bool | None = None,
     use_full_hessian: bool = False,
     min_hero_cosine: float = 0.9990,
-    min_cold_cosine: float = 0.85,
+    min_warm_cosine: float | None = None,
+    min_cold_cosine: float | None = None,
     min_layer_output_cosine: float = 0.990,
     max_ppl_ratio: float = 1.02,
     max_ram_gib: float = 10.0,
@@ -1747,6 +2959,21 @@ def compress_hf_model_streaming(
     top_k = max(1, int(parsed_cfg["top_k"] or 8))
     hidden_size = int(parsed_cfg["hidden_size"] or 0)
 
+    resolved_opts = _resolve_codec_options(
+        cold_codec=cold_codec,
+        warm_codec=warm_codec,
+        stack_shared_basis=stack_shared_basis,
+        top_m_hero=top_m_hero,
+        top_m_warm=top_m_warm,
+        num_experts=int(parsed_cfg["num_experts"] or 0),
+        min_warm_cosine=min_warm_cosine,
+        min_cold_cosine=min_cold_cosine,
+        min_hero_cosine=min_hero_cosine,
+    )
+    eff_stack_shared = bool(resolved_opts["stack_shared_basis"])
+    eff_warm_cos = float(resolved_opts["min_warm_cosine"])
+    eff_cold_cos = float(resolved_opts["min_cold_cosine"])
+
     compressor = StreamingZeroLossMoECompressor(
         top_m_hero=top_m_hero,
         hero_svd_rank=hero_svd_rank,
@@ -1754,7 +2981,7 @@ def compress_hf_model_streaming(
         cold_core_mode=cold_core_mode,
         use_full_hessian=use_full_hessian,
         min_hero_cosine=min_hero_cosine,
-        min_cold_cosine=min_cold_cosine,
+        min_cold_cosine=eff_cold_cos,
         min_layer_output_cosine=min_layer_output_cosine,
         max_ppl_ratio=max_ppl_ratio,
         max_ram_gib=max_ram_gib,
@@ -1765,12 +2992,18 @@ def compress_hf_model_streaming(
 
     config_snapshot = {
         "top_m_hero": compressor.top_m_hero,
+        "top_m_warm": int(top_m_warm),
         "hero_svd_rank": compressor.hero_svd_rank,
+        "warm_tower_rank": int(warm_tower_rank),
         "cold_shared_rank": compressor.cold_shared_rank,
         "cold_core_mode": compressor.cold_core_mode,
+        "warm_codec": warm_codec,
+        "cold_codec": cold_codec,
+        "stack_shared_basis": eff_stack_shared,
         "use_full_hessian": compressor.use_full_hessian,
         "min_hero_cosine": compressor.min_hero_cosine,
-        "min_cold_cosine": compressor.min_cold_cosine,
+        "min_warm_cosine": eff_warm_cos,
+        "min_cold_cosine": eff_cold_cos,
         "min_layer_output_cosine": compressor.min_layer_output_cosine,
         "max_ppl_ratio": compressor.max_ppl_ratio,
         "max_ram_gib": compressor.max_ram_gib,
@@ -1861,6 +3094,13 @@ def compress_hf_model_streaming(
                     top_k=top_k,
                     cal_tokens=cal_tokens,
                     hidden_size=hidden_size,
+                    warm_codec=warm_codec,
+                    cold_codec=cold_codec,
+                    stack_shared_basis=eff_stack_shared,
+                    top_m_warm=top_m_warm,
+                    warm_tower_rank=warm_tower_rank,
+                    min_warm_cosine=eff_warm_cos,
+                    min_cold_cosine=eff_cold_cos,
                 )
                 rep = cmp_layer.layer_report
 
@@ -2079,6 +3319,8 @@ def compress_hf_model_streaming(
     peak_ram_gib = round((peak_traced_bytes + peak_tensor_bytes) / float(1024 ** 3), 6)
 
     min_hero_all = round(min((r["hero_min_cosine"] for r in layer_reports), default=1.0), 6)
+    warm_cos_vals = [r["warm_min_cosine"] for r in layer_reports if r.get("warm_min_cosine") is not None]
+    min_warm_all = round(min(warm_cos_vals), 6) if warm_cos_vals else None
     min_out_all = round(min((r["layer_output_cosine"] for r in layer_reports), default=1.0), 6)
     cold_bpw_list = [r["cold_bits_per_weight"] for r in layer_reports if r.get("cold_bits_per_weight") is not None]
     mean_cold_bpw = round(float(np.mean(cold_bpw_list)), 4) if cold_bpw_list else None
@@ -2088,6 +3330,9 @@ def compress_hf_model_streaming(
         "metadata": {
             "total_size": int(total_shard_bytes),
             "format": INDEX_FORMAT,
+            "warm_codec": warm_codec,
+            "cold_codec": cold_codec,
+            "stack_shared_basis": eff_stack_shared,
             "blended_bits_per_weight": blended_bpw,
             "compression_vs_bf16_x": compression_x,
         },
@@ -2102,13 +3347,19 @@ def compress_hf_model_streaming(
         "format": INDEX_FORMAT,
         "version": VERSION,
         "top_m_hero": compressor.top_m_hero,
+        "top_m_warm": int(top_m_warm),
         "hero_svd_rank": compressor.hero_svd_rank,
+        "warm_tower_rank": int(warm_tower_rank),
         "cold_shared_rank": compressor.cold_shared_rank,
         "cold_core_mode": compressor.cold_core_mode,
+        "warm_codec": warm_codec,
+        "cold_codec": cold_codec,
+        "stack_shared_basis": eff_stack_shared,
         "blended_bits_per_weight": blended_bpw,
         "cold_bits_per_weight": mean_cold_bpw,
         "compression_vs_bf16_x": compression_x,
         "min_hero_cosine": min_hero_all,
+        "min_warm_cosine": min_warm_all,
         "min_layer_output_cosine": min_out_all,
     }
     _atomic_write_json(dst_dir / "config.json", out_cfg)
@@ -2156,7 +3407,11 @@ def compress_hf_model_streaming(
         "blended_bits_per_weight": blended_bpw,
         "mean_cold_bits_per_weight": mean_cold_bpw,
         "compression_vs_bf16_x": compression_x,
+        "warm_codec": warm_codec,
+        "cold_codec": cold_codec,
+        "stack_shared_basis": eff_stack_shared,
         "min_hero_cosine": min_hero_all,
+        "min_warm_cosine": min_warm_all,
         "min_layer_output_cosine": min_out_all,
         "peak_traced_python_gib": peak_traced_gib,
         "peak_tensor_working_set_gib": peak_tensor_gib,
@@ -2262,9 +3517,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--preset",
         type=str,
-        choices=sorted(SPARK_MOE_PRESETS.keys()),
+        choices=[*sorted(SPARK_MOE_PRESETS.keys()), "all"],
         default=None,
-        help="Built-in MoE config preset for instant --dry-run-budget planning.",
+        help="Built-in MoE config preset (or 'all' for full Qwen4-35B -> DeepSeek-671B comparison table).",
     )
     p.add_argument(
         "--dry-run-budget",
@@ -2278,7 +3533,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Verify an existing compressed output directory (manifest + index + all shard SHA-256s).",
     )
     p.add_argument("--top-m-hero", type=int, default=16, help="Top-M Hero experts per MoE layer (default: 16).")
+    p.add_argument(
+        "--top-m-warm",
+        type=int,
+        default=-1,
+        help="Middle Warm experts per MoE layer (-1=auto: 0 for nvfp4_lorc, else E//8).",
+    )
     p.add_argument("--hero-svd-rank", type=int, default=16, help="Hero/Backbone Hessian SVD rank (default: 16).")
+    p.add_argument("--warm-tower-rank", type=int, default=16, help="Warm E8 Activation-Weighted SVD tower rank (default: 16).")
     p.add_argument("--cold-shared-rank", type=int, default=16, help="Cold MoE shared basis rank (default: 16).")
     p.add_argument(
         "--cold-core-mode",
@@ -2287,12 +3549,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="diagonal",
         help="Cold MoE shared-basis core mode (default: diagonal).",
     )
+    p.add_argument(
+        "--warm-codec",
+        type=str,
+        choices=WARM_CODECS,
+        default="nvfp4_lorc",
+        help="Warm expert tier codec: nvfp4_lorc | e8_2bit | e8_1p6bit (default: nvfp4_lorc).",
+    )
+    p.add_argument(
+        "--cold-codec",
+        type=str,
+        choices=COLD_CODECS,
+        default="bitnet158",
+        help="Cold expert tier codec: bitnet158 | e8_1bit | e8_1p6bit | e8_2bit (default: bitnet158).",
+    )
+    p.add_argument(
+        "--stack-shared-basis",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Stack streaming Cross-Expert Shared-Basis (`W_mean + U core V^T`) underneath Cold residuals "
+            "(`cold_shared_basis_e8` for E8 codecs; default: enabled for bitnet158, opt-in for E8)."
+        ),
+    )
     p.add_argument("--full-hessian", action="store_true", help="Use full Cholesky Hessian whitening for Hero SVD.")
     p.add_argument("--min-hero-cosine", type=float, default=0.9990, help="Fail-closed Hero/Backbone cosine floor.")
-    p.add_argument("--min-cold-cosine", type=float, default=0.85, help="Fail-closed Cold MoE mean cosine floor.")
+    p.add_argument("--min-warm-cosine", type=float, default=None, help="Fail-closed Warm tier cosine floor (default: auto).")
+    p.add_argument("--min-cold-cosine", type=float, default=None, help="Fail-closed Cold MoE mean cosine floor (default: auto).")
     p.add_argument("--min-layer-output-cosine", type=float, default=0.990, help="Fail-closed layer output cosine floor.")
     p.add_argument("--max-ram-gib", type=float, default=10.0, help="Fail-closed peak streaming RAM budget in GiB.")
-    p.add_argument("--no-auto-escalate", action="store_true", help="Disable Hero SVD rank auto-escalation.")
+    p.add_argument("--no-auto-escalate", action="store_true", help="Disable Hero/Warm SVD rank auto-escalation.")
     p.add_argument("--compress-embeddings", action="store_true", help="Also compress global 2D embedding/lm_head matrices.")
     p.add_argument("--cal-tokens", type=int, default=16, help="Calibration batch tokens per layer (default: 16).")
     p.add_argument(
@@ -2321,6 +3607,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res["ok"] else 2
 
     if args.dry_run_budget:
+        if args.preset == "all":
+            rows = build_spark_frontier_budget_rows(
+                spark_bandwidth_gbs=args.spark_bw_gbs,
+                spark_total_ram_gib=args.spark_ram_gib,
+            )
+            if args.json:
+                print(json.dumps({"schema": "helix.spark_moe_budget_matrix.v1", "rows": rows}, indent=2, sort_keys=True))
+            else:
+                print(format_budget_comparison_table(rows))
+            return 0
         if args.preset is not None:
             cfg_raw = dict(SPARK_MOE_PRESETS[args.preset])
             cfg_raw["_name_or_path"] = args.preset
@@ -2333,8 +3629,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         budget = estimate_hf_model_spark_budget(
             cfg_raw,
             top_m_hero=args.top_m_hero,
+            top_m_warm=args.top_m_warm,
             hero_svd_rank=args.hero_svd_rank,
+            warm_tower_rank=args.warm_tower_rank,
             cold_shared_rank=args.cold_shared_rank,
+            warm_codec=args.warm_codec,
+            cold_codec=args.cold_codec,
+            stack_shared_basis=args.stack_shared_basis,
             compress_embeddings=args.compress_embeddings,
             mean_adaptive_k=args.mean_adaptive_k,
             spark_bandwidth_gbs=args.spark_bw_gbs,
@@ -2354,11 +3655,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.model_dir,
             args.output_dir,
             top_m_hero=args.top_m_hero,
+            top_m_warm=args.top_m_warm,
             hero_svd_rank=args.hero_svd_rank,
+            warm_tower_rank=args.warm_tower_rank,
             cold_shared_rank=args.cold_shared_rank,
             cold_core_mode=args.cold_core_mode,
+            warm_codec=args.warm_codec,
+            cold_codec=args.cold_codec,
+            stack_shared_basis=args.stack_shared_basis,
             use_full_hessian=args.full_hessian,
             min_hero_cosine=args.min_hero_cosine,
+            min_warm_cosine=args.min_warm_cosine,
             min_cold_cosine=args.min_cold_cosine,
             min_layer_output_cosine=args.min_layer_output_cosine,
             max_ram_gib=args.max_ram_gib,

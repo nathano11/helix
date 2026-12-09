@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from qwen_learning.adaptive_moe_efficiency import (
+    CompressedMoELayer,
     CompressionGateError,
     EntropyAdaptiveMoERouter,
     _cosine_flat,
@@ -504,3 +505,286 @@ def test_6_dry_run_budget_presets_custom_config_and_chunked_global_shards(
     assert rc_v == 0
     ver_out = json.loads(capsys.readouterr().out)
     assert ver_out["ok"] is True
+
+
+def test_7_compounding_e8_shared_basis_and_3tier_warm_e8_roundtrip_and_fidelity(tmp_path: Path) -> None:
+    """Sprint 3: 3-tier Hero(NVFP4+LoRC) + Warm(e8_2bit+Tower) + Cold(e8_1p6bit+shared_basis) round-trip."""
+    src = tmp_path / "src_e8_3tier"
+    dst_stacked = tmp_path / "dst_e8_stacked"
+    dst_unstacked = tmp_path / "dst_e8_unstacked"
+    built = _make_sharded_per_expert_hf_checkpoint(src, n_moe_layers=1, include_dense_prefix=False, e_cnt=24)
+
+    m_stacked = scm.compress_hf_model_streaming(
+        src,
+        dst_stacked,
+        top_m_hero=4,
+        top_m_warm=4,
+        hero_svd_rank=16,
+        warm_tower_rank=16,
+        cold_shared_rank=8,
+        warm_codec="e8_2bit",
+        cold_codec="e8_1p6bit",
+        stack_shared_basis=True,
+        min_hero_cosine=0.9990,
+        min_warm_cosine=0.980,
+        min_cold_cosine=0.88,
+        min_layer_output_cosine=0.990,
+        max_ram_gib=10.0,
+        verbose=False,
+    )
+    assert m_stacked["warm_codec"] == "e8_2bit"
+    assert m_stacked["cold_codec"] == "e8_1p6bit"
+    assert m_stacked["stack_shared_basis"] is True
+    assert m_stacked["layers"][0]["hero_count"] == 4
+    assert m_stacked["layers"][0]["warm_count"] == 4
+    assert m_stacked["layers"][0]["cold_count"] == 16
+    assert m_stacked["min_hero_cosine"] >= 0.9990
+    assert m_stacked["min_warm_cosine"] is not None and m_stacked["min_warm_cosine"] >= 0.980
+    assert m_stacked["min_layer_output_cosine"] >= 0.990
+    assert m_stacked["peak_ram_gib"] < 10.0
+    assert scm.verify_compressed_checkpoint(dst_stacked)["ok"] is True
+
+    # Reload compressed shard from disk and verify BOTH `e8_lattice` (Warm) and `cold_shared_basis_e8` (Cold)
+    shard0 = dst_stacked / "model-00001-of-00002.safetensors"
+    reloaded, _, spec = scm.load_compressed_layer_from_shard(shard0)
+    assert isinstance(reloaded, CompressedMoELayer)
+    assert isinstance(reloaded, scm.HybridE8CompressedMoELayer)
+    assert len(reloaded.warm_expert_ids) == 4
+    assert all(v["kind"] == "e8_lattice" for v in spec["warm_up"].values())
+    assert spec["cold_up"]["kind"] == "cold_shared_basis_e8"
+    assert spec["cold_up"]["e8_mode"] == "e8_1p6bit"
+    assert spec["cold_down"]["kind"] == "cold_shared_basis_e8"
+    assert spec["cold_gate"]["kind"] == "cold_shared_basis_e8"
+
+    # End-to-end inference from disk matches dense BF16 reference >= 0.990 cosine
+    g = torch.Generator().manual_seed(123)
+    x_test = torch.randn((16, 64), generator=g)
+    ref0 = built["layer_refs"][0]
+    logits = F.linear(x_test, ref0["router_gate"].float())
+    probs = F.softmax(logits, dim=-1)
+    sv, si = torch.topk(probs, k=8, dim=-1, sorted=True)
+    sw = sv / sv.sum(dim=-1, keepdim=True)
+    y_dense = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_test, si, sw, ref0["experts_up"], ref0["experts_down"], experts_gate=ref0["experts_gate"],
+    )
+    y_reloaded, _ = reloaded.forward_moe(x_test, router=None, top_k=8)
+    assert _cosine_flat(y_reloaded, y_dense) >= 0.990
+
+    # Also works seamlessly with EntropyAdaptiveMoERouter
+    router = EntropyAdaptiveMoERouter(tiers=(2, 4, 8), entropy_thresholds=(0.45, 0.78), min_mass_floor=0.90)
+    y_adapt, rmeta = reloaded.forward_moe(x_test, router=router)
+    assert y_adapt.shape == x_test.shape and torch.isfinite(y_adapt).all()
+    assert rmeta["adaptive"] is True
+
+    # Stacking shared-basis underneath E8 strictly beats unstacked E8 on structured Cold experts!
+    m_unstacked = scm.compress_hf_model_streaming(
+        src,
+        dst_unstacked,
+        top_m_hero=4,
+        top_m_warm=4,
+        hero_svd_rank=16,
+        warm_tower_rank=16,
+        cold_shared_rank=8,
+        warm_codec="e8_2bit",
+        cold_codec="e8_1p6bit",
+        stack_shared_basis=False,
+        min_hero_cosine=0.9990,
+        min_warm_cosine=0.980,
+        min_cold_cosine=0.80,
+        min_layer_output_cosine=0.95,
+        verbose=False,
+    )
+    assert m_stacked["layers"][0]["cold_min_cosine"] > m_unstacked["layers"][0]["cold_min_cosine"] + 0.03
+
+
+def test_8_unstacked_e8_1bit_and_e8_2bit_tucker_cli_end_to_end(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sprint 3 CLI: DeepSeek-style e8_1p6bit warm + e8_1bit unstacked cold, plus e8_2bit Tucker U16."""
+    src = tmp_path / "src_cli_e8"
+    _make_sharded_per_expert_hf_checkpoint(src, n_moe_layers=1, include_dense_prefix=False, e_cnt=16)
+
+    # A. DeepSeek-671B 1.31 b/w recipe via CLI flags (unstacked e8_1bit cold + e8_1p6bit warm)
+    dst_1b = tmp_path / "dst_e8_1bit"
+    rc = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_1b),
+        "--top-m-hero", "2",
+        "--top-m-warm", "4",
+        "--hero-svd-rank", "16",
+        "--warm-tower-rank", "16",
+        "--warm-codec", "e8_1p6bit",
+        "--cold-codec", "e8_1bit",
+        "--no-stack-shared-basis",
+        "--min-hero-cosine", "0.9990",
+        "--min-cold-cosine", "0.75",
+        "--min-layer-output-cosine", "0.85",
+        "--json",
+    ])
+    assert rc == 0
+    m_1b = json.loads(capsys.readouterr().out)
+    assert m_1b["warm_codec"] == "e8_1p6bit"
+    assert m_1b["cold_codec"] == "e8_1bit"
+    assert m_1b["stack_shared_basis"] is False
+    assert scm.verify_compressed_checkpoint(dst_1b)["ok"] is True
+
+    # A2. Stacking `--stack-shared-basis` onto `e8_1bit` jumps layer output cosine dramatically!
+    dst_1b_stacked = tmp_path / "dst_e8_1bit_stacked"
+    rc_1bs = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_1b_stacked),
+        "--top-m-hero", "2",
+        "--top-m-warm", "4",
+        "--hero-svd-rank", "16",
+        "--warm-tower-rank", "16",
+        "--cold-shared-rank", "8",
+        "--warm-codec", "e8_1p6bit",
+        "--cold-codec", "e8_1bit",
+        "--stack-shared-basis",
+        "--min-hero-cosine", "0.9990",
+        "--min-layer-output-cosine", "0.980",
+        "--json",
+    ])
+    assert rc_1bs == 0
+    m_1bs = json.loads(capsys.readouterr().out)
+    assert m_1bs["min_layer_output_cosine"] > m_1b["min_layer_output_cosine"] + 0.08
+    assert scm.verify_compressed_checkpoint(dst_1b_stacked)["ok"] is True
+
+    reloaded_1b, _, spec_1b = scm.load_compressed_layer_from_shard(dst_1b / "model-00001-of-00002.safetensors")
+    assert spec_1b["cold_up"]["kind"] == "e8_lattice"
+    assert spec_1b["cold_up"]["e8_mode"] == "e8_1bit"
+    y_1b, _ = reloaded_1b.forward_moe(torch.randn((8, 64)), top_k=8)
+    assert y_1b.shape == (8, 64) and torch.isfinite(y_1b).all()
+
+    # B. e8_2bit (native U16 uint16) + `--stack-shared-basis` + Tucker core round-trip
+    dst_2b = tmp_path / "dst_e8_2bit_tucker"
+    rc2 = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_2b),
+        "--top-m-hero", "2",
+        "--top-m-warm", "2",
+        "--cold-shared-rank", "6",
+        "--cold-core-mode", "tucker",
+        "--warm-codec", "e8_2bit",
+        "--cold-codec", "e8_2bit",
+        "--stack-shared-basis",
+        "--min-hero-cosine", "0.9990",
+        "--min-layer-output-cosine", "0.990",
+        "--json",
+    ])
+    assert rc2 == 0
+    m_2b = json.loads(capsys.readouterr().out)
+    assert m_2b["cold_codec"] == "e8_2bit"
+    assert m_2b["stack_shared_basis"] is True
+    assert scm.verify_compressed_checkpoint(dst_2b)["ok"] is True
+    reloaded_2b, _, spec_2b = scm.load_compressed_layer_from_shard(dst_2b / "model-00001-of-00002.safetensors")
+    assert spec_2b["cold_up"]["kind"] == "cold_shared_basis_e8"
+    assert spec_2b["cold_up"]["e8_mode"] == "e8_2bit"
+    assert spec_2b["cold_up"]["core_mode"] == "tucker"
+    y_2b, _ = reloaded_2b.forward_moe(torch.randn((8, 64)), top_k=8)
+    assert y_2b.shape == (8, 64) and torch.isfinite(y_2b).all()
+
+    # C. `bitnet158` without shared-basis MUST fail fast with ValueError
+    with pytest.raises(ValueError, match="requires shared-basis"):
+        scm.compress_hf_model_streaming(
+            src, tmp_path / "dst_bad_bn",
+            cold_codec="bitnet158", stack_shared_basis=False, verbose=False,
+        )
+
+
+def test_9_resume_blocks_codec_drift_and_fail_closed_warm_e8_gate(tmp_path: Path) -> None:
+    """Sprint 3: `--resume` rejects E8/BitNet codec drift; Warm E8 cosine breach fails closed."""
+    src = tmp_path / "src_drift"
+    dst = tmp_path / "dst_drift"
+    _make_sharded_per_expert_hf_checkpoint(src, n_moe_layers=2, include_dense_prefix=False, e_cnt=16)
+
+    def _stop_after_0(layer_idx: int, _rep: dict[str, Any]) -> None:
+        if layer_idx == 0:
+            raise RuntimeError("stop after layer 0")
+
+    with pytest.raises(RuntimeError, match="stop after layer 0"):
+        scm.compress_hf_model_streaming(
+            src, dst,
+            top_m_hero=2, top_m_warm=2, cold_shared_rank=6,
+            warm_codec="e8_2bit", cold_codec="e8_1p6bit", stack_shared_basis=True,
+            min_hero_cosine=0.9990, min_warm_cosine=0.980, min_layer_output_cosine=0.990,
+            layer_hook=_stop_after_0, verbose=False,
+        )
+
+    # Switching cold_codec, warm_codec, or stack_shared_basis during `--resume` MUST fail closed!
+    for override in (
+        {"cold_codec": "e8_1bit"},
+        {"warm_codec": "e8_1p6bit"},
+        {"stack_shared_basis": False},
+    ):
+        kw = {
+            "top_m_hero": 2, "top_m_warm": 2, "cold_shared_rank": 6,
+            "warm_codec": "e8_2bit", "cold_codec": "e8_1p6bit", "stack_shared_basis": True,
+            "min_hero_cosine": 0.9990, "min_warm_cosine": 0.980, "min_layer_output_cosine": 0.990,
+            "resume": True, "verbose": False,
+        }
+        kw.update(override)
+        with pytest.raises(ValueError, match="compression settings changed"):
+            scm.compress_hf_model_streaming(src, dst, **kw)  # type: ignore[arg-type]
+
+    # Fail-closed Warm E8 cosine breach writes ZERO shards/manifests
+    dst_fail = tmp_path / "dst_warm_fail"
+    with pytest.raises(CompressionGateError, match="warm_cosine"):
+        scm.compress_hf_model_streaming(
+            src, dst_fail,
+            top_m_hero=2, top_m_warm=2, warm_tower_rank=0,
+            warm_codec="e8_1p6bit", cold_codec="e8_1p6bit", stack_shared_basis=True,
+            min_hero_cosine=0.90, min_warm_cosine=0.999999, auto_escalate=False, verbose=False,
+        )
+    assert list(dst_fail.glob("*.safetensors")) == []
+    assert not (dst_fail / "helix_compression_manifest.json").exists()
+
+
+def test_10_dry_run_budget_e8_deepseek_671b_fits_spark_and_preset_all_matrix(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sprint 3: `--dry-run-budget --preset all` proves Qwen4-35B & DeepSeek-671B E8 128 GB Spark fit."""
+    rc = scm.main(["--dry-run-budget", "--preset", "all", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    rows = payload["rows"]
+    assert len(rows) >= 8
+
+    # Qwen4-35B rows: both BitNet and E8 fit with >115 GiB free and <1 GiB stream RAM
+    q4_rows = [r for r in rows if r["model_name"] == "qwen4-35b-a3b"]
+    assert len(q4_rows) >= 3
+    assert all(r["spark_fits_128gb_resident"] and r["streaming_fits_under_10gb"] for r in q4_rows)
+    assert any(r["cold_codec"] == "e8_1bit" and r["compressed_total_gib"] < 7.5 for r in q4_rows)
+
+    # DeepSeek-671B rows: BitNet-1.58b exceeds 128 GB, while E8-1.6b warm + E8-1b cold FITS 128 GB Spark!
+    ds_rows = [r for r in rows if r["model_name"] == "deepseek-v3-671b"]
+    ds_bn = [r for r in ds_rows if r["cold_codec"] == "bitnet158"]
+    ds_e8 = [r for r in ds_rows if r["cold_codec"] == "e8_1bit"]
+    assert ds_bn and ds_bn[0]["spark_fits_128gb_resident"] is False
+    assert len(ds_e8) >= 2
+    for r in ds_e8:
+        assert r["spark_fits_128gb_resident"] is True, r
+        assert r["compressed_total_gib"] < 110.0
+        assert r["spark_free_headroom_gib"] > 20.0
+        assert r["streaming_fits_under_10gb"] is True
+        assert r["estimated_streaming_peak_ram_gib"] < 5.0
+
+    # Direct single-preset CLI with Sprint 3 flags
+    rc_ds = scm.main([
+        "--dry-run-budget",
+        "--preset", "deepseek-v3-671b",
+        "--top-m-hero", "8",
+        "--top-m-warm", "32",
+        "--warm-codec", "e8_1p6bit",
+        "--cold-codec", "e8_1bit",
+        "--stack-shared-basis",
+        "--compress-embeddings",
+        "--json",
+    ])
+    assert rc_ds == 0
+    ds_one = json.loads(capsys.readouterr().out)
+    assert ds_one["spark_fits_128gb_resident"] is True
+    assert ds_one["cold_scheme"] == "e8_1bit+shared_basis"
+    assert ds_one["warm_codec"] == "e8_1p6bit"
+    assert ds_one["compressed_total_gib"] < 110.0
+

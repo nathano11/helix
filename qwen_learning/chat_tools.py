@@ -39,6 +39,8 @@ _SAFE_MEDIA_DATA_URI_RE = re.compile(
     r"image/(?:png|jpeg|webp|gif)"
     r"|audio/(?:wav|mpeg|mp3|ogg|flac|mp4|webm)"
     r"|video/(?:mp4|webm)"
+    r"|model/(?:gltf-binary|obj|stl)"
+    r"|application/x-ply"
     r");base64,[A-Za-z0-9+/=\s]+$",
     re.IGNORECASE,
 )
@@ -48,6 +50,8 @@ _BASE64_MEDIA_FIELDS = (
     ("gif_base64", "image/gif", "video", "Generated video", "helix-video.gif"),
     ("audio_base64", "audio/wav", "audio", "Generated audio", "helix-audio.wav"),
     ("video_base64", "video/mp4", "video", "Generated video", "helix-video.mp4"),
+    ("glb_base64", "model/gltf-binary", "model_3d", "Generated 3D model", "helix-model.glb"),
+    ("obj_base64", "model/obj", "model_3d", "Generated 3D mesh (OBJ)", "helix-model.obj"),
 )
 
 # Harness kinds a member may call with any arguments: each mirrors a read the
@@ -58,7 +62,7 @@ MEMBER_KINDS = frozenset({
     "team_status", "team_read",
     "tool_policy_summary", "tool_list", "skill_list", "skill_get",
     "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts",
-    "generate_image", "generate_video", "generate_music", "speak",
+    "generate_image", "generate_video", "generate_music", "generate_3d", "speak",
     "omni_generate"})
 
 # Harness kinds a member may call only with these sub-operations.
@@ -255,6 +259,21 @@ def _infer_media_mime_and_kind(kind, mime_type, uri, filename):
             mime = uri[5:semi].strip().lower()
     k = str(kind or "").strip().lower()
     fn = str(filename or "").strip().lower()
+    if (
+        k in ("model_3d", "3d", "mesh")
+        or mime.startswith("model/")
+        or mime == "application/x-ply"
+        or fn.endswith((".glb", ".obj", ".stl", ".ply"))
+    ):
+        out_kind = "model_3d"
+        if not mime:
+            mime = (
+                "model/obj" if fn.endswith(".obj")
+                else "model/stl" if fn.endswith(".stl")
+                else "application/x-ply" if fn.endswith(".ply")
+                else "model/gltf-binary"
+            )
+        return out_kind, mime
     if k in ("image", "picture") or mime.startswith("image/") or fn.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
         out_kind = "video" if (k == "video" and mime == "image/gif") else ("image" if not k or k == "picture" else k)
         if out_kind not in ("image", "audio", "video"):
@@ -280,19 +299,64 @@ def _approx_uri_bytes(uri):
 
 
 def _default_filename(kind, mime, fallback="helix-media"):
-    ext = ".gif" if mime == "image/gif" else (
-        ".png" if kind == "image" else (".wav" if kind == "audio" else ".mp4")
-    )
+    if kind == "model_3d":
+        ext = (
+            ".obj" if mime == "model/obj"
+            else ".stl" if mime == "model/stl"
+            else ".ply" if mime == "application/x-ply"
+            else ".glb"
+        )
+    else:
+        ext = ".gif" if mime == "image/gif" else (
+            ".png" if kind == "image" else (".wav" if kind == "audio" else ".mp4")
+        )
     stem = str(fallback or "helix-media").strip()
     return stem if "." in stem else stem + ext
+
+
+def _compact_3d_stats(stats):
+    if not isinstance(stats, dict):
+        return None
+    keep = {}
+    for k in (
+        "source_format", "vertex_count", "face_count", "point_count",
+        "is_watertight", "is_manifold_edges", "euler_characteristic",
+        "surface_area", "abs_volume", "has_gaussian_splats",
+    ):
+        if k in stats and stats[k] is not None:
+            keep[k] = stats[k]
+    return keep or None
+
+
+def _sanitize_alt_downloads(raw_downloads):
+    if not isinstance(raw_downloads, list):
+        return []
+    out = []
+    seen_u = set()
+    for dl in raw_downloads[:4]:
+        if not isinstance(dl, dict):
+            continue
+        safe_u = _safe_media_uri(dl.get("data_uri") or dl.get("url") or "")
+        if not safe_u or safe_u in seen_u:
+            continue
+        seen_u.add(safe_u)
+        _, mime = _infer_media_mime_and_kind(dl.get("kind", "model_3d"), dl.get("mime_type", ""), safe_u, dl.get("filename", ""))
+        out.append({
+            "label": str(dl.get("label") or "Download").strip()[:32],
+            "filename": str(dl.get("filename") or _default_filename("model_3d", mime)).strip()[:120],
+            "mime_type": mime[:64],
+            "data_uri": safe_u,
+        })
+    return out
 
 
 def extract_and_strip_media(result):
     """Extract inline media items into a side-channel list and strip bulky base64 from `result`.
 
     Returns `(clean_result, media_items)` where each item in `media_items` has the canonical
-    `ui.html` schema `{kind, label, filename, mime_type, data_uri}` and `clean_result` keeps
-    only compact metadata so `bounded_json` and `_preview` never truncate media URIs.
+    `ui.html` schema `{kind, label, filename, mime_type, data_uri}` (plus optional `downloads`
+    and `stats` for interactive 3D models) and `clean_result` keeps only compact metadata so
+    `bounded_json` and `_preview` never truncate media URIs.
     """
     if not isinstance(result, dict):
         return result, []
@@ -309,7 +373,7 @@ def extract_and_strip_media(result):
     items = []
     seen = set()
 
-    def _add(uri_raw, *, kind="", label="", filename="", mime_type=""):
+    def _add(uri_raw, *, kind="", label="", filename="", mime_type="", downloads=None, stats=None):
         if len(items) >= MAX_MEDIA_ITEMS:
             return None
         safe_uri = _safe_media_uri(uri_raw)
@@ -325,6 +389,12 @@ def extract_and_strip_media(result):
             "mime_type": out_mime[:64],
             "data_uri": safe_uri,
         }
+        safe_dls = _sanitize_alt_downloads(downloads)
+        if safe_dls:
+            entry["downloads"] = safe_dls
+        clean_stats = _compact_3d_stats(stats)
+        if clean_stats:
+            entry["stats"] = clean_stats
         if safe_uri not in seen:
             seen.add(safe_uri)
             items.append(entry)
@@ -349,11 +419,13 @@ def extract_and_strip_media(result):
                     label=entry.get("label") or entry.get("filename") or "Generated media",
                     filename=entry.get("filename", ""),
                     mime_type=entry.get("mime_type", ""),
+                    downloads=entry.get("downloads"),
+                    stats=entry.get("stats"),
                 )
                 if summary is not None:
                     compact_media.append(summary)
                 else:
-                    compact_media.append({k: v for k, v in entry.items() if k not in ("data_uri", "url")})
+                    compact_media.append({k: v for k, v in entry.items() if k not in ("data_uri", "url", "downloads")})
         clean["media"] = compact_media
 
     # 2. `artifacts` dict (e.g. UnifiedOmniBrainModel.generate_media)
@@ -361,6 +433,13 @@ def extract_and_strip_media(result):
         for art_key, art_val in list(clean["artifacts"].items()):
             if not isinstance(art_val, dict):
                 continue
+            alt_dls = []
+            obj_uri = art_val.pop("obj_data_uri", None)
+            if isinstance(obj_uri, str) and obj_uri.strip():
+                alt_dls.append({"label": "OBJ", "filename": "helix-model.obj", "mime_type": "model/obj", "data_uri": obj_uri})
+            ply_uri = art_val.pop("ply_data_uri", None)
+            if isinstance(ply_uri, str) and ply_uri.strip():
+                alt_dls.append({"label": "PLY", "filename": "helix-splats.ply", "mime_type": "application/x-ply", "data_uri": ply_uri})
             uri_val = art_val.get("data_uri") or art_val.get("url") or ""
             if isinstance(uri_val, str) and uri_val.strip():
                 summary = _add(
@@ -369,9 +448,12 @@ def extract_and_strip_media(result):
                     label=art_val.get("label") or str(art_key).replace("_", " ").title(),
                     filename=art_val.get("filename") or f"helix-{art_key}",
                     mime_type=art_val.get("mime_type", ""),
+                    downloads=alt_dls or art_val.get("downloads"),
+                    stats=art_val.get("stats"),
                 )
                 art_val.pop("data_uri", None)
                 art_val.pop("url", None)
+                art_val.pop("downloads", None)
                 if summary is not None:
                     art_val["rendered_inline"] = True
                     art_val["bytes"] = summary["bytes"]

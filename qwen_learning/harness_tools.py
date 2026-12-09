@@ -65,7 +65,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "team_vote", "team_run", "tool_policy_summary", "frontier",
               "learner_artifacts", "mersenne", "self_improve", "coding_bench",
               "comfyui", "generate_image", "generate_video", "generate_music",
-              "speak", "omni_generate")
+              "generate_3d", "speak", "omni_generate")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -262,14 +262,22 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "stereo": {"type": "boolean"},
               "prefer_native": {"type": "boolean"}},
              ["prompt"]),
+        tool("harness_generate_3d", "Generate a watertight 3D mesh (.glb + .obj + optional 3D Gaussian Splat .ply) from a text prompt via HELIX's native Omni3DCortex and render an interactive 3D preview & download card inline in chat.",
+             {"prompt": {"type": "string", "description": "3D object, sculpture, or geometry description to generate."},
+              "surface_mode": {"type": "string", "enum": ["triplane_sdf", "displaced_icosphere"], "description": "Surface extraction mode (default triplane_sdf)."},
+              "format": {"type": "string", "enum": ["glb", "obj", "stl", "ply"], "description": "Preferred primary export format (default glb)."},
+              "resolution": {"type": "integer", "minimum": 8, "maximum": 24, "description": "Marching-tetrahedra grid resolution (8..24, default 16)."},
+              "seed": {"type": "integer"},
+              "prefer_native": {"type": "boolean"}},
+             ["prompt"]),
         tool("harness_speak", "Synthesize spoken audio (WAV) from text using HELIX's live Piper/local TTS (falling back to native UnifiedOmni voice) and render an inline audio player in chat.",
              {"text": {"type": "string", "description": "Text to speak aloud (max 2000 characters)."},
               "voice": {"type": "string", "description": "Optional voice name (e.g. amy, lessac)."},
               "rate": {"type": "integer", "minimum": 50, "maximum": 300, "description": "Optional speaking rate (50..300)."}},
              ["text"]),
-        tool("harness_omni_generate", "Generate one or more modalities simultaneously from HELIX's single linked UnifiedOmni brain (picture, video, music, voice, spatial_3d) and render them inline in chat.",
+        tool("harness_omni_generate", "Generate one or more modalities simultaneously from HELIX's single linked UnifiedOmni brain (picture, video, music, voice, spatial_3d, model_3d) and render them inline in chat.",
              {"prompt": {"type": "string", "description": "Prompt for native UnifiedOmni generation."},
-              "modalities": {"type": "array", "items": {"type": "string", "enum": ["picture", "video", "music", "voice", "spatial_3d"]}},
+              "modalities": {"type": "array", "items": {"type": "string", "enum": ["picture", "video", "music", "voice", "spatial_3d", "model_3d", "3d"]}},
               "omni_controls": {"type": "object", "description": "Optional fine-tuning controls (OmniGenerationControls)."}},
              ["prompt"]),
         tool("harness_coding_bench", "Open-book coding benchmark: status/selftest or check one solution against a task. Writes confined to sandbox; network/subprocess denied.",
@@ -1109,6 +1117,106 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             except Exception as exc:  # noqa: BLE001
                 return {"error": f"Music generation unavailable ({music_err or 'native failed'}): {str(exc)[:180]}"}
 
+        if short == "generate_3d":
+            import base64
+            import hashlib
+            prompt_text = str(arguments.get("prompt", "")).strip()
+            if not prompt_text:
+                return {"error": "prompt must be a non-empty string"}
+            if len(prompt_text) > 2000:
+                prompt_text = prompt_text[:2000]
+            surface_mode = str(arguments.get("surface_mode") or "triplane_sdf").strip().lower()
+            if surface_mode not in ("triplane_sdf", "displaced_icosphere"):
+                surface_mode = "triplane_sdf"
+            fmt = str(arguments.get("format") or "glb").strip().lower().lstrip(".")
+            if fmt not in ("glb", "obj", "stl", "ply"):
+                fmt = "glb"
+            res_raw = arguments.get("resolution")
+            iso_res = max(8, min(24, int(res_raw))) if res_raw is not None else 16
+            seed_arg = arguments.get("seed")
+            seed = int(seed_arg) if seed_arg is not None else int(hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:8], 16)
+            ctrl: dict[str, Any] = {"image_seed": seed}
+            native_err = None
+            try:
+                orch = _get_omni()
+                gen = orch.generate_media(prompt_text, modalities=("3d",), omni_controls=ctrl)
+                if isinstance(gen, dict):
+                    arts = gen.get("artifacts") if isinstance(gen.get("artifacts"), dict) else {}
+                    m3d = arts.get("model_3d") if isinstance(arts.get("model_3d"), dict) else None
+                    if m3d and isinstance(m3d.get("data_uri"), str) and m3d["data_uri"].strip():
+                        return {
+                            "ok": True,
+                            "backend": "unified_omni_3d_cortex",
+                            "prompt": prompt_text,
+                            "surface_mode": m3d.get("surface_mode", surface_mode),
+                            "format": fmt,
+                            **gen,
+                        }
+                    if isinstance(gen.get("media"), list) and gen["media"]:
+                        return {"ok": True, "backend": "unified_omni_3d_cortex", "prompt": prompt_text, **gen}
+            except Exception as exc:  # noqa: BLE001
+                native_err = str(exc)[:180]
+
+            # Zero-torch deterministic conformal SDF fallback (pure NumPy Marching Tetrahedra -> watertight .glb + .obj!)
+            try:
+                import numpy as np
+                from .omni_3d_cortex import (
+                    compute_geometry_stats,
+                    export_mesh_glb,
+                    export_mesh_obj,
+                    export_mesh_stl,
+                    marching_tetrahedra,
+                )
+                rng = np.random.default_rng(seed & 0xFFFFFFFF)
+                lin = np.linspace(-1.15, 1.15, iso_res, dtype=np.float32)
+                gx, gy, gz = np.meshgrid(lin, lin, lin, indexing="ij")
+                r = np.sqrt(gx * gx + gy * gy + gz * gz)
+                f1, f2, f3 = rng.uniform(2.0, 4.2, size=3)
+                p1, p2, p3 = rng.uniform(0.0, 6.28318, size=3)
+                warp = 0.16 * np.sin(f1 * gx + p1) * np.cos(f2 * gy + p2) + 0.10 * np.cos(f3 * gz + p3)
+                sdf = (r - 0.72) + warp
+                # Smooth prompt-seeded RGB palette across the mesh surface
+                base_col = rng.uniform(0.28, 0.82, size=(1, 1, 1, 3)).astype(np.float32)
+                accent_col = rng.uniform(0.35, 0.95, size=(1, 1, 1, 3)).astype(np.float32)
+                blend = np.clip(0.5 + 0.45 * np.sin(2.4 * gy + p2), 0.0, 1.0)[..., None].astype(np.float32)
+                rgb_grid = np.clip(base_col * (1.0 - blend) + accent_col * blend, 0.0, 1.0).astype(np.float32)
+                mesh = marching_tetrahedra(sdf, bounds=(-1.15, 1.15), iso_level=0.0, color_grid=rgb_grid)
+                stats_d = compute_geometry_stats(
+                    vertices=mesh.vertices, faces=mesh.faces, normals=mesh.normals,
+                    colors=mesh.colors, source_format="procedural_sdf",
+                ).to_dict()
+                glb_b = export_mesh_glb(mesh, name="helix_3d")
+                obj_b = export_mesh_obj(mesh, name="helix_3d")
+                glb_uri = "data:model/gltf-binary;base64," + base64.b64encode(glb_b).decode("ascii")
+                obj_uri = "data:model/obj;base64," + base64.b64encode(obj_b).decode("ascii")
+                downloads = [{"label": "OBJ", "filename": "helix-model.obj", "mime_type": "model/obj", "data_uri": obj_uri}]
+                if fmt == "stl":
+                    stl_b = export_mesh_stl(mesh, binary=True, name="helix_3d")
+                    stl_uri = "data:model/stl;base64," + base64.b64encode(stl_b).decode("ascii")
+                    downloads.append({"label": "STL", "filename": "helix-model.stl", "mime_type": "model/stl", "data_uri": stl_uri})
+                out = {
+                    "ok": True,
+                    "backend": "omni_3d_procedural_fallback",
+                    "prompt": prompt_text,
+                    "surface_mode": surface_mode,
+                    "format": fmt,
+                    "stats": stats_d,
+                    "media": [{
+                        "kind": "model_3d",
+                        "label": f"3D Model ({prompt_text[:48]})",
+                        "filename": "helix-model.glb",
+                        "mime_type": "model/gltf-binary",
+                        "data_uri": glb_uri,
+                        "downloads": downloads,
+                        "stats": stats_d,
+                    }],
+                }
+                if native_err:
+                    out["native_note"] = native_err
+                return out
+            except Exception as exc2:  # noqa: BLE001
+                return {"error": f"3D generation unavailable ({native_err or 'failed'}): {str(exc2)[:180]}"}
+
         if short == "speak":
             import base64
             import time as _t
@@ -1179,7 +1287,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             if len(prompt_text) > 2000:
                 prompt_text = prompt_text[:2000]
             raw_mods = arguments.get("modalities")
-            allowed_mods = ("picture", "video", "music", "voice", "spatial_3d")
+            allowed_mods = ("picture", "video", "music", "voice", "spatial_3d", "model_3d", "3d")
             if isinstance(raw_mods, list) and raw_mods:
                 mods = tuple(m for m in raw_mods if isinstance(m, str) and m in allowed_mods)
                 if not mods:

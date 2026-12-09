@@ -1478,7 +1478,7 @@ class ServiceApp:
         return res
 
     def _omni_ingest_request(self, payload, headers, remote):
-        """Zero-torch audio/music & video ingestion (`POST /api/omni/ingest`) under full auth/rate-limit discipline."""
+        """Zero-torch audio/music, video & 3D (.obj/.stl/.ply/.glb) ingestion (`POST /api/omni/ingest`) under full auth/rate-limit discipline."""
         identity = self._require_identity(headers)
         self._enforce_chat_rate(identity, remote)
         data_b64 = payload.get("data_base64")
@@ -1491,8 +1491,9 @@ class ServiceApp:
         if mime_type is not None and (type(mime_type) is not str or len(mime_type) > 128):
             raise ValueError("mime_type must be a string of at most 128 characters")
         kind = payload.get("kind")
-        if kind is not None and (type(kind) is not str or kind.strip().lower() not in {"audio", "video", "auto"}):
-            raise ValueError("kind must be 'audio', 'video', or 'auto'")
+        if kind is not None and (type(kind) is not str or kind.strip().lower() not in {"audio", "video", "model_3d", "3d", "auto"}):
+            raise ValueError("kind must be 'audio', 'video', 'model_3d', '3d', or 'auto'")
+        norm_kind = None if kind in (None, "auto") else ("model_3d" if kind.strip().lower() == "3d" else kind.strip().lower())
         max_frames = self._integer(payload.get("max_frames", 6), "max_frames", 1, 8)
         transcribe = payload.get("transcribe", True)
         if type(transcribe) is not bool:
@@ -1503,7 +1504,7 @@ class ServiceApp:
             data_b64,
             filename=filename,
             mime_type=mime_type,
-            kind=(None if kind in (None, "auto") else kind.strip().lower()),
+            kind=norm_kind,
             max_frames=max_frames,
             transcribe=transcribe,
         )

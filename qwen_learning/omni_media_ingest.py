@@ -51,6 +51,13 @@ MAX_CHAT_MEDIA_IMAGE_BYTES = 4 * 1024 * 1024
 
 AUDIO_EXTENSIONS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".opus"})
 VIDEO_EXTENSIONS = frozenset({".gif", ".mp4", ".webm", ".mov", ".mkv", ".avi"})
+MODEL_3D_EXTENSIONS = frozenset({".obj", ".stl", ".ply", ".glb"})
+_MODEL_3D_MIME = {
+    ".glb": "model/gltf-binary",
+    ".obj": "model/obj",
+    ".stl": "model/stl",
+    ".ply": "application/x-ply",
+}
 
 _PITCH_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 # Standard Krumhansl-Schmuckler major & minor pitch-class key profiles
@@ -125,8 +132,26 @@ def _detect_media_format(raw: bytes, filename: str, mime_type: str | None, kind_
         return "video", ".mp4", "video/mp4"
     if raw[:4] == b"RIFF" and raw[8:12] == b"AVI ":
         return "video", ".avi", "video/x-msvideo"
+    # Zero-torch 3D container magic sniffing (.glb / .ply / ASCII .stl)
+    if len(raw) >= 12 and raw[:4] == b"glTF":
+        return "model_3d", ".glb", "model/gltf-binary"
+    if raw[:4] == b"ply\n" or raw[:5] == b"ply\r\n":
+        return "model_3d", ".ply", "application/x-ply"
+    head_l = raw[:256].lstrip()
+    if head_l[:5].lower() == b"solid" and b"facet" in raw[:4096].lower():
+        return "model_3d", ".stl", "model/stl"
 
     # Fallback to MIME / extension hints
+    if (
+        ext in MODEL_3D_EXTENSIONS
+        or mime.startswith("model/")
+        or mime == "application/x-ply"
+        or (kind_hint or "").lower() in ("model_3d", "3d", "mesh")
+    ):
+        chosen_ext = ext if ext in MODEL_3D_EXTENSIONS else (
+            ".glb" if "gltf" in mime else ".stl" if "stl" in mime else ".ply" if "ply" in mime else ".obj"
+        )
+        return "model_3d", chosen_ext, _MODEL_3D_MIME.get(chosen_ext, mime or "model/obj")
     if mime.startswith("video/") or ext in VIDEO_EXTENSIONS or (kind_hint or "").lower() == "video":
         chosen_ext = ext if ext in VIDEO_EXTENSIONS else (".gif" if "gif" in mime else ".mp4")
         return "video", chosen_ext, mime or ("image/gif" if chosen_ext == ".gif" else "video/mp4")
@@ -135,8 +160,8 @@ def _detect_media_format(raw: bytes, filename: str, mime_type: str | None, kind_
         return "audio", chosen_ext, mime or "audio/wav"
 
     raise ValueError(
-        "Unsupported media format; upload audio (.wav, .mp3, .flac, .ogg, .m4a, .aac) "
-        "or video (.gif, .mp4, .webm, .mov, .mkv)."
+        "Unsupported media format; upload audio (.wav, .mp3, .flac, .ogg, .m4a, .aac), "
+        "video (.gif, .mp4, .webm, .mov, .mkv), or 3D (.glb, .obj, .stl, .ply)."
     )
 
 
@@ -652,12 +677,79 @@ def _ingest_ffmpeg_video(raw: bytes, ext: str, *, max_frames: int, transcribe: b
         return video_info, audio_info, warnings
 
 
+def _render_3d_preview_record(points_normals: np.ndarray, *, size: int = 256) -> dict[str, Any] | None:
+    """Render a fast zero-torch isometric preview PNG from normalized `(N, 6)` `[x,y,z,nx,ny,nz]`."""
+    try:
+        from PIL import Image  # noqa: PLC0415
+    except ImportError:
+        return None
+    pts = np.asarray(points_normals, dtype=np.float32).reshape(-1, 6)
+    if pts.shape[0] == 0:
+        return None
+    xyz = pts[:, :3]
+    nrm = pts[:, 3:6]
+
+    # Isometric orbit view (yaw 35 deg, pitch 22 deg)
+    cy, sy = math.cos(math.radians(35.0)), math.sin(math.radians(35.0))
+    cp, sp = math.cos(math.radians(22.0)), math.sin(math.radians(22.0))
+    rx = xyz[:, 0] * cy + xyz[:, 2] * sy
+    rz0 = -xyz[:, 0] * sy + xyz[:, 2] * cy
+    ry = xyz[:, 1] * cp - rz0 * sp
+    rz = xyz[:, 1] * sp + rz0 * cp
+
+    nx1 = nrm[:, 0] * cy + nrm[:, 2] * sy
+    nz0 = -nrm[:, 0] * sy + nrm[:, 2] * cy
+    ny1 = nrm[:, 1] * cp - nz0 * sp
+    nz1 = nrm[:, 1] * sp + nz0 * cp
+
+    # Back-to-front painter sort
+    order = np.argsort(rz)
+    rx, ry = rx[order], ry[order]
+    nx1, ny1, nz1 = nx1[order], ny1[order], nz1[order]
+
+    # Key directional light + subtle rim shading
+    lx, ly, lz = 0.45, 0.72, 0.53
+    ndotl = np.clip(nx1 * lx + ny1 * ly + nz1 * lz, 0.0, 1.0)
+    shade = np.clip(0.24 + 0.76 * ndotl, 0.0, 1.0)
+    # Crisp cyan-cobalt shading with gentle depth tint
+    r_col = np.clip((72.0 + 148.0 * shade), 0, 255).astype(np.uint8)
+    g_col = np.clip((118.0 + 126.0 * shade), 0, 255).astype(np.uint8)
+    b_col = np.clip((180.0 + 75.0 * shade), 0, 255).astype(np.uint8)
+
+    w = max(64, min(MAX_KEYFRAME_DIM, int(size)))
+    canvas = np.full((w, w, 3), np.array([11, 15, 24], dtype=np.uint8), dtype=np.uint8)
+    scale = (w * 0.41)
+    px = np.clip(np.round(rx * scale + (w * 0.5)).astype(np.int32), 1, w - 2)
+    py = np.clip(np.round(-ry * scale + (w * 0.5)).astype(np.int32), 1, w - 2)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            canvas[py + dy, px + dx, 0] = r_col
+            canvas[py + dy, px + dx, 1] = g_col
+            canvas[py + dy, px + dx, 2] = b_col
+
+    rec, _arr = _pil_image_to_png_record(Image.fromarray(canvas, mode="RGB"), index=0, timestamp_s=0.0)
+    return rec
+
+
 def build_media_summary(result: dict[str, Any]) -> str:
     """Build concise structured `[HELIX-MEDIA-INGEST ...]` text suitable for LLM understanding."""
     kind = str(result.get("kind") or "media")
     fname = str(result.get("filename") or "upload")
     dur = result.get("duration_s")
     lines = [f"[HELIX-MEDIA-INGEST kind={kind} filename={fname} duration_s={dur}]"]
+    m3d = result.get("model_3d")
+    if isinstance(m3d, dict):
+        st = m3d.get("stats") if isinstance(m3d.get("stats"), dict) else m3d
+        extents = st.get("extents") or []
+        ext_str = "x".join(f"{float(x):.3f}" for x in extents[:3]) if len(extents) >= 3 else "n/a"
+        lines.append(
+            f"3D Asset ({st.get('source_format', m3d.get('format', '3d'))}): "
+            f"vertices={st.get('vertex_count')}, faces={st.get('face_count')}, "
+            f"points={st.get('point_count')}, extents={ext_str}, radius={st.get('bounding_radius')}, "
+            f"area={st.get('surface_area')}, volume={st.get('abs_volume')}, "
+            f"watertight={st.get('is_watertight')}, manifold={st.get('is_manifold_edges')}, "
+            f"euler={st.get('euler_characteristic')}, gaussian_splats={st.get('has_gaussian_splats')}."
+        )
     vid = result.get("video")
     if isinstance(vid, dict):
         ts_list = [f"{kf.get('timestamp_s', 0)}s" for kf in (vid.get("keyframes") or [])]
@@ -691,7 +783,7 @@ def ingest_media_bytes(
     transcribe: bool = True,
     stt_url: str | None = None,
 ) -> dict[str, Any]:
-    """Ingest raw audio/music or video bytes into structured musical DSP + visual keyframes + LLM context."""
+    """Ingest raw audio/music, video, or 3D (.obj/.stl/.ply/.glb) bytes with ZERO `torch` import."""
     if not isinstance(raw, (bytes, bytearray)) or not raw:
         raise ValueError("Uploaded media bytes are empty")
     raw_b = bytes(raw)
@@ -705,9 +797,33 @@ def ingest_media_bytes(
     ffmpeg_used = False
     audio_info: dict[str, Any] | None = None
     video_info: dict[str, Any] | None = None
+    model_3d_info: dict[str, Any] | None = None
     duration_s = 0.0
+    extra_keyframes: list[dict[str, Any]] = []
 
-    if det_kind == "audio":
+    if det_kind == "model_3d":
+        from .omni_3d_cortex import parse_3d_bytes  # noqa: PLC0415 (strictly zero-torch!)
+
+        asset = parse_3d_bytes(
+            raw_b,
+            filename=safe_name,
+            format_hint=ext.lstrip("."),
+            num_sample_points=1024,
+        )
+        stats_d = asset.stats.to_dict()
+        preview_rec = _render_3d_preview_record(asset.points_normals, size=256)
+        if preview_rec is not None:
+            extra_keyframes.append(preview_rec)
+        model_3d_info = {
+            "format": asset.stats.source_format,
+            "stats": stats_d,
+            "normalization": dict(asset.normalization),
+            "sample_points_count": int(asset.points_normals.shape[0]),
+            "has_mesh": asset.mesh is not None,
+            "has_splats": asset.splats is not None,
+            "preview_data_uri": preview_rec["data_uri"] if preview_rec else None,
+        }
+    elif det_kind == "audio":
         wav_bytes = raw_b
         total_dur_hint: float | None = None
         if ext != ".wav":
@@ -766,7 +882,7 @@ def ingest_media_bytes(
             )
             duration_s = float(video_info["duration_s"])
 
-    keyframes_list = (video_info or {}).get("keyframes") or []
+    keyframes_list = list((video_info or {}).get("keyframes") or []) + extra_keyframes
     chat_images = [kf["data_uri"] for kf in keyframes_list]
     keyframes_b64 = [kf["base64"] for kf in keyframes_list]
 
@@ -779,6 +895,7 @@ def ingest_media_bytes(
         "duration_s": round(duration_s, 3),
         "audio": audio_info,
         "video": video_info,
+        "model_3d": model_3d_info,
         "chat_images": chat_images,
         "keyframes_base64": keyframes_b64,
         "ffmpeg_used": ffmpeg_used,

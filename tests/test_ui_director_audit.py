@@ -146,14 +146,14 @@ def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
     txt = UI_PATH.read_text(encoding="utf-8")
     html_part, js_part = txt.split("<script>", 1)
 
-    # 1. File picker accepts audio & video formats alongside images and docs
+    # 1. File picker accepts audio, video & 3D (.glb/.obj/.stl/.ply) formats alongside images and docs
     m_files = re.search(r'<input[^>]*id="files"[^>]*>', html_part)
     assert m_files is not None
     files_tag = m_files.group(0)
-    for token in ("audio/*", ".wav", ".mp3", "video/*", ".mp4", ".gif"):
+    for token in ("audio/*", ".wav", ".mp3", "video/*", ".mp4", ".gif", ".glb", ".obj", ".stl", ".ply"):
         assert token in files_tag, f"File input missing accept token: {token}"
 
-    # 2. Music/video ingestion wired cleanly to /api/omni/ingest and gated on features.media_ingest
+    # 2. Music/video/3D ingestion wired cleanly to /api/omni/ingest and gated on features.media_ingest
     assert "/api/omni/ingest" in js_part
     assert "features.media_ingest" in js_part
     assert "payload.media = job.media" in js_part
@@ -161,9 +161,11 @@ def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
     for dom_id in ("omniIngest", "omniIngestFile", "omniIngestRun", "omniIngestChat", "omniIngestOut"):
         assert f'id="{dom_id}"' in html_part, f"Missing Listen & Watch inspector element #{dom_id}"
 
-    # 3. Saved chat markers & title cleanup recognize Audio and Video attachments
-    assert "(Image|Attachment|Audio|Video)" in js_part
-    assert "(?:Image|Attachment|Audio|Video)" in js_part
+    # 3. Saved chat markers & title cleanup recognize Audio, Video and 3D attachments
+    assert "(Image|Attachment|Audio|Video|3D)" in js_part
+    assert "(?:Image|Attachment|Audio|Video|3D)" in js_part
+    for tok_3d in ("function isModel3D(", "function parseGlbForPreview(", "function parseObjForPreview(", "function mountInteractive3DViewer(", "model/gltf-binary"):
+        assert tok_3d in js_part, f"Missing interactive 3D UI token: {tok_3d}"
 
     # 4. Minimal bottom #telemetry strip renders live context counter/limit, tok/s & optional KV cache %
     for dom_id in ("telemetry", "ctxCell", "ctxFill", "ctxText", "speedCell", "speedText", "kvCell", "kvText"):
@@ -195,7 +197,7 @@ def test_user_ui_polish_permanent_top_bar_model_pill_composer_toggles_and_slash_
     assert len(ui_cmds) >= 40, f"Expected expanded slash catalog (>=40), got {len(ui_cmds)}"
     for expected in (
         "/help", "/new", "/export", "/attach", "/imagine", "/video", "/music",
-        "/speak", "/omni", "/think", "/web", "/usetools", "/theme", "/find",
+        "/3d", "/speak", "/omni", "/think", "/web", "/usetools", "/theme", "/find",
         "/history", "/window", "/project", "/relay", "/chats", "/studio",
         "/team", "/voice", "/api", "/settings", "/health", "/status",
         "/account", "/signout",
@@ -303,7 +305,7 @@ def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
     for tool in (
         "team_status", "team_read", "team_configure", "team_session",
         "team_send", "team_task", "team_resource", "team_vote", "team_run",
-        "generate_image", "generate_video", "generate_music", "speak", "omni_generate",
+        "generate_image", "generate_video", "generate_music", "generate_3d", "speak", "omni_generate",
     ):
         assert f"{tool}:[" in js_part, f"Missing TOOL_WORDS entry for {tool}"
     assert "/^(instance_|company_|team_)/" in js_part

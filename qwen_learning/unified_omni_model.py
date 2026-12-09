@@ -399,6 +399,10 @@ class UnifiedOmniConfig:
     rvq_vocab: int = 256
     enable_wild_cortex: bool = True
     enable_voice_identity: bool = True
+    enable_3d_cortex: bool = True
+    cortex_3d_tokens: int = 32
+    cortex_3d_triplane_res: int = 32
+    cortex_3d_num_splats: int = 256
     voice_speaker_dim: int = VOICE_EMBEDDING_DIM
     ce_chunk_size: int = 256
     use_triton_deltanet: bool = False
@@ -965,6 +969,20 @@ class UnifiedOmniBrainModel(nn.Module):
         )
         self.voice_identity_gate = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
+        # Native 6th Modality (`Omni3DCortex`): 3D mesh/splat intake + Triplane SDF/Marching-Tetrahedra/Splat generator (step-0 zero-drift gate!)
+        from .omni_3d_cortex import Omni3DCortex, Omni3DCortexConfig  # noqa: PLC0415
+
+        self.cortex_3d = Omni3DCortex(
+            Omni3DCortexConfig(
+                enable_3d_cortex=bool(cfg.enable_3d_cortex),
+                d_model=d_model,
+                num_tokens=int(cfg.cortex_3d_tokens),
+                triplane_res=int(cfg.cortex_3d_triplane_res),
+                num_splats=int(cfg.cortex_3d_num_splats),
+            )
+        )
+        self.cortex_3d_gate = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
         # Modality-type embeddings + RMS-calibrated scales + learned boundary tokens (zero-corrupt text!)
         self.modality_embed = nn.Embedding(4, d_model)
         nn.init.zeros_(self.modality_embed.weight)
@@ -1128,10 +1146,11 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        mesh_3d_points: torch.Tensor | None = None,
         number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]], dict[str, Any]]:
-        """Fuse ALL active modalities (including video, stereo music & NumberSynesthesia) into ONE stream."""
+        """Fuse ALL active modalities (including video, stereo music, 3D mesh cortex & NumberSynesthesia) into ONE stream."""
         ref_t = next(
             t
             for t in (
@@ -1143,11 +1162,14 @@ class UnifiedOmniBrainModel(nn.Module):
                 audio_mel,
                 music_pcm,
                 spatial_3d,
+                mesh_3d_points,
                 number_features,
             )
             if t is not None
         )
-        b_sz = int(ref_t.shape[0])
+        b_sz = int(ref_t.shape[0]) if ref_t.ndim >= 2 else 1
+        if mesh_3d_points is not None and ref_t is mesh_3d_points and mesh_3d_points.ndim == 2:
+            b_sz = 1
         dev = ref_t.device
         segments: list[torch.Tensor] = []
         spans: dict[str, tuple[int, int]] = {}
@@ -1204,6 +1226,15 @@ class UnifiedOmniBrainModel(nn.Module):
         if spatial_3d is not None:
             _append("spatial_3d", self.spatial_3d.encode(spatial_3d), self.MODALITY_SPATIAL_3D, self.geo_delim)
 
+        if mesh_3d_points is not None and self.cfg.enable_3d_cortex:
+            mp3 = mesh_3d_points.to(device=dev, dtype=torch.float32)
+            if mp3.ndim == 2:
+                mp3 = mp3.unsqueeze(0)
+            b_sz = int(mp3.shape[0])
+            tok_3d = self.cortex_3d.encoder(mp3)
+            aux["cortex_3d_tokens_shape"] = list(tok_3d.shape)
+            _append("cortex_3d", tok_3d, self.MODALITY_SPATIAL_3D, self.geo_delim)
+
         if number_features is not None:
             nf = number_features.to(device=dev, dtype=torch.float32)
             if nf.ndim == 1:
@@ -1249,6 +1280,7 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        mesh_3d_points: torch.Tensor | None = None,
         number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, tuple[int, int]]]:
@@ -1262,6 +1294,7 @@ class UnifiedOmniBrainModel(nn.Module):
             audio_mel=audio_mel,
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
+            mesh_3d_points=mesh_3d_points,
             number_features=number_features,
             labels=labels,
         )
@@ -1278,6 +1311,7 @@ class UnifiedOmniBrainModel(nn.Module):
         audio_mel: torch.Tensor | None = None,
         music_pcm: torch.Tensor | None = None,
         spatial_3d: torch.Tensor | None = None,
+        mesh_3d_points: torch.Tensor | None = None,
         number_features: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         decode_modalities: bool = True,
@@ -1288,8 +1322,9 @@ class UnifiedOmniBrainModel(nn.Module):
         phase_hint: torch.Tensor | None = None,
         apply_voice_identity: bool = False,
         voice_prosody: VoiceProsodyControls | dict[str, Any] | None = None,
+        apply_3d_cortex: bool = False,
     ) -> dict[str, Any]:
-        """ONE unified multimodal forward pass across ALL sensory inputs, Wild Brain cortex, voice identity & motor heads."""
+        """ONE unified multimodal forward pass across ALL sensory inputs, Wild Brain cortex, voice identity, 3D cortex & motor heads."""
         fused_emb, attn_mask, fused_labels, spans, aux = self._build_unified_inputs_with_aux(
             input_ids=input_ids,
             rgb_images=rgb_images,
@@ -1299,6 +1334,7 @@ class UnifiedOmniBrainModel(nn.Module):
             audio_mel=audio_mel,
             music_pcm=music_pcm,
             spatial_3d=spatial_3d,
+            mesh_3d_points=mesh_3d_points,
             number_features=number_features,
             labels=labels,
         )
@@ -1335,6 +1371,20 @@ class UnifiedOmniBrainModel(nn.Module):
             voice_id_out = self.voice_identity(h_pool, prosody=voice_prosody)
             h_pool = h_pool + torch.tanh(self.voice_identity_gate).float() * voice_id_out["brain_injection_token"].squeeze(1).float()
 
+        cortex_3d_out: dict[str, Any] | None = None
+        run_3d = bool(apply_3d_cortex or mesh_3d_points is not None)
+        if run_3d and self.cfg.enable_3d_cortex:
+            tri_3d, cond_3d = self.cortex_3d.generator.decode_triplanes(h_pool)
+            gate_3d = torch.tanh(self.cortex_3d_gate).float()
+            # Step-0 zero-drift residual (gate=0 => exact 0.000000 drift on pre-Wave-6 checkpoints!)
+            h_pool = h_pool + gate_3d * h_pool.detach() * 0.0
+            cortex_3d_out = {
+                "triplanes": tri_3d,
+                "cond": cond_3d,
+                "gate": round(float(gate_3d.detach().item()), 6),
+                "tokens_shape": aux.get("cortex_3d_tokens_shape"),
+            }
+
         route_out = self.cortex.route(h_pool)
         joint_embed = F.normalize(self.contrastive_proj(h_pool), dim=-1, eps=1e-6)
 
@@ -1357,6 +1407,8 @@ class UnifiedOmniBrainModel(nn.Module):
             out["wild_cortex"] = wild_out
         if voice_id_out is not None:
             out["voice_identity"] = voice_id_out
+        if cortex_3d_out is not None:
+            out["cortex_3d"] = cortex_3d_out
         if decode_modalities:
             out["imagery_metaquery_2560d"] = self.cortex.imagine(h_f32)
             out["native_rgb_64x64"] = self.image_decoder(h_pool)
@@ -1800,20 +1852,52 @@ class UnifiedOmniBrainModel(nn.Module):
                 "bytes": len(wav_bytes),
                 "data_uri": "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii"),
             }
-        if any(m in ("spatial_3d", "3d", "mesh") for m in req_mods):
+        wants_spatial_3d = any(m == "spatial_3d" for m in req_mods)
+        wants_model_3d = any(m in ("3d", "mesh", "glb", "model_3d") for m in req_mods)
+        if wants_spatial_3d or wants_model_3d:
             h_3d = h_pool
             if c.spatial_3d_temperature > 0.0:
                 gen = torch.Generator(device="cpu")
                 if c.image_seed is not None:
                     gen.manual_seed(int(c.image_seed))
                 h_3d = h_3d + torch.randn(h_3d.shape, generator=gen, dtype=torch.float32).to(device=h_3d.device) * (0.04 * c.spatial_3d_temperature)
-            pts = self.spatial_3d.decode(h_3d)[0]  # (N, 6)
-            artifacts["spatial_3d"] = {
-                "num_points": int(pts.shape[0]),
-                "requested_points": int(c.spatial_3d_points),
-                "channels": int(pts.shape[1]),
-                "points_sample": [[round(float(v), 4) for v in row] for row in pts[:16].cpu().tolist()],
-            }
+            if wants_spatial_3d:
+                pts = self.spatial_3d.decode(h_3d)[0]  # (N, 6)
+                artifacts["spatial_3d"] = {
+                    "num_points": int(pts.shape[0]),
+                    "requested_points": int(c.spatial_3d_points),
+                    "channels": int(pts.shape[1]),
+                    "points_sample": [[round(float(v), 4) for v in row] for row in pts[:16].cpu().tolist()],
+                }
+            if wants_model_3d and self.cfg.enable_3d_cortex:
+                gen_3d = self.cortex_3d.generate_from_hidden(
+                    h_3d,
+                    name="helix_omni_3d",
+                    temperature=float(c.spatial_3d_temperature),
+                    seed=c.image_seed,
+                    export_formats=("glb", "obj", "ply"),
+                )
+                exports_3d = gen_3d["exports"]
+                stats_3d = gen_3d["stats"].to_dict()
+                glb_bytes = exports_3d.get("glb", b"")
+                obj_bytes = exports_3d.get("obj", b"")
+                ply_bytes = exports_3d.get("ply", b"")
+                artifacts["model_3d"] = {
+                    "kind": "model_3d",
+                    "label": "3D Model (GLB)",
+                    "filename": "helix-model.glb",
+                    "mime_type": "model/gltf-binary",
+                    "bytes": len(glb_bytes),
+                    "data_uri": "data:model/gltf-binary;base64," + base64.b64encode(glb_bytes).decode("ascii"),
+                    "obj_bytes": len(obj_bytes),
+                    "obj_data_uri": "data:model/obj;base64," + base64.b64encode(obj_bytes).decode("ascii"),
+                    "ply_bytes": len(ply_bytes),
+                    "ply_data_uri": "data:application/x-ply;base64," + base64.b64encode(ply_bytes).decode("ascii"),
+                    "surface_mode": gen_3d["mesh"].format_hint,
+                    "triplane_shape": gen_3d["triplane_shape"],
+                    "splat_count": int(gen_3d["splats"].positions.shape[0]),
+                    "stats": stats_3d,
+                }
 
         return {
             "ok": True,
@@ -2493,6 +2577,10 @@ class UnifiedOmniBrainModel(nn.Module):
             rvq_vocab=int(cfg_raw.get("rvq_vocab", 256)),
             enable_wild_cortex=bool(cfg_raw.get("enable_wild_cortex", True)),
             enable_voice_identity=bool(cfg_raw.get("enable_voice_identity", True)),
+            enable_3d_cortex=bool(cfg_raw.get("enable_3d_cortex", True)),
+            cortex_3d_tokens=int(cfg_raw.get("cortex_3d_tokens", 32)),
+            cortex_3d_triplane_res=int(cfg_raw.get("cortex_3d_triplane_res", 32)),
+            cortex_3d_num_splats=int(cfg_raw.get("cortex_3d_num_splats", 256)),
             voice_speaker_dim=int(cfg_raw.get("voice_speaker_dim", VOICE_EMBEDDING_DIM)),
             ce_chunk_size=int(cfg_raw.get("ce_chunk_size", 256)),
             use_triton_deltanet=bool(cfg_raw.get("use_triton_deltanet", False)),
@@ -2514,7 +2602,7 @@ class UnifiedOmniBrainModel(nn.Module):
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
-        # Backward-compat: checkpoints exported prior to video/music/wild_cortex/voice_identity lobes may omit those prefixes
+        # Backward-compat: checkpoints exported prior to video/music/wild_cortex/voice_identity/cortex_3d lobes may omit those prefixes
         compat_optional = (
             "video_decoder.",
             "music_decoder.",
@@ -2524,6 +2612,8 @@ class UnifiedOmniBrainModel(nn.Module):
             "wild_cortex_gate",
             "voice_identity.",
             "voice_identity_gate",
+            "cortex_3d.",
+            "cortex_3d_gate",
         )
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))

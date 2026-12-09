@@ -195,6 +195,14 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .chat-media-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font:500 11.5px/1.2 var(--f-mono);color:var(--muted)}
 .chat-media-card img,.chat-media-card video{max-width:min(420px,100%);max-height:360px;border:1px solid var(--line);background:var(--bg-deep);display:block;object-fit:contain}
 .chat-media-card audio{width:100%;display:block}
+.chat-media-dls{display:inline-flex;align-items:center;flex-wrap:wrap;gap:10px}
+.chat-3d-stage{position:relative;border:1px solid var(--line);background:var(--bg-deep);overflow:hidden}
+.chat-3d-canvas{display:block;width:100%;height:280px;cursor:grab;touch-action:none}
+.chat-3d-canvas:active{cursor:grabbing}
+.chat-3d-hud{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:6px 8px;border-top:1px solid var(--line);background:var(--panel);font:400 10.5px/1.2 var(--f-mono);color:var(--muted)}
+.chat-3d-hud .grow{flex:1;min-width:96px}
+.chat-3d-hud button{min-height:22px;padding:0 7px;font-size:10.5px;border-color:var(--line-2);color:var(--muted)}
+.chat-3d-hud button[aria-pressed=true]{border-color:var(--accent-ink);color:var(--accent-ink);background:var(--field)}
 #body{display:flex;flex:1;min-height:0;position:relative}
 
 /* ---------- sidebar (chat history only) ---------- */
@@ -842,7 +850,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
           <label for="input" class="sr-only">Message</label>
           <textarea id="input" rows="1" placeholder="Message HELIX, or type / for commands" autocomplete="off"></textarea>
           <div class="actions">
-            <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
+            <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
             <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
             <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, voice, research, windows &amp; project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
             <button type="button" id="thinkBtn" class="bar-toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
@@ -1556,7 +1564,8 @@ function follow(force) {
 function isImage(file) {return ['image/png','image/jpeg','image/webp'].includes(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);}
 function isAudio(file) {return /^audio\//i.test(file.type || '') || /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(file.name);}
 function isVideo(file) {return /^video\//i.test(file.type || '') || file.type === 'image/gif' || /\.(mp4|webm|mov|mkv|gif)$/i.test(file.name);}
-function isMedia(file) {return isAudio(file) || isVideo(file);}
+function isModel3D(file) {return /^model\//i.test(file.type || '') || file.type === 'application/x-ply' || /\.(glb|obj|stl|ply)$/i.test(file.name);}
+function isMedia(file) {return isAudio(file) || isVideo(file) || isModel3D(file);}
 const mediaMeta = new WeakMap();
 const activeMediaUrls = new Map();
 function pruneMediaUrls() {
@@ -1577,7 +1586,7 @@ function ingestMediaFile(file) {
   let entry = mediaMeta.get(file);
   if (entry && entry.status === 'ready' && entry.data) return Promise.resolve(entry);
   if (entry && entry.status === 'ingesting' && entry.promise) return entry.promise;
-  const kind = isVideo(file) ? 'video' : 'audio';
+  const kind = isModel3D(file) ? 'model_3d' : isVideo(file) ? 'video' : 'audio';
   const controller = new AbortController();
   entry = {status:'ingesting', kind, data:null, error:'', controller, promise:null};
   mediaMeta.set(file,entry);
@@ -1650,6 +1659,15 @@ function restoreDraft(draft, files) {
 function mediaBadgeFacts(data) {
   const badges = [];
   if (!data) return badges;
+  if (data.model_3d && data.model_3d.stats) {
+    const st = data.model_3d.stats;
+    if (st.source_format) badges.push([String(st.source_format).toUpperCase(),'on']);
+    if (Number.isFinite(Number(st.vertex_count))) badges.push([compact(Number(st.vertex_count)) + ' verts','']);
+    if (Number.isFinite(Number(st.face_count)) && Number(st.face_count) > 0) badges.push([compact(Number(st.face_count)) + ' faces','']);
+    if (st.is_watertight) badges.push(['Watertight','on']);
+    if (st.has_gaussian_splats) badges.push(['Splats','on']);
+    return badges;
+  }
   const dur = Number(data.duration_s ?? data.audio?.duration_s);
   if (Number.isFinite(dur) && dur > 0) badges.push([dur < 60 ? dur.toFixed(1) + 's' : duration(dur * 1000),'']);
   if (data.video && data.video.width && data.video.height) badges.push([data.video.width + 'x' + data.video.height,'']);
@@ -1666,10 +1684,10 @@ function renderFiles() {
   $('attachments').replaceChildren();
   state.files.forEach((file,i) => {
     if (isMedia(file)) {
-      const entry = mediaMeta.get(file) || {status:'ingesting',kind:isVideo(file) ? 'video' : 'audio',data:null,error:''};
+      const entry = mediaMeta.get(file) || {status:'ingesting',kind:isModel3D(file) ? 'model_3d' : isVideo(file) ? 'video' : 'audio',data:null,error:''};
       const card = node(document,'div',null,'media-chip' + (entry.status === 'error' ? ' err' : ''));
       const head = node(document,'div',null,'media-chip-head');
-      head.append(icon(entry.kind === 'video' ? 'video' : 'music'),node(document,'span',file.name,'name'));
+      head.append(icon(entry.kind === 'model_3d' ? 'cube' : entry.kind === 'video' ? 'video' : 'music'),node(document,'span',file.name,'name'));
       if (entry.status === 'error') {
         const retry = node(document,'button','Retry','retry-btn quiet');
         retry.type = 'button';
@@ -1698,31 +1716,42 @@ function renderFiles() {
         for (const [label,tone] of mediaBadgeFacts(entry.data)) meta.append(pill(document,label,tone));
       }
       card.append(meta);
-      const blobUrl = mediaUrlFor(file);
-      if (blobUrl) {
-        if (entry.kind === 'video') {
-          if (file.type === 'image/gif' || /\.gif$/i.test(file.name)) {
-            const img = document.createElement('img');
-            img.className = 'media-vid';
-            img.src = blobUrl;
-            img.alt = file.name;
-            card.append(img);
+      if (entry.kind === 'model_3d') {
+        const prevUri = safeMediaDataUri(entry.data?.model_3d?.preview_data_uri || '');
+        if (prevUri) {
+          const img = document.createElement('img');
+          img.className = 'media-vid';
+          img.src = prevUri;
+          img.alt = '3D preview of ' + file.name;
+          card.append(img);
+        }
+      } else {
+        const blobUrl = mediaUrlFor(file);
+        if (blobUrl) {
+          if (entry.kind === 'video') {
+            if (file.type === 'image/gif' || /\.gif$/i.test(file.name)) {
+              const img = document.createElement('img');
+              img.className = 'media-vid';
+              img.src = blobUrl;
+              img.alt = file.name;
+              card.append(img);
+            } else {
+              const vid = document.createElement('video');
+              vid.className = 'media-vid';
+              vid.controls = true;
+              vid.muted = true;
+              vid.playsInline = true;
+              vid.preload = 'metadata';
+              vid.src = blobUrl;
+              card.append(vid);
+            }
           } else {
-            const vid = document.createElement('video');
-            vid.className = 'media-vid';
-            vid.controls = true;
-            vid.muted = true;
-            vid.playsInline = true;
-            vid.preload = 'metadata';
-            vid.src = blobUrl;
-            card.append(vid);
+            const aud = document.createElement('audio');
+            aud.controls = true;
+            aud.preload = 'metadata';
+            aud.src = blobUrl;
+            card.append(aud);
           }
-        } else {
-          const aud = document.createElement('audio');
-          aud.controls = true;
-          aud.preload = 'metadata';
-          aud.src = blobUrl;
-          card.append(aud);
         }
       }
       const kfs = entry.data?.video?.keyframes;
@@ -1773,25 +1802,27 @@ function encodeImage(file) {
 async function messageText(draft, files) {
   if (!files.length) return draft;
   const sections = [];
-  let hasAudio = false, hasVideo = false;
+  let hasAudio = false, hasVideo = false, has3D = false;
   for (const file of files) {
     if (isImage(file)) {sections.push('[Image: ' + file.name + ']'); continue;}
     if (isAudio(file)) {hasAudio = true; sections.push('[Audio: ' + file.name + ']'); continue;}
     if (isVideo(file)) {hasVideo = true; sections.push('[Video: ' + file.name + ']'); continue;}
+    if (isModel3D(file)) {has3D = true; sections.push('[3D: ' + file.name + ']'); continue;}
     try {
       const content = new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
       if (content.includes('\0')) throw new Error();
       sections.push('[Attachment: ' + file.name + ']\n' + content);
     } catch {throw new Error(file.name + ' must be a UTF-8 text or code file.');}
   }
-  const fallback = hasVideo ? 'Watch the attached video and describe what happens.'
+  const fallback = has3D ? 'Inspect the attached 3D model and describe its geometry.'
+    : hasVideo ? 'Watch the attached video and describe what happens.'
     : hasAudio ? 'Listen to the attached audio and describe what you hear.'
     : 'Describe the attached files.';
   return [draft || fallback,...sections].join('\n\n');
 }
 // A saved user turn carries its attachments inline; show the words and name the files.
 function splitAttachments(content) {
-  const marker = /(?:^|\n\n)\[(Image|Attachment|Audio|Video): ([^\]\n]{1,240})\](?=\n|$)/g;
+  const marker = /(?:^|\n\n)\[(Image|Attachment|Audio|Video|3D): ([^\]\n]{1,240})\](?=\n|$)/g;
   const names = [];
   let first = -1, images = false, match;
   while ((match = marker.exec(content))) {
@@ -2605,6 +2636,7 @@ function safeMediaDataUri(uri) {
   if (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) return trimmed;
   if (/^data:audio\/(wav|mpeg|mp3|ogg|flac|mp4|webm);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) return trimmed;
   if (/^data:video\/(mp4|webm);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) return trimmed;
+  if (/^data:(model\/(gltf-binary|obj|stl)|application\/x-ply);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) return trimmed;
   if (/^\/api\/[A-Za-z0-9_./?&=%-]+$/.test(trimmed) && !trimmed.includes('..') && !trimmed.startsWith('//')) return trimmed;
   return '';
 }
@@ -2613,10 +2645,24 @@ function inferMediaKind(item) {
   const m = String(item.mime_type || '').toLowerCase();
   const u = String(item.uri || '').toLowerCase();
   const fn = String(item.filename || '').toLowerCase();
+  if (k === 'model_3d' || k === '3d' || k === 'mesh' || m.startsWith('model/') || m === 'application/x-ply'
+    || u.startsWith('data:model/') || u.startsWith('data:application/x-ply')
+    || /\.(glb|obj|stl|ply)(\?|$)/.test(u) || /\.(glb|obj|stl|ply)$/.test(fn)) return 'model_3d';
   if (k === 'image' || k === 'picture' || m.startsWith('image/') || u.startsWith('data:image/') || /\.(png|jpe?g|webp|gif)(\?|$)/.test(u) || /\.(png|jpe?g|webp|gif)$/.test(fn)) return 'image';
   if (k === 'audio' || k === 'music' || k === 'voice' || m.startsWith('audio/') || u.startsWith('data:audio/') || /\.(wav|mp3|ogg|flac|m4a)(\?|$)/.test(u) || /\.(wav|mp3|ogg|flac|m4a)$/.test(fn)) return 'audio';
   if (k === 'video' || m.startsWith('video/') || u.startsWith('data:video/') || /\.(mp4|webm|mov)(\?|$)/.test(u) || /\.(mp4|webm|mov)$/.test(fn)) return 'video';
   return 'image';
+}
+function cleanMediaDownloads(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const dl of raw.slice(0,4)) {
+    if (!dl || typeof dl !== 'object') continue;
+    const uri = safeMediaDataUri(dl.data_uri || dl.url || '');
+    if (!uri) continue;
+    out.push({label:String(dl.label || 'Download'),filename:String(dl.filename || 'helix-model'),mime_type:String(dl.mime_type || ''),uri});
+  }
+  return out;
 }
 function collectMediaArtifacts(data, out, seen) {
   if (!data || typeof data !== 'object' || out.length >= 6) return;
@@ -2624,15 +2670,24 @@ function collectMediaArtifacts(data, out, seen) {
   const direct = safeMediaDataUri(data.data_uri || data.url || '');
   if (direct && !seen.has(direct)) {
     seen.add(direct);
-    out.push({uri:direct,kind:String(data.kind || ''),mime_type:String(data.mime_type || ''),label:String(data.label || data.kind || data.filename || 'Generated media'),filename:String(data.filename || '')});
+    out.push({
+      uri:direct,
+      kind:String(data.kind || ''),
+      mime_type:String(data.mime_type || ''),
+      label:String(data.label || data.kind || data.filename || 'Generated media'),
+      filename:String(data.filename || ''),
+      downloads:cleanMediaDownloads(data.downloads),
+      stats:data.stats && typeof data.stats === 'object' ? data.stats : null
+    });
   }
   const b64Map = [['image_base64','image/png','image','Generated image','helix-image.png'],['gif_base64','image/gif','image','Generated video','helix-video.gif'],
-    ['audio_base64','audio/wav','audio','Generated audio','helix-audio.wav'],['video_base64','video/mp4','video','Generated video','helix-video.mp4']];
+    ['audio_base64','audio/wav','audio','Generated audio','helix-audio.wav'],['video_base64','video/mp4','video','Generated video','helix-video.mp4'],
+    ['glb_base64','model/gltf-binary','model_3d','Generated 3D model','helix-model.glb'],['obj_base64','model/obj','model_3d','Generated 3D mesh','helix-model.obj']];
   for (const [k,mime,kind,lbl,fn] of b64Map) {
     if (typeof data[k] === 'string' && data[k].trim()) {
       const candidate = data[k].trim().startsWith('data:') ? data[k].trim() : 'data:' + mime + ';base64,' + data[k].trim();
       const safe = safeMediaDataUri(candidate);
-      if (safe && !seen.has(safe)) {seen.add(safe); out.push({uri:safe,kind,mime_type:mime,label:lbl,filename:fn});}
+      if (safe && !seen.has(safe)) {seen.add(safe); out.push({uri:safe,kind,mime_type:mime,label:lbl,filename:fn,downloads:[],stats:null});}
     }
   }
   if (Array.isArray(data.media)) collectMediaArtifacts(data.media,out,seen);
@@ -2640,9 +2695,308 @@ function collectMediaArtifacts(data, out, seen) {
     for (const [k,v] of Object.entries(data.artifacts)) {
       if (v && typeof v === 'object') {
         const uri = safeMediaDataUri(v.data_uri || v.url || '');
-        if (uri && !seen.has(uri)) {seen.add(uri); out.push({uri,kind:String(v.kind || k),mime_type:String(v.mime_type || ''),label:String(v.label || humanKey(k)),filename:String(v.filename || ('helix-' + k))});}
+        if (uri && !seen.has(uri)) {
+          seen.add(uri);
+          const dls = cleanMediaDownloads(v.downloads);
+          const objU = safeMediaDataUri(v.obj_data_uri || '');
+          if (objU) dls.push({label:'OBJ',filename:'helix-model.obj',mime_type:'model/obj',uri:objU});
+          const plyU = safeMediaDataUri(v.ply_data_uri || '');
+          if (plyU) dls.push({label:'PLY',filename:'helix-splats.ply',mime_type:'application/x-ply',uri:plyU});
+          out.push({uri,kind:String(v.kind || k),mime_type:String(v.mime_type || ''),label:String(v.label || humanKey(k)),filename:String(v.filename || ('helix-' + k)),downloads:dls,stats:v.stats && typeof v.stats === 'object' ? v.stats : null});
+        }
       }
     }
+  }
+}
+function decodeDataUriBytes(uri) {
+  const comma = uri.indexOf(',');
+  if (comma < 0) return null;
+  const bin = atob(uri.slice(comma + 1).replace(/\s+/g,''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function normalizePreviewMesh(verts, faces, colors) {
+  const nV = Math.floor(verts.length / 3);
+  if (nV < 3 || faces.length < 3) return null;
+  let cx = 0, cy = 0, cz = 0;
+  for (let i = 0; i < nV; i++) {cx += verts[i * 3]; cy += verts[i * 3 + 1]; cz += verts[i * 3 + 2];}
+  cx /= nV; cy /= nV; cz /= nV;
+  let maxR = 1e-6;
+  for (let i = 0; i < nV; i++) {
+    const dx = verts[i * 3] - cx, dy = verts[i * 3 + 1] - cy, dz = verts[i * 3 + 2] - cz;
+    const r = Math.hypot(dx,dy,dz);
+    if (r > maxR) maxR = r;
+  }
+  const normV = new Float32Array(nV * 3);
+  for (let i = 0; i < nV; i++) {
+    normV[i * 3] = (verts[i * 3] - cx) / maxR;
+    normV[i * 3 + 1] = (verts[i * 3 + 1] - cy) / maxR;
+    normV[i * 3 + 2] = (verts[i * 3 + 2] - cz) / maxR;
+  }
+  return {verts:normV,faces,colors:colors && colors.length >= nV * 3 ? colors : null,vertCount:nV,faceCount:Math.floor(faces.length / 3)};
+}
+function parseGlbForPreview(bytes) {
+  if (!bytes || bytes.length < 20) return null;
+  const dv = new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  if (dv.getUint32(0,true) !== 0x46546C67 || dv.getUint32(4,true) !== 2) return null;
+  let off = 12, gltf = null, binOff = 0, binLen = 0;
+  while (off + 8 <= bytes.length) {
+    const cLen = dv.getUint32(off,true), cType = dv.getUint32(off + 4,true);
+    off += 8;
+    if (off + cLen > bytes.length) break;
+    if (cType === 0x4E4F534A) {
+      try {gltf = JSON.parse(new TextDecoder('utf-8').decode(bytes.subarray(off,off + cLen)));} catch {return null;}
+    } else if (cType === 0x004E4942) {
+      binOff = off; binLen = cLen;
+    }
+    off += cLen;
+  }
+  if (!gltf || !binLen || !Array.isArray(gltf.meshes) || !gltf.meshes.length) return null;
+  const prim = gltf.meshes[0]?.primitives?.[0];
+  if (!prim || !prim.attributes || prim.attributes.POSITION === undefined) return null;
+  const accs = gltf.accessors || [], bvs = gltf.bufferViews || [];
+  const typeN = {SCALAR:1,VEC2:2,VEC3:3,VEC4:4};
+  const readAcc = idx => {
+    const acc = accs[idx];
+    if (!acc) return null;
+    const bv = bvs[acc.bufferView];
+    if (!bv) return null;
+    const comps = typeN[acc.type] || 1, count = acc.count || 0;
+    const ct = acc.componentType;
+    const elemB = ct === 5126 || ct === 5125 ? 4 : ct === 5123 || ct === 5122 ? 2 : 1;
+    const stride = bv.byteStride || (comps * elemB);
+    const start = binOff + (bv.byteOffset || 0) + (acc.byteOffset || 0);
+    if (start + (count - 1) * stride + comps * elemB > bytes.length) return null;
+    const out = ct === 5126 ? new Float32Array(count * comps) : new Uint32Array(count * comps);
+    for (let i = 0; i < count; i++) {
+      const base = start + i * stride;
+      for (let c = 0; c < comps; c++) {
+        const p = base + c * elemB;
+        if (ct === 5126) out[i * comps + c] = dv.getFloat32(p,true);
+        else if (ct === 5123) out[i * comps + c] = dv.getUint16(p,true);
+        else if (ct === 5125) out[i * comps + c] = dv.getUint32(p,true);
+        else out[i * comps + c] = dv.getUint8(p);
+      }
+    }
+    return {data:out,comps,count,ct};
+  };
+  const pos = readAcc(prim.attributes.POSITION);
+  if (!pos || pos.comps !== 3) return null;
+  let faces;
+  if (prim.indices !== undefined) {
+    const idxAcc = readAcc(prim.indices);
+    if (!idxAcc) return null;
+    faces = idxAcc.data;
+  } else {
+    faces = new Uint32Array(pos.count);
+    for (let i = 0; i < pos.count; i++) faces[i] = i;
+  }
+  let cols = null;
+  if (prim.attributes.COLOR_0 !== undefined) {
+    const cAcc = readAcc(prim.attributes.COLOR_0);
+    if (cAcc && cAcc.comps >= 3) {
+      cols = new Float32Array(pos.count * 3);
+      const scale = cAcc.ct === 5126 ? 1 : cAcc.ct === 5123 ? 65535 : 255;
+      for (let i = 0; i < pos.count; i++) {
+        cols[i * 3] = cAcc.data[i * cAcc.comps] / scale;
+        cols[i * 3 + 1] = cAcc.data[i * cAcc.comps + 1] / scale;
+        cols[i * 3 + 2] = cAcc.data[i * cAcc.comps + 2] / scale;
+      }
+    }
+  }
+  return normalizePreviewMesh(pos.data,faces,cols);
+}
+function parseObjForPreview(text) {
+  const vList = [], cList = [], fList = [];
+  let hasCol = false;
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line[0] === '#') continue;
+    const parts = line.split(/\s+/);
+    if (parts[0] === 'v' && parts.length >= 4) {
+      vList.push(parseFloat(parts[1]) || 0,parseFloat(parts[2]) || 0,parseFloat(parts[3]) || 0);
+      if (parts.length >= 7) {hasCol = true; cList.push(parseFloat(parts[4]) || 0.6,parseFloat(parts[5]) || 0.7,parseFloat(parts[6]) || 0.9);}
+      else cList.push(0.55,0.72,0.95);
+    } else if (parts[0] === 'f' && parts.length >= 4) {
+      const nV = vList.length / 3;
+      const poly = [];
+      for (let i = 1; i < parts.length; i++) {
+        const rawIdx = parseInt(parts[i].split('/')[0],10);
+        if (!Number.isFinite(rawIdx) || rawIdx === 0) continue;
+        const idx = rawIdx < 0 ? nV + rawIdx : rawIdx - 1;
+        if (idx >= 0 && idx < nV) poly.push(idx);
+      }
+      for (let i = 1; i + 1 < poly.length; i++) fList.push(poly[0],poly[i],poly[i + 1]);
+    }
+  }
+  return normalizePreviewMesh(new Float32Array(vList),new Uint32Array(fList),hasCol ? new Float32Array(cList) : null);
+}
+function mountInteractive3DViewer(card, item) {
+  const stage = node(document,'div',null,'chat-3d-stage');
+  const canvas = document.createElement('canvas');
+  canvas.className = 'chat-3d-canvas';
+  canvas.width = 640;
+  canvas.height = 360;
+  canvas.setAttribute('aria-label','Interactive 3D preview: ' + item.label);
+  const hud = node(document,'div',null,'chat-3d-hud');
+  const infoSpan = node(document,'span','Loading 3D mesh…','grow');
+  const wireBtn = node(document,'button','Wireframe');
+  wireBtn.type = 'button';
+  wireBtn.setAttribute('aria-pressed','false');
+  const spinBtn = node(document,'button','Spin');
+  spinBtn.type = 'button';
+  const resetBtn = node(document,'button','Reset');
+  resetBtn.type = 'button';
+  hud.append(infoSpan,wireBtn,spinBtn,resetBtn);
+  stage.append(canvas,hud);
+  card.append(stage);
+
+  let mesh = null;
+  let yaw = 0.62, pitch = 0.36, zoom = 1.0, wireframe = false;
+  let spinning = prefs.motion !== 'off';
+  spinBtn.setAttribute('aria-pressed',String(spinning));
+  let dragging = false, lastX = 0, lastY = 0, raf = 0;
+
+  const draw = () => {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(2,window.devicePixelRatio || 1);
+    if (rect.width > 0 && rect.height > 0) {
+      const tw = Math.max(1,Math.round(rect.width * dpr));
+      const th = Math.max(1,Math.round(rect.height * dpr));
+      if (canvas.width !== tw || canvas.height !== th) {canvas.width = tw; canvas.height = th;}
+    }
+    const W = canvas.width, H = canvas.height;
+    const styles = getComputedStyle(document.documentElement);
+    ctx.fillStyle = styles.getPropertyValue('--bg-deep').trim() || '#05070d';
+    ctx.fillRect(0,0,W,H);
+    if (!mesh) return;
+    const verts = mesh.verts, faces = mesh.faces, cols = mesh.colors;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const nV = mesh.vertCount;
+    const px = new Float32Array(nV), py = new Float32Array(nV), pz = new Float32Array(nV);
+    const scale = Math.min(W,H) * 0.42 * zoom, camZ = 3.1;
+    for (let i = 0; i < nV; i++) {
+      const x = verts[i * 3], y = verts[i * 3 + 1], z = verts[i * 3 + 2];
+      const x1 = x * cy + z * sy, z1 = -x * sy + z * cy;
+      const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+      const persp = camZ / Math.max(0.45,camZ - z2);
+      px[i] = W * 0.5 + x1 * scale * persp;
+      py[i] = H * 0.5 - y2 * scale * persp;
+      pz[i] = z2;
+    }
+    const maxTris = 6000;
+    const strideF = mesh.faceCount > maxTris ? Math.ceil(mesh.faceCount / maxTris) : 1;
+    const tris = [];
+    for (let f = 0; f < mesh.faceCount; f += strideF) {
+      const i0 = faces[f * 3], i1 = faces[f * 3 + 1], i2 = faces[f * 3 + 2];
+      const ax = px[i1] - px[i0], ay = py[i1] - py[i0], bx = px[i2] - px[i0], by = py[i2] - py[i0];
+      const cross2 = ax * by - ay * bx;
+      if (!wireframe && cross2 > 0) continue; // screen-space back-face culling (y-down)
+      // World-rotated normal for crisp Lambertian + rim lighting
+      const v0x = verts[i0 * 3], v0y = verts[i0 * 3 + 1], v0z = verts[i0 * 3 + 2];
+      const e1x = verts[i1 * 3] - v0x, e1y = verts[i1 * 3 + 1] - v0y, e1z = verts[i1 * 3 + 2] - v0z;
+      const e2x = verts[i2 * 3] - v0x, e2y = verts[i2 * 3 + 1] - v0y, e2z = verts[i2 * 3 + 2] - v0z;
+      let nx = e1y * e2z - e1z * e2y, ny = e1z * e2x - e1x * e2z, nz = e1x * e2y - e1y * e2x;
+      const nl = Math.hypot(nx,ny,nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      const rx = nx * cy + nz * sy, rz1 = -nx * sy + nz * cy;
+      const ry = ny * cp - rz1 * sp, rz = ny * sp + rz1 * cp;
+      const keyL = Math.max(0,rx * 0.45 + ry * 0.68 + rz * 0.58);
+      const rimL = Math.max(0,-rx * 0.55 + ry * 0.35 + rz * 0.25) * 0.32;
+      const shade = Math.min(1.0,0.22 + 0.72 * keyL + rimL);
+      let cr = 92, cg = 152, cb = 248;
+      if (cols) {
+        cr = Math.round(((cols[i0 * 3] + cols[i1 * 3] + cols[i2 * 3]) / 3) * 255);
+        cg = Math.round(((cols[i0 * 3 + 1] + cols[i1 * 3 + 1] + cols[i2 * 3 + 1]) / 3) * 255);
+        cb = Math.round(((cols[i0 * 3 + 2] + cols[i1 * 3 + 2] + cols[i2 * 3 + 2]) / 3) * 255);
+      }
+      tris.push({z:(pz[i0] + pz[i1] + pz[i2]) / 3,i0,i1,i2,r:Math.round(cr * shade),g:Math.round(cg * shade),b:Math.round(cb * shade)});
+    }
+    tris.sort((a,b) => a.z - b.z);
+    ctx.lineWidth = 0.7 * dpr;
+    const wireStroke = styles.getPropertyValue('--accent-ink').trim() || '#7dd3fc';
+    for (const t of tris) {
+      ctx.beginPath();
+      ctx.moveTo(px[t.i0],py[t.i0]);
+      ctx.lineTo(px[t.i1],py[t.i1]);
+      ctx.lineTo(px[t.i2],py[t.i2]);
+      ctx.closePath();
+      if (!wireframe) {
+        ctx.fillStyle = 'rgb(' + t.r + ',' + t.g + ',' + t.b + ')';
+        ctx.fill();
+      }
+      ctx.strokeStyle = wireframe ? wireStroke : 'rgba(' + t.r + ',' + t.g + ',' + t.b + ',0.35)';
+      ctx.stroke();
+    }
+  };
+
+  const loop = () => {
+    if (!canvas.isConnected) return;
+    if (spinning && !dragging) {yaw += 0.011; draw();}
+    if (spinning) raf = requestAnimationFrame(loop);
+  };
+
+  canvas.onpointerdown = ev => {
+    dragging = true;
+    lastX = ev.clientX;
+    lastY = ev.clientY;
+    try {canvas.setPointerCapture(ev.pointerId);} catch {}
+  };
+  canvas.onpointermove = ev => {
+    if (!dragging) return;
+    yaw += (ev.clientX - lastX) * 0.012;
+    pitch = Math.max(-1.45,Math.min(1.45,pitch + (ev.clientY - lastY) * 0.012));
+    lastX = ev.clientX;
+    lastY = ev.clientY;
+    draw();
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => {dragging = false;};
+  canvas.addEventListener('wheel',ev => {
+    ev.preventDefault();
+    zoom = Math.max(0.55,Math.min(2.6,zoom * (ev.deltaY > 0 ? 0.92 : 1.08)));
+    draw();
+  },{passive:false});
+  wireBtn.onclick = () => {wireframe = !wireframe; wireBtn.setAttribute('aria-pressed',String(wireframe)); draw();};
+  spinBtn.onclick = () => {
+    spinning = !spinning;
+    spinBtn.setAttribute('aria-pressed',String(spinning));
+    if (spinning) {cancelAnimationFrame(raf); raf = requestAnimationFrame(loop);}
+  };
+  resetBtn.onclick = () => {yaw = 0.62; pitch = 0.36; zoom = 1.0; draw();};
+
+  const hydrate = bytes => {
+    if (!bytes || !bytes.length) {infoSpan.textContent = '3D file ready to download.'; return;}
+    const isObj = (item.mime_type || '').includes('obj') || /\.obj$/i.test(item.filename || '');
+    mesh = isObj ? parseObjForPreview(new TextDecoder('utf-8').decode(bytes)) : parseGlbForPreview(bytes);
+    if (!mesh) {
+      infoSpan.textContent = '3D asset ready to download (' + (item.filename || 'model') + ').';
+      return;
+    }
+    const st = item.stats || {};
+    const vCount = st.vertex_count ?? mesh.vertCount, fCount = st.face_count ?? mesh.faceCount;
+    const tags = [compact(vCount) + 'v',compact(fCount) + 'f'];
+    if (st.is_watertight) tags.push('watertight');
+    tags.push('Drag to orbit');
+    infoSpan.textContent = tags.join(' · ');
+    draw();
+    requestAnimationFrame(draw);
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(() => {
+        if (!canvas.isConnected) {ro.disconnect(); return;}
+        draw();
+      });
+      ro.observe(canvas);
+    }
+    if (spinning) raf = requestAnimationFrame(loop);
+  };
+
+  if (item.uri.startsWith('data:')) {
+    try {hydrate(decodeDataUriBytes(item.uri));} catch {infoSpan.textContent = '3D file ready to download.';}
+  } else {
+    fetch(item.uri).then(r => r.arrayBuffer()).then(buf => hydrate(new Uint8Array(buf))).catch(() => {infoSpan.textContent = '3D file ready to download.';});
   }
 }
 function renderInlineMediaArtifacts(host, data) {
@@ -2654,16 +3008,34 @@ function renderInlineMediaArtifacts(host, data) {
     const kind = inferMediaKind(item);
     const card = node(document,'div',null,'chat-media-card');
     const head = node(document,'div',null,'chat-media-head');
-    head.append(node(document,'span',item.label));
+    const titleWrap = node(document,'span',null,'row');
+    if (kind === 'model_3d') titleWrap.append(icon('cube'));
+    titleWrap.append(node(document,'span',item.label));
+    head.append(titleWrap);
+    const dls = node(document,'span',null,'chat-media-dls');
     const dl = node(document,'a',null,'omni-dl');
     dl.href = item.uri;
-    const ext = item.uri.startsWith('data:image/gif') ? '.gif' : kind === 'image' ? '.png'
+    const ext = kind === 'model_3d'
+      ? ((item.mime_type || '').includes('obj') ? '.obj' : (item.mime_type || '').includes('stl') ? '.stl' : (item.mime_type || '').includes('ply') ? '.ply' : '.glb')
+      : item.uri.startsWith('data:image/gif') ? '.gif' : kind === 'image' ? '.png'
       : kind === 'audio' ? '.wav' : '.mp4';
     dl.download = item.filename && item.filename.includes('.') ? item.filename : (item.filename || 'helix-media') + ext;
-    dl.append(icon('download'),node(document,'span','Download'));
-    head.append(dl);
+    dl.append(icon('download'),node(document,'span',kind === 'model_3d' ? ext.slice(1).toUpperCase() : 'Download'));
+    dls.append(dl);
+    if (Array.isArray(item.downloads)) {
+      for (const extra of item.downloads) {
+        const a = node(document,'a',null,'omni-dl');
+        a.href = extra.uri;
+        a.download = extra.filename || 'helix-model';
+        a.append(icon('download'),node(document,'span',extra.label || 'Download'));
+        dls.append(a);
+      }
+    }
+    head.append(dls);
     card.append(head);
-    if (kind === 'image') {
+    if (kind === 'model_3d') {
+      mountInteractive3DViewer(card,item);
+    } else if (kind === 'image') {
       const img = document.createElement('img');
       img.src = item.uri;
       img.alt = item.label;
@@ -3471,7 +3843,7 @@ function dayGroup(value) {
 }
 // A chat's title without the attachment markers the first message left in it.
 function chatTitle(chat) {
-  const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment|Audio|Video):[^\]]*\]?/g,'').trim();
+  const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment|Audio|Video|3D):[^\]]*\]?/g,'').trim();
   return clean || 'Untitled chat';
 }
 function readProjectsStore() {
@@ -4030,7 +4402,7 @@ function runGenerationCommand(cmd, prefix, arg) {
     return;
   }
   setDraft(prefix + clean,false);
-  $('compose').requestSubmit();
+  queueMicrotask(() => send());
 }
 // [command, what it does, operator only, takes no arguments, icon, local client handler]
 // Backend commands send to the server; local commands execute UI/workspace actions immediately.
@@ -4044,6 +4416,7 @@ const COMMANDS = [
   ['/imagine','Generate a picture inline in chat',false,false,'image',arg => runGenerationCommand('/imagine','Generate an image using your generate_image tool: ',arg)],
   ['/video','Generate an animated video clip in chat',false,false,'video',arg => runGenerationCommand('/video','Generate a short animated video using your generate_video tool: ',arg)],
   ['/music','Compose stereo music inline in chat',false,false,'music',arg => runGenerationCommand('/music','Compose music using your generate_music tool: ',arg)],
+  ['/3d','Generate a 3D mesh (.glb/.obj) with interactive preview',false,false,'cube',arg => runGenerationCommand('/3d','Generate a 3D model using your generate_3d tool: ',arg)],
   ['/speak','Speak text aloud or read the latest reply',false,false,'speak',arg => {
     const clean = String(arg || '').trim();
     if (!clean) speakLatestReply();
@@ -5309,8 +5682,9 @@ const TOOL_WORDS = {
   generate_image:['Generate a picture','Creates a picture from your prompt and renders it right in chat.'],
   generate_video:['Generate a video','Creates an animated video clip from your prompt and plays it inline.'],
   generate_music:['Compose music','Synthesizes stereo music from your prompt with an inline audio player.'],
+  generate_3d:['Generate a 3D model','Creates a watertight 3D mesh (.glb/.obj) with interactive 3D preview in chat.'],
   speak:['Speak text aloud','Synthesizes spoken audio from text with an inline audio player.'],
-  omni_generate:['Multi-modal Omni generation','Generates picture, video, music and voice together from the linked Omni brain.'],
+  omni_generate:['Multi-modal Omni generation','Generates picture, video, music, 3D and voice together from the linked Omni brain.'],
   coding_bench:['Check code on a task','Runs a coding test in a sandbox to check one solution. It cannot reach the network.'],
   self_improve:['Self-improvement controller','Reads or runs the controller that decides when to try new approaches and when to stick with what works.'],
   mersenne:['Prime number proof','Proves or double-checks a Mersenne prime with its own exact engine.'],
@@ -5330,7 +5704,7 @@ const TOOL_GROUPS = [
   ['Memory',/^memory_/],
   ['Goals',/^goals_/],
   ['Running commands and code',/^(exec|coding_bench)$/],
-  ['Images, video and music',/^(comfyui|generate_image|generate_video|generate_music|speak|omni_generate)$/],
+  ['Images, video and music',/^(comfyui|generate_image|generate_video|generate_music|generate_3d|speak|omni_generate)$/],
   ['Learning and tuning',/^(tune_|grade$|learned$|adapters$|tool_policy_summary$|self_improve$|learner_artifacts$)/],
   ['Settings',/^setting_/],
   ['Agents and team',/^(instance_|company_|team_)/],

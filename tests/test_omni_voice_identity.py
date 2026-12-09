@@ -392,3 +392,99 @@ def test_neural_voice_engine_kokoro_piper_failover_cmd_and_honest_abstention() -
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_voice_speak_cascade_and_service_voice_identity_endpoints() -> None:
+    """Verify `voice.speak()` neural cascade + `ServiceApp` `/api/voice/identity` GET/POST & auth."""
+    import base64
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from qwen_learning import voice
+    from qwen_learning.service import ServiceApp
+
+    sample_wav_24k = _synth_formant_voice_wav(f0_hz=124.0, formants_hz=(460.0, 1310.0, 2380.0), sr=24000, dur_s=0.45)
+    seen_kokoro: list[dict[str, Any]] = []
+
+    class _KokoroOnlyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            seen_kokoro.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(sample_wav_24k)))
+            self.end_headers()
+            self.wfile.write(sample_wav_24k)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _KokoroOnlyHandler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            # 1. `voice.speak()` cascades straight into Kokoro-82M when KOKORO_TTS_URL is set!
+            old_env = {k: os.environ.get(k) for k in ("KOKORO_TTS_URL", "HELIX_PIPER_URL", "HELIX_STATE_DIR")}
+            os.environ["KOKORO_TTS_URL"] = f"http://127.0.0.1:{port}"
+            os.environ.pop("HELIX_PIPER_URL", None)
+            os.environ["HELIX_STATE_DIR"] = td
+            try:
+                wav = voice.speak("Testing HELIX neural voice cascade.", rate=210)
+                assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+                assert len(seen_kokoro) == 1
+                assert abs(seen_kokoro[0]["speed"] - (210.0 / 175.0)) < 0.02
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            # 2. `ServiceApp` `/api/voice/identity` GET + POST (`preset`, `customize`, `evolve`, `clone`) + receipts!
+            wf = SimpleNamespace(state_dir=Path(td), client=SimpleNamespace(model="stub", base_url="http://127.0.0.1:8091"))
+            app = ServiceApp(wf, token="voice-tok")
+            hdrs = {"x-qwen-token": "voice-tok", "host": "127.0.0.1:8092", "content-type": "application/json"}
+
+            code, _ct, raw = app.handle("GET", "/api/voice/identity", hdrs, b"")
+            assert code == 200
+            st0 = json.loads(raw)
+            assert st0["active_voice"]["voice_id"] == "helix-prime"
+            assert "kokoro_http" in st0["backends"]
+
+            # Preset selection
+            code, _ct, raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "preset", "preset": "helix-warm-studio"}).encode())
+            assert code == 200 and json.loads(raw)["profile"]["voice_id"] == "helix-warm-studio"
+
+            # Customize prosody knobs
+            code, _ct, raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "customize", "prosody": {"warmth": 0.85, "speed": 1.12, "pitch_shift_st": -1.0}}).encode())
+            assert code == 200
+            c_prof = json.loads(raw)["profile"]
+            assert abs(c_prof["prosody"]["warmth"] - 0.85) < 1e-4
+            assert abs(c_prof["prosody"]["speed"] - 1.12) < 1e-4
+
+            # Evolve from directional feedback
+            code, _ct, raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "evolve", "rating": 0.9, "cues": ["warmer", "expressive"]}).encode())
+            assert code == 200 and json.loads(raw)["evolution"]["ok"] is True
+
+            # Reference voice cloning (privacy-safe: zero raw audio persisted in receipts!)
+            ref_b64 = base64.b64encode(sample_wav_24k).decode("ascii")
+            code, _ct, raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "clone", "audio_base64": ref_b64, "filename": "ref.wav", "blend_weight": 0.8}).encode())
+            assert code == 200 and json.loads(raw)["clone"]["post_clone_cosine"] > 0.92
+            for rec_p in (Path(td) / "receipts").glob("*.json"):
+                assert ref_b64 not in rec_p.read_text(encoding="utf-8")
+
+            # Validation rejects unknown op & unknown fields with HTTP 400
+            code, _ct, _raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "drop_table"}).encode())
+            assert code == 400
+            code, _ct, _raw = app.handle("POST", "/api/voice/identity", hdrs, json.dumps({"op": "status", "evil": 1}).encode())
+            assert code == 400
+
+            # Existing `patch("qwen_learning.voice.speak")` contract in `/api/voice/speak` stays 100% intact!
+            with patch("qwen_learning.voice.speak", return_value=b"RIFFmock"):
+                code, _ct, raw = app.handle("POST", "/api/voice/speak", hdrs, json.dumps({"text": "compat check"}).encode())
+                assert code == 200 and json.loads(raw)["bytes"] == 8
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

@@ -49,7 +49,7 @@ def _script_json(value):
 
 
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
-                             "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/comfyui",
+                             "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/voice/identity", "/api/comfyui",
                              "/api/omni/generate", "/api/omni/ingest", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
                              "/api/chat-stop", "/api/autonomy", "/api/team",
                              "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
@@ -66,7 +66,8 @@ MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tool
                          "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
                          "/api/company", "/api/team", "/api/team/feed", "/api/team/transcript",
                          "/api/team/stream", "/api/autonomy", "/api/tool-policy", "/api/research",
-                         "/api/memory/stats", "/api/omni/status", "/api/omni/controls"})
+                         "/api/memory/stats", "/api/omni/status", "/api/omni/controls",
+                         "/api/voice/identity"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
                           "/api/company", "/api/team", "/api/autonomy", "/api/tool-policy", "/api/geometry",
@@ -79,7 +80,7 @@ FORWARDED_HEADERS = ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-h
 
 POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/chat", "/api/rollback",
               "/api/chat-stream", "/api/chat-stop", "/api/vision", "/api/mcp",
-              "/api/voice/transcribe", "/api/voice/speak",
+              "/api/voice/transcribe", "/api/voice/speak", "/api/voice/identity",
               "/api/exec/request", "/api/exec/result", "/api/tool-doc",
               "/api/organism", "/api/memory/search", "/api/memory/remember", "/api/memory/forget",
               "/api/geometry", "/api/compact", "/api/policy",
@@ -426,6 +427,8 @@ class ServiceApp:
         if method == "GET" and path == "/api/omni/controls":
             from .omni_media_heads import omni_controls_schema
             return self._json(200, omni_controls_schema())
+        if method == "GET" and path == "/api/voice/identity":
+            return self._json(200, self._voice_identity_status())
         if method == "GET" and path == "/api/omni/status":
             try:
                 state_dir = self._state_path()
@@ -587,6 +590,7 @@ class ServiceApp:
                    "/api/tool-policy": {"op"},
                    "/api/vision": {"prompt", "images", "source"}, "/api/mcp": {"request"},
                    "/api/voice/transcribe": {"audio_base64"}, "/api/voice/speak": {"text", "voice", "rate"},
+                   "/api/voice/identity": {"op", "voice_id", "display_name", "preset", "prosody", "rating", "cues", "audio_base64", "filename", "blend_weight", "base_f0_hz", "spectral_tilt"},
                    "/api/exec/request": {"command", "target", "mode"}, "/api/exec/result": {"id", "result"},
                    "/api/tool-doc": {"kind"},
                    "/api/rollback": set(),
@@ -782,6 +786,8 @@ class ServiceApp:
             return self._voice_transcribe(payload)
         if path == "/api/voice/speak":
             return self._voice_speak(payload)
+        if path == "/api/voice/identity":
+            return self._voice_identity_action(payload)
         if path == "/api/tool-doc":
             return self._tool_doc(payload)
         if path == "/api/user/login":
@@ -2502,6 +2508,113 @@ class ServiceApp:
         self._record_voice_receipt("tts", "voice_speak", ok=True, elapsed_ms=elapsed_ms, detail=detail)
         return {"audio_base64": base64.b64encode(audio).decode(),
                 "bytes": len(audio), "format": "wav"}
+
+    def _voice_identity_status(self):
+        from .omni_voice_identity import NeuralVoiceEngine
+        state_dir = self._state_path() or Path(self.workflow.state_dir)
+        return NeuralVoiceEngine(state_dir=state_dir).status()
+
+    def _voice_identity_action(self, payload):
+        import base64
+        from .omni_voice_identity import (
+            NeuralVoiceEngine,
+            VoiceProsodyControls,
+            evolve_voice_from_feedback,
+            extract_voice_reference_fingerprint,
+            make_preset_voice_profile,
+            sanitize_voice_id,
+        )
+
+        op = self._text(payload.get("op", "status"), "op", 32).lower()
+        state_dir = self._state_path() or Path(self.workflow.state_dir)
+        eng = NeuralVoiceEngine(state_dir=state_dir)
+        store = eng.store
+        started = time.perf_counter()
+
+        if op in ("status", "list"):
+            return eng.status()
+
+        if op in ("select", "preset"):
+            preset_name = payload.get("preset")
+            voice_id = payload.get("voice_id")
+            if preset_name:
+                prof = make_preset_voice_profile(self._text(preset_name, "preset", 64))
+                if voice_id:
+                    prof.voice_id = sanitize_voice_id(self._text(voice_id, "voice_id", 64))
+            elif voice_id:
+                prof = store.load_profile(self._text(voice_id, "voice_id", 64))
+            else:
+                raise ValueError("select/preset requires voice_id or preset")
+            if payload.get("display_name"):
+                prof.display_name = self._text(payload.get("display_name"), "display_name", 80)
+            store.save_profile(prof, set_active=True)
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            self._record_voice_receipt("id", "voice_identity", ok=True, elapsed_ms=elapsed_ms, detail={"op": op, "voice_id": prof.voice_id})
+            return {"ok": True, "profile": prof.to_dict(), "status": eng.status()}
+
+        if op == "customize":
+            vid = self._text(payload.get("voice_id"), "voice_id", 64) if payload.get("voice_id") else None
+            prof = store.load_profile(vid)
+            if payload.get("display_name"):
+                prof.display_name = self._text(payload.get("display_name"), "display_name", 80)
+            if "prosody" in payload and payload["prosody"] is not None:
+                if type(payload["prosody"]) is not dict:
+                    raise ValueError("prosody must be an object")
+                merged = prof.prosody.to_dict()
+                merged.update(payload["prosody"])
+                prof.prosody = VoiceProsodyControls.from_dict(merged)
+            if "base_f0_hz" in payload and payload["base_f0_hz"] is not None:
+                if isinstance(payload["base_f0_hz"], bool) or not isinstance(payload["base_f0_hz"], (int, float)):
+                    raise ValueError("base_f0_hz must be a number")
+                prof.base_f0_hz = round(max(70.0, min(340.0, float(payload["base_f0_hz"]))), 2)
+            if "spectral_tilt" in payload and payload["spectral_tilt"] is not None:
+                if isinstance(payload["spectral_tilt"], bool) or not isinstance(payload["spectral_tilt"], (int, float)):
+                    raise ValueError("spectral_tilt must be a number")
+                prof.spectral_tilt = round(max(-1.5, min(0.5, float(payload["spectral_tilt"]))), 4)
+            prof.evolution_step += 1
+            prof.refresh_backend_mappings()
+            store.save_profile(prof, set_active=True)
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            self._record_voice_receipt("id", "voice_identity", ok=True, elapsed_ms=elapsed_ms, detail={"op": op, "voice_id": prof.voice_id})
+            return {"ok": True, "profile": prof.to_dict(), "status": eng.status()}
+
+        if op == "evolve":
+            vid = self._text(payload.get("voice_id"), "voice_id", 64) if payload.get("voice_id") else None
+            prof = store.load_profile(vid)
+            rating = payload.get("rating", 0.0)
+            if isinstance(rating, bool) or not isinstance(rating, (int, float)):
+                raise ValueError("rating must be a number in [-1, 1]")
+            cues = payload.get("cues")
+            if cues is not None and not isinstance(cues, (list, str)):
+                raise ValueError("cues must be a string or list of strings")
+            ev = evolve_voice_from_feedback(prof, rating=float(rating), cues=cues)
+            store.save_profile(prof, set_active=True)
+            store.append_evolution_event({"op": "evolve", "voice_id": prof.voice_id, "applied_cues": ev["applied_cues"], "rating": ev["rating"]})
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            self._record_voice_receipt("id", "voice_evolve", ok=True, elapsed_ms=elapsed_ms, detail={"voice_id": prof.voice_id, "cues_count": len(ev["applied_cues"])})
+            return {"ok": True, "evolution": ev, "profile": prof.to_dict()}
+
+        if op == "clone":
+            vid = self._text(payload.get("voice_id"), "voice_id", 64) if payload.get("voice_id") else None
+            prof = store.load_profile(vid)
+            encoded = self._text(payload.get("audio_base64"), "audio_base64", 8_000_000)
+            try:
+                raw_audio = base64.b64decode(encoded, validate=True)
+            except ValueError:
+                raise ValueError("audio_base64 is not valid base64") from None
+            fname = self._text(payload.get("filename", "reference.wav"), "filename", 128)
+            blend_w = payload.get("blend_weight", 0.75)
+            if isinstance(blend_w, bool) or not isinstance(blend_w, (int, float)):
+                raise ValueError("blend_weight must be a number in (0, 1]")
+            fp = extract_voice_reference_fingerprint(raw_audio, filename=fname)
+            clone_rep = prof.clone_from_reference(fp, blend_weight=float(blend_w))
+            store.save_profile(prof, set_active=True)
+            store.append_evolution_event({"op": "clone", "voice_id": prof.voice_id, "post_clone_cosine": clone_rep["post_clone_cosine"]})
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            self._record_voice_receipt("id", "voice_clone", ok=True, elapsed_ms=elapsed_ms, detail={"voice_id": prof.voice_id, "input_bytes": len(raw_audio)})
+            return {"ok": True, "clone": clone_rep, "profile": prof.to_dict()}
+
+        raise ValueError("Unknown voice identity op (expected status, list, select, preset, customize, evolve, or clone)")
 
     CHAT_GRACE_SECONDS = 120.0
     # A long reply renews its lease this often (the lease itself lasts longer).

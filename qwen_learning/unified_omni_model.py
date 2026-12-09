@@ -520,7 +520,7 @@ class NativeAudioWaveformEncoder(nn.Module):
             window=self.hann_win.to(device=x.device, dtype=torch.float32),
             return_complex=True,
         )
-        power = spec.abs().pow(2)  # (B, F, T)
+        power = spec.real.pow(2) + spec.imag.pow(2)  # (B, F, T) — avoids sm_121 NVRTC complex abs() jiterator bug & skips sqrt!
         mel = torch.einsum("mf,bft->btm", self.mel_fb.to(device=x.device), power)
         return torch.log(mel.clamp_min(1e-5))
 

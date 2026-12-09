@@ -49,7 +49,13 @@ class ScriptedClient:
         self.model = "fake-team-model"
 
     def chat(self, messages, *, tools=None, tool_choice=None, max_tokens=512, **kwargs):
-        self.calls.append({"messages": list(messages), "tools": tools})
+        self.calls.append({
+            "messages": list(messages),
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "cache_prompt": kwargs.get("cache_prompt"),
+            "extra": kwargs.get("extra"),
+        })
         out = self.handler(messages, len(self.calls))
         if isinstance(out, BaseException):
             raise out
@@ -233,9 +239,10 @@ class MultiSessionRunnerTests(TeamTestCase):
 
         def factory(_state_dir, _model):
             def responder(messages, _call_no):
-                sys_prompt = messages[0]["content"]
+                # Session identity lives in the trailing user suffix (not messages[0] system prefix)
+                turn_user = messages[1]["content"]
                 user_prompt = messages[-1]["content"]
-                if "agent session 'helix'" in sys_prompt:
+                if "agent session 'helix'" in turn_user:
                     if "All delegated subtasks" in user_prompt:
                         return {"content": "Final synthesis: coder built module and verifier confirmed 100% pass."}
                     if len(messages) == 2:
@@ -270,9 +277,9 @@ class MultiSessionRunnerTests(TeamTestCase):
                             ],
                         }
                     return {"content": "Delegated to @coder and @verifier; awaiting their reports."}
-                if "agent session 'coder'" in sys_prompt:
+                if "agent session 'coder'" in turn_user:
                     return {"content": "Implemented helper cleanly and verified edge cases."}
-                if "agent session 'verifier'" in sys_prompt:
+                if "agent session 'verifier'" in turn_user:
                     return {"content": "Independently verified helper outputs; all checks passed."}
                 return {"content": "Standing by."}
 
@@ -284,6 +291,8 @@ class MultiSessionRunnerTests(TeamTestCase):
         self.assertEqual(report["topology"], "hierarchy")
         self.assertEqual(report["stopped_reason"], "all_subtasks_completed")
         self.assertIn("Final synthesis", report["final_answer"])
+        self.assertTrue(report["kv_prefix_reuse"]["prefix_invariant"])
+        self.assertEqual(report["kv_prefix_reuse"]["unique_prefixes"], 1)
         completed = [t for t in report["tasks"] if t["status"] == "completed"]
         self.assertGreaterEqual(len(completed), 3)
         # Check transcripts persisted for sessions
@@ -295,10 +304,10 @@ class MultiSessionRunnerTests(TeamTestCase):
 
         def factory(_state_dir, _model):
             def responder(messages, _call_no):
-                sys_prompt = messages[0]["content"]
-                if "agent session 'architect'" in sys_prompt:
+                turn_user = messages[1]["content"]
+                if "agent session 'architect'" in turn_user:
                     return {"content": "Proposed modular plan; @reviewer please double-check edge cases."}
-                if "agent session 'builder'" in sys_prompt:
+                if "agent session 'builder'" in turn_user:
                     return {"content": "Built clean implementation matching the spec."}
                 return {"content": "Reviewed both artifacts; approved with zero blockers."}
             return ScriptedClient(responder)
@@ -307,6 +316,8 @@ class MultiSessionRunnerTests(TeamTestCase):
         report = orch.run_mission("Design and review a caching layer", mode="flat", max_rounds=3, parallel=False)
         self.assertTrue(report["ok"])
         self.assertEqual(report["topology"], "flat")
+        self.assertTrue(report["kv_prefix_reuse"]["prefix_invariant"])
+        self.assertEqual(report["kv_prefix_reuse"]["unique_prefixes"], 1)
         self.assertGreaterEqual(report["total_turns"], 2)
         self.assertGreaterEqual(report["messages_exchanged"], 3)
 
@@ -325,6 +336,135 @@ class MultiSessionRunnerTests(TeamTestCase):
             time.sleep(0.05)
         orch.stop()
         self.assertTrue(replied)
+
+    def test_kv_cache_prefix_byte_invariance_across_agents_and_turns(self):
+        """Prove 100% byte-for-byte KV prefix invariance across distinct agents,
+        volatile lock/task mutations, and multiple turns in a team mission."""
+        team.apply_template(self.state, "flat_trio", provision_instances=False)
+        captured: list[dict] = []
+
+        def factory(_state_dir, _model):
+            def responder(messages, _call_no):
+                captured.append({
+                    "system_bytes": messages[0]["content"].encode("utf-8"),
+                    "user_text": messages[1]["content"],
+                })
+                user_text = messages[1]["content"]
+                if "agent session 'architect'" in user_text:
+                    # Claim a resource lock mid-mission so volatile state mutates across turns!
+                    return tool_call("harness_team_resource", {
+                        "op": "claim", "resource": "qwen_learning/cache.py", "note": "designing",
+                    }, call_id="lock-1") if len(messages) == 2 else {
+                        "content": "Claimed lock; @builder and @reviewer please weigh in."
+                    }
+                if "agent session 'builder'" in user_text:
+                    return {"content": "Saw lock; @reviewer ready for final verification."}
+                return {"content": "Verified everything; zero issues found."}
+
+            client = ScriptedClient(responder)
+            orig_chat = client.chat
+
+            def recording_chat(messages, *, tools=None, tool_choice=None, max_tokens=512, **kwargs):
+                res = orig_chat(messages, tools=tools, tool_choice=tool_choice,
+                                max_tokens=max_tokens, **kwargs)
+                captured[-1]["tools_bytes"] = (
+                    json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+                    if tools else b""
+                )
+                captured[-1]["cache_prompt"] = kwargs.get("cache_prompt")
+                captured[-1]["extra"] = kwargs.get("extra")
+                return res
+
+            client.chat = recording_chat
+            return client
+
+        orch = team_runner.TeamOrchestrator(self.state, client_factory=factory, max_workers=3)
+        report = orch.run_mission(
+            "Verify KV prefix invariance under live lock and task churn",
+            mode="flat", max_rounds=4, parallel=False,
+        )
+        self.assertTrue(report["ok"])
+        self.assertGreaterEqual(len(captured), 4)
+        self.assertTrue(report["kv_prefix_reuse"]["prefix_invariant"])
+        self.assertEqual(report["kv_prefix_reuse"]["unique_prefixes"], 1)
+
+        # Every single LLM call across all 3 agents & all rounds shares identical system + tool bytes
+        first_sys = captured[0]["system_bytes"]
+        first_tools = captured[0]["tools_bytes"]
+        self.assertGreater(len(first_sys), 400)
+        self.assertGreater(len(first_tools), 1000)
+        seen_agents = set()
+        for entry in captured:
+            self.assertEqual(entry["system_bytes"], first_sys)
+            if entry["tools_bytes"]:
+                self.assertEqual(entry["tools_bytes"], first_tools)
+            self.assertTrue(entry["cache_prompt"])
+            self.assertEqual(entry["extra"], {"id_slot": 0})
+            # Volatile locks, task statuses, and per-agent identity must NEVER leak into messages[0]
+            sys_str = entry["system_bytes"].decode("utf-8")
+            self.assertNotIn("qwen_learning/cache.py", sys_str)
+            self.assertNotIn("You are agent session '", sys_str)
+            self.assertIn("=== Session Identity ===", entry["user_text"])
+            for candidate in ("architect", "builder", "reviewer"):
+                if f"agent session '{candidate}'" in entry["user_text"]:
+                    seen_agents.add(candidate)
+        # All 3 distinct agents participated while sharing the exact same byte prefix
+        self.assertEqual(seen_agents, {"architect", "builder", "reviewer"})
+
+    def test_worker_kv_cache_prefix_byte_invariance_across_instances_and_queue_depths(self):
+        """Prove 100% byte-for-byte KV prefix invariance across alternating company
+        worker instances, changing pending counts, and tool-policy hints."""
+        from qwen_learning import tool_policy, worker
+
+        cfg = company.configure(self.state, tiers=1, fanout=2, actor="test")
+        workers = [m["instance"] for m in cfg["members"] if m["role"] == "worker"]
+        self.assertEqual(len(workers), 2)
+        w_a, w_b = workers[0], workers[1]
+        company.assign(self.state, to=w_a, task="First task for worker A", actor="test")
+        company.assign(self.state, to=w_a, task="Second task for worker A", actor="test")
+        company.assign(self.state, to=w_b, task="Task for worker B", actor="test")
+
+        # Seed a tool-policy hint on worker A's state dir to prove it goes to user suffix, not system prefix
+        w_a_state = next(m["state_dir"] for m in company.status(self.state)["members"] if m["instance"] == w_a)
+        Path(w_a_state).mkdir(parents=True, exist_ok=True)
+        for _ in range(4):
+            tool_policy.observe(w_a_state, "First task for worker A", "harness_setting_list", "verified")
+
+        all_calls = []
+
+        def make_client():
+            client = ScriptedClient(lambda _m, _c: {"content": "verified worker completion"})
+            return client
+
+        c1, c2, c3 = make_client(), make_client(), make_client()
+        r1 = worker.run(self.state, w_a, client=c1, once=True)
+        r2 = worker.run(self.state, w_a, client=c2, once=True)
+        r3 = worker.run(self.state, w_b, client=c3, once=True)
+        self.assertTrue(r1["ok"] and r2["ok"] and r3["ok"])
+        for c in (c1, c2, c3):
+            self.assertEqual(len(c.calls), 1)
+            all_calls.append(c.calls[0])
+
+        sys_prefixes = [call["messages"][0]["content"].encode("utf-8") for call in all_calls]
+        tool_prefixes = [
+            json.dumps(call["tools"], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            for call in all_calls
+        ]
+        # Identical byte-for-byte system prompt and tool schemas across both workers & changing pending counts!
+        self.assertEqual(len(set(sys_prefixes)), 1)
+        self.assertEqual(len(set(tool_prefixes)), 1)
+        for call in all_calls:
+            self.assertTrue(call["cache_prompt"])
+            self.assertEqual(call["extra"], {"id_slot": 0})
+            self.assertNotIn(w_a, call["messages"][0]["content"])
+            self.assertNotIn(w_b, call["messages"][0]["content"])
+            self.assertNotIn("Pending assignments", call["messages"][0]["content"])
+            self.assertIn("Worker identity:", call["messages"][1]["content"])
+        # Confirm per-worker identity & queue depth actually landed in the trailing user suffix
+        self.assertIn(f"you are {w_a}", all_calls[0]["messages"][1]["content"])
+        self.assertIn("Pending assignments in your mailbox: 2.", all_calls[0]["messages"][1]["content"])
+        self.assertIn("Pending assignments in your mailbox: 1.", all_calls[1]["messages"][1]["content"])
+        self.assertIn(f"you are {w_b}", all_calls[2]["messages"][1]["content"])
 
     def test_unavailable_model_degrades_honestly(self):
         team.apply_template(self.state, "flat_trio", provision_instances=False)

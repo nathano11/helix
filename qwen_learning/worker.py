@@ -285,7 +285,7 @@ def check_worker(state_dir, instance) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Prompts (deterministic; built from bounded state fields)
+# Prompts (KV-cache-optimal: immutable shared system prefix + trailing suffix)
 # ---------------------------------------------------------------------------
 COMPLETION_PROTOCOL = (
     "Completion protocol: do the task, then answer with ONE concise completion "
@@ -296,23 +296,41 @@ COMPLETION_PROTOCOL = (
     "assignment complete, and an unavailable model leaves it retryable."
 )
 
+SHARED_WORKER_SYSTEM_PROMPT = (
+    "You are an autonomous HELIX company worker running a bounded work cycle "
+    "for your own raw instance: its state directory is yours and its learning "
+    "is its own. Use the harness control tools when they help (search, observe, "
+    "memory, docs, learned ledger, quantum, goals, company status, instances); "
+    "every call runs through the same validated gates as the daytime surfaces. "
+    "Never fabricate anything. There is no shell unless the harness exec bridge "
+    "approves one. The completion summary is the only thing your assigner "
+    "receives, so make it accurate and bounded. Your per-worker identity "
+    "(instance name, role, tier, reporting parent, boss, coordination mode, "
+    "and mailbox queue depth) is provided in the trailing turn context of the "
+    "user message.\n\n" + COMPLETION_PROTOCOL
+)
+
 WORKER_DIRECTIVE = (
-    "You are {instance}, a company {role} at tier {tier} under {parent}; the "
-    "company boss is {boss} (coordination mode: {mode}). This is a bounded "
-    "autonomous work cycle for your own raw instance: its state directory is "
-    "yours and its learning is its own. Use the harness control tools when "
-    "they help (search, observe, memory, docs, learned ledger, quantum, goals, "
-    "company status, instances); every call runs through the same validated "
-    "gates as the daytime surfaces. Never fabricate anything. There is no "
-    "shell unless the harness exec bridge approves one. The completion "
-    "summary is the only thing your assigner receives, so make it accurate "
-    "and bounded. Pending assignments in your mailbox: {pending}."
+    "Worker identity: you are {instance}, a company {role} at tier {tier} under "
+    "{parent}; the company boss is {boss} (coordination mode: {mode}). "
+    "Pending assignments in your mailbox: {pending}."
 )
 
 
-def build_system_prompt(*, instance, member, boss, mode="company",
-                        pending=0) -> str:
-    """The deterministic worker system prompt (bounded, JSON-safe inputs)."""
+def build_system_prompt(*, instance=None, member=None, boss="helix",
+                        mode="company", pending=0) -> str:
+    """Byte-identical shared worker system prompt for maximum KV-cache reuse.
+
+    Per-worker identity and volatile mailbox counts live in the trailing user
+    suffix (`build_worker_identity_suffix`) so alternating worker processes hit
+    the exact same KV-cache prefix on llama-server's id_slot=0.
+    """
+    return SHARED_WORKER_SYSTEM_PROMPT[:MAX_PROMPT_CHARS]
+
+
+def build_worker_identity_suffix(*, instance, member, boss, mode="company",
+                                 pending=0) -> str:
+    """Bounded per-worker identity & volatile metadata placed at the user suffix."""
     member = member if isinstance(member, dict) else {}
     role = str(member.get("role") or "worker")[:16]
     tier = member.get("tier") if type(member.get("tier")) is int else 0
@@ -322,26 +340,27 @@ def build_system_prompt(*, instance, member, boss, mode="company",
         pending = max(0, min(int(pending), 10 ** 6))
     except (TypeError, ValueError):
         pending = 0
-    text = WORKER_DIRECTIVE.format(
+    return WORKER_DIRECTIVE.format(
         instance=str(instance)[:64], role=role, tier=tier, parent=parent,
-        boss=str(boss)[:64], mode=str(mode)[:32], pending=pending)
-    text += "\n\n" + COMPLETION_PROTOCOL
-    return text[:MAX_PROMPT_CHARS]
+        boss=str(boss)[:64], mode=str(mode)[:32], pending=pending)[:MAX_PROMPT_CHARS]
 
 
-def build_assignment_prompt(assignment) -> str:
-    """The per-assignment user message (bounded; never the whole state file)."""
+def build_assignment_prompt(assignment, *, identity_suffix=None) -> str:
+    """The per-assignment user message with optional trailing worker identity suffix."""
     assignment = assignment if isinstance(assignment, dict) else {}
     aid = str(assignment.get("id") or "unknown")[:64]
     source = str(assignment.get("from") or "the boss")[:64]
     target = str(assignment.get("to") or "this instance")[:64]
     task = " ".join(str(assignment.get("task") or "").split())[:500]
-    return (f"Assignment [{aid}] from {source} to {target}. Task: {task}\n\n"
+    body = (f"Assignment [{aid}] from {source} to {target}. Task: {task}\n\n"
             "Work it now with at most a few harness control tool calls. Then "
             "reply with one concise completion summary (max 600 characters) "
             "describing the real, verified outcome. Do not restate this "
             "instruction; your summary is delivered to the assigner tagged "
-            "with the assignment id.")[:MAX_PROMPT_CHARS]
+            "with the assignment id.")
+    if isinstance(identity_suffix, str) and identity_suffix.strip():
+        body = body + "\n\n" + identity_suffix.strip()
+    return body[:MAX_PROMPT_CHARS]
 
 
 # ---------------------------------------------------------------------------
@@ -423,10 +442,17 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
     tools_used = []
     try:
         from .harness_tools import harness_tools_schema
-        schemas = harness_tools_schema(state_dir=str(state_dir))
+        raw_schemas = harness_tools_schema(state_dir=str(state_dir))
+        schemas = (
+            sorted(raw_schemas, key=lambda e: str((e.get("function") or {}).get("name") or ""))
+            if isinstance(raw_schemas, list) else raw_schemas
+        )
     except Exception:  # noqa: BLE001 - tools are optional; plain chat still works
         schemas = None
+    # Keep system_text byte-identical across workers/turns for KV-cache prefix reuse;
+    # append any per-prompt advisory tool preference to the trailing user message instead.
     system_text = str(system_prompt)[:MAX_PROMPT_CHARS]
+    user_text = str(prompt)[:MAX_PROMPT_CHARS]
     if schemas:
         try:
             from .tool_policy import hint as tool_policy_hint
@@ -434,11 +460,11 @@ def run_model_work(state_dir, client, system_prompt, prompt, max_rounds,
                          if isinstance(entry, dict) and isinstance(entry.get("function"), dict)]
             preference = tool_policy_hint(state_dir, str(prompt), available)
             if preference:
-                system_text = (system_text + "\n\n" + preference)[:MAX_PROMPT_CHARS]
+                user_text = (user_text + "\n\n" + preference)[:MAX_PROMPT_CHARS]
         except Exception:  # noqa: BLE001 - tool preference is advisory only
             pass
     base_messages = [{"role": "system", "content": system_text},
-                     {"role": "user", "content": str(prompt)[:MAX_PROMPT_CHARS]}]
+                     {"role": "user", "content": user_text}]
     messages = list(base_messages)
     rounds_allowed = _as_int(max_rounds, DEFAULT_ROUNDS, MIN_ROUNDS, MAX_ROUNDS)
     answer = ""
@@ -760,7 +786,12 @@ def run_cycle(state_dir, instance, *, client, rounds, stop_event=None) -> dict:
             boss=status.get("boss") or "helix",
             mode=status.get("mode") or "company",
             pending=pending_count(status, instance))
-        prompt = build_assignment_prompt(assignment)
+        identity_suffix = build_worker_identity_suffix(
+            instance=instance, member=member,
+            boss=status.get("boss") or "helix",
+            mode=status.get("mode") or "company",
+            pending=pending_count(status, instance))
+        prompt = build_assignment_prompt(assignment, identity_suffix=identity_suffix)
         work = run_model_work(tool_state_dir, client, system_prompt, prompt,
                               rounds, stop_event=stop_event, instance=instance)
         result["rounds"] = work.get("rounds", 0)

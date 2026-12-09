@@ -18,6 +18,7 @@ and ping-pong circuit breakers. Unavailable models degrade honestly.
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import queue
 import threading
@@ -70,12 +71,97 @@ def _clean_reply(text) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Identity- and topology-aware prompt builder
+# KV-cache-optimal prompt builder:
+#   * messages[0] (system) + sorted tool schemas form a 100% byte-identical
+#     shared prefix across ALL agent sessions and ALL turns (zero per-agent
+#     names, zero volatile statuses/locks/tasks/timestamps).
+#   * Per-session identity, persona, reporting lines, volatile locks/tasks,
+#     unread messages, and turn instructions live in the trailing user suffix.
 # ---------------------------------------------------------------------------
+SHARED_TEAM_SYSTEM_PREFIX = (
+    "You are an agent session collaborating on a HELIX multi-agent team.\n\n"
+    "Coordination modes:\n"
+    "- FLAT (peer mesh): All teammates are equal peers. Communicate freely in #channels or DMs "
+    "via harness_team_send (use @name or @all), claim open tasks via harness_team_task, claim "
+    "file/resource locks via harness_team_resource before editing shared items, submit peer reviews, "
+    "and vote on consensus proposals via harness_team_vote.\n"
+    "- HIERARCHY (boss -> leads -> workers): Boss decomposes goals into bounded subtasks and "
+    "delegates via harness_team_task(op='delegate', to=...). Leads break down work for their "
+    "direct reports, synthesize verified replies, and escalate blockers upward. Workers execute "
+    "assigned tasks, claim resource locks before modifying shared files, escalate blockers via "
+    "harness_team_task(op='escalate'), and reply with concise verified outcomes.\n"
+    "- HYBRID: Own your reporting chain for delegation and escalation while collaborating openly "
+    "across squads in shared #channels (#general, #architecture, #review).\n\n"
+    "Honesty & conciseness: Never fabricate tool results, measurements, or verifications. "
+    "Keep messages crisp, concrete, and actionable. If you delegate subtasks to teammates, "
+    "state what you delegated and wait for their replies rather than inventing their work. "
+    "Your per-session identity (name, role, specialty, persona, reporting chain), live locks, "
+    "board tasks, unread messages, and current assignment are supplied in the trailing turn "
+    "context of the user message below."
+)
+
+
+def kv_prefix_fingerprint(system_prompt: str, schemas: list[dict] | None = None) -> dict:
+    """Deterministic SHA-256 fingerprint & byte length of the KV-cached prompt prefix."""
+    sys_bytes = str(system_prompt or "").encode("utf-8")
+    tools_bytes = (
+        json.dumps(schemas, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        if schemas else b""
+    )
+    digest = hashlib.sha256(sys_bytes + b"\x00" + tools_bytes).hexdigest()[:16]
+    return {
+        "sha256": digest,
+        "system_bytes": len(sys_bytes),
+        "tools_bytes": len(tools_bytes),
+        "total_bytes": len(sys_bytes) + len(tools_bytes),
+    }
+
+
+def build_shared_system_prompt(snap: dict | None = None) -> str:
+    """Byte-identical shared system prompt across every session and turn.
+
+    Contains ONLY the immutable multi-agent contract plus the sorted static team
+    charter (topology, boss, peer-chat policy, and static member name/role/parent/
+    specialty). Zero per-session identity, zero volatile statuses, zero timestamps,
+    zero locks, and zero tasks ever enter this prefix.
+    """
+    parts = [SHARED_TEAM_SYSTEM_PREFIX]
+    if isinstance(snap, dict):
+        topology = str(snap.get("topology") or "flat")
+        boss = str(snap.get("boss") or "helix")
+        peer_policy = "enabled" if snap.get("allow_peer_chat", True) else "strict_chain"
+        sessions = sorted(
+            (s for s in (snap.get("sessions") or []) if isinstance(s, dict) and s.get("name")),
+            key=lambda item: str(item["name"]),
+        )
+        charter = [
+            "Team charter (shared static prefix):",
+            f"- Topology: {topology} | Boss: @{boss} | Peer chat: {peer_policy}",
+        ]
+        if sessions:
+            charter.append("- Roster:")
+            for s in sessions[:12]:
+                parent = s.get("parent") or "none"
+                spec = (s.get("specialty") or "general").strip()[:80]
+                charter.append(f"  - @{s['name']} (role={s.get('role') or 'peer'}, parent={parent}, specialty={spec})")
+        parts.append("\n".join(charter))
+    return "\n\n".join(parts)[:MAX_PROMPT_CHARS]
+
+
 def build_session_prompt(snap: dict, session: dict, *,
                          unread: list[dict] | None = None,
                          active_task: dict | None = None) -> str:
-    """Construct a crisp, bounded system prompt tailored to this session's identity and topology."""
+    """Return the KV-cache-shared system prompt (delegates to build_shared_system_prompt).
+
+    Dynamic per-session identity and volatile turn state live in the trailing user
+    suffix (`build_session_identity_suffix` / `build_turn_user_prompt`) so all
+    concurrent teammates hit the exact same KV-cache prefix on llama-server.
+    """
+    return build_shared_system_prompt(snap)
+
+
+def build_session_identity_suffix(snap: dict, session: dict) -> str:
+    """Trailing per-session identity & role-specific block appended to the user turn."""
     name = session["name"]
     role = session.get("role", "peer")
     topology = snap.get("topology", "flat")
@@ -84,89 +170,67 @@ def build_session_prompt(snap: dict, session: dict, *,
     specialty = session.get("specialty") or "generalist"
     persona = session.get("persona") or ""
     sessions = snap.get("sessions") or []
-    direct_reports = [s["name"] for s in sessions if s.get("parent") == name]
-    peers = [s["name"] for s in sessions if s["name"] != name and s.get("status") != "stopped"]
+    direct_reports = sorted(s["name"] for s in sessions if s.get("parent") == name)
+    peers = sorted(s["name"] for s in sessions if s["name"] != name and s.get("status") != "stopped")
 
     lines = [
+        "=== Session Identity ===",
         f"You are agent session '{name}' on a HELIX multi-agent team.",
         f"Role: {role} | Specialty: {specialty} | Topology: {topology}.",
     ]
     if persona:
         lines.append(f"Persona: {persona}")
-
-    if topology == "flat":
-        lines.append(
-            "Coordination rules (FLAT peer mesh): All teammates are equal peers. "
-            "Communicate freely in #channels or DMs via harness_team_send (use @name or @all), "
-            "claim open tasks via harness_team_task, claim file/resource locks via harness_team_resource "
-            "before editing shared items, submit peer reviews, and vote on proposals via harness_team_vote."
-        )
-    elif topology == "hierarchy":
+    if topology == "hierarchy":
         peer_note = ("Peer chat is enabled for quick questions."
                      if snap.get("allow_peer_chat", True)
                      else "Strict chain of command: DM only your parent or direct reports.")
         if role == "boss":
-            lines.append(
-                f"Coordination rules (HIERARCHY — BOSS): You lead the team. Direct reports: {direct_reports or ['none']}. "
-                "Decompose complex goals into bounded subtasks and delegate with harness_team_task(op='delegate', to=...). "
-                "Respond to escalations, review completions, and deliver the final synthesized outcome when subtasks finish. "
-                + peer_note
-            )
+            lines.append(f"Boss directives: Direct reports={direct_reports or ['none']}. {peer_note}")
         elif role == "lead":
-            lines.append(
-                f"Coordination rules (HIERARCHY — LEAD): You report to '{parent or boss}' and lead {direct_reports or ['none']}. "
-                "Break down work from your parent for your direct reports, synthesize their verified replies, "
-                "escalate blockers to your parent, and report concise completion summaries upward. " + peer_note
-            )
+            lines.append(f"Lead directives: Report to '{parent or boss}'; direct reports={direct_reports or ['none']}. {peer_note}")
         else:
-            lines.append(
-                f"Coordination rules (HIERARCHY — WORKER): You report to '{parent or boss}' (boss: '{boss}'). "
-                "Execute assigned tasks thoroughly, claim resource locks before modifying shared files, "
-                "escalate blockers via harness_team_task(op='escalate') if stuck, and reply with concise verified outcomes. "
-                + peer_note
-            )
-    else:  # hybrid
-        lines.append(
-            f"Coordination rules (HYBRID): Reporting parent: '{parent or 'none (top-level)'}', "
-            f"direct reports: {direct_reports or ['none']}. Own your reporting chain for task delegation/escalation "
-            "AND collaborate openly across squads in shared #channels (#general, #architecture, #review)."
-        )
-
-    roster_lines = [
-        f"- @{s['name']} ({s.get('role')}, status={s.get('status')}, specialty={s.get('specialty') or 'general'})"
-        for s in sessions[:12]
-    ]
-    lines.append("Team roster:\n" + "\n".join(roster_lines))
-
-    resources = snap.get("resources") or []
-    if resources:
-        locks = ", ".join(f"{r['resource']} (owner=@{r['owner']})" for r in resources[:12])
-        lines.append(f"Active resource locks (DO NOT overwrite others' locks): {locks}")
-
-    open_tasks = [t for t in (snap.get("tasks") or []) if t.get("status") in ("open", "assigned", "claimed", "in_review", "blocked")]
-    if open_tasks:
-        t_lines = [
-            f"- [{t['id']}] ({t['status']}, assignee={t.get('assignee') or 'OPEN'}, prio={t.get('priority')}): {t['title']}"
-            for t in open_tasks[:10]
-        ]
-        lines.append("Active board tasks:\n" + "\n".join(t_lines))
-
-    lines.append(
-        "Honesty & conciseness: Never fabricate tool results or verifications. "
-        "Keep messages crisp, concrete, and actionable. If you delegate subtasks to teammates, "
-        "clearly state what you delegated and wait for their replies rather than inventing their work."
-    )
+            lines.append(f"Worker directives: Report to '{parent or boss}' (boss: '{boss}'). {peer_note}")
+    elif topology == "hybrid":
+        lines.append(f"Hybrid chain: parent='{parent or 'none'}', direct reports={direct_reports or ['none']}.")
     if peers:
         lines.append("Available teammates to @mention: " + ", ".join("@" + p for p in peers))
-    return "\n\n".join(lines)[:MAX_PROMPT_CHARS]
+    lines.append(
+        f"Respond as @{name}. Use harness_team_* tools when delegating, claiming tasks/locks, "
+        "voting, or messaging specific teammates, then provide a concise final response."
+    )
+    return "\n".join(lines)
 
 
 def build_turn_user_prompt(session_name: str, *, unread: list[dict],
                            active_task: dict | None, recent_channel: list[dict],
-                           mission_hint: str | None = None) -> str:
+                           mission_hint: str | None = None,
+                           snap: dict | None = None,
+                           session: dict | None = None) -> str:
+    """Order turn context from most-shared -> volatile -> trailing session identity suffix."""
     parts = []
     if mission_hint:
         parts.append(f"Current team focus: {mission_hint[:600]}")
+    if isinstance(snap, dict):
+        resources = snap.get("resources") or []
+        if resources:
+            locks = ", ".join(f"{r['resource']} (owner=@{r['owner']})" for r in resources[:12])
+            parts.append(f"Active resource locks (DO NOT overwrite others' locks): {locks}")
+        open_tasks = [
+            t for t in (snap.get("tasks") or [])
+            if t.get("status") in ("open", "assigned", "claimed", "in_review", "blocked")
+        ]
+        if open_tasks:
+            t_lines = [
+                f"- [{t['id']}] ({t['status']}, assignee={t.get('assignee') or 'OPEN'}, prio={t.get('priority')}): {t['title']}"
+                for t in open_tasks[:10]
+            ]
+            parts.append("Active board tasks:\n" + "\n".join(t_lines))
+    if recent_channel and not unread:
+        c_lines = [
+            f"[{m['id']}] @{m['from']} -> #{m.get('channel') or 'general'}: {m['text'][:300]}"
+            for m in recent_channel[-6:]
+        ]
+        parts.append("Recent team channel context:\n" + "\n".join(c_lines))
     if active_task is not None:
         parts.append(
             f"Your active task [{active_task['id']}] ({active_task['status']}, priority={active_task.get('priority')}): "
@@ -180,16 +244,13 @@ def build_turn_user_prompt(session_name: str, *, unread: list[dict],
             dest = f"#{m['channel']}" if m.get("channel") and not m.get("to") else f"@{m.get('to') or 'all'}"
             m_lines.append(f"[{m['id']}] @{m['from']} -> {dest} ({m.get('kind', 'message')}): {m['text'][:500]}")
         parts.append("New messages / @mentions for you:\n" + "\n".join(m_lines))
-    elif recent_channel:
-        c_lines = [
-            f"[{m['id']}] @{m['from']} -> #{m.get('channel') or 'general'}: {m['text'][:300]}"
-            for m in recent_channel[-6:]
-        ]
-        parts.append("Recent team channel context:\n" + "\n".join(c_lines))
-    parts.append(
-        f"Respond as @{session_name}. Use harness_team_* tools when delegating, claiming tasks/locks, "
-        "voting, or messaging specific teammates, then provide a concise final response."
-    )
+    if isinstance(snap, dict) and isinstance(session, dict):
+        parts.append(build_session_identity_suffix(snap, session))
+    else:
+        parts.append(
+            f"Respond as @{session_name}. Use harness_team_* tools when delegating, claiming tasks/locks, "
+            "voting, or messaging specific teammates, then provide a concise final response."
+        )
     return "\n\n".join(parts)[:MAX_PROMPT_CHARS]
 
 
@@ -202,13 +263,15 @@ def _session_tool_schemas(state_dir) -> list[dict]:
         schemas = harness_tools_schema(state_dir=str(state_dir))
     except Exception:  # noqa: BLE001
         return []
-    # Exclude recursive team_run inside an inner session turn to prevent nested storms
-    return [
+    # Exclude recursive team_run inside an inner session turn and sort deterministically
+    # by function name so every session sends the exact same tool-schema byte prefix.
+    filtered = [
         entry for entry in schemas
         if isinstance(entry, dict)
         and isinstance(entry.get("function"), dict)
         and entry["function"].get("name") != "harness_team_run"
     ]
+    return sorted(filtered, key=lambda entry: str(entry["function"].get("name") or ""))
 
 
 def _execute_session_tool(call: dict, *, team_state_dir, session_state_dir,
@@ -312,14 +375,17 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
     session_state_dir = sess.get("instance_state_dir") or str(Path(state_dir))
     Path(session_state_dir).mkdir(parents=True, exist_ok=True)
 
-    system_prompt = build_session_prompt(snap, sess, unread=unread, active_task=active_task)
+    system_prompt = build_shared_system_prompt(snap)
     if force_prompt:
-        user_prompt = str(force_prompt)[:MAX_PROMPT_CHARS]
+        user_prompt = (
+            str(force_prompt) + "\n\n" + build_session_identity_suffix(snap, sess)
+        )[:MAX_PROMPT_CHARS]
     else:
         recent_channel = team.read_feed(state_dir, channel=team.DEFAULT_CHANNEL, limit=8)
         user_prompt = build_turn_user_prompt(
             sname, unread=unread, active_task=active_task,
             recent_channel=recent_channel, mission_hint=mission_hint,
+            snap=snap, session=sess,
         )
 
     if client is None:
@@ -332,6 +398,9 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
                     "acted": False, "error": _bounded_error(exc)}
 
     schemas = _session_tool_schemas(state_dir)
+    prefix_info = kv_prefix_fingerprint(system_prompt, schemas)
+    prefix_info["id_slot"] = 0
+    cache_hit_ratio = None
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
@@ -348,17 +417,26 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
             if stop_event is not None and stop_event.is_set():
                 team.set_session_status(state_dir, sname, "idle")
                 return {"ok": False, "session": sname, "status": "interrupted",
-                        "acted": False, "tools": tools_called}
+                        "acted": False, "tools": tools_called, "kv_prefix": prefix_info}
             try:
                 response = client.chat(
                     messages, tools=(schemas or None),
                     tool_choice=("auto" if schemas else None),
                     max_tokens=1024, cache_prompt=True,
+                    extra={"id_slot": 0},
                 )
             except Exception as exc:  # noqa: BLE001
                 team.set_session_status(state_dir, sname, "idle")
                 return {"ok": False, "session": sname, "status": "unavailable",
-                        "acted": False, "tools": tools_called, "error": _bounded_error(exc)}
+                        "acted": False, "tools": tools_called,
+                        "kv_prefix": prefix_info, "error": _bounded_error(exc)}
+
+            timings = response.get("timings") if isinstance(response, dict) else None
+            if isinstance(timings, dict):
+                c_n = timings.get("cache_n")
+                p_n = timings.get("prompt_n")
+                if isinstance(c_n, (int, float)) and isinstance(p_n, (int, float)) and (c_n + p_n) > 0:
+                    cache_hit_ratio = round(float(c_n) / float(c_n + p_n), 4)
 
             msg = _response_message(response)
             if msg is None:
@@ -406,6 +484,7 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
                 final_resp = client.chat(
                     messages + [{"role": "user", "content": "Give your concise response now without tool calls."}],
                     max_tokens=1024, cache_prompt=True,
+                    extra={"id_slot": 0},
                 )
                 fmsg = _response_message(final_resp)
                 if fmsg:
@@ -473,6 +552,8 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
         state_dir, sname, prompt=user_prompt, reply=answer,
         tools=tools_called, task_id=active_task["id"] if active_task else None,
     )
+    if cache_hit_ratio is not None:
+        prefix_info["cache_hit_ratio"] = cache_hit_ratio
     return {
         "ok": True,
         "session": sname,
@@ -483,6 +564,7 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
         "task_id": active_task["id"] if active_task else None,
         "delegated": delegated_in_turn,
         "posted": posted_in_turn,
+        "kv_prefix": prefix_info,
     }
 
 
@@ -699,6 +781,12 @@ class TeamOrchestrator:
             (root_final.get("summary") if root_final and root_final.get("summary") else None)
             or next((t.get("reply") for t in reversed(all_turns) if t.get("reply")), "")
         )
+        prefix_hashes = [
+            t["kv_prefix"]["sha256"]
+            for t in all_turns
+            if isinstance(t, dict) and isinstance(t.get("kv_prefix"), dict) and t["kv_prefix"].get("sha256")
+        ]
+        unique_prefixes = sorted(set(prefix_hashes))
         return {
             "ok": stopped_reason not in ("model_unavailable",),
             "topology": topology,
@@ -712,6 +800,12 @@ class TeamOrchestrator:
             "messages": new_msgs,
             "tasks": final_snap["tasks"],
             "turns": all_turns,
+            "kv_prefix_reuse": {
+                "turns_measured": len(prefix_hashes),
+                "unique_prefixes": len(unique_prefixes),
+                "prefix_invariant": len(unique_prefixes) == 1 if prefix_hashes else False,
+                "sha256s": unique_prefixes,
+            },
         }
 
     # -- Background reactive runner -----------------------------------------

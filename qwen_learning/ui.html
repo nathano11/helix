@@ -151,8 +151,8 @@ kbd{display:inline-block;min-width:20px;padding:2px 5px;border:1px solid var(--l
 #paletteBtn kbd{margin-left:2px}
 #accountBtn{max-width:170px}
 #accountBtn .lbl{overflow:hidden;text-overflow:ellipsis}
-nav.menu{position:absolute;z-index:30;min-width:236px;max-height:min(74dvh,580px);overflow:auto;padding:4px;
-  background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);animation:pop .16s var(--ease)}
+nav.menu{position:absolute;z-index:35;min-width:236px;max-height:min(74dvh,580px);overflow:auto;padding:4px;
+  background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);animation:pop .1s var(--ease)}
 nav.menu button{display:flex;align-items:center;justify-content:flex-start;gap:9px;width:100%;border:0;min-height:36px;padding:0 10px;text-align:left}
 nav.menu button .ic{width:15px;height:15px;color:var(--muted);transition:color .14s var(--ease)}
 nav.menu button:hover:not(:disabled),nav.menu button:focus-visible,nav.menu button[aria-selected=true]{background:var(--accent);color:var(--on-accent);outline:0}
@@ -160,13 +160,6 @@ nav.menu button:hover:not(:disabled) .ic,nav.menu button:focus-visible .ic,nav.m
 nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f-body);letter-spacing:0;text-transform:none;opacity:.72}
 #menu{right:12px;top:calc(100% + 6px)}
 #menu [data-mobile-only]{display:none}
-#menu details.menu-adv{margin-top:4px;border-top:1px solid var(--line)}
-#menu details.menu-adv>summary{display:flex;align-items:center;gap:8px;min-height:34px;padding:0 10px;cursor:pointer;list-style:none;
-  font:500 12px/1 var(--f-body);color:var(--muted)}
-#menu details.menu-adv>summary::-webkit-details-marker{display:none}
-#menu details.menu-adv>summary:hover{background:var(--hover);color:var(--ink)}
-#menu details.menu-adv>summary .chev{margin-left:auto;width:13px;height:13px;transition:transform .16s var(--ease)}
-#menu details.menu-adv[open]>summary .chev{transform:rotate(90deg)}
 .chat-media-out{display:grid;gap:10px;margin:10px 0 12px}
 .chat-media-card{border:1px solid var(--line-2);background:var(--bg-2);padding:10px 12px;display:grid;gap:8px}
 .chat-media-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font:500 11.5px/1.2 var(--f-mono);color:var(--muted)}
@@ -206,13 +199,39 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .chat-item .chat-open:hover:not(:disabled) .ic{color:var(--ink)}
 .chat-item .chat-open[aria-current=true]{background:var(--field);color:var(--ink);border-left-color:var(--dna-red)}
 .chat-item .chat-open[aria-current=true] .ic{color:var(--dna-red)}
-.chat-item .chat-del,.chat-item .chat-pop{position:absolute;top:0;bottom:0;min-height:0;padding:0 8px;border:0;background:var(--hover);opacity:0;font-size:11px}
+.chat-item .chat-del,.chat-item .chat-pop,.chat-item .chat-proj{position:absolute;top:0;bottom:0;min-height:0;padding:0 7px;border:0;background:var(--hover);opacity:0;font-size:11px}
 .chat-item .chat-del{right:0}
-.chat-item .chat-pop{right:28px;color:var(--muted)}
-.chat-item:hover .chat-del,.chat-item .chat-del:focus-visible,.chat-item:hover .chat-pop,.chat-item .chat-pop:focus-visible{opacity:1}
-.chat-item .chat-del .ic,.chat-item .chat-pop .ic{width:13px;height:13px}
-@media(max-width:760px),(pointer:coarse){.chat-item .chat-pop{display:none!important}[data-desktop-only]{display:none!important}}
+.chat-item .chat-pop{right:26px;color:var(--muted)}
+.chat-item .chat-proj{right:52px;color:var(--muted)}
+.chat-item:hover .chat-del,.chat-item .chat-del:focus-visible,.chat-item:hover .chat-pop,.chat-item .chat-pop:focus-visible,.chat-item:hover .chat-proj,.chat-item .chat-proj:focus-visible{opacity:1}
+.chat-item .chat-del .ic,.chat-item .chat-pop .ic,.chat-item .chat-proj .ic{width:13px;height:13px}
+@media(max-width:760px),(pointer:coarse){.chat-item .chat-pop{display:none!important}.chat-item .chat-proj{right:44px}[data-desktop-only]{display:none!important}}
 @media(hover:none){.chat-item .chat-del{opacity:1;background:transparent;color:var(--faint);min-width:44px}.chat-item .chat-open{padding-right:48px}}
+.side-sec-head{display:flex;align-items:center;gap:6px;padding:10px 12px 4px;font:600 10.5px/1.2 var(--f-body);letter-spacing:.08em;text-transform:uppercase;color:var(--faint)}
+.side-sec-head .ic{width:13px;height:13px;color:var(--faint)}
+.side-sec-head button.side-mini-btn{margin-left:auto;min-height:22px;padding:0 7px;border:1px solid var(--line);font-size:11px;color:var(--muted)}
+.side-sec-head button.side-mini-btn:hover{border-color:var(--accent-ink);color:var(--ink)}
+.side-folder,.side-team{margin:2px 6px;border:1px solid transparent;transition:border-color .14s var(--ease),background-color .14s var(--ease)}
+.side-folder.drop-hot{border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.side-folder-head,.side-team-head{display:flex;align-items:center;gap:6px;width:100%;min-height:32px;padding:4px 8px;border:0;background:transparent;text-align:left;color:var(--muted);font:500 13px/1.25 var(--f-body)}
+.side-folder-toggle{flex:1;min-width:0;display:flex;align-items:center;gap:6px;min-height:26px;padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:left}
+.side-folder-head:hover,.side-team-head:hover{background:var(--hover);color:var(--ink)}
+.side-folder-head .chev,.side-team-head .chev{width:12px;height:12px;flex:none;transition:transform .16s var(--ease)}
+.side-folder.open .side-folder-head .chev,.side-team.open .side-team-head .chev{transform:rotate(90deg)}
+.side-folder-head .ic,.side-team-head .ic{width:13px;height:13px;color:var(--accent-ink);flex:none}
+.side-folder-name,.side-team-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.side-folder-cnt,.side-team-cnt{font:400 10.5px/1 var(--f-mono);color:var(--faint)}
+.side-folder-acts{display:inline-flex;align-items:center;gap:2px;margin-left:4px}
+.side-folder-acts button{min-height:22px;width:22px;padding:0;border:0;color:var(--faint)}
+.side-folder-acts button:hover{color:var(--ink);background:var(--field)}
+.side-folder-acts .ic{width:12px;height:12px}
+.side-folder-body,.side-team-body{padding-left:14px;border-left:1px solid var(--line);margin-left:12px}
+.side-folder:not(.open) .side-folder-body,.side-team:not(.open) .side-team-body{display:none}
+.team-sub-btn{display:flex;align-items:center;gap:7px;width:100%;min-height:32px;padding:5px 10px;border:0;text-align:left;color:var(--muted);font:400 13px/1.3 var(--f-body)}
+.team-sub-btn:hover{background:var(--hover);color:var(--ink)}
+.team-sub-btn .ic{width:12px;height:12px;color:var(--faint);flex:none}
+.team-sub-btn .sub-nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.team-sub-btn .sub-role{font:400 10px/1 var(--f-mono);text-transform:uppercase;color:var(--faint)}
 .chat-undo{display:flex;align-items:center;gap:8px;margin:0;padding:8px 14px;font:400 12px/1.4 var(--f-mono);letter-spacing:.02em;color:var(--muted)}
 .chat-undo button{min-height:28px;padding:0 10px;border-color:transparent;color:var(--accent-ink);font-size:11px}
 .day{margin:0;padding:10px 14px 4px;font:400 10.5px/1 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
@@ -418,12 +437,16 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .wm-win{position:fixed;display:flex;flex-direction:column;min-width:340px;min-height:260px;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);pointer-events:auto;overflow:hidden}
 .wm-win.active{border-color:var(--accent-ink)}
 .wm-win.max{border-width:0;border-top:1px solid var(--line-2)}
-.wm-bar{display:flex;align-items:center;gap:8px;flex:none;height:38px;padding:0 6px 0 12px;border-bottom:1px solid var(--line);background:var(--bg-2);cursor:grab;user-select:none}
+.wm-bar{display:flex;align-items:center;gap:8px;flex:none;height:38px;padding:0 6px 0 10px;border-bottom:1px solid var(--line);background:var(--bg-2);cursor:grab;user-select:none;transition:background-color .14s var(--ease)}
+.wm-bar:hover{background:var(--field)}
 .wm-bar:active{cursor:grabbing}
-.wm-bar::before{content:"";width:7px;height:7px;background:var(--dna-red);box-shadow:10px 0 0 var(--dna-blue);margin-right:8px;flex:none}
+.wm-grip{display:grid;grid-template-columns:repeat(2,3px);gap:3px;padding:4px 2px;flex:none;opacity:.55;transition:opacity .14s var(--ease)}
+.wm-grip i{width:3px;height:3px;border-radius:50%;background:var(--muted);display:block}
+.wm-bar:hover .wm-grip,.wm-win.active .wm-grip{opacity:1}
+.wm-bar:hover .wm-grip i{background:var(--accent-ink)}
 .wm-icon{display:inline-flex;align-items:center;color:var(--accent-ink);flex:none}
 .wm-icon .ic{width:14px;height:14px}
-.wm-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px/1 var(--f-display);letter-spacing:.01em;color:var(--ink)}
+.wm-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px/1.35 var(--f-display);letter-spacing:.01em;color:var(--ink)}
 .wm-proj-btn{min-height:22px;padding:0 7px;border:1px solid var(--line-2);font:500 10px/1 var(--f-mono);text-transform:uppercase;color:var(--muted)}
 .wm-proj-btn.joined{border-color:var(--green);color:var(--green-ink)}
 .wm-acts{display:inline-flex;align-items:center;gap:2px;flex:none}
@@ -617,7 +640,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 
 /* ---------- motion ---------- */
 @keyframes rise{from{opacity:0;transform:translateY(8px)}}
-@keyframes pop{from{opacity:0;transform:translateY(-6px) scale(.985)}}
+@keyframes pop{from{opacity:.85;transform:translateY(-3px) scale(.99)}}
 :root[data-motion=off] *,:root[data-motion=off] *::before,:root[data-motion=off] *::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}}
 
@@ -700,7 +723,6 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   <symbol id="i-tree" viewBox="0 0 16 16"><path d="M6.5 2h3v3h-3zM8 5v3M3.5 11V8h9v3M2 11h3v3H2zM6.5 11h3v3h-3zM11 11h3v3h-3z"/></symbol>
   <symbol id="i-image" viewBox="0 0 16 16"><path d="M2.5 3h11v10h-11zM2.5 10.5L6 7l3 3 2-2 2.5 2.5"/></symbol>
   <symbol id="i-grid" viewBox="0 0 16 16"><path d="M2.5 2.5H7V7H2.5zM9 2.5h4.5V7H9zM2.5 9H7v4.5H2.5zM9 9h4.5v4.5H9z"/></symbol>
-  <symbol id="i-shape" viewBox="0 0 16 16"><path d="M8 2.5l5.8 10.5H2.2z"/></symbol>
   <symbol id="i-spark" viewBox="0 0 16 16"><path d="M8 2v3.2M8 10.8V14M2 8h3.2M10.8 8H14M3.8 3.8L6 6M10 10l2.2 2.2M12.2 3.8L10 6M6 10l-2.2 2.2"/></symbol>
   <symbol id="i-sidebar" viewBox="0 0 16 16"><path d="M2 2.5h12v11H2zM6 2.5v11"/></symbol>
   <symbol id="i-history" viewBox="0 0 16 16"><path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 0 0 0-11zM8 5v3l2.2 1.4"/></symbol>
@@ -815,6 +837,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <button type="button" role="tab" data-tab="chat" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Model &amp; Omni</span></button>
     <button type="button" role="tab" data-tab="voice" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Voice I/O</span></button>
     <button type="button" role="tab" data-tab="look" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-theme"/></svg><span>Appearance</span></button>
+    <button type="button" role="tab" data-tab="api" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg><span>API</span></button>
     <button type="button" role="tab" data-tab="system" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>System</span></button>
   </div>
   <div class="pane" data-pane="chat" role="tabpanel">
@@ -925,6 +948,10 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <label class="check"><input type="checkbox" id="prefEnter"><span>Enter sends the message<small>When off, Enter adds a new line and Ctrl+Enter sends.</small></span></label>
     <p class="hint">Appearance changes apply straight away and are remembered on this device.</p>
   </div>
+  <div class="pane" data-pane="api" role="tabpanel" hidden>
+    <h3>API &amp; Connections</h3>
+    <div id="apiSettingsPane"><p class="hint">Loading&hellip;</p></div>
+  </div>
   <div class="pane" data-pane="system" role="tabpanel" hidden>
     <h3>System</h3>
     <p class="hint" id="systemHint">Loading&hellip;</p>
@@ -958,7 +985,7 @@ const EMBED_CHAT_ID = (URL_PARAMS.get('chat') || '').trim();
 const EMBED_PROJECT = (URL_PARAMS.get('project') || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g,'').slice(0,24);
 if (IS_EMBED) document.documentElement.classList.add('embed');
 const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:false, panel:null, stream:null,
-  chats:[], pinned:true, epoch:0, context:{used:0, max:Number(chatConfig.context_tokens) || 0, estimate:false},
+  chats:[], team:null, pendingProjectId:'', pinned:true, epoch:0, context:{used:0, max:Number(chatConfig.context_tokens) || 0, estimate:false},
   telemetry:{tps:null, tokens:0, ttftMs:0, cachePct:null, cacheCached:0, cacheEval:0},
   liveModel:chatConfig.default_model || '', online:true, settingsTab:'',
   project:{room:'', autoSync:true, peers:new Map(), notes:[]},
@@ -966,7 +993,7 @@ const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:
 const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', colors:'helix.colors', font:'helix.font', research:'helix.useResearch',
   voice:'helix.voice', rate:'helix.voiceRate', autoSpeak:'helix.autoSpeak', autoSendVoice:'helix.autoSendVoice',
   thinking:'helix.thinking', tools:'helix.tools', webSearch:'helix.webSearch', motion:'helix.motion', enterSends:'helix.enterSends', nav:'helix.nav',
-  omniControls:'helix.omniControls'};
+  projects:'helix.projects', omniControls:'helix.omniControls'};
 const OMNI_DEFAULTS = {
   text_top_p:0.95, text_min_p:0.05, text_max_tokens:'', context_4m_top_k:512,
   image_temperature:0.70, image_guidance:4.5, image_steps:8, image_size:64, image_seed:'',
@@ -1343,6 +1370,8 @@ function expireSession() {
   resetChat();
   if (state.undoDelete) {clearTimeout(state.undoDelete.timer); state.undoDelete = null;}
   state.chats = [];
+  state.team = null;
+  state.pendingProjectId = '';
   syncIdentity();
 }
 // The sign-in ran out, or was ended somewhere else. Only the session goes:
@@ -1355,6 +1384,7 @@ function sessionEnded() {
   state.identity = null;
   stored('helix.session',null);
   state.chats = [];
+  state.team = null;
   state.accountNotice = 'Your sign-in ended. Sign in again to carry on: your conversation is still here.';
   syncIdentity();
   openPanel('Account');
@@ -1381,6 +1411,7 @@ function setIdentity(me) {
   state.online = true;
   syncIdentity();
   refreshChats();
+  refreshTeamSidebar();
   refreshLiveModel();
 }
 function syncIdentity() {
@@ -2417,7 +2448,8 @@ function addUserTurn(text, names, at, images) {
   return shell;
 }
 function toolLabel(name) {
-  return String(name || 'tool').replace(/^harness_/,'').replace(/_/g,' ');
+  const short = String(name || 'tool').replace(/^harness_/,'');
+  return (typeof TOOL_WORDS === 'object' && TOOL_WORDS[short]?.[0]) || short.replace(/_/g,' ');
 }
 function toolSummary(args) {
   if (args == null) return '';
@@ -3200,7 +3232,13 @@ async function send(event, replay) {
       let info;
       try {info = JSON.parse(data);} catch {return;}
       if (!info || typeof info !== 'object') return;
-      if (info.chat_id && state.epoch === epoch) state.chat = info.chat_id;
+      if (info.chat_id && state.epoch === epoch) {
+        state.chat = info.chat_id;
+        if (state.pendingProjectId) {
+          assignChatToProject(info.chat_id,state.pendingProjectId,true);
+          state.pendingProjectId = '';
+        }
+      }
       if (name === 'start') {
         // The name Stop gives the server for this reply.
         if (typeof info.stream === 'string') stream.id = info.stream;
@@ -3348,14 +3386,175 @@ function chatTitle(chat) {
   const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment|Audio|Video):[^\]]*\]?/g,'').trim();
   return clean || 'Untitled chat';
 }
+function readProjectsStore() {
+  let raw = null;
+  try {if (prefs.projects) raw = JSON.parse(prefs.projects);} catch {raw = null;}
+  const folders = Array.isArray(raw?.folders) ? raw.folders.filter(f => f && typeof f.id === 'string' && typeof f.name === 'string' && f.name.trim()).map(f => ({
+    id:f.id,
+    name:f.name.trim().slice(0,40),
+    open:f.open !== false,
+    chats:Array.isArray(f.chats) ? [...new Set(f.chats.map(String).filter(Boolean))] : []
+  })) : [];
+  const teamOpen = raw && raw.teamOpen && typeof raw.teamOpen === 'object' ? {...raw.teamOpen} : {};
+  return {folders,teamOpen};
+}
+function writeProjectsStore(store) {
+  prefs.projects = JSON.stringify({folders:store.folders,teamOpen:store.teamOpen});
+  savePrefs();
+}
+function promptNewProjectFolder(initialChatId) {
+  const input = window.prompt('New project folder name (e.g. Launch, Research, App):','');
+  if (input === null) return null;
+  const name = input.trim().slice(0,40);
+  if (!name) return null;
+  const store = readProjectsStore();
+  let folder = store.folders.find(f => f.name.toLowerCase() === name.toLowerCase());
+  if (!folder) {
+    folder = {id:'proj-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,5),name,open:true,chats:[]};
+    store.folders.push(folder);
+  } else folder.open = true;
+  if (initialChatId) {
+    for (const f of store.folders) f.chats = f.chats.filter(id => id !== initialChatId);
+    folder.chats.push(initialChatId);
+  }
+  writeProjectsStore(store);
+  renderChats();
+  feedback('Project "' + folder.name + '" ready.');
+  return folder;
+}
+function assignChatToProject(chatId, folderId, quiet) {
+  if (!chatId) return;
+  const store = readProjectsStore();
+  for (const f of store.folders) f.chats = f.chats.filter(id => id !== chatId);
+  const target = folderId ? store.folders.find(f => f.id === folderId) : null;
+  if (target) {
+    target.chats.push(chatId);
+    target.open = true;
+  }
+  writeProjectsStore(store);
+  renderChats();
+  if (!quiet) feedback(target ? 'Moved chat to "' + target.name + '".' : 'Removed chat from project.');
+}
+function removeProjectFolder(folderId) {
+  const store = readProjectsStore();
+  const target = store.folders.find(f => f.id === folderId);
+  if (!target) return;
+  store.folders = store.folders.filter(f => f.id !== folderId);
+  writeProjectsStore(store);
+  if (state.pendingProjectId === folderId) state.pendingProjectId = '';
+  renderChats();
+  feedback('Removed project folder "' + target.name + '" (its chats remain in history).');
+}
+function promptAssignChat(chat) {
+  const store = readProjectsStore();
+  const cur = store.folders.find(f => f.chats.includes(chat.chat_id));
+  const hint = store.folders.length ? '\nExisting projects: ' + store.folders.map(f => f.name).join(', ') : '';
+  const val = window.prompt('Move chat to project folder (type a name, or leave blank to unfile):' + hint,cur ? cur.name : '');
+  if (val === null) return;
+  const clean = val.trim().slice(0,40);
+  if (!clean) {assignChatToProject(chat.chat_id,''); return;}
+  let target = store.folders.find(f => f.name.toLowerCase() === clean.toLowerCase());
+  if (!target) {
+    target = {id:'proj-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,5),name:clean,open:true,chats:[]};
+    store.folders.push(target);
+    writeProjectsStore(store);
+  }
+  assignChatToProject(chat.chat_id,target.id);
+}
+function startProjectChat(folder) {
+  const wasBusy = Boolean(state.stream);
+  state.opening++;
+  resetChat();
+  state.pendingProjectId = folder.id;
+  if (wasBusy) feedback(STOPPED_ON_LEAVING);
+  else feedback('New chat in project "' + folder.name + '". Send a message to save it here.');
+  if (narrow.matches) setNav(false);
+  $('input').focus();
+}
+function parseTeamChatTitle(chat) {
+  if (!chat || typeof chat !== 'object') return null;
+  if (chat.team || chat.team_name) {
+    const team = String(chat.team || chat.team_name).trim();
+    const member = String(chat.member || chat.agent || chatTitle(chat)).trim();
+    if (team) return {team,member:member || 'Agent'};
+  }
+  const t = chatTitle(chat);
+  let m = /^\[Team(?::|\s+)([^\]]{1,48})\]\s*(.*)$/i.exec(t);
+  if (m) return {team:m[1].trim(),member:(m[2] || '').trim() || 'Session'};
+  m = /^Team\s*:\s*([^—–\-:|/]{1,48})\s*[—–\-:|/]\s*(.+)$/i.exec(t);
+  if (m) return {team:m[1].trim(),member:m[2].trim()};
+  m = /^Team\s+([A-Za-z0-9][A-Za-z0-9 _-]{0,36})\s*:\s*(.+)$/i.exec(t);
+  if (m) return {team:m[1].trim(),member:m[2].trim()};
+  m = /^team:([a-z0-9_-]{1,36})\/(.+)$/i.exec(t);
+  if (m) return {team:m[1].trim(),member:m[2].trim()};
+  m = /^Agent\s*\(([^)]{1,40})\)\s*:\s*(.+)$/i.exec(t);
+  if (m) return {team:m[1].trim(),member:m[2].trim()};
+  return null;
+}
+async function refreshTeamSidebar() {
+  if (!state.identity || state.stale) {state.team = null; return;}
+  try {
+    const data = await api('/api/team');
+    if (data && typeof data === 'object') {
+      const rawSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const sessions = rawSessions.map(s => (typeof s === 'string' ? {name:s,role:'',unread:0} : {
+        name:String(s?.name || s?.id || 'Agent'),
+        role:String(s?.role || s?.specialty || ''),
+        unread:Number(s?.unread) || 0
+      })).filter(s => s.name);
+      state.team = {name:String(data.name || 'Team').trim() || 'Team',topology:String(data.topology || ''),sessions};
+      renderChats();
+    }
+  } catch {}
+}
 async function refreshChats() {
-  if (!state.identity) {state.chats = []; renderChats(); return;}
+  if (!state.identity) {state.chats = []; state.team = null; renderChats(); return;}
   try {
     const {chats} = await api('/api/chats?limit=100');
     state.chats = Array.isArray(chats) ? chats : [];
     if (state.undoDelete) state.chats = state.chats.filter(chat => chat.chat_id !== state.undoDelete.chat.chat_id);
   } catch {}
   renderChats();
+  refreshTeamSidebar();
+}
+function makeChatItem(chat, labelOverride, folderId) {
+  const fullTitle = chatTitle(chat);
+  const shown = labelOverride || fullTitle;
+  const item = node(document,'div',null,'chat-item');
+  item.draggable = true;
+  item.dataset.chatId = chat.chat_id;
+  item.ondragstart = event => {
+    try {event.dataTransfer.setData('text/helix-chat',chat.chat_id); event.dataTransfer.effectAllowed = 'move';} catch {}
+  };
+  const open = node(document,'button',null,'chat-open');
+  open.type = 'button';
+  open.title = fullTitle;
+  open.append(icon('chat'),node(document,'span',shown,'chat-title'));
+  if (chat.chat_id === state.chat) open.setAttribute('aria-current','true');
+  open.onclick = () => openChat(chat.chat_id);
+  open.onkeydown = event => {if (event.key === 'Delete') {event.preventDefault(); softDeleteChat(chat);}};
+  const proj = node(document,'button',null,'chat-proj');
+  proj.type = 'button';
+  proj.tabIndex = -1;
+  proj.append(icon('grid'));
+  proj.title = folderId ? 'Move or remove from project' : 'Move to project folder';
+  proj.setAttribute('aria-label',(folderId ? 'Change project for ' : 'Move to project: ') + fullTitle);
+  proj.onclick = () => promptAssignChat(chat);
+  const pop = node(document,'button',null,'chat-pop');
+  pop.type = 'button';
+  pop.tabIndex = -1;
+  pop.append(icon('win'));
+  pop.title = 'Open in floating window';
+  pop.setAttribute('aria-label','Open ' + fullTitle + ' in floating window');
+  pop.onclick = () => openChatWindow(chat.chat_id,fullTitle);
+  const remove = node(document,'button',null,'chat-del');
+  remove.type = 'button';
+  remove.tabIndex = -1;
+  remove.append(icon('x'));
+  remove.setAttribute('aria-label','Delete ' + fullTitle);
+  remove.onclick = () => softDeleteChat(chat);
+  item.append(open,proj,pop,remove);
+  return item;
 }
 function renderChats() {
   const box = $('chatList');
@@ -3371,42 +3570,176 @@ function renderChats() {
     row.append(document.createTextNode('Chat deleted. '),undo);
     box.append(row);
   }
-  if (!rows.length) {
-    if (!state.undoDelete) box.append(node(document,'p',!state.identity ? 'Sign in to see your chats.' : query ? 'No chats match.' : 'Your chats will appear here.','hint'));
+  if (!state.identity) {
+    if (!state.undoDelete) box.append(node(document,'p','Sign in to see your chats.','hint'));
+    return;
+  }
+  const store = readProjectsStore();
+  const rowById = new Map(rows.map(c => [c.chat_id,c]));
+  const filedIds = new Set();
+  for (const f of store.folders) for (const cid of f.chats) filedIds.add(cid);
+
+  // 1. Codex-style collapsible Projects folders
+  const projHead = node(document,'div',null,'side-sec-head');
+  projHead.append(icon('grid'),node(document,'span','Projects'));
+  const newProjBtn = node(document,'button',null,'side-mini-btn');
+  newProjBtn.type = 'button';
+  newProjBtn.append(icon('plus'),node(document,'span','New'));
+  newProjBtn.title = 'Create a new project folder';
+  newProjBtn.onclick = () => promptNewProjectFolder('');
+  projHead.append(newProjBtn);
+  box.append(projHead);
+
+  let renderedProjects = 0;
+  for (const folder of store.folders) {
+    const folderChats = folder.chats.map(id => rowById.get(id)).filter(Boolean);
+    const nameMatch = !query || folder.name.toLowerCase().includes(query);
+    if (query && !nameMatch && !folderChats.length) continue;
+    renderedProjects++;
+    const isOpen = query ? true : folder.open !== false;
+    const wrap = node(document,'div',null,'side-folder' + (isOpen ? ' open' : ''));
+    wrap.dataset.projectId = folder.id;
+    wrap.ondragover = event => {
+      if (event.dataTransfer && event.dataTransfer.types.includes('text/helix-chat')) {
+        event.preventDefault();
+        wrap.classList.add('drop-hot');
+      }
+    };
+    wrap.ondragleave = event => {if (!wrap.contains(event.relatedTarget)) wrap.classList.remove('drop-hot');};
+    wrap.ondrop = event => {
+      wrap.classList.remove('drop-hot');
+      const cid = event.dataTransfer?.getData('text/helix-chat');
+      if (cid) {event.preventDefault(); event.stopPropagation(); assignChatToProject(cid,folder.id);}
+    };
+    const head = node(document,'div',null,'side-folder-head');
+    const toggle = node(document,'button',null,'side-folder-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded',String(isOpen));
+    const chev = icon('chev');
+    chev.classList.add('chev');
+    toggle.append(chev,icon('grid'),node(document,'span',folder.name,'side-folder-name'),node(document,'span',String(folderChats.length),'side-folder-cnt'));
+    toggle.onclick = () => {
+      const next = !wrap.classList.contains('open');
+      wrap.classList.toggle('open',next);
+      toggle.setAttribute('aria-expanded',String(next));
+      if (!query) {
+        const s = readProjectsStore();
+        const found = s.folders.find(x => x.id === folder.id);
+        if (found) {found.open = next; writeProjectsStore(s);}
+      }
+    };
+    const acts = node(document,'span',null,'side-folder-acts');
+    const addBtn = node(document,'button');
+    addBtn.type = 'button';
+    addBtn.title = 'New chat in ' + folder.name;
+    addBtn.setAttribute('aria-label','New chat in ' + folder.name);
+    addBtn.append(icon('plus'));
+    addBtn.onclick = () => startProjectChat(folder);
+    const delBtn = node(document,'button');
+    delBtn.type = 'button';
+    delBtn.title = 'Remove project folder (keeps chats)';
+    delBtn.setAttribute('aria-label','Remove project folder ' + folder.name);
+    delBtn.append(icon('x'));
+    delBtn.onclick = () => removeProjectFolder(folder.id);
+    acts.append(addBtn,delBtn);
+    head.append(toggle,acts);
+    const body = node(document,'div',null,'side-folder-body');
+    if (folderChats.length) {
+      for (const chat of folderChats) body.append(makeChatItem(chat,'',folder.id));
+    } else {
+      body.append(node(document,'p','Drop a chat here or click +','hint'));
+    }
+    wrap.append(head,body);
+    box.append(wrap);
+  }
+
+  // 2. Group multi-agent / Team chats + live /api/team sessions into single expandable rows
+  const teamGroups = new Map();
+  const teamChatIds = new Set();
+  for (const chat of rows) {
+    if (filedIds.has(chat.chat_id)) continue;
+    const parsed = parseTeamChatTitle(chat);
+    if (!parsed) continue;
+    const key = parsed.team.toLowerCase();
+    if (!teamGroups.has(key)) teamGroups.set(key,{key,name:parsed.team,chats:[],live:[]});
+    teamGroups.get(key).chats.push({chat,member:parsed.member});
+    teamChatIds.add(chat.chat_id);
+  }
+  if (state.team && Array.isArray(state.team.sessions) && (state.team.sessions.length > 1 || teamGroups.has((state.team.name || 'team').toLowerCase()))) {
+    const liveName = state.team.name || 'Team';
+    const matchingLive = state.team.sessions.filter(s => !query || liveName.toLowerCase().includes(query) || s.name.toLowerCase().includes(query) || s.role.toLowerCase().includes(query));
+    if (matchingLive.length) {
+      const key = liveName.toLowerCase();
+      if (!teamGroups.has(key)) teamGroups.set(key,{key,name:liveName,chats:[],live:[]});
+      teamGroups.get(key).live.push(...matchingLive);
+    }
+  }
+  if (teamGroups.size) {
+    const teamHead = node(document,'div',null,'side-sec-head');
+    teamHead.append(icon('tree'),node(document,'span','Teams'));
+    box.append(teamHead);
+    for (const grp of teamGroups.values()) {
+      const total = grp.chats.length + grp.live.length;
+      const isOpen = query ? true : Boolean(store.teamOpen[grp.key]);
+      const wrap = node(document,'div',null,'side-team' + (isOpen ? ' open' : ''));
+      const head = node(document,'button',null,'side-team-head');
+      head.type = 'button';
+      head.setAttribute('aria-expanded',String(isOpen));
+      const chev = icon('chev');
+      chev.classList.add('chev');
+      const teamLabel = /^team$/i.test(grp.name) ? 'Active team' : 'Team: ' + grp.name;
+      head.append(chev,icon('tree'),node(document,'span',teamLabel,'side-team-name'),node(document,'span','(' + total + ')','side-team-cnt'));
+      head.onclick = () => {
+        const next = !wrap.classList.contains('open');
+        wrap.classList.toggle('open',next);
+        head.setAttribute('aria-expanded',String(next));
+        if (!query) {
+          const s = readProjectsStore();
+          s.teamOpen[grp.key] = next;
+          writeProjectsStore(s);
+        }
+      };
+      const body = node(document,'div',null,'side-team-body');
+      for (const entry of grp.chats) body.append(makeChatItem(entry.chat,entry.member,''));
+      for (const sess of grp.live) {
+        const btn = node(document,'button',null,'team-sub-btn');
+        btn.type = 'button';
+        btn.title = 'Open ' + sess.name + ' in Team studio';
+        btn.append(icon('users'),node(document,'span',sess.name,'sub-nm'));
+        const meta = [sess.role,sess.unread ? sess.unread + ' new' : ''].filter(Boolean).join(' · ');
+        if (meta) btn.append(node(document,'span',meta,'sub-role'));
+        btn.onclick = () => openPanel('Team studio');
+        body.append(btn);
+      }
+      wrap.append(head,body);
+      box.append(wrap);
+    }
+  }
+
+  // 3. Remaining unfiled individual chats grouped by recency
+  const loose = rows.filter(chat => !filedIds.has(chat.chat_id) && !teamChatIds.has(chat.chat_id));
+  box.ondragover = event => {
+    if (event.dataTransfer && event.dataTransfer.types.includes('text/helix-chat')) event.preventDefault();
+  };
+  box.ondrop = event => {
+    const cid = event.dataTransfer?.getData('text/helix-chat');
+    if (cid && !event.target.closest('.side-folder')) {
+      event.preventDefault();
+      if (filedIds.has(cid)) assignChatToProject(cid,'');
+    }
+  };
+  if (!loose.length && !renderedProjects && !teamGroups.size) {
+    if (!state.undoDelete) box.append(node(document,'p',query ? 'No chats match.' : 'Your chats will appear here.','hint'));
     return;
   }
   let group = null;
-  for (const chat of rows) {
+  for (const chat of loose) {
     const label = dayGroup(chat.updated_at ?? chat.started_at);
     if (label !== group) {
       group = label;
       if (label) box.append(node(document,'p',label,'day'));
     }
-    const title = chatTitle(chat);
-    const item = node(document,'div',null,'chat-item');
-    const open = node(document,'button',null,'chat-open');
-    open.type = 'button';
-    open.title = title;
-    open.append(icon('chat'),node(document,'span',title,'chat-title'));
-    if (chat.chat_id === state.chat) open.setAttribute('aria-current','true');
-    open.onclick = () => openChat(chat.chat_id);
-    // The delete control is out of the Tab order; Delete on the row deletes it.
-    open.onkeydown = event => {if (event.key === 'Delete') {event.preventDefault(); softDeleteChat(chat);}};
-    const pop = node(document,'button',null,'chat-pop');
-    pop.type = 'button';
-    pop.tabIndex = -1;
-    pop.append(icon('win'));
-    pop.title = 'Open in floating window';
-    pop.setAttribute('aria-label','Open ' + title + ' in floating window');
-    pop.onclick = () => openChatWindow(chat.chat_id,title);
-    const remove = node(document,'button',null,'chat-del');
-    remove.type = 'button';
-    remove.tabIndex = -1;
-    remove.append(icon('x'));
-    remove.setAttribute('aria-label','Delete ' + title);
-    remove.onclick = () => softDeleteChat(chat);
-    item.append(open,pop,remove);
-    box.append(item);
+    box.append(makeChatItem(chat,'',''));
   }
 }
 // Deleting a chat is undoable: the row goes at once and the server delete is
@@ -3445,6 +3778,7 @@ const STOPPED_ON_LEAVING = 'The reply HELIX was still writing has been stopped.'
 async function openChat(id) {
   // Only the newest click is shown, however the answers arrive.
   const ticket = ++state.opening;
+  state.pendingProjectId = '';
   try {
     const {chat} = await api('/api/chats',{op:'get',chat_id:id});
     if (ticket !== state.opening) return false;
@@ -3464,6 +3798,14 @@ async function deleteChat(id) {
   try {
     await api('/api/chats',{op:'delete',chat_id:id});
     state.chats = state.chats.filter(chat => chat.chat_id !== id);
+    const store = readProjectsStore();
+    let changed = false;
+    for (const f of store.folders) {
+      const before = f.chats.length;
+      f.chats = f.chats.filter(cid => cid !== id);
+      if (f.chats.length !== before) changed = true;
+    }
+    if (changed) writeProjectsStore(store);
     if (state.chat === id) resetChat();
     else renderChats();
     return true;
@@ -3472,6 +3814,7 @@ async function deleteChat(id) {
 function newChat() {
   const wasBusy = Boolean(state.stream);
   state.opening++;
+  state.pendingProjectId = '';
   resetChat();
   if (wasBusy) feedback(STOPPED_ON_LEAVING);
   if (narrow.matches) setNav(false);
@@ -3622,6 +3965,16 @@ function switchThemeCommand(arg) {
   const label = (THEMES.find(([id]) => id === nextId) || [nextId,nextId])[1];
   feedback('Theme switched to ' + label + '.');
 }
+function runGenerationCommand(cmd, prefix, arg) {
+  const clean = String(arg || '').trim();
+  if (!clean) {
+    setDraft(cmd + ' ');
+    feedback('Add a prompt after ' + cmd + ' and press Enter.');
+    return;
+  }
+  setDraft(prefix + clean,false);
+  $('compose').requestSubmit();
+}
 // [command, what it does, operator only, takes no arguments, icon, local client handler]
 // Backend commands send to the server; local commands execute UI/workspace actions immediately.
 const COMMANDS = [
@@ -3631,6 +3984,20 @@ const COMMANDS = [
   ['/compact','Archive context to memory and trim notes',false,true,'layers'],
   ['/export','Download this conversation as Markdown',false,true,'download',() => exportChat()],
   ['/attach','Attach images, audio, video, text or code',false,true,'clip',() => $('files').click()],
+  ['/imagine','Generate a picture inline in chat',false,false,'image',arg => runGenerationCommand('/imagine','Generate an image using your generate_image tool: ',arg)],
+  ['/video','Generate an animated video clip in chat',false,false,'video',arg => runGenerationCommand('/video','Generate a short animated video using your generate_video tool: ',arg)],
+  ['/music','Compose stereo music inline in chat',false,false,'music',arg => runGenerationCommand('/music','Compose music using your generate_music tool: ',arg)],
+  ['/speak','Speak text aloud or read the latest reply',false,false,'speak',arg => {
+    const clean = String(arg || '').trim();
+    if (!clean) speakLatestReply();
+    else if (features.tools && wantsTools()) runGenerationCommand('/speak','Speak this text aloud using your speak tool: ',clean);
+    else speakReply(clean,null);
+  }],
+  ['/omni','Multi-modal Omni generation, or open Omni tuning',false,false,'cpu',arg => {
+    const clean = String(arg || '').trim();
+    if (!clean) openSettingsTab('chat');
+    else runGenerationCommand('/omni','Generate multi-modal Omni media (picture, video, music or voice as requested) using your omni_generate tool: ',clean);
+  }],
   ['/search','Search the web through SearXNG',false,false,'search'],
   ['/think','Toggle Thinking mode (on / off)',false,true,'spark',arg => {
     if (!features.thinking) {feedback('Thinking toggle is not enabled on this server.'); return;}
@@ -3651,7 +4018,6 @@ const COMMANDS = [
     feedback('Chat tools turned ' + (on ? 'on.' : 'off.'));
   }],
   ['/theme','Switch theme (dark, light, desert, forest)',false,true,'theme',switchThemeCommand],
-  ['/speak','Read the latest reply aloud',false,true,'speak',speakLatestReply],
   ['/find','Open command palette search',false,true,'search',() => openPalette()],
   ['/history','Show or hide the chat history sidebar',false,true,'history',() => setNav(!navOpen())],
   ['/window','Open a new draggable floating chat window',false,true,'win',arg => openChatWindow('',arg || '')],
@@ -3665,23 +4031,15 @@ const COMMANDS = [
   ['/chats','Open saved chat history manager',false,true,'chat',() => openPanel(state.identity ? 'Chats' : 'Account')],
   ['/studio','Open Multi-Agent Team Studio',false,true,'users',() => openPanel(state.identity ? 'Team studio' : 'Account')],
   ['/team','Manage multi-agent teams, sessions, channels & tasks',true,false,'users'],
-  ['/media','Open Image/Video Lab & Listen & Watch',false,true,'image',() => openPanel(state.identity ? 'Image/Video lab' : 'Account')],
-  ['/geometry','Open Geometry Lab',false,true,'shape',() => openPanel(state.identity ? 'Geometry lab' : 'Account')],
-  ['/omni','Open Model & Omni brain tuning',false,true,'cpu',() => openSettingsTab('chat')],
   ['/voice','Open Voice I/O settings',false,true,'speak',() => openSettingsTab('voice')],
+  ['/api','Open API & OpenAI endpoint details in Settings',false,true,'key',() => openSettingsTab('api')],
   ['/settings','Open Settings',false,true,'gear',() => openSettingsTab('')],
   ['/health','Open live Status & diagnostics panel',false,true,'pulse',() => openPanel(state.identity ? 'Status' : 'Account')],
   ['/status','Show loaded server engines in chat',false,true,'pulse'],
   ['/bench','Time how fast this server answers',false,true,'pulse'],
-  ['/research','Open Research notebook & autonomous runs',false,true,'book',() => openPanel(state.identity ? 'Research' : 'Account')],
   ['/explore','Research a topic from public sources',true,false,'book'],
   ['/learn','Research a topic, or run a numbers study',true,false,'layers'],
-  ['/learning','Open Learning, policies & adapters panel',false,true,'layers',() => openPanel(state.identity ? 'Learning' : 'Account')],
   ['/memory','Inspect or propose memory scoring policy',true,false,'db'],
-  ['/memories','Open Memory notes & recall panel',false,true,'db',() => openPanel(state.identity ? 'Memory' : 'Account')],
-  ['/hierarchy','Open Hierarchy & background workers panel',false,true,'tree',() => openPanel(state.identity ? 'Hierarchy' : 'Account')],
-  ['/extensions','Open Agent Extensions dashboards',false,true,'grid',() => openPanel(state.identity ? 'Extensions' : 'Account')],
-  ['/access','Open API access & OpenAI endpoint info',false,true,'key',() => openPanel(state.identity ? 'API access' : 'Account')],
   ['/goals','Create, list or advance long-term goals',false,false,'spark'],
   ['/note','Leave or list sticky notes',false,false,'book'],
   ['/mail','Messages between HELIX instances',false,false,'chat'],
@@ -3779,19 +4137,10 @@ function commandKey(event) {
 
 /* ---------- panels ---------- */
 const panels = {
-  'Chats': {icon:'chat',view:'chatsView',load:loadChats,find:'history conversations'},
-  'Status': {icon:'pulse',load:loadStatus,find:'health model speed busy idle omni'},
-  'Research': {icon:'book',view:'researchView',load:loadResearch,find:'notebook topics study'},
-  'Memory': {icon:'db',id:'panel-memory',load:loadMemory,find:'notes remember recall forget'},
-  'Learning': {icon:'layers',id:'panel-organism',load:loadLearning,find:'policy adapters fine-tuning habits'},
-  'Tools': {icon:'tool',load:loadTools,find:'search browse run capabilities'},
   'Team studio': {icon:'users',url:'/team',find:'agents multi-agent teams flat hierarchy hybrid channels messages tasks studio'},
-  'Hierarchy': {icon:'tree',load:loadTeam,find:'agents team workers boss autonomy background work assignments'},
-  'Image/Video lab': {icon:'image',view:'mediaView',load:loadMedia,find:'omni studio comfyui pictures video music voice workflows media'},
-  'Extensions': {icon:'grid',view:'extensionsView',load:loadAgentExtensions,find:'dashboards cards'},
-  'Geometry lab': {icon:'shape',url:'/geometry',find:'cube rings'},
-  'API access': {icon:'key',load:loadAccess,find:'benchmarks openai endpoint connect apps key address'},
-  'Settings': {icon:'gear',view:'settingsView',load:loadSettings,find:'preferences options theme voice omni'},
+  'Settings': {icon:'gear',view:'settingsView',load:loadSettings,find:'preferences options theme color wheel font voice omni api openai key system'},
+  'Status': {icon:'pulse',load:loadStatus,find:'health model speed busy idle omni'},
+  'Chats': {icon:'chat',view:'chatsView',load:loadChats,find:'history conversations'},
   'Account': {icon:'user',view:'accountView',load:loadAccount,find:'sign in password email register'}
 };
 const panelShell = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body class="panel-body"><p id="panelError" role="status"></p><main id="panelContent"></main></body></html>';
@@ -4307,6 +4656,11 @@ function openDesktopWindow(opts) {
   el.setAttribute('role','region');
   el.setAttribute('aria-label',opts.title);
   const bar = node(document,'header',null,'wm-bar');
+  bar.title = 'Drag to move · drag to screen edges to snap · double-click to maximize';
+  const grip = node(document,'span',null,'wm-grip');
+  grip.setAttribute('aria-hidden','true');
+  for (let i = 0; i < 6; i++) grip.append(node(document,'i'));
+  bar.append(grip);
   if (opts.icon) {
     const icWrap = node(document,'span',null,'wm-icon');
     icWrap.append(icon(opts.icon));
@@ -4428,7 +4782,15 @@ function openPanel(name, tab) {
       popoutUrl:spec.url || '',
       sandbox:spec.url ? '' : 'allow-same-origin allow-forms'
     });
-    if (win.panel && !win.panel.signal.aborted) return;
+    if (win.panel && !win.panel.signal.aborted) {
+      const wanted = tab || (name === 'Settings' ? state.settingsTab : '');
+      if (wanted && name === 'Settings') {
+        state.settingsTab = '';
+        const btn = win.panel.doc?.querySelector('[data-tab="' + wanted + '"]');
+        if (btn) btn.click();
+      }
+      return;
+    }
     const p = makePanelContext(name,tab,null,win.id);
     win.panel = p;
     state.panel = p;
@@ -4887,6 +5249,11 @@ const TOOL_WORDS = {
   tool_policy_summary:['Read tool habits','Shows which tool HELIX has learned to reach for, for which kind of request.'],
   frontier:['Heavy maths engines','Optional extra engines for very large factoring and prime proofs; says so plainly when they are not installed.'],
   comfyui:['Images, video and music','Builds and runs the picture, video and music workflows, when those services are set up.'],
+  generate_image:['Generate a picture','Creates a picture from your prompt and renders it right in chat.'],
+  generate_video:['Generate a video','Creates an animated video clip from your prompt and plays it inline.'],
+  generate_music:['Compose music','Synthesizes stereo music from your prompt with an inline audio player.'],
+  speak:['Speak text aloud','Synthesizes spoken audio from text with an inline audio player.'],
+  omni_generate:['Multi-modal Omni generation','Generates picture, video, music and voice together from the linked Omni brain.'],
   coding_bench:['Check code on a task','Runs a coding test in a sandbox to check one solution. It cannot reach the network.'],
   self_improve:['Self-improvement controller','Reads or runs the controller that decides when to try new approaches and when to stick with what works.'],
   mersenne:['Prime number proof','Proves or double-checks a Mersenne prime with its own exact engine.'],
@@ -4906,7 +5273,7 @@ const TOOL_GROUPS = [
   ['Memory',/^memory_/],
   ['Goals',/^goals_/],
   ['Running commands and code',/^(exec|coding_bench)$/],
-  ['Images, video and music',/^comfyui$/],
+  ['Images, video and music',/^(comfyui|generate_image|generate_video|generate_music|speak|omni_generate)$/],
   ['Learning and tuning',/^(tune_|grade$|learned$|adapters$|tool_policy_summary$|self_improve$|learner_artifacts$)/],
   ['Settings',/^setting_/],
   ['Agents and team',/^(instance_|company_|team_)/],
@@ -5769,7 +6136,7 @@ async function loadSettings(p) {
   const operator = state.identity?.role === 'operator';
   if (!operator) for (const part of p.doc.querySelectorAll('[data-tab="system"],[data-pane="system"]')) part.remove();
   const tabs = [...p.doc.querySelectorAll('[data-tab]')], panes = [...p.doc.querySelectorAll('[data-pane]')];
-  let systemLoaded = false;
+  let systemLoaded = false, apiLoaded = false;
   function show(name) {
     for (const tab of tabs) {
       tab.setAttribute('aria-selected',String(tab.dataset.tab === name));
@@ -5777,6 +6144,15 @@ async function loadSettings(p) {
     }
     for (const pane of panes) pane.hidden = pane.dataset.pane !== name;
     p.notice('');
+    if (name === 'api' && !apiLoaded) {
+      apiLoaded = true;
+      const box = p.get('apiSettingsPane');
+      box.replaceChildren();
+      loadAccess({doc:p.doc,main:box,api:p.api,signal:p.signal,notice:p.notice}).catch(error => {
+        apiLoaded = false;
+        box.replaceChildren(node(p.doc,'p',error.message || 'Could not load API details.','hint'));
+      });
+    }
     if (name === 'system' && !systemLoaded) {
       systemLoaded = true;
       loadSystemSettings(p).catch(error => {systemLoaded = false; p.get('systemHint').textContent = error.message;});
@@ -5791,10 +6167,10 @@ async function loadSettings(p) {
       show(next.dataset.tab);
     };
   });
-  if (state.settingsTab) {
-    const wanted = state.settingsTab;
+  const wantedTab = p.tab || state.settingsTab;
+  if (wantedTab) {
     state.settingsTab = '';
-    if (tabs.some(tab => tab.dataset.tab === wanted)) show(wanted);
+    if (tabs.some(tab => tab.dataset.tab === wantedTab)) show(wantedTab);
   }
   // Chat and Voice apply the moment a control changes, with a small "Saved" flash.
   const field = control => control.closest('label');
@@ -6320,8 +6696,10 @@ function paletteItems() {
   const items = [];
   const add = (name,kind,run,extra,ic) => items.push({name,kind,run,ic,find:(name + ' ' + kind + ' ' + (extra || '')).toLowerCase()});
   add('New chat','Action',newChat,'','plus');
+  add('New project folder','Action',() => promptNewProjectFolder(''),'folder organize group chats sidebar','grid');
   if (useDesktopWM()) add('New chat window','Action',() => openChatWindow('',''),'floating frame parallel multi window','win');
   add(state.project.room ? 'Joint project (#' + state.project.room + ')' : 'Join a joint project room','Action',promptJoinProject,'collaborate communicate sibling chat windows','users');
+  add('API & connections','Action',() => openSettingsTab('api'),'openai endpoint base url key benchmark','key');
   if (state.busy) add('Stop generating','Action',stopStream,'','stop');
   add('Export this chat','Action',exportChat,'save download markdown file copy conversation','download');
   add(navOpen() ? 'Hide chat history' : 'Show chat history','Action',() => setNav(!navOpen()),'sidebar','sidebar');
@@ -6649,10 +7027,10 @@ async function boot() {
   wirePopup('composeMenu','plusBtn');
   wireCommandsPopup();
   const MENU_GROUPS = [
-    ['Workspace', ['Team studio','Settings','Status'], false],
+    ['Workspace', ['Team studio'], false],
+    ['System', ['Settings','Status'], false],
     ['History', ['Chats'], true]
   ];
-  const ADVANCED_PANELS = ['Memory','Research','Learning','Tools','Hierarchy','Extensions','API access','Geometry lab'];
   const menuBox = $('menuItems') || $('menu');
   const addMenuPanelBtn = (parent, name, sidebarOnly) => {
     const spec = panels[name];
@@ -6671,15 +7049,6 @@ async function boot() {
     menuBox.append(head);
     for (const name of names) addMenuPanelBtn(menuBox,name,sidebarOnly);
   }
-  const adv = node(document,'details',null,'menu-adv');
-  adv.id = 'menuAdvanced';
-  const advSum = node(document,'summary');
-  const advChev = icon('chev');
-  advChev.classList.add('chev');
-  advSum.append(icon('layers'),node(document,'span','Advanced'),advChev);
-  adv.append(advSum);
-  for (const name of ADVANCED_PANELS) addMenuPanelBtn(adv,name,false);
-  menuBox.append(adv);
   $('compose').onsubmit = send;
   $('stop').onclick = stopStream;
   $('input').oninput = () => {growInput(); syncComposer(); suggestCommands(); if (!$('feedback').hidden) feedback('');};

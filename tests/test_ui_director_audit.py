@@ -43,20 +43,25 @@ def test_sidebar_is_strictly_chat_history_only_and_menu_owns_everything_else() -
     assert 'id="exportChatBtn"' in menu_html
     assert 'id="mobilePaletteBtn"' in menu_html
 
-    # Top-level MENU_GROUPS stays ultra-clean (Team studio, Settings, Status, Chats); power-user panels tuck under ADVANCED_PANELS; Image/Video lab removed from #menu
+    # Ultra-clean #menu & panels: ONLY Team studio, Settings, Status, Chats (+ Account), zero clutter tabs or #menuAdvanced
     panel_block = js_part.split("const panels = {", 1)[1].split("};", 1)[0]
     panel_names = re.findall(r"^\s*'([^']+)':\s*\{", panel_block, re.M)
-    assert "Team studio" in panel_names
+    assert set(panel_names) == {"Team studio", "Settings", "Status", "Chats", "Account"}
     assert "url:'/team'" in panel_block
     menu_block = js_part.split("const MENU_GROUPS = [", 1)[1].split("];", 1)[0]
-    adv_block = js_part.split("const ADVANCED_PANELS = [", 1)[1].split("];", 1)[0]
-    top_menu_names = set(re.findall(r"'([^']+)'", menu_block))
-    adv_menu_names = set(re.findall(r"'([^']+)'", adv_block))
-    assert "Image/Video lab" not in top_menu_names and "Image/Video lab" not in adv_menu_names
-    assert "Geometry lab" not in top_menu_names and "Geometry lab" in adv_menu_names
-    menu_names = top_menu_names | adv_menu_names
-    unreachable = [name for name in panel_names if name not in ("Account", "Image/Video lab") and name not in menu_names]
-    assert unreachable == [], f"Panels missing from MENU_GROUPS/ADVANCED_PANELS: {unreachable}"
+    menu_names = set(re.findall(r"'([^']+)'", menu_block))
+    assert "ADVANCED_PANELS" not in js_part and "menuAdvanced" not in txt
+    for purged in (
+        "Image/Video lab", "Geometry lab", "Research", "Learning",
+        "Hierarchy", "Extensions", "Tools", "Memory", "API access",
+    ):
+        assert purged not in panel_names, f"Purged clutter panel still in panels: {purged}"
+        assert purged not in menu_names, f"Purged clutter panel still in MENU_GROUPS: {purged}"
+    unreachable = [name for name in panel_names if name != "Account" and name not in menu_names]
+    assert unreachable == [], f"Panels missing from MENU_GROUPS: {unreachable}"
+    # API info lives cleanly inside Settings -> API
+    assert 'data-tab="api"' in html_part and 'id="apiSettingsPane"' in html_part
+    assert "loadAccess({doc:p.doc,main:box" in js_part
 
 
 def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
@@ -181,18 +186,21 @@ def test_user_ui_polish_top_bar_auto_hide_model_pill_composer_labels_and_slash_c
         m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', html_part, re.S)
         assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0)
 
-    # 3. Expanded slash-command catalog (>= 40 wired commands) auto-opens on '/' with local & server commands
+    # 3. Expanded slash-command catalog (>= 40 wired commands) with first-class generation commands & zero purged clutter commands
     ui_cmds = set(re.findall(r"\['(/[a-z0-9_-]+)'", js_part))
     assert len(ui_cmds) >= 40, f"Expected expanded slash catalog (>=40), got {len(ui_cmds)}"
     for expected in (
-        "/help", "/new", "/export", "/attach", "/think", "/web", "/usetools",
-        "/theme", "/speak", "/find", "/history", "/chats", "/studio", "/team",
-        "/media", "/geometry", "/omni", "/voice", "/settings", "/health",
-        "/status", "/research", "/learning", "/memories", "/hierarchy",
-        "/extensions", "/access", "/account", "/signout",
+        "/help", "/new", "/export", "/attach", "/imagine", "/video", "/music",
+        "/speak", "/omni", "/think", "/web", "/usetools", "/theme", "/find",
+        "/history", "/window", "/project", "/relay", "/chats", "/studio",
+        "/team", "/voice", "/api", "/settings", "/health", "/status",
+        "/account", "/signout",
     ):
         assert expected in ui_cmds, f"Missing slash command: {expected}"
+    for removed in ("/media", "/geometry", "/research", "/learning", "/memories", "/hierarchy", "/extensions", "/access"):
+        assert removed not in ui_cmds, f"Purged clutter slash command still present: {removed}"
     assert "function runClientCommand(" in js_part and "function wireCommandsPopup(" in js_part
+    assert "function runGenerationCommand(" in js_part
 
     # 4. Top-bar live model pill replaces 'Ready' with green (online) / red (offline) model name
     assert ">Ready<" not in html_part
@@ -246,12 +254,18 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     for cmd in ("/window", "/project", "/relay"):
         assert f"['{cmd}'" in js_part, f"Missing WM slash command: {cmd}"
 
-    # 5. Blended top colors, Mic HTTP LAN fallback, inline chat tool media rendering & collapsed Advanced menu
+    # 5. Blended top colors, Mic HTTP LAN fallback, inline chat tool media rendering, tactile WM drag grip & sidebar Projects/Team folders
     assert "#workspace::before{" in html_part and "color-mix(in srgb,var(--dna-red)" in html_part
     assert 'id="micFile"' in html_part and 'capture="microphone"' in html_part and "async function transcribeAudioBlob(" in js_part
     assert "function renderInlineMediaArtifacts(" in js_part and "function safeMediaDataUri(" in js_part
     assert "Array.isArray(info.media)" in js_part and "^\\/api\\/" in js_part
-    assert "adv.id = 'menuAdvanced';" in js_part
+    assert ".wm-grip{" in html_part and "'wm-grip'" in js_part and "Drag to move" in js_part
+    for sidebar_tok in (
+        "projects:'helix.projects'", "function readProjectsStore(", "function promptNewProjectFolder(",
+        "function assignChatToProject(", "function parseTeamChatTitle(", "async function refreshTeamSidebar(",
+        "text/helix-chat", "side-folder", "side-team", "team-sub-btn",
+    ):
+        assert sidebar_tok in js_part, f"Missing sidebar Projects/Team token: {sidebar_tok}"
 
 
 def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
@@ -277,10 +291,11 @@ def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
     ui_cmds = set(re.findall(r"\['(/[a-z]+)'", js_part))
     assert sorted(py_cmds - ui_cmds) == []
 
-    # 4. All 9 multi-agent team_* tools have plain-language TOOL_WORDS and group coverage
+    # 4. All 9 multi-agent team_* tools and 5 native media generation tools have plain-language TOOL_WORDS and group coverage
     for tool in (
         "team_status", "team_read", "team_configure", "team_session",
         "team_send", "team_task", "team_resource", "team_vote", "team_run",
+        "generate_image", "generate_video", "generate_music", "speak", "omni_generate",
     ):
         assert f"{tool}:[" in js_part, f"Missing TOOL_WORDS entry for {tool}"
     assert "/^(instance_|company_|team_)/" in js_part

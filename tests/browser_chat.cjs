@@ -36,6 +36,11 @@ async function main() {
     await page.route('**/*', async route => {
       const req = route.request(), url = new URL(req.url());
       assert.equal(url.origin, 'http://127.0.0.1:8092');
+      // serve_browser() is a single-threaded stdio loop; keep long-lived SSE non-blocking.
+      if (url.pathname === '/api/team/stream') {
+        await route.fulfill({status: 200, contentType: 'text/event-stream', body: ': ok\n\n'});
+        return;
+      }
       const path = url.pathname + url.search, body = req.postData();
       calls.push({path, body});
       const id = ++nextId;
@@ -66,12 +71,14 @@ async function main() {
     assert(await page.locator('#input').isVisible(), 'composer is present');
     assert(await page.locator('#send').isVisible(), 'send button is present');
 
-    // Settings: Creativity applies as soon as it changes (no Save button), and persists.
+    // Settings: Creativity applies as soon as it changes (no Save button), persists, and API tab works.
     await open('Settings');
     const creativity = frame.getByLabel('Creativity');
     await creativity.fill('0.37');
     await creativity.blur();
     await page.waitForTimeout(150);
+    await frame.getByRole('tab', {name: 'API', exact: true}).click();
+    await frame.getByText('Connection details', {exact: true}).waitFor();
     await page.locator('#mclose').click();
     await modal.waitFor({state: 'hidden'});
     await open('Settings');
@@ -85,12 +92,9 @@ async function main() {
     await page.locator('#mclose').click();
     await modal.waitFor({state: 'hidden'});
 
-    // The geometry lab lives under Advanced and opens inside the dialog (its own header is hidden when embedded).
-    await menu.click();
-    await page.locator('#menuAdvanced > summary').click();
-    await page.locator('#menu').getByRole('button', {name: 'Geometry lab', exact: true}).click();
-    await modal.waitFor({state: 'visible'});
-    await frame.getByRole('heading', {name: 'Residue views'}).waitFor();
+    // Team studio opens cleanly directly from the simplified menu (clutter tabs & Advanced drawer removed).
+    await open('Team studio');
+    await frame.locator('#rosterTitle').waitFor();
     await page.locator('#mclose').click();
     await modal.waitFor({state: 'hidden'});
 

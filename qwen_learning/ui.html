@@ -316,11 +316,24 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .compose-wrap{flex:none;padding-top:6px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
 #compose{position:relative;border:1px solid var(--line-2);background:var(--panel);transition:border-color .16s var(--ease),box-shadow .16s var(--ease)}
 #compose:focus-within{border-color:var(--accent-ink);box-shadow:0 0 0 1px var(--accent-ink)}
-#attachments{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px 0}
+#attachments{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;padding:10px 12px 0}
 #attachments:empty{display:none}
 #attachments .chip{padding-right:0}
 #attachments .chip canvas{width:20px;height:20px;margin-left:-4px}
 #attachments .chip button{min-height:24px;width:24px;padding:0;border:0;color:var(--muted)}
+.media-chip{display:grid;align-content:start;gap:6px;min-width:220px;max-width:340px;flex:1 1 240px;padding:8px 10px;border:1px solid var(--line-2);background:var(--field)}
+.media-chip.err{border-color:var(--red)}
+.media-chip-head{display:flex;align-items:center;gap:7px;min-width:0}
+.media-chip-head .ic{width:14px;height:14px;color:var(--accent-ink);flex:none}
+.media-chip-head .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 12px/1.2 var(--f-mono);color:var(--ink)}
+.media-chip-head button{min-height:24px;width:24px;padding:0;border:0;color:var(--muted);flex:none}
+.media-chip-head button.retry-btn{width:auto;padding:0 7px;font-size:10px;color:var(--accent-ink)}
+.media-chip-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font:400 10.5px/1.2 var(--f-mono);color:var(--muted)}
+.media-chip-meta .badge{margin-left:0}
+.media-chip audio{width:100%;height:30px;display:block}
+.media-chip .media-vid{max-width:100%;max-height:112px;border:1px solid var(--line);background:var(--bg-deep);display:block;object-fit:contain}
+.media-strip{display:flex;gap:4px;overflow-x:auto;padding-bottom:2px}
+.media-strip img{height:34px;width:auto;border:1px solid var(--line);background:var(--bg-deep);flex:none;display:block}
 #input{display:block;width:100%;min-height:50px;max-height:38dvh;padding:13px 14px 4px;border:0;background:none;resize:none;font-size:15.5px;line-height:1.5;overflow-y:auto}
 #input:focus-visible{outline:0}
 .actions{display:flex;align-items:center;gap:2px;padding:6px}
@@ -346,6 +359,7 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .meter i{width:5px;height:10px;background:var(--line)}
 .meter i.on{background:var(--dna-blue)}
 .meter i.hot{background:var(--dna-red)}
+.meter i.cache{background:var(--ok)}
 #feedback{margin:8px 0 0;padding:8px 12px;border:1px solid var(--line-2);border-left:3px solid var(--accent-ink);background:var(--panel);color:var(--ink)}
 #feedback button.linkish{min-height:24px;margin-left:4px;padding:0 8px;border-color:transparent;color:var(--accent-ink);font-size:11px}
 
@@ -629,8 +643,8 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
           <label for="input" class="sr-only">Message</label>
           <textarea id="input" rows="1" placeholder="Message HELIX, or type / for commands" autocomplete="off"></textarea>
           <div class="actions">
-            <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
-            <button type="button" id="attach" title="Attach images, text or code files" aria-label="Attach files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach</span></button>
+            <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
+            <button type="button" id="attach" title="Attach images, audio, video, text or code files" aria-label="Attach files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach</span></button>
             <button type="button" id="mic" title="Voice input" aria-label="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Mic</span></button>
             <button type="button" id="commandBtn" title="Commands" aria-label="Commands" aria-expanded="false" aria-controls="commands"><svg class="ic" aria-hidden="true"><use href="#i-slash"/></svg><span class="lbl">Commands</span></button>
             <button type="button" id="thinkBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
@@ -646,6 +660,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
           <span class="cell wide" id="genCell" hidden><b id="genVal">0</b> tokens</span>
           <span class="cell wide" id="ttftCell" hidden>first token <b id="ttftVal">&mdash;</b></span>
           <span class="cell" id="ctxCell" title="How much of the model's context window this conversation uses">ctx <span class="meter" id="ctxMeter" aria-hidden="true"></span><b id="ctxVal">&mdash;</b></span>
+          <span class="cell wide" id="cacheCell" hidden title="Prompt KV cache reuse for the latest turn">kv <span class="meter" id="cacheMeter" aria-hidden="true"></span><b id="cacheVal">&mdash;</b></span>
         </div>
         <p id="feedback" role="status" hidden></p>
         <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
@@ -772,7 +787,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" class="grow" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search</span></button></form><div id="researchFeed"></div></section>
 </template>
 <template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Refresh</span></button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
-<template id="mediaView"><p>Generate pictures, animated video, stereo music and voice natively from the ONE linked Omni brain (tuned in Settings → Model &amp; Omni), or run external ComfyUI / music workflows below.</p><section id="omniStudio"><h3>One Linked Omni Brain Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe a picture, animated scene, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Stereo Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Generate with Omni Brain</span></button><button id="omniStudioTune" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Tune parameters</span></button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section class="facts" id="mediaEngines"><h3>External engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg><span>Open ComfyUI</span></button><button id="mediaRefresh" type="button"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Check again</span></button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Paste or edit a workflow</summary><div><p class="hint">For people who know ComfyUI: paste a workflow in API format, or a HELIX music preset.</p><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
+<template id="mediaView"><p>Generate pictures, animated video, stereo music and voice natively from the ONE linked Omni brain (tuned in Settings → Model &amp; Omni), analyze uploaded audio or video, or run external ComfyUI / music workflows below.</p><section id="omniStudio"><h3>One Linked Omni Brain Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe a picture, animated scene, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Stereo Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Generate with Omni Brain</span></button><button id="omniStudioTune" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Tune parameters</span></button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section id="omniIngest" hidden><h3>Listen &amp; Watch Inspector</h3><p class="hint">Upload an audio track (WAV, MP3, FLAC, OGG, M4A) or video clip (GIF, MP4, WebM, MOV) to inspect musical structure, keyframes and transcripts — or attach directly in chat.</p><div class="row"><input type="file" id="omniIngestFile" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif"><button id="omniIngestRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Analyze media</span></button><button id="omniIngestChat" type="button" class="quiet" hidden><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg><span>Send to chat</span></button></div><div id="omniIngestOut" style="margin-top:12px;display:grid;gap:10px"></div></section><section class="facts" id="mediaEngines"><h3>External engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg><span>Open ComfyUI</span></button><button id="mediaRefresh" type="button"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Check again</span></button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Paste or edit a workflow</summary><div><p class="hint">For people who know ComfyUI: paste a workflow in API format, or a HELIX music preset.</p><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
 <template id="accountView"><p id="accountHint" class="hint"></p><div class="tabs" id="accountTabs" role="tablist" aria-label="Sign in or create an account"><button type="button" role="tab" data-way="in">Sign in</button><button type="button" role="tab" data-way="new">Create account</button></div><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><div class="row"><button class="primary" type="submit">Sign in</button></div></form><section id="accountCreate"><h3 id="accountCreateTitle">Add a person</h3><p id="registerNote" class="hint"></p><form id="registerForm"><label class="field">New username<input id="regName" required minlength="2" maxlength="32" pattern="[a-z][a-z0-9_\-]+" autocomplete="off" autocapitalize="none" spellcheck="false"><small class="hint">Lowercase letters, digits, dash or underscore, starting with a letter.</small></label><label class="field">New password (8+ characters)<input id="regPassword" required minlength="8" maxlength="200" type="password" autocomplete="new-password"></label><div class="row"><button class="primary" type="submit">Create account</button></div></form></section><section id="magicBox" hidden><h3 id="magicTitle">Or use your email</h3><p id="magicNote" class="hint"></p><form id="magicForm"><label class="field">Email address<input id="magicEmail" required type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false"></label><div class="row"><button type="submit" id="magicSend">Email me a link</button></div></form></section><div class="row" id="logoutRow"><button id="logoutBtn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-logout"/></svg><span>Sign out</span></button></div></template>
 <script>
 const TOKEN=__TOKEN__;
@@ -1098,13 +1113,80 @@ function follow(force) {
   $('jump').hidden = state.pinned || $('panel-chat').classList.contains('empty');
 }
 function isImage(file) {return ['image/png','image/jpeg','image/webp'].includes(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);}
+function isAudio(file) {return /^audio\//i.test(file.type || '') || /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(file.name);}
+function isVideo(file) {return /^video\//i.test(file.type || '') || file.type === 'image/gif' || /\.(mp4|webm|mov|mkv|gif)$/i.test(file.name);}
+function isMedia(file) {return isAudio(file) || isVideo(file);}
+const mediaMeta = new WeakMap();
+const activeMediaUrls = new Map();
+function pruneMediaUrls() {
+  const keep = new Set(state.files);
+  for (const [file,url] of activeMediaUrls) {
+    if (!keep.has(file)) {URL.revokeObjectURL(url); activeMediaUrls.delete(file);}
+  }
+}
+function mediaUrlFor(file) {
+  let url = activeMediaUrls.get(file);
+  if (!url && typeof URL !== 'undefined' && URL.createObjectURL) {
+    url = URL.createObjectURL(file);
+    activeMediaUrls.set(file,url);
+  }
+  return url || '';
+}
+function ingestMediaFile(file) {
+  let entry = mediaMeta.get(file);
+  if (entry && entry.status === 'ready' && entry.data) return Promise.resolve(entry);
+  if (entry && entry.status === 'ingesting' && entry.promise) return entry.promise;
+  const kind = isVideo(file) ? 'video' : 'audio';
+  const controller = new AbortController();
+  entry = {status:'ingesting', kind, data:null, error:'', controller, promise:null};
+  mediaMeta.set(file,entry);
+  renderFiles();
+  const run = (async () => {
+    try {
+      const b64 = await encodeImage(file);
+      const res = await api('/api/omni/ingest',{
+        filename:file.name,
+        mime_type:file.type || undefined,
+        data_base64:b64,
+        kind,
+        max_frames:6,
+        transcribe:true
+      },controller.signal);
+      if (controller.signal.aborted) return entry;
+      if (!res || res.ok === false) throw new Error((res && res.error) || 'Media analysis failed.');
+      entry.status = 'ready';
+      entry.data = res;
+      entry.error = '';
+    } catch (error) {
+      if (controller.signal.aborted) return entry;
+      entry.status = 'error';
+      entry.error = error.message || 'Could not analyze ' + file.name;
+    } finally {
+      entry.promise = null;
+      if (state.files.includes(file)) renderFiles();
+    }
+    return entry;
+  })();
+  entry.promise = run;
+  return run;
+}
 function attachFiles(files) {
   if (!files.length) return;
   const selected = [...state.files,...files];
   const images = selected.filter(isImage);
-  const textFiles = selected.filter(file => !isImage(file));
+  const mediaFiles = selected.filter(isMedia);
+  const textFiles = selected.filter(file => !isImage(file) && !isMedia(file));
   if (images.length > 4 || images.reduce((n,f) => n + f.size,0) > 4194304) {
     feedback('Attach up to 4 PNG, JPEG or WebP images, totaling 4 MiB.'); return;
+  }
+  const maxMediaBytes = Number(features.media_ingest_max_bytes) || 16777216;
+  if (mediaFiles.length) {
+    if (!features.media_ingest) {
+      feedback('Audio and video upload is not enabled on this server.'); return;
+    }
+    if (mediaFiles.length > 4 || mediaFiles.some(f => f.size > maxMediaBytes)) {
+      feedback('Attach up to 4 audio or video files, each up to ' + Math.round(maxMediaBytes / 1048576) + ' MiB.'); return;
+    }
   }
   if (textFiles.length > 8 || textFiles.reduce((n,f) => n + f.size,0) > 512000) {
     feedback('Attach up to 8 text files, totaling 500 KiB.'); return;
@@ -1112,6 +1194,10 @@ function attachFiles(files) {
   state.files = selected;
   renderFiles();
   feedback('');
+  for (const file of mediaFiles) {
+    const entry = mediaMeta.get(file);
+    if (!entry || entry.status === 'error') ingestMediaFile(file);
+  }
 }
 // A message that never reached HELIX goes back in the message box, files included.
 function restoreDraft(draft, files) {
@@ -1120,9 +1206,99 @@ function restoreDraft(draft, files) {
   renderFiles();
   setDraft(typed.trim() ? draft + '\n' + typed : draft,false);
 }
+function mediaBadgeFacts(data) {
+  const badges = [];
+  if (!data) return badges;
+  const dur = Number(data.duration_s ?? data.audio?.duration_s);
+  if (Number.isFinite(dur) && dur > 0) badges.push([dur < 60 ? dur.toFixed(1) + 's' : duration(dur * 1000),'']);
+  if (data.video && data.video.width && data.video.height) badges.push([data.video.width + 'x' + data.video.height,'']);
+  if (data.video && data.video.frame_count) badges.push([data.video.frame_count + ' frames','on']);
+  if (data.audio && Number.isFinite(Number(data.audio.estimated_bpm)) && Number(data.audio.estimated_bpm) > 0) {
+    badges.push([Math.round(Number(data.audio.estimated_bpm)) + ' BPM','on']);
+  }
+  if (data.audio && data.audio.estimated_key) badges.push([String(data.audio.estimated_key),'']);
+  if (data.audio && data.audio.transcript) badges.push(['Transcript','on']);
+  return badges;
+}
 function renderFiles() {
+  pruneMediaUrls();
   $('attachments').replaceChildren();
   state.files.forEach((file,i) => {
+    if (isMedia(file)) {
+      const entry = mediaMeta.get(file) || {status:'ingesting',kind:isVideo(file) ? 'video' : 'audio',data:null,error:''};
+      const card = node(document,'div',null,'media-chip' + (entry.status === 'error' ? ' err' : ''));
+      const head = node(document,'div',null,'media-chip-head');
+      head.append(icon(entry.kind === 'video' ? 'video' : 'music'),node(document,'span',file.name,'name'));
+      if (entry.status === 'error') {
+        const retry = node(document,'button','Retry','retry-btn quiet');
+        retry.type = 'button';
+        retry.onclick = () => ingestMediaFile(file);
+        head.append(retry);
+      }
+      const remove = node(document,'button');
+      remove.type = 'button';
+      remove.append(icon('x'));
+      remove.setAttribute('aria-label','Remove ' + file.name);
+      remove.onclick = () => {
+        if (entry.controller) entry.controller.abort();
+        state.files.splice(i,1);
+        renderFiles();
+      };
+      head.append(remove);
+      card.append(head);
+      const meta = node(document,'div',null,'media-chip-meta');
+      if (entry.status === 'ingesting') meta.append(pill(document,'Analyzing…','on'));
+      else if (entry.status === 'error') {
+        const bad = pill(document,'Failed','warn');
+        bad.title = entry.error || 'Analysis failed';
+        meta.append(bad);
+        if (entry.error) meta.append(node(document,'span',entry.error));
+      } else {
+        for (const [label,tone] of mediaBadgeFacts(entry.data)) meta.append(pill(document,label,tone));
+      }
+      card.append(meta);
+      const blobUrl = mediaUrlFor(file);
+      if (blobUrl) {
+        if (entry.kind === 'video') {
+          if (file.type === 'image/gif' || /\.gif$/i.test(file.name)) {
+            const img = document.createElement('img');
+            img.className = 'media-vid';
+            img.src = blobUrl;
+            img.alt = file.name;
+            card.append(img);
+          } else {
+            const vid = document.createElement('video');
+            vid.className = 'media-vid';
+            vid.controls = true;
+            vid.muted = true;
+            vid.playsInline = true;
+            vid.preload = 'metadata';
+            vid.src = blobUrl;
+            card.append(vid);
+          }
+        } else {
+          const aud = document.createElement('audio');
+          aud.controls = true;
+          aud.preload = 'metadata';
+          aud.src = blobUrl;
+          card.append(aud);
+        }
+      }
+      const kfs = entry.data?.video?.keyframes;
+      if (Array.isArray(kfs) && kfs.length) {
+        const strip = node(document,'div',null,'media-strip');
+        for (const kf of kfs.slice(0,6)) {
+          if (!kf || !kf.data_uri) continue;
+          const img = document.createElement('img');
+          img.src = kf.data_uri;
+          img.alt = 'Frame ' + (kf.index ?? '');
+          strip.append(img);
+        }
+        if (strip.childElementCount) card.append(strip);
+      }
+      $('attachments').append(card);
+      return;
+    }
     const chip = node(document,'span',null,'chip');
     if (isImage(file) && window.createImageBitmap) {
       const thumb = node(document,'canvas');
@@ -1156,19 +1332,25 @@ function encodeImage(file) {
 async function messageText(draft, files) {
   if (!files.length) return draft;
   const sections = [];
+  let hasAudio = false, hasVideo = false;
   for (const file of files) {
     if (isImage(file)) {sections.push('[Image: ' + file.name + ']'); continue;}
+    if (isAudio(file)) {hasAudio = true; sections.push('[Audio: ' + file.name + ']'); continue;}
+    if (isVideo(file)) {hasVideo = true; sections.push('[Video: ' + file.name + ']'); continue;}
     try {
       const content = new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
       if (content.includes('\0')) throw new Error();
       sections.push('[Attachment: ' + file.name + ']\n' + content);
     } catch {throw new Error(file.name + ' must be a UTF-8 text or code file.');}
   }
-  return [draft || 'Describe the attached files.',...sections].join('\n\n');
+  const fallback = hasVideo ? 'Watch the attached video and describe what happens.'
+    : hasAudio ? 'Listen to the attached audio and describe what you hear.'
+    : 'Describe the attached files.';
+  return [draft || fallback,...sections].join('\n\n');
 }
 // A saved user turn carries its attachments inline; show the words and name the files.
 function splitAttachments(content) {
-  const marker = /(?:^|\n\n)\[(Image|Attachment): ([^\]\n]{1,240})\](?=\n|$)/g;
+  const marker = /(?:^|\n\n)\[(Image|Attachment|Audio|Video): ([^\]\n]{1,240})\](?=\n|$)/g;
   const names = [];
   let first = -1, images = false, match;
   while ((match = marker.exec(content))) {
@@ -1196,6 +1378,14 @@ function contextFor(content, options = {}) {
   let imageBytes = 0;
   if (options.images) {
     envelope.images = options.images.map(image => {imageBytes += image.length; return '';});
+  }
+  if (options.media) {
+    envelope.media = options.media.map(item => {
+      const copy = {...item};
+      if (Array.isArray(copy.chat_images)) copy.chat_images = copy.chat_images.map(s => {imageBytes += String(s).length; return '';});
+      if (Array.isArray(copy.keyframes_base64)) copy.keyframes_base64 = copy.keyframes_base64.map(s => {imageBytes += String(s).length; return '';});
+      return copy;
+    });
   }
   let bytes = utf8.encode(JSON.stringify(envelope)).length + imageBytes;
   if (bytes > chatConfig.max_body_bytes) throw new Error('The encoded message and attachments exceed the request size limit.');
@@ -1860,7 +2050,10 @@ function addUserTurn(text, names, at, images) {
     const files = node(document,'div',null,'files');
     for (const name of names) {
       const chip = node(document,'span',null,'chip');
-      chip.append(icon('clip'),node(document,'span',name,'name'));
+      const ic = /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(name) ? 'music'
+        : /\.(mp4|webm|mov|mkv|gif)$/i.test(name) ? 'video'
+        : /\.(png|jpe?g|webp)$/i.test(name) ? 'image' : 'clip';
+      chip.append(icon(ic),node(document,'span',name,'name'));
       files.append(chip);
     }
     shell.turn.insertBefore(files,shell.foot);
@@ -2144,6 +2337,7 @@ function resetChat() {
   state.chat = null;
   state.turns = [];
   state.files = [];
+  pruneMediaUrls();
   $('files').value = $('input').value = '';
   growInput();
   $('attachments').replaceChildren();
@@ -2154,6 +2348,7 @@ function resetChat() {
   setContext(0,state.context.max,false);
   setRate(null);
   $('genCell').hidden = $('ttftCell').hidden = true;
+  if ($('cacheCell')) $('cacheCell').hidden = true;
   feedback('');
   syncComposer();
   renderChats();
@@ -2239,6 +2434,26 @@ function setContext(used, max, estimate) {
   $('ctxCell').title = m
     ? 'This conversation uses about ' + u.toLocaleString() + ' of ' + m.toLocaleString() + ' tokens (' + (share * 100).toFixed(share < .1 ? 1 : 0) + '% of the context window)'
     : 'Tokens in this conversation';
+}
+function setCacheHit(cached, evaluated, ratioOverride) {
+  const cell = $('cacheCell'), meter = $('cacheMeter'), val = $('cacheVal');
+  if (!cell || !meter || !val) return;
+  const c = Number(cached), e = Number(evaluated);
+  const total = (Number.isFinite(c) && c >= 0 ? c : 0) + (Number.isFinite(e) && e >= 0 ? e : 0);
+  let ratio = Number(ratioOverride);
+  if (!Number.isFinite(ratio)) {
+    if (!(total > 0) || !Number.isFinite(c)) {cell.hidden = true; return;}
+    ratio = Math.max(0,Math.min(1,c / total));
+  } else ratio = Math.max(0,Math.min(1,ratio));
+  if (!meter.childElementCount) for (let i = 0; i < 12; i++) meter.append(node(document,'i'));
+  const lit = ratio > 0 ? Math.max(1,Math.round(ratio * 12)) : 0;
+  [...meter.children].forEach((bar,i) => {bar.className = i < lit ? (ratio >= .5 ? 'cache' : 'on') : '';});
+  const pct = Math.round(ratio * 100);
+  val.textContent = pct + '%';
+  cell.title = total > 0
+    ? 'KV prompt cache: ' + Math.round(c).toLocaleString() + ' cached · ' + Math.round(e).toLocaleString() + ' evaluated (' + pct + '% reused)'
+    : 'KV prompt cache reuse: ' + pct + '%';
+  cell.hidden = false;
 }
 
 /* ---------- sending and streaming ---------- */
@@ -2433,6 +2648,15 @@ function showStats(view, info) {
   const prompt = Number(usage.prompt_tokens ?? info.prompt_tokens);
   const total = Number(usage.total_tokens) || ((prompt || 0) + (tokens || 0));
   if (total > 0) setContext(total,Number(info.context_tokens) || state.context.max,false);
+  const timings = info.timings && typeof info.timings === 'object' ? info.timings : null;
+  if (timings && (Number.isFinite(Number(timings.cache_n)) || Number.isFinite(Number(timings.prompt_n)))) {
+    setCacheHit(Number(timings.cache_n) || 0,Number(timings.prompt_n) || 0,info.cache_hit_ratio);
+  } else if (Number.isFinite(Number(usage.prompt_tokens_details?.cached_tokens)) && prompt > 0) {
+    const cached = Number(usage.prompt_tokens_details.cached_tokens);
+    setCacheHit(cached,Math.max(0,prompt - cached),info.cache_hit_ratio);
+  } else if (Number.isFinite(Number(info.cache_hit_ratio))) {
+    setCacheHit(0,0,Number(info.cache_hit_ratio));
+  }
   const parts = [];
   if (rate > 0) parts.push(rate.toFixed(1) + ' tok/s');
   if (tokens > 0) parts.push(compact(tokens) + ' tokens');
@@ -2462,9 +2686,23 @@ async function send(event, replay) {
       const draft = $('input').value.trim();
       files = [...state.files];
       if (!draft && !files.length) {state.busy = false; return;}
-      job = {draft,names:files.map(file => file.name),content:await messageText(draft,files),images:[]};
+      job = {draft,names:files.map(file => file.name),content:await messageText(draft,files),images:[],media:[]};
       const images = files.filter(isImage);
       if (images.length) job.images = await Promise.all(images.map(encodeImage));
+      const mediaFiles = files.filter(isMedia);
+      if (mediaFiles.length) {
+        feedback('Analyzing attached audio/video…');
+        const entries = await Promise.all(mediaFiles.map(ingestMediaFile));
+        const failed = entries.find(e => e.status !== 'ready' || !e.data);
+        if (failed) throw new Error(failed.error || 'Could not analyze attached audio/video.');
+        job.media = entries.map((e,idx) => {
+          const d = e.data;
+          const item = {kind:d.kind || e.kind, filename:d.filename || mediaFiles[idx].name, summary:d.summary || d.prompt_context || ''};
+          if (Array.isArray(d.keyframes_base64) && d.keyframes_base64.length) item.keyframes_base64 = d.keyframes_base64;
+          else if (Array.isArray(d.chat_images) && d.chat_images.length) item.chat_images = d.chat_images;
+          return item;
+        });
+      }
     }
   } catch (error) {
     state.busy = false;
@@ -2476,6 +2714,7 @@ async function send(event, replay) {
   if (state.epoch !== epoch) {state.busy = false; syncComposer(); return;}
   const payload = {};
   if (job.images.length) payload.images = job.images;
+  if (features.media_ingest && job.media && job.media.length) payload.media = job.media;
   if (chatConfig.model_routing && prefs.model) payload.model = prefs.model;
   if (prefs.temperature !== '') payload.temperature = Number(prefs.temperature);
   if (prefs.research === 'true') payload.use_research = true;
@@ -2667,7 +2906,7 @@ function dayGroup(value) {
 }
 // A chat's title without the attachment markers the first message left in it.
 function chatTitle(chat) {
-  const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment):[^\]]*\]?/g,'').trim();
+  const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment|Audio|Video):[^\]]*\]?/g,'').trim();
   return clean || 'Untitled chat';
 }
 async function refreshChats() {
@@ -3280,7 +3519,8 @@ async function loadStatus(p) {
     fact(doc,'Context window',service.max_context_tokens ? compact(service.max_context_tokens) + ' tokens' : '—','How much conversation the model can hold at once.')
   ]));
   const can = [['Live replies',service.streaming],['Reads images',service.vision],['Voice',service.voice],
-    ['Tools in chat',features.tools],['Web search',Boolean(features.web_search)],['Omni chat',Boolean(chatConfig.omni_chat)],['Omni Studio',Boolean(features.omni_generate)]];
+    ['Tools in chat',features.tools],['Web search',Boolean(features.web_search)],['Listen & Watch',Boolean(features.media_ingest)],
+    ['Omni chat',Boolean(chatConfig.omni_chat)],['Omni Studio',Boolean(features.omni_generate)]];
   const abilities = node(doc,'span');
   for (const [name,on] of can) abilities.append(pill(doc,name + (on ? '' : ' off'),on ? 'on' : ''),doc.createTextNode(' '));
   main.append(factBox(doc,'What it can do',[
@@ -3720,6 +3960,82 @@ async function loadMedia(p) {
       } catch (error) {p.notice('Omni generation failed: ' + error.message);}
       finally {omniRun.disabled = false;}
     };
+  }
+  // Listen & Watch Inspector (/api/omni/ingest)
+  const ingestSec = p.get('omniIngest'), ingestFile = p.get('omniIngestFile'), ingestRun = p.get('omniIngestRun');
+  const ingestChat = p.get('omniIngestChat'), ingestOut = p.get('omniIngestOut');
+  if (ingestSec && features.media_ingest) {
+    ingestSec.hidden = false;
+    let lastFile = null;
+    if (ingestChat) {
+      ingestChat.onclick = () => {
+        if (!lastFile) return;
+        closePanel();
+        attachFiles([lastFile]);
+        $('input').focus();
+      };
+    }
+    if (ingestRun) {
+      ingestRun.onclick = async () => {
+        const file = ingestFile?.files?.[0];
+        if (!file) {p.notice('Choose an audio or video file first.'); return;}
+        const maxBytes = Number(features.media_ingest_max_bytes) || 16777216;
+        if (file.size > maxBytes) {p.notice('File exceeds ' + Math.round(maxBytes / 1048576) + ' MiB limit.'); return;}
+        ingestRun.disabled = true;
+        if (ingestChat) ingestChat.hidden = true;
+        p.notice('Analyzing ' + file.name + '…');
+        try {
+          const b64 = await encodeImage(file);
+          const kind = isVideo(file) ? 'video' : 'audio';
+          const res = await p.api('/api/omni/ingest',{
+            filename:file.name,
+            mime_type:file.type || undefined,
+            data_base64:b64,
+            kind,
+            max_frames:6,
+            transcribe:true
+          });
+          if (p.signal.aborted) return;
+          lastFile = file;
+          mediaMeta.set(file,{status:'ready',kind:res.kind || kind,data:res,error:'',controller:new AbortController(),promise:null});
+          ingestOut.replaceChildren();
+          const rows = [
+            fact(doc,'File',res.filename || file.name,res.kind ? humanKey(res.kind) : ''),
+            Number.isFinite(Number(res.duration_s)) && fact(doc,'Duration',Number(res.duration_s).toFixed(2) + 's')
+          ];
+          if (res.audio && res.audio.available !== false) {
+            if (Number.isFinite(Number(res.audio.estimated_bpm)) && Number(res.audio.estimated_bpm) > 0) {
+              rows.push(fact(doc,'Tempo',Math.round(Number(res.audio.estimated_bpm)) + ' BPM',
+                res.audio.estimated_key ? 'Key: ' + res.audio.estimated_key : ''));
+            }
+            if (res.audio.brightness || Number.isFinite(Number(res.audio.stereo_width))) {
+              rows.push(fact(doc,'Tone',[res.audio.brightness || '',Number.isFinite(Number(res.audio.stereo_width)) ? 'stereo ' + Math.round(Number(res.audio.stereo_width) * 100) + '%' : ''].filter(Boolean).join(' · ')));
+            }
+            if (res.audio.transcript) rows.push(fact(doc,'Transcript',String(res.audio.transcript)));
+          }
+          if (res.video && res.video.width) {
+            rows.push(fact(doc,'Video',res.video.width + 'x' + res.video.height + (res.video.fps ? ' @ ' + Number(res.video.fps).toFixed(1) + ' fps' : ''),
+              res.video.frame_count ? res.video.frame_count + ' keyframes extracted' : ''));
+          }
+          ingestOut.append(factBox(doc,'Analysis',rows));
+          if (Array.isArray(res.video?.keyframes) && res.video.keyframes.length) {
+            const strip = node(doc,'div',null,'media-strip');
+            for (const kf of res.video.keyframes.slice(0,8)) {
+              if (!kf || !kf.data_uri) continue;
+              const img = doc.createElement('img');
+              img.src = kf.data_uri;
+              img.alt = 'Keyframe ' + (kf.index ?? '');
+              strip.append(img);
+            }
+            if (strip.childElementCount) ingestOut.append(strip);
+          }
+          if (res.summary) ingestOut.append(node(doc,'pre',String(res.summary)));
+          if (ingestChat) ingestChat.hidden = false;
+          p.notice('Analyzed ' + (res.filename || file.name) + '.');
+        } catch (error) {p.notice('Media analysis failed: ' + error.message);}
+        finally {ingestRun.disabled = false;}
+      };
+    }
   }
   const engines = p.get('mediaEngines');
   function showEngines(status) {

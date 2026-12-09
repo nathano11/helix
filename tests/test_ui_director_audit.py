@@ -128,6 +128,35 @@ assert.equal(buildOmniPayload().text_max_tokens, 4096, 'explicit cap must pass t
     assert "$('webBtn').hidden = !features.web_search;" in js_part
 
 
+def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. File picker accepts audio & video formats alongside images and docs
+    m_files = re.search(r'<input[^>]*id="files"[^>]*>', html_part)
+    assert m_files is not None
+    files_tag = m_files.group(0)
+    for token in ("audio/*", ".wav", ".mp3", "video/*", ".mp4", ".gif"):
+        assert token in files_tag, f"File input missing accept token: {token}"
+
+    # 2. Music/video ingestion wired cleanly to /api/omni/ingest and gated on features.media_ingest
+    assert "/api/omni/ingest" in js_part
+    assert "features.media_ingest" in js_part
+    assert "payload.media = job.media" in js_part
+    assert "pruneMediaUrls()" in js_part and "URL.revokeObjectURL" in js_part
+    for dom_id in ("omniIngest", "omniIngestFile", "omniIngestRun", "omniIngestChat", "omniIngestOut"):
+        assert f'id="{dom_id}"' in html_part, f"Missing Listen & Watch inspector element #{dom_id}"
+
+    # 3. Saved chat markers & title cleanup recognize Audio and Video attachments
+    assert "(Image|Attachment|Audio|Video)" in js_part
+    assert "(?:Image|Attachment|Audio|Video)" in js_part
+
+    # 4. Wave 3 Live KV Prefix-Cache Strip in #telemetry
+    for dom_id in ("cacheCell", "cacheMeter", "cacheVal"):
+        assert f'id="{dom_id}"' in html_part, f"Missing KV cache telemetry element #{dom_id}"
+    assert "function setCacheHit(" in js_part and "timings.cache_n" in js_part
+
+
 def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
     txt = UI_PATH.read_text(encoding="utf-8")
     svc = SERVICE_PATH.read_text(encoding="utf-8")

@@ -1298,13 +1298,14 @@ def train_4m_context_bridge(
 
     def _needle_forward(bank_h: torch.Tensor, q_h: torch.Tensor, pos_bank: torch.Tensor):
         """Differentiable GQA YaRN-4x attention at 4M positions (0..4,194,300) matching Native4MContextModule!"""
+        w_dtype = ctx.k_proj.weight.dtype
         n_m = bank_h.shape[0]
-        h_n = ctx.norm(bank_h)
+        h_n = ctx.norm(bank_h.to(dtype=w_dtype))
         k = ctx.k_proj(h_n).view(n_m, ctx.num_kv_heads, ctx.head_dim).transpose(0, 1)  # (H_kv, M, D_h)
         v = ctx.v_proj(h_n).view(n_m, ctx.num_kv_heads, ctx.head_dim).transpose(0, 1)  # (H_kv, M, D_h)
         k_rot = ctx.yarn_rope.apply(k, pos_bank.unsqueeze(0).expand(ctx.num_kv_heads, n_m))
 
-        q_n = ctx.norm(q_h)  # (B, D)
+        q_n = ctx.norm(q_h.to(dtype=w_dtype))  # (B, D)
         b_q = q_n.shape[0]
         q = ctx.q_proj(q_n).view(b_q, ctx.num_q_heads, ctx.head_dim).transpose(0, 1)  # (H_q, B, D_h)
         q_rot = ctx.yarn_rope.apply(q, query_pos.view(1, 1).expand(ctx.num_q_heads, b_q))
@@ -1315,7 +1316,7 @@ def train_4m_context_bridge(
         attn = F.softmax(logits, dim=-1)
         out_h = torch.einsum("hbm,hmd->bhd", attn, v_exp.float()).reshape(b_q, ctx.num_q_heads * ctx.head_dim)
         delta = ctx.o_proj(out_h.to(dtype=ctx.o_proj.weight.dtype)) * torch.tanh(ctx.residual_gate).to(dtype=ctx.o_proj.weight.dtype)
-        enriched = q_h + delta
+        enriched = q_h.to(dtype=delta.dtype) + delta
         return logits.mean(dim=0), enriched  # (B, M), (B, D)
 
     def _eval_4m(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1396,10 +1397,28 @@ def train_4m_context_bridge(
     }
 
 
-def main() -> int:
+def _resolve_backbone_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
+    key = str(dtype_name or "auto").strip().lower()
+    if key == "bf16":
+        return torch.bfloat16
+    if key == "fp16":
+        return torch.float16
+    if key == "fp32":
+        return torch.float32
+    return torch.bfloat16 if device.type == "cuda" else torch.float32
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backbone-dir", default=None)
+    parser.add_argument("--backbone-dir", default=None, help="Local HF model path or HF repo ID (with --allow-hub-download)")
+    parser.add_argument("--state-dir", default=None, help="State directory for episodes & receipts (default: <repo>/state; e.g. ~/helix-state on Spark)")
     parser.add_argument("--out-dir", default="state/release/helix-unified-omni-1.5b")
+    parser.add_argument("--backbone-dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Backbone weight precision (auto=bf16 on CUDA, fp32 on CPU)")
+    parser.add_argument("--ce-chunk-size", type=int, default=256, help="Chunk size for ChunkedVocabCrossEntropy (saves GBs on 152k-248k Qwen vocabs)")
+    parser.add_argument("--bridge-4m-steps", type=int, default=120, help="Needle-in-4M bridge training steps")
+    parser.add_argument("--export-full-backbone", choices=("auto", "always", "never"), default="auto", help="Whether to pack backbone weights alongside cortical weights (auto: <=2.5B)")
+    parser.add_argument("--grad-checkpoint-backbone", action="store_true", help="Enable non-reentrant gradient checkpointing on frozen large (14B/35B) backbones")
+    parser.add_argument("--allow-hub-download", action="store_true", help="Allow HuggingFace Hub downloads when --backbone-dir is a repo ID")
     parser.add_argument("--skip-backbone-sft", action="store_true")
     parser.add_argument("--reuse-trained-backbone", action="store_true")
     parser.add_argument("--attach-4m-existing", action="store_true")
@@ -1410,15 +1429,32 @@ def main() -> int:
     parser.add_argument("--media-dir", default=None, help="Optional directory of real .wav/.mp3/.gif/.mp4 files for perception distillation")
     parser.add_argument("--no-turbo", action="store_true", help="Disable Blackwell turbo vectorizer + Muon hybrid")
     parser.add_argument("--no-wild-brain", action="store_true", help="Disable OmniWildBrainCortex joint fusion")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
 
     t_all = time.perf_counter()
-    state_dir = ROOT / "state"
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else (ROOT / "state")
+    (state_dir / "omni-brain").mkdir(parents=True, exist_ok=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dev_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
-    model_dir = Path(args.backbone_dir) if args.backbone_dir else _find_local_qwen15b()
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
+
+    if args.backbone_dir:
+        cand_p = Path(args.backbone_dir).expanduser()
+        model_ref = str(cand_p) if cand_p.exists() else str(args.backbone_dir)
+        model_label = cand_p.name if cand_p.exists() else str(args.backbone_dir)
+    else:
+        found_p = _find_local_qwen15b()
+        model_ref = str(found_p)
+        model_label = found_p.name
+    bb_dtype = _resolve_backbone_dtype(args.backbone_dtype, dev)
+    local_only = not bool(args.allow_hub_download)
 
     prev_rec_p = state_dir / "omni-brain" / "unified_omni_single_model_receipt.json"
     prev_rec = json.loads(prev_rec_p.read_text(encoding="utf-8")) if prev_rec_p.exists() else {}
@@ -1440,16 +1476,23 @@ def main() -> int:
             if meta_p.exists():
                 gnfs_v2_peak = json.loads(meta_p.read_text(encoding="utf-8"))
 
-    print(f"[2/5] Loading Prefrontal Backbone {model_dir.name} on {dev_name}...", flush=True)
-    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+    print(f"[2/5] Loading Prefrontal Backbone {model_label} (dtype={bb_dtype}) on {dev_name}...", flush=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_ref, local_files_only=local_only)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
     backbone = AutoModelForCausalLM.from_pretrained(
-        str(model_dir),
-        local_files_only=True,
-        dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+        model_ref,
+        local_files_only=local_only,
+        dtype=bb_dtype,
     ).to(dev)
     backbone.eval()
+    if args.grad_checkpoint_backbone and hasattr(backbone, "gradient_checkpointing_enable"):
+        try:
+            backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            backbone.gradient_checkpointing_enable()
+        if hasattr(backbone, "enable_input_require_grads"):
+            backbone.enable_input_require_grads()
 
     track1_base: dict[str, Any] = {}
     track1_after: dict[str, Any] = {}
@@ -1624,8 +1667,14 @@ def main() -> int:
         }
 
     # 5. Build, Jointly Train (or load trained cortical weights + attach 4M context), Export, and Cold-Reload!
-    d_model = int(backbone.config.hidden_size)
-    portable_name, portable_rev = canonicalize_backbone_reference(model_dir)
+    d_model = int(
+        getattr(backbone.config, "hidden_size", None)
+        or getattr(getattr(backbone.config, "text_config", None), "hidden_size", 0)
+    )
+    if d_model <= 0:
+        raise RuntimeError("Could not determine backbone hidden_size from config or text_config")
+    cfg_hint = backbone.config.to_dict() if hasattr(backbone.config, "to_dict") else None
+    portable_name, portable_rev = canonicalize_backbone_reference(model_ref, config_hint=cfg_hint)
     cfg = UnifiedOmniConfig(
         backbone_name_or_path=portable_name,
         backbone_model_name=portable_name,
@@ -1634,7 +1683,7 @@ def main() -> int:
         max_context_tokens=4_194_304,
     )
     omni = UnifiedOmniBrainModel(backbone, cfg).to(dev)
-    out_dir = Path(args.out_dir)
+    out_dir = Path(args.out_dir).expanduser()
 
     if args.attach_4m_existing and (out_dir / "omni_cortical_modules_bf16.safetensors").is_file():
         from safetensors.torch import load_file as _load_sf  # noqa: PLC0415
@@ -1650,7 +1699,8 @@ def main() -> int:
     else:
         print(
             f"[5/5] Jointly Training TRUE SINGLE-MODEL `UnifiedOmniBrainModel` (4M context, "
-            f"turbo={not args.no_turbo}, wild_brain={not args.no_wild_brain}, {args.omni_steps} steps) on {dev_name}...",
+            f"turbo={not args.no_turbo}, wild_brain={not args.no_wild_brain}, ce_chunk={args.ce_chunk_size}, "
+            f"{args.omni_steps} steps) on {dev_name}...",
             flush=True,
         )
         joint_rep = train_unified_omni_joint(
@@ -1663,13 +1713,20 @@ def main() -> int:
             use_wild_brain=not args.no_wild_brain,
             media_dir=args.media_dir,
             state_dir=state_dir,
+            ce_chunk_size=max(32, int(args.ce_chunk_size)),
         )
 
     # Train Native4MContextModule on live 4,194,304-position Needle-in-4M Multimodal Retrieval!
-    bridge_4m_rep = train_4m_context_bridge(omni, tokenizer, steps=120, lr=1.5e-3, device=dev)
+    bridge_4m_rep = train_4m_context_bridge(omni, tokenizer, steps=max(1, int(args.bridge_4m_steps)), lr=1.5e-3, device=dev)
     print(f"  [4m-bridge] frozen_eval: {bridge_4m_rep['frozen_eval_before']} -> {bridge_4m_rep['frozen_eval_after']}", flush=True)
 
-    include_full = d_model <= 2048 and sum(p.numel() for p in backbone.parameters()) <= 2_500_000_000
+    bb_param_count = int(sum(p.numel() for p in backbone.parameters()))
+    if args.export_full_backbone == "always":
+        include_full = True
+    elif args.export_full_backbone == "never":
+        include_full = False
+    else:
+        include_full = d_model <= 2048 and bb_param_count <= 2_500_000_000
     save_rep = omni.save_unified_checkpoint(
         out_dir,
         tokenizer=tokenizer,
@@ -1785,9 +1842,15 @@ def main() -> int:
         reload_cos = float(F.cosine_similarity(o1["joint_embed"].reshape(-1), o2["joint_embed"].reshape(-1), dim=0).item())
 
     nat_media = gen_res.get("native_media") or {}
+    peak_cuda_gb = round(float(torch.cuda.max_memory_allocated(dev)) / (1024.0 ** 3), 3) if dev.type == "cuda" else None
     receipt = {
         "schema": "helix.unified_omni_single_model_receipt.v1",
         "device": dev_name,
+        "backbone_model_name": portable_name,
+        "backbone_dtype": str(bb_dtype),
+        "backbone_params": bb_param_count,
+        "peak_cuda_mem_gb": peak_cuda_gb,
+        "ce_chunk_size": max(32, int(args.ce_chunk_size)),
         "elapsed_s": round(time.perf_counter() - t_all, 2),
         "gnfs_poly_surgeon_v2_peak": gnfs_v2_peak,
         "backbone_training": backbone_train_rep,

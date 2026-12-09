@@ -473,12 +473,15 @@ def test_phase4c_wild_cortex_fused_in_unified_omni_step0_compat_and_math_percept
     assert torch.allclose(o_base["pooled_hidden"], o_wild["pooled_hidden"], atol=1e-6)
     assert model.parameter_summary()["wild_cortex_params"] > 0
 
-    # 2. Native 127-bit & 4096-bit integer perception through ONE linked brain!
+    # 2. Native 127-bit, 4096-bit & Round-31 8192-bit integer perception through ONE linked brain!
     p127 = model.perceive_math_integer((1 << 127) - 1, input_ids=ids)
     assert p127["predicted_math_arm"] in MATH_TRIAGE_ARMS
     assert "number_synesthesia" in p127["modality_spans"]
     p4096 = model.perceive_math_integer((1 << 4095) + 987654321)
     assert torch.isfinite(p4096["pooled_hidden"]).all()
+    p8192 = model.perceive_math_integer((1 << 8191) + 22628 * 3 + 1)
+    assert p8192["predicted_math_arm"] in MATH_TRIAGE_ARMS
+    assert torch.isfinite(p8192["pooled_hidden"]).all()
 
     # 3. ONE linked gradient graph flows through backbone + video/music encoders + ALL wild_cortex lobes!
     model.train()
@@ -682,4 +685,33 @@ def test_phase4c_turbo_trainer_real_media_and_math_loaders_end_to_end() -> None:
         assert rep_no_ev["frozen_eval_after"]["video_perception_dyn_mae"] is None
         assert rep_no_ev["frozen_eval_after"]["music_perception_bpm_mae"] is None
         assert rep_no_ev["frozen_eval_after"]["math_synesthesia_arm_acc"] is None
+
+        # Spark GB10 CLI flags + mixed BF16-backbone / FP32-context_4m dtype guard!
+        parsed = trainer_mod.build_arg_parser().parse_args([
+            "--state-dir", str(st_dir),
+            "--backbone-dtype", "bf16",
+            "--ce-chunk-size", "128",
+            "--bridge-4m-steps", "4",
+            "--export-full-backbone", "never",
+            "--grad-checkpoint-backbone",
+            "--allow-hub-download",
+        ])
+        assert parsed.state_dir == str(st_dir)
+        assert parsed.backbone_dtype == "bf16"
+        assert parsed.ce_chunk_size == 128
+        assert parsed.bridge_4m_steps == 4
+        assert parsed.export_full_backbone == "never"
+        assert parsed.grad_checkpoint_backbone is True
+        assert parsed.allow_hub_download is True
+        assert trainer_mod._resolve_backbone_dtype("auto", torch.device("cuda")) == torch.bfloat16
+        assert trainer_mod._resolve_backbone_dtype("auto", torch.device("cpu")) == torch.float32
+        assert trainer_mod._resolve_backbone_dtype("bf16", torch.device("cpu")) == torch.bfloat16
+        assert trainer_mod._resolve_backbone_dtype("fp32", torch.device("cuda")) == torch.float32
+
+        # Mixed BF16 backbone + FP32 context_4m bridge must not hit BFloat16-vs-Float matmul error!
+        model.backbone.to(dtype=torch.bfloat16)
+        b4m = trainer_mod.train_4m_context_bridge(model, tok, steps=2, lr=1e-3, device=torch.device("cpu"))
+        assert b4m["steps"] == 2
+        assert b4m["frozen_eval_after"]["query_position"] == 4_194_300
+
 

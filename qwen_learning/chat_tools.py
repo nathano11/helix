@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import time
 
 MAX_ROUNDS = 6
@@ -27,9 +28,27 @@ MAX_CALLS_PER_TURN = 16
 MAX_RESULT_CHARS = 8000
 MAX_PREVIEW_CHARS = 2400
 MAX_ARGUMENT_CHARS = 32000
+MAX_MEDIA_ITEMS = 6
+MAX_MEDIA_URI_CHARS = 12_000_000
 LOOP_SECONDS = 600
 MEMBER_MATH_TIMEOUT_MS = 30_000
 OPERATOR_MATH_TIMEOUT_MS = 120_000
+
+_SAFE_MEDIA_DATA_URI_RE = re.compile(
+    r"^data:(?:"
+    r"image/(?:png|jpeg|webp|gif)"
+    r"|audio/(?:wav|mpeg|mp3|ogg|flac|mp4|webm)"
+    r"|video/(?:mp4|webm)"
+    r");base64,[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+_SAFE_SAME_ORIGIN_API_RE = re.compile(r"^/api/[A-Za-z0-9_./?&=%-]+$")
+_BASE64_MEDIA_FIELDS = (
+    ("image_base64", "image/png", "image", "Generated image", "helix-image.png"),
+    ("gif_base64", "image/gif", "video", "Generated video", "helix-video.gif"),
+    ("audio_base64", "audio/wav", "audio", "Generated audio", "helix-audio.wav"),
+    ("video_base64", "video/mp4", "video", "Generated video", "helix-video.mp4"),
+)
 
 # Harness kinds a member may call with any arguments: each mirrors a read the
 # page (or a chat command) already gives every signed-in user.
@@ -38,7 +57,9 @@ MEMBER_KINDS = frozenset({
     "adapters", "setting_list", "instance_list", "company_status",
     "team_status", "team_read",
     "tool_policy_summary", "tool_list", "skill_list", "skill_get",
-    "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts"})
+    "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts",
+    "generate_image", "generate_video", "generate_music", "speak",
+    "omni_generate"})
 
 # Harness kinds a member may call only with these sub-operations.
 MEMBER_SUBS = {
@@ -213,13 +234,194 @@ def _run_math(name, job, *, role, workflow, prompt):
     return dispatch(job, compare_baseline=False)
 
 
+def _safe_media_uri(uri):
+    if not isinstance(uri, str):
+        return ""
+    trimmed = uri.strip()
+    if not trimmed or len(trimmed) > MAX_MEDIA_URI_CHARS:
+        return ""
+    if _SAFE_MEDIA_DATA_URI_RE.match(trimmed):
+        return trimmed
+    if _SAFE_SAME_ORIGIN_API_RE.match(trimmed) and ".." not in trimmed and not trimmed.startswith("//"):
+        return trimmed
+    return ""
+
+
+def _infer_media_mime_and_kind(kind, mime_type, uri, filename):
+    mime = str(mime_type or "").strip().lower()
+    if not mime and uri.lower().startswith("data:"):
+        semi = uri.find(";")
+        if semi > 5:
+            mime = uri[5:semi].strip().lower()
+    k = str(kind or "").strip().lower()
+    fn = str(filename or "").strip().lower()
+    if k in ("image", "picture") or mime.startswith("image/") or fn.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+        out_kind = "video" if (k == "video" and mime == "image/gif") else ("image" if not k or k == "picture" else k)
+        if out_kind not in ("image", "audio", "video"):
+            out_kind = "image"
+    elif k in ("audio", "music", "voice") or mime.startswith("audio/") or fn.endswith((".wav", ".mp3", ".ogg", ".flac", ".m4a")):
+        out_kind = "audio"
+    elif k == "video" or mime.startswith("video/") or fn.endswith((".mp4", ".webm", ".mov")):
+        out_kind = "video"
+    else:
+        out_kind = "image"
+    if not mime:
+        mime = "image/png" if out_kind == "image" else ("audio/wav" if out_kind == "audio" else "video/mp4")
+    return out_kind, mime
+
+
+def _approx_uri_bytes(uri):
+    if not isinstance(uri, str):
+        return 0
+    if ";base64," in uri:
+        b64 = uri.split(";base64,", 1)[1].strip()
+        return (len(b64) * 3) // 4
+    return len(uri.encode("utf-8", errors="ignore"))
+
+
+def _default_filename(kind, mime, fallback="helix-media"):
+    ext = ".gif" if mime == "image/gif" else (
+        ".png" if kind == "image" else (".wav" if kind == "audio" else ".mp4")
+    )
+    stem = str(fallback or "helix-media").strip()
+    return stem if "." in stem else stem + ext
+
+
+def extract_and_strip_media(result):
+    """Extract inline media items into a side-channel list and strip bulky base64 from `result`.
+
+    Returns `(clean_result, media_items)` where each item in `media_items` has the canonical
+    `ui.html` schema `{kind, label, filename, mime_type, data_uri}` and `clean_result` keeps
+    only compact metadata so `bounded_json` and `_preview` never truncate media URIs.
+    """
+    if not isinstance(result, dict):
+        return result, []
+    has_media_fields = (
+        "media" in result
+        or "artifacts" in result
+        or "data_uri" in result
+        or any(k in result for k, *_ in _BASE64_MEDIA_FIELDS)
+    )
+    if not has_media_fields:
+        return result, []
+
+    clean = copy.deepcopy(result)
+    items = []
+    seen = set()
+
+    def _add(uri_raw, *, kind="", label="", filename="", mime_type=""):
+        if len(items) >= MAX_MEDIA_ITEMS:
+            return None
+        safe_uri = _safe_media_uri(uri_raw)
+        if not safe_uri:
+            return None
+        out_kind, out_mime = _infer_media_mime_and_kind(kind, mime_type, safe_uri, filename)
+        out_fn = str(filename or "").strip()[:120] or _default_filename(out_kind, out_mime)
+        out_label = str(label or out_kind.title() or "Generated media").strip()[:120]
+        entry = {
+            "kind": out_kind,
+            "label": out_label,
+            "filename": out_fn,
+            "mime_type": out_mime[:64],
+            "data_uri": safe_uri,
+        }
+        if safe_uri not in seen:
+            seen.add(safe_uri)
+            items.append(entry)
+        return {
+            "rendered_inline": True,
+            "kind": out_kind,
+            "label": out_label,
+            "filename": out_fn,
+            "mime_type": out_mime[:64],
+            "bytes": _approx_uri_bytes(safe_uri),
+        }
+
+    # 1. Explicit `media` list
+    if isinstance(clean.get("media"), list):
+        compact_media = []
+        for entry in clean["media"]:
+            if isinstance(entry, dict):
+                uri_val = entry.get("data_uri") or entry.get("url") or ""
+                summary = _add(
+                    uri_val,
+                    kind=entry.get("kind", ""),
+                    label=entry.get("label") or entry.get("filename") or "Generated media",
+                    filename=entry.get("filename", ""),
+                    mime_type=entry.get("mime_type", ""),
+                )
+                if summary is not None:
+                    compact_media.append(summary)
+                else:
+                    compact_media.append({k: v for k, v in entry.items() if k not in ("data_uri", "url")})
+        clean["media"] = compact_media
+
+    # 2. `artifacts` dict (e.g. UnifiedOmniBrainModel.generate_media)
+    if isinstance(clean.get("artifacts"), dict):
+        for art_key, art_val in list(clean["artifacts"].items()):
+            if not isinstance(art_val, dict):
+                continue
+            uri_val = art_val.get("data_uri") or art_val.get("url") or ""
+            if isinstance(uri_val, str) and uri_val.strip():
+                summary = _add(
+                    uri_val,
+                    kind=art_val.get("kind") or art_key,
+                    label=art_val.get("label") or str(art_key).replace("_", " ").title(),
+                    filename=art_val.get("filename") or f"helix-{art_key}",
+                    mime_type=art_val.get("mime_type", ""),
+                )
+                art_val.pop("data_uri", None)
+                art_val.pop("url", None)
+                if summary is not None:
+                    art_val["rendered_inline"] = True
+                    art_val["bytes"] = summary["bytes"]
+
+    # 3. Top-level `data_uri`
+    if isinstance(clean.get("data_uri"), str) and clean["data_uri"].strip():
+        summary = _add(
+            clean["data_uri"],
+            kind=clean.get("kind", ""),
+            label=clean.get("label") or clean.get("filename") or "Generated media",
+            filename=clean.get("filename", ""),
+            mime_type=clean.get("mime_type", ""),
+        )
+        if summary is not None:
+            clean.pop("data_uri", None)
+            clean["rendered_inline"] = True
+            clean["media_bytes"] = summary["bytes"]
+
+    # 4. Top-level `*_base64` fields
+    for field_name, default_mime, default_kind, default_label, default_fn in _BASE64_MEDIA_FIELDS:
+        raw_b64 = clean.get(field_name)
+        if isinstance(raw_b64, str) and raw_b64.strip():
+            trimmed = raw_b64.strip()
+            candidate = trimmed if trimmed.startswith("data:") else f"data:{default_mime};base64,{trimmed}"
+            summary = _add(
+                candidate,
+                kind=default_kind,
+                label=clean.get("label") or default_label,
+                filename=clean.get("filename") or default_fn,
+                mime_type=default_mime,
+            )
+            if summary is not None:
+                clean[field_name] = f"<rendered_inline:{summary['mime_type']}:{summary['bytes']}B>"
+                clean["rendered_inline"] = True
+
+    if items:
+        clean["rendered_inline"] = True
+        clean["media_count"] = len(items)
+    return clean, items
+
+
 def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, workflow=None,
-                  prompt="", user=None, chat_id=None):
+                  prompt="", user=None, chat_id=None, omni_factory=None):
     """Run one model tool call for a chat turn. Never raises.
 
     Returns {"id", "name", "arguments", "ok", "content", "preview",
-    "elapsed_ms"}: `content` is the bounded JSON the model reads back,
-    `preview` the readable text shown to the person.
+    "elapsed_ms"} (plus "media": [...] when inline media was produced):
+    `content` is the bounded JSON the model reads back, `preview` the
+    readable text shown to the person, and `media` the untruncated
+    side-channel list rendered inline by the UI.
     """
     started = time.perf_counter()
     function = call.get("function") if isinstance(call, dict) else None
@@ -244,8 +446,9 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                     memory = memory_factory()
                 except Exception:  # noqa: BLE001 - memory tools then answer "memory unavailable"
                     memory = None
+            extra_kw = {"omni_factory": omni_factory} if omni_factory is not None else {}
             result = execute_harness_tool(name, arguments, state_dir=state_dir, memory=memory,
-                                          workflow=workflow)
+                                          workflow=workflow, **extra_kw)
     except Exception as exc:  # noqa: BLE001 - a tool can never break the chat turn
         result = {"error": (str(exc) or type(exc).__name__)[:300]}
     if not isinstance(result, dict):
@@ -260,10 +463,15 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
         verified = (isinstance(receipt, dict) and receipt.get("status") == "verified"
                     and isinstance(verification, dict) and verification.get("passed") is True
                     and verification.get("independent") is True)
+    clean_result, media_items = extract_and_strip_media(result) if ok else (result, [])
     _record(state_dir, prompt, name_text, refused=refused, ok=ok, verified=verified,
             elapsed_ms=elapsed_ms, role=role, user=user, chat_id=chat_id)
-    return {"id": call_id, "name": name_text, "arguments": arguments, "ok": ok,
-            "content": bounded_json(result), "preview": _preview(result), "elapsed_ms": elapsed_ms}
+    outcome = {"id": call_id, "name": name_text, "arguments": arguments, "ok": ok,
+               "content": bounded_json(clean_result), "preview": _preview(clean_result),
+               "elapsed_ms": elapsed_ms}
+    if media_items:
+        outcome["media"] = media_items
+    return outcome
 
 
 def _record(state_dir, prompt, name, *, refused, ok, elapsed_ms, role, user, chat_id, verified=False):

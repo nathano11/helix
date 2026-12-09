@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+from pathlib import Path
 import socket
 import urllib.parse
 
@@ -63,7 +64,8 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "team_session", "team_send", "team_task", "team_resource",
               "team_vote", "team_run", "tool_policy_summary", "frontier",
               "learner_artifacts", "mersenne", "self_improve", "coding_bench",
-              "comfyui")
+              "comfyui", "generate_image", "generate_video", "generate_music",
+              "speak", "omni_generate")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -237,6 +239,39 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
               "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"}},
              ["sub"]),
+        tool("harness_generate_image", "Generate an image from a text prompt (uses live ComfyUI SD 1.5 + LCM when available, falling back to HELIX's native UnifiedOmni image head) and render it inline in chat.",
+             {"prompt": {"type": "string", "description": "Visual description of the image to generate."},
+              "negative_prompt": {"type": "string", "description": "Optional elements to avoid."},
+              "width": {"type": "integer", "minimum": 256, "maximum": 1024},
+              "height": {"type": "integer", "minimum": 256, "maximum": 1024},
+              "steps": {"type": "integer", "minimum": 1, "maximum": 50},
+              "seed": {"type": "integer"},
+              "prefer_native": {"type": "boolean", "description": "Use the native UnifiedOmni image head directly."}},
+             ["prompt"]),
+        tool("harness_generate_video", "Generate a short animated video clip from a text prompt (checks ComfyUI video weights first, cleanly falling back to HELIX's native UnifiedOmni video head) and render it inline in chat.",
+             {"prompt": {"type": "string", "description": "Visual description of the motion/scene to generate."},
+              "frames": {"type": "integer", "minimum": 4, "maximum": 32},
+              "fps": {"type": "integer", "minimum": 4, "maximum": 24},
+              "motion": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+              "prefer_native": {"type": "boolean"}},
+             ["prompt"]),
+        tool("harness_generate_music", "Generate music audio (WAV) from a text prompt (uses live MusicGen on helix-music when available, falling back to HELIX's native UnifiedOmni music head) and render an inline audio player in chat.",
+             {"prompt": {"type": "string", "description": "Musical style, instruments, mood, and tempo description."},
+              "duration_s": {"type": "number", "minimum": 1.0, "maximum": 30.0, "description": "Clip length in seconds (default 5.0)."},
+              "bpm": {"type": "number", "minimum": 40.0, "maximum": 200.0},
+              "stereo": {"type": "boolean"},
+              "prefer_native": {"type": "boolean"}},
+             ["prompt"]),
+        tool("harness_speak", "Synthesize spoken audio (WAV) from text using HELIX's live Piper/local TTS (falling back to native UnifiedOmni voice) and render an inline audio player in chat.",
+             {"text": {"type": "string", "description": "Text to speak aloud (max 2000 characters)."},
+              "voice": {"type": "string", "description": "Optional voice name (e.g. amy, lessac)."},
+              "rate": {"type": "integer", "minimum": 50, "maximum": 300, "description": "Optional speaking rate (50..300)."}},
+             ["text"]),
+        tool("harness_omni_generate", "Generate one or more modalities simultaneously from HELIX's single linked UnifiedOmni brain (picture, video, music, voice, spatial_3d) and render them inline in chat.",
+             {"prompt": {"type": "string", "description": "Prompt for native UnifiedOmni generation."},
+              "modalities": {"type": "array", "items": {"type": "string", "enum": ["picture", "video", "music", "voice", "spatial_3d"]}},
+              "omni_controls": {"type": "object", "description": "Optional fine-tuning controls (OmniGenerationControls)."}},
+             ["prompt"]),
         tool("harness_coding_bench", "Open-book coding benchmark: status/selftest or check one solution against a task. Writes confined to sandbox; network/subprocess denied.",
              {"sub": {"type": "string", "enum": ["status", "selftest", "check"]},
               "task": {"type": "string"},
@@ -307,8 +342,49 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
     return schemas
 
 
+def _record_tool_voice_receipt(state_dir, *, ok: bool, elapsed_ms: float, detail: dict) -> None:
+    """Best-effort privacy-safe voice receipt when harness_speak runs inside chat."""
+    try:
+        if state_dir is None:
+            return
+        root = Path(state_dir)
+        if not root.is_dir():
+            return
+        import tempfile
+        import time as _t
+        import uuid
+        receipts_dir = root / "receipts"
+        receipts_dir.mkdir(parents=True, exist_ok=True)
+        receipt = {
+            "schema": "helix.voice_receipt.v1",
+            "kind": "voice_speak",
+            "status": "verified" if ok else "failed",
+            "ok": bool(ok),
+            "created_at": int(_t.time()),
+            "cost": {"elapsed_ms": round(float(elapsed_ms), 2)},
+            **detail,
+        }
+        payload = json.dumps(receipt, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        target = receipts_dir / f"voice-tts-{int(_t.time() * 1000)}-{uuid.uuid4().hex[:12]}.json"
+        fd, tmp = tempfile.mkstemp(dir=str(receipts_dir), prefix=".voice-receipt.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except Exception:  # noqa: BLE001 - best-effort telemetry
+        pass
+
+
 def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
-                         actor_session=None) -> dict:
+                         actor_session=None, omni_factory=None) -> dict:
     """Dispatch one harness tool call through the same gated functions the
     commands use. Returns a JSON-safe result dict; honest errors on
     unknown names or bad arguments (never a crash).
@@ -919,6 +995,200 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             if sub == "query":
                 return comfyui.history(str(arguments.get("prompt_id", "")))
             return {"error": "unknown comfyui subcommand"}
+
+        def _get_omni():
+            if callable(omni_factory):
+                return omni_factory()
+            from .omni_harness import OmniHarnessOrchestrator
+            return OmniHarnessOrchestrator(state_dir or Path("state"))
+
+        if short == "generate_image":
+            from . import comfyui
+            prompt_text = str(arguments.get("prompt", "")).strip()
+            if not prompt_text:
+                return {"error": "prompt must be a non-empty string"}
+            if len(prompt_text) > 2000:
+                prompt_text = prompt_text[:2000]
+            prefer_native = bool(arguments.get("prefer_native", False))
+            width = int(arguments.get("width", 512))
+            height = int(arguments.get("height", 512))
+            steps_arg = arguments.get("steps")
+            steps = int(steps_arg) if steps_arg is not None else None
+            seed_arg = arguments.get("seed")
+            seed = int(seed_arg) if seed_arg is not None else None
+            neg = str(arguments.get("negative_prompt", "") or "")
+            comfy_err = None
+            if not prefer_native:
+                res = comfyui.generate_image(
+                    prompt_text,
+                    negative_prompt=neg,
+                    width=width,
+                    height=height,
+                    steps=steps,
+                    seed=seed,
+                )
+                if res.get("ok"):
+                    return res
+                comfy_err = str(res.get("error") or "ComfyUI unavailable")
+            try:
+                orch = _get_omni()
+                ctrl = {"image_size": max(32, min(1024, width))}
+                if steps is not None:
+                    ctrl["image_steps"] = max(1, min(50, steps))
+                if seed is not None:
+                    ctrl["image_seed"] = seed
+                gen = orch.generate_media(prompt_text, modalities=("picture",), omni_controls=ctrl)
+                out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
+                if comfy_err:
+                    out["comfyui_note"] = comfy_err
+                return out
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"Image generation unavailable ({comfy_err or 'native failed'}): {str(exc)[:180]}"}
+
+        if short == "generate_video":
+            from . import comfyui
+            prompt_text = str(arguments.get("prompt", "")).strip()
+            if not prompt_text:
+                return {"error": "prompt must be a non-empty string"}
+            if len(prompt_text) > 2000:
+                prompt_text = prompt_text[:2000]
+            frames = max(4, min(32, int(arguments.get("frames", 8))))
+            fps = max(4, min(24, int(arguments.get("fps", 8))))
+            motion = max(0.0, min(1.0, float(arguments.get("motion", 0.45))))
+            prefer_native = bool(arguments.get("prefer_native", False))
+            video_models = [] if prefer_native else comfyui.discover_video_models()
+            try:
+                orch = _get_omni()
+                ctrl = {"video_frames": frames, "video_fps": fps, "video_motion": motion}
+                gen = orch.generate_media(prompt_text, modalities=("video",), omni_controls=ctrl)
+                return {
+                    "ok": True,
+                    "backend": "unified_omni_native",
+                    "comfyui_video_models": video_models,
+                    "note": (
+                        "Synthesized via native UnifiedOmni video lobe"
+                        + (" (no ComfyUI video diffusion weights staged)." if not video_models and not prefer_native else ".")
+                    ),
+                    **gen,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "error": (
+                        "No video diffusion weights staged on ComfyUI and native UnifiedOmni video fallback failed: "
+                        + str(exc)[:180]
+                    )
+                }
+
+        if short == "generate_music":
+            from . import comfyui
+            prompt_text = str(arguments.get("prompt", "")).strip()
+            if not prompt_text:
+                return {"error": "prompt must be a non-empty string"}
+            if len(prompt_text) > 2000:
+                prompt_text = prompt_text[:2000]
+            duration_s = max(1.0, min(30.0, float(arguments.get("duration_s", 5.0))))
+            prefer_native = bool(arguments.get("prefer_native", False))
+            music_err = None
+            if not prefer_native:
+                res = comfyui.generate_music(prompt_text, duration_s=duration_s, timeout_s=180.0)
+                if res.get("ok"):
+                    return res
+                music_err = str(res.get("error") or "helix-music unavailable")
+            try:
+                orch = _get_omni()
+                ctrl = {"music_duration_s": duration_s}
+                if arguments.get("bpm") is not None:
+                    ctrl["music_bpm"] = max(40.0, min(200.0, float(arguments["bpm"])))
+                if arguments.get("stereo") is not None:
+                    ctrl["music_stereo"] = bool(arguments["stereo"])
+                gen = orch.generate_media(prompt_text, modalities=("music",), omni_controls=ctrl)
+                out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
+                if music_err:
+                    out["music_service_note"] = music_err
+                return out
+            except Exception as exc:  # noqa: BLE001
+                return {"error": f"Music generation unavailable ({music_err or 'native failed'}): {str(exc)[:180]}"}
+
+        if short == "speak":
+            import base64
+            import time as _t
+            from . import voice as voice_mod
+            text = str(arguments.get("text", "")).strip()
+            if not text:
+                return {"error": "text must be a non-empty string"}
+            if len(text) > 2000:
+                text = text[:2000]
+            v_arg = arguments.get("voice")
+            voice_name = str(v_arg).strip()[:64] if isinstance(v_arg, str) and v_arg.strip() else None
+            r_arg = arguments.get("rate")
+            rate_val = None
+            if r_arg is not None:
+                if isinstance(r_arg, bool) or not isinstance(r_arg, int) or not 50 <= r_arg <= 300:
+                    return {"error": "rate must be an integer from 50 through 300"}
+                rate_val = r_arg
+            opts = {}
+            if voice_name is not None:
+                opts["voice"] = voice_name
+            if rate_val is not None:
+                opts["rate"] = rate_val
+            started_s = _t.perf_counter()
+            try:
+                audio = voice_mod.speak(text, **opts)
+                elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
+                detail = {"text_chars": len(text), "audio_bytes": len(audio), "format": "wav", "source": "chat_tool"}
+                if voice_name is not None:
+                    detail["voice"] = voice_name
+                if rate_val is not None:
+                    detail["rate"] = rate_val
+                _record_tool_voice_receipt(state_dir, ok=True, elapsed_ms=elapsed_ms, detail=detail)
+                data_uri = "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")
+                label = f"Speech ({voice_name})" if voice_name else "Generated speech"
+                return {
+                    "ok": True,
+                    "backend": "voice_tts",
+                    "voice": voice_name or "default",
+                    "format": "wav",
+                    "bytes": len(audio),
+                    "media": [{
+                        "kind": "audio",
+                        "label": label,
+                        "filename": "helix-speech.wav",
+                        "mime_type": "audio/wav",
+                        "data_uri": data_uri,
+                    }],
+                }
+            except RuntimeError as exc:
+                elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
+                _record_tool_voice_receipt(
+                    state_dir,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail={"text_chars": len(text), "audio_bytes": 0, "format": "wav", "source": "chat_tool", "error": str(exc)[:160]},
+                )
+                try:
+                    orch = _get_omni()
+                    gen = orch.generate_media(text, modalities=("voice",))
+                    return {"ok": True, "backend": "unified_omni_native", "fallback_used": True, "tts_note": str(exc)[:160], **gen}
+                except Exception as exc2:  # noqa: BLE001
+                    return {"error": f"TTS unavailable: {str(exc)[:160]} (native fallback failed: {str(exc2)[:120]})"}
+
+        if short == "omni_generate":
+            prompt_text = str(arguments.get("prompt", "")).strip()
+            if not prompt_text:
+                return {"error": "prompt must be a non-empty string"}
+            if len(prompt_text) > 2000:
+                prompt_text = prompt_text[:2000]
+            raw_mods = arguments.get("modalities")
+            allowed_mods = ("picture", "video", "music", "voice", "spatial_3d")
+            if isinstance(raw_mods, list) and raw_mods:
+                mods = tuple(m for m in raw_mods if isinstance(m, str) and m in allowed_mods)
+                if not mods:
+                    return {"error": "modalities must contain one or more of: " + ", ".join(allowed_mods)}
+            else:
+                mods = ("picture",)
+            ctrl = arguments.get("omni_controls") if isinstance(arguments.get("omni_controls"), dict) else None
+            orch = _get_omni()
+            return orch.generate_media(prompt_text, modalities=mods, omni_controls=ctrl)
 
         if short == "coding_bench":
             from .coding_bench import RULES, TASKS, check_solution, selftest as coding_selftest

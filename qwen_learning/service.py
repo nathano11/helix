@@ -2015,7 +2015,8 @@ class ServiceApp:
                         else:
                             outcome = chat_tools.run_tool_call(
                                 call, role=role, state_dir=state_dir, memory_factory=self._get_memory,
-                                workflow=self.workflow, prompt=submitted, user=user, chat_id=chat_id)
+                                workflow=self.workflow, prompt=submitted, user=user, chat_id=chat_id,
+                                omni_factory=self._get_omni_orchestrator)
                         events.put(("tool_result", outcome))
                         transcript.append({"role": "tool", "tool_call_id": str(call.get("id") or ""),
                                            "content": outcome["content"]})
@@ -2137,9 +2138,13 @@ class ServiceApp:
                 elif kind == "tool_result":
                     phase = "prompt"
                     steps.append({"name": value["name"], "ok": value["ok"], "ms": value["elapsed_ms"]})
-                    yield format_sse(event="tool_result", data=json.dumps({
+                    tool_payload = {
                         "id": value["id"], "name": value["name"], "ok": value["ok"],
-                        "elapsed_ms": value["elapsed_ms"], "text": value["preview"]}))
+                        "elapsed_ms": value["elapsed_ms"], "text": value["preview"],
+                    }
+                    if value.get("media"):
+                        tool_payload["media"] = value["media"]
+                    yield format_sse(event="tool_result", data=json.dumps(tool_payload))
                 elif kind == "model":
                     event = value
                     if event.get("stream_used") is True:

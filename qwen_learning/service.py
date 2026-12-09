@@ -3744,7 +3744,7 @@ def make_handler(app):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            embeddable = _is_embeddable_response(getattr(self, "command", ""), self.path, status)
+            embeddable = _is_embeddable_response(getattr(self, "command", "GET"), self.path, status)
             ancestors = "'self'" if embeddable else "'none'"
             self.send_header("X-Frame-Options", "SAMEORIGIN" if embeddable else "DENY")
             self.send_header("Referrer-Policy", "no-referrer")

@@ -817,6 +817,34 @@ class TeamApiAndUiTests(TeamTestCase):
                 csp = hdrs.get("content-security-policy", "")
                 self.assertIn("frame-ancestors 'none'", csp)
 
+        # Harness compatibility (e.g. test_browser_chat.py calls _respond on object.__new__(Handler) without .command)
+        for raw_path, expected_xfo in (("/geometry", "SAMEORIGIN"), ("/?embed=1&chat=c1", "SAMEORIGIN"), ("/", "DENY")):
+            h_stub = object.__new__(handler_cls)
+            h_stub.path = raw_path
+            h_stub.wfile = io.BytesIO()
+            stub_hdrs = {}
+            h_stub.send_response = lambda _code, _msg=None: None
+            h_stub.send_header = lambda k, v: stub_hdrs.__setitem__(k.lower(), v)
+            h_stub.end_headers = lambda: None
+            h_stub._respond(200, "text/html; charset=utf-8", b"<html></html>")
+            with self.subTest(stub_without_command=raw_path):
+                self.assertEqual(stub_hdrs.get("x-frame-options"), expected_xfo)
+
+        # Explicit non-GET command on real HTTP requests always stays DENY
+        for verb in ("POST", "PUT", "DELETE", "HEAD"):
+            h_non_get = object.__new__(handler_cls)
+            h_non_get.command = verb
+            h_non_get.path = "/?embed=1"
+            h_non_get.wfile = io.BytesIO()
+            non_get_hdrs = {}
+            h_non_get.send_response = lambda _code, _msg=None: None
+            h_non_get.send_header = lambda k, v, _d=non_get_hdrs: _d.__setitem__(k.lower(), v)
+            h_non_get.end_headers = lambda: None
+            h_non_get._respond(200, "text/html; charset=utf-8", b"<html></html>")
+            with self.subTest(explicit_non_get=verb):
+                self.assertEqual(non_get_hdrs.get("x-frame-options"), "DENY")
+                self.assertIn("frame-ancestors 'none'", non_get_hdrs.get("content-security-policy", ""))
+
     def test_service_app_multi_window_joint_project_bus(self):
         from qwen_learning.service import ServiceApp
         from qwen_learning.workflow import Workflow

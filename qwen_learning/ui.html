@@ -12,7 +12,7 @@
   --bg:#000;--bg-2:#060606;--bg-deep:#000;--panel:#0b0b0b;--field:#111;--hover:#1d1d1d;
   --ink:#f3f3f3;--muted:#a9a9af;--faint:#808087;--line:#1f1f1f;--line-2:#616161;
   --accent:#2424ff;--accent-hi:#4141ff;--accent-ink:#8a98ff;--on-accent:#fff;
-  --red:#ff3148;--red-ink:#ff7887;--ok:#8a98ff;
+  --red:#ff3148;--red-ink:#ff7887;--green:#22c55e;--green-ink:#4ade80;--ok:#8a98ff;
   --dna-red:#ff3148;--dna-red-dim:#9c1c33;--dna-blue:#3f6bff;--dna-blue-dim:#1d3497;--dna-rung-a:#ffa3ad;--dna-rung-b:#a9bcff;
   --grid:rgba(255,255,255,.07);--scrim:rgba(0,0,0,.78);--shadow:0 18px 60px rgba(0,0,0,.8);
   --f-display:"Oswald","Bahnschrift","Avenir Next Condensed","Roboto Condensed","DIN Condensed","Arial Narrow",sans-serif;
@@ -25,20 +25,20 @@
   --bg:#f4f4ef;--bg-2:#ebebe5;--bg-deep:#ffffff;--panel:#ffffff;--field:#ffffff;--hover:#e3e3db;
   --ink:#11111f;--muted:#52536a;--faint:#66677d;--line:#d6d6cd;--line-2:#949490;
   --accent:#1414f0;--accent-hi:#3030ff;--accent-ink:#1a1ad2;--on-accent:#fff;
-  --red:#e11d38;--red-ink:#c2132c;--ok:#1a1ad2;
+  --red:#e11d38;--red-ink:#c2132c;--green:#15803d;--green-ink:#166534;--ok:#1a1ad2;
   --dna-red-dim:#b3263e;--dna-blue-dim:#2a47c4;--dna-rung-a:#ee8795;--dna-rung-b:#8aa2f2;
   --grid:rgba(10,10,60,.07);--scrim:rgba(20,20,40,.45);--shadow:0 18px 50px rgba(20,20,60,.2);
 }
 :root[data-theme=desert]{
   --bg:#17120c;--bg-2:#1d1710;--bg-deep:#0f0b07;--panel:#231b12;--field:#2c2318;--hover:#3a2e20;
   --ink:#f4e9d6;--muted:#c9b697;--faint:#a3906f;--line:#3c2f20;--line-2:#776550;
-  --accent:#c9631c;--accent-hi:#e0782c;--accent-ink:#f0a35c;--on-accent:#150d05;--ok:#f0a35c;
+  --accent:#c9631c;--accent-hi:#e0782c;--accent-ink:#f0a35c;--on-accent:#150d05;--green:#4ade80;--green-ink:#86efac;--ok:#f0a35c;
   --grid:rgba(255,220,170,.05);
 }
 :root[data-theme=forest]{
   --bg:#0b120e;--bg-2:#0f1813;--bg-deep:#060b08;--panel:#132019;--field:#192a21;--hover:#22382c;
   --ink:#e4f1e7;--muted:#a5bdab;--faint:#7f9a87;--line:#223528;--line-2:#4e7059;
-  --accent:#188f4e;--accent-hi:#1fa15a;--accent-ink:#6fd69b;--on-accent:#03120a;--ok:#6fd69b;
+  --accent:#188f4e;--accent-hi:#1fa15a;--accent-ink:#6fd69b;--on-accent:#03120a;--green:#22c55e;--green-ink:#6fd69b;--ok:#6fd69b;
   --grid:rgba(190,255,215,.045);
 }
 
@@ -111,27 +111,38 @@ kbd{display:inline-block;min-width:20px;padding:2px 5px;border:1px solid var(--l
 @keyframes dna-turn{to{transform:translateY(22px)}}
 
 /* ---------- shell ---------- */
-#workspace{display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:clip;
+#workspace{position:relative;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:clip;
   background:var(--bg) radial-gradient(circle at 1px 1px,var(--grid) 1px,transparent 0) 0 0/24px 24px}
-#strand{flex:none;height:2px;background:linear-gradient(90deg,var(--dna-red) 0 50%,var(--dna-blue) 50% 100%)}
+#strand{flex:none;height:2px;position:relative;z-index:26;background:linear-gradient(90deg,var(--dna-red) 0 50%,var(--dna-blue) 50% 100%)}
 #workspace.busy #strand{background:linear-gradient(90deg,var(--dna-red),var(--dna-blue),var(--dna-red),var(--dna-blue),var(--dna-red)) 0 0/200% 100%;animation:strand-flow 1.4s linear infinite}
 @keyframes strand-flow{to{background-position:-100% 0}}
-#bar{display:flex;align-items:center;gap:8px;flex:none;height:56px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--bg);position:relative;z-index:6}
+#topHotzone{position:absolute;top:0;left:0;right:0;height:18px;z-index:24;pointer-events:none}
+#bar{display:flex;align-items:center;gap:8px;flex:none;height:56px;padding:0 12px;border-bottom:1px solid var(--line);background:var(--bg);position:relative;z-index:25;
+  transition:transform .22s var(--ease),opacity .18s var(--ease)}
+@media(min-width:901px) and (hover:hover) and (pointer:fine){
+  #topHotzone{pointer-events:auto}
+  #bar{position:absolute;top:2px;left:0;right:0;box-shadow:var(--shadow);transform:translateY(calc(-100% - 4px));opacity:0;pointer-events:none}
+  #workspace.bar-shown #bar,#bar:focus-within{transform:none;opacity:1;pointer-events:auto}
+}
 .icon-btn{width:36px;min-width:36px;padding:0}
 #brand{display:flex;align-items:center;margin-right:6px;min-height:0;padding:0 4px;border:0;
   font:300 27px/1 var(--f-display);font-stretch:75%;letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
 #brand:hover:not(:disabled){background:transparent;color:var(--accent-ink)}
-#status{display:flex;align-items:center;gap:8px;min-width:0;height:30px;padding:0 10px;border:1px solid var(--line);
+#status{display:flex;align-items:center;gap:7px;min-width:0;max-width:340px;height:30px;padding:0 10px;border:1px solid var(--line);
   font:500 11px/1 var(--f-mono);letter-spacing:.04em;text-transform:uppercase;color:var(--muted);white-space:nowrap}
-#status .led{width:7px;height:7px;flex:none;background:var(--faint)}
-#statusText{overflow:hidden;text-overflow:ellipsis}
-#statusModel{color:var(--faint);overflow:hidden;text-overflow:ellipsis}
+#status .led{width:7px;height:7px;border-radius:50%;flex:none;background:var(--faint)}
+#statusModel{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#statusText{overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:10.5px}
+#statusText:not([hidden])::before{content:"· ";color:var(--faint)}
+#status[data-state=online]{color:var(--green-ink);border-color:color-mix(in srgb,var(--green) 42%,var(--line))}
+#status[data-state=online] .led{background:var(--green);box-shadow:0 0 8px color-mix(in srgb,var(--green) 65%,transparent)}
+#status[data-state=offline],#status[data-state=error]{color:var(--red-ink);border-color:var(--red)}
+#status[data-state=offline] .led,#status[data-state=error] .led{background:var(--red);box-shadow:0 0 8px color-mix(in srgb,var(--red) 60%,transparent)}
+#status[data-state=wait],#status[data-state=think],#status[data-state=tool],#status[data-state=write]{color:var(--green-ink);border-color:var(--line-2)}
 #status[data-state=wait] .led{background:var(--accent-ink);animation:blink 1s steps(2,jump-none) infinite}
 #status[data-state=think] .led{background:var(--dna-red);animation:blink .7s steps(2,jump-none) infinite}
 #status[data-state=tool] .led{background:var(--dna-blue);animation:blink .5s steps(2,jump-none) infinite}
-#status[data-state=write] .led{background:var(--dna-red)}
-#status[data-state=error] .led{background:var(--red)}
-#status[data-state=think],#status[data-state=write],#status[data-state=tool],#status[data-state=wait]{color:var(--ink);border-color:var(--line-2)}
+#status[data-state=write] .led{background:var(--green)}
 @keyframes blink{50%{opacity:.15}}
 #paletteBtn{gap:10px;color:var(--muted)}
 #paletteBtn kbd{margin-left:2px}
@@ -313,7 +324,7 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
   font:300 34px/1 var(--f-display);font-stretch:75%;letter-spacing:.08em;text-transform:uppercase;pointer-events:none}
 
 /* composer */
-.compose-wrap{flex:none;padding-top:6px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+.compose-wrap{position:relative;z-index:10;flex:none;padding-top:6px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
 #compose{position:relative;border:1px solid var(--line-2);background:var(--panel);transition:border-color .16s var(--ease),box-shadow .16s var(--ease)}
 #compose:focus-within{border-color:var(--accent-ink);box-shadow:0 0 0 1px var(--accent-ink)}
 #attachments{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;padding:10px 12px 0}
@@ -350,16 +361,8 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #send:disabled{background:var(--field);color:var(--faint);opacity:1}
 #stop{background:var(--red);color:#fff}
 #stop:hover:not(:disabled){background:var(--red);color:#fff;border-color:#fff}
-#commands{left:6px;bottom:calc(100% + 6px);min-width:300px}
-#telemetry{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;min-height:22px;margin-top:8px;
-  font:400 11px/1 var(--f-mono);letter-spacing:.04em;text-transform:uppercase;color:var(--faint);white-space:nowrap}
-#telemetry b{font-weight:500;color:var(--muted)}
-#telemetry .cell{display:inline-flex;align-items:center;gap:7px}
-.meter{display:inline-flex;gap:2px}
-.meter i{width:5px;height:10px;background:var(--line)}
-.meter i.on{background:var(--dna-blue)}
-.meter i.hot{background:var(--dna-red)}
-.meter i.cache{background:var(--ok)}
+#commands{left:6px;bottom:calc(100% + 6px);min-width:340px;max-width:min(540px,calc(100% - 12px))}
+#commands button .cmd-name{font:500 12px/1 var(--f-mono);letter-spacing:0;text-transform:none}
 #feedback{margin:8px 0 0;padding:8px 12px;border:1px solid var(--line-2);border-left:3px solid var(--accent-ink);background:var(--panel);color:var(--ink)}
 #feedback button.linkish{min-height:24px;margin-left:4px;padding:0 8px;border-color:transparent;color:var(--accent-ink);font-size:11px}
 
@@ -517,7 +520,8 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 @media(max-width:900px){
   #sidebar{position:absolute;z-index:20;top:0;bottom:0;left:0;width:min(86vw,320px);margin-left:0!important;transform:translateX(-102%);box-shadow:var(--shadow)}
   #workspace.nav-open #sidebar{transform:none}
-  #statusModel,#paletteBtn .lbl{display:none}
+  #paletteBtn .lbl{display:none}
+  #status{max-width:40vw}
 }
 @media(min-width:901px){#scrim{display:none!important}#workspace:not(.nav-closed) #menu [data-sidebar-only]{display:none}}
 @media(max-width:640px){
@@ -525,16 +529,18 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   #brand{font-size:23px;margin-right:2px}
   #paletteBtn{display:none}
   #menu [data-mobile-only]{display:flex}
-  #status{padding:0 8px}
+  #status{padding:0 8px;max-width:34vw}
+  #statusText{display:none}
   #accountBtn{max-width:104px;padding:0 10px}
   #menuBtn{padding:0 10px}
   .thread,.compose-wrap,#hero{padding-left:12px;padding-right:12px}
   .turn{padding-left:12px}
-  .actions .lbl{display:none}
-  .actions button{padding:0 9px}
-  #send .lbl,#stop .lbl{display:inline}
-  #send,#stop{min-width:78px}
-  #commands{min-width:0;right:6px}
+  .actions{flex-wrap:wrap;gap:3px}
+  #attach .lbl,#mic .lbl{display:none}
+  #thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}
+  .actions button{padding:0 8px;gap:5px;font-size:11.5px}
+  #send,#stop{min-width:74px}
+  #commands{min-width:0;right:6px;max-width:none}
   #modal,#modal.small,#modal.wide{width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;margin:0;border:0}
   .set-row{grid-template-columns:minmax(0,1fr)}
   .set-row .ctl{grid-column:1;grid-row:auto;justify-content:flex-start;margin-top:6px}
@@ -542,11 +548,9 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   dl.data{grid-template-columns:minmax(0,1fr)}
   dl.data>dd{border-top:0;padding-top:0}
   dl.data>dt{padding-bottom:0}
-  #telemetry{gap:6px 12px}
-  #telemetry .wide{display:none}
-  #jump{bottom:150px}
+  #jump{bottom:130px}
 }
-@media(max-width:420px){#statusText{display:none}#status{padding:0 9px}#brand span{letter-spacing:.06em}}
+@media(max-width:420px){#status{padding:0 8px;max-width:46vw;font-size:10px}#accountBtn{padding:0 9px;min-width:36px}#accountBtn .lbl{display:none}#brand span{letter-spacing:.06em}}
 @media(max-height:560px){#helixCanvas{display:none}#empty{font-size:clamp(40px,11vw,90px);margin:0 0 14px}}
 /* Bigger targets and zoom-proof text boxes where the pointer is a fingertip. */
 @media(pointer:coarse){
@@ -607,11 +611,12 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 <template id="dnaMark"><svg class="dna" viewBox="0 0 36 36" aria-hidden="true" focusable="false"><g transform="rotate(35 18 18) translate(6 -8)"><g class="dna-spin"><path class="dna-b dna-back" d="M4.4 -34.4L4.7 -33.4L5.6 -32.4L7 -31.4L8.8 -30.4L10.9 -29.4L13.1 -28.4L15.2 -27.4L17 -26.4L18.4 -25.4L19.3 -24.4L19.6 -23.4L19.6 -20.6L19.3 -21.6L18.4 -22.6L17 -23.6L15.2 -24.6L13.1 -25.6L10.9 -26.6L8.8 -27.6L7 -28.6L5.6 -29.6L4.7 -30.6L4.4 -31.6ZM4.4 -12.4L4.7 -11.4L5.6 -10.4L7 -9.4L8.8 -8.4L10.9 -7.4L13.1 -6.4L15.2 -5.4L17 -4.4L18.4 -3.4L19.3 -2.4L19.6 -1.4L19.6 1.4L19.3 0.4L18.4 -0.6L17 -1.6L15.2 -2.6L13.1 -3.6L10.9 -4.6L8.8 -5.6L7 -6.6L5.6 -7.6L4.7 -8.6L4.4 -9.6ZM4.4 9.6L4.7 10.6L5.6 11.6L7 12.6L8.8 13.6L10.9 14.6L13.1 15.6L15.2 16.6L17 17.6L18.4 18.6L19.3 19.6L19.6 20.6L19.6 23.4L19.3 22.4L18.4 21.4L17 20.4L15.2 19.4L13.1 18.4L10.9 17.4L8.8 16.4L7 15.4L5.6 14.4L4.7 13.4L4.4 12.4ZM4.4 31.6L4.7 32.6L5.6 33.6L7 34.6L8.8 35.6L10.9 36.6L13.1 37.6L15.2 38.6L17 39.6L18.4 40.6L19.3 41.6L19.6 42.6L19.6 45.4L19.3 44.4L18.4 43.4L17 42.4L15.2 41.4L13.1 40.4L10.9 39.4L8.8 38.4L7 37.4L5.6 36.4L4.7 35.4L4.4 34.4ZM4.4 53.6L4.7 54.6L5.6 55.6L7 56.6L8.8 57.6L10.9 58.6L13.1 59.6L15.2 60.6L17 61.6L18.4 62.6L19.3 63.6L19.6 64.6L19.6 67.4L19.3 66.4L18.4 65.4L17 64.4L15.2 63.4L13.1 62.4L10.9 61.4L8.8 60.4L7 59.4L5.6 58.4L4.7 57.4L4.4 56.4Z"/><path class="dna-a dna-back" d="M4.4 -23.4L4.7 -22.4L5.6 -21.4L7 -20.4L8.8 -19.4L10.9 -18.4L13.1 -17.4L15.2 -16.4L17 -15.4L18.4 -14.4L19.3 -13.4L19.6 -12.4L19.6 -9.6L19.3 -10.6L18.4 -11.6L17 -12.6L15.2 -13.6L13.1 -14.6L10.9 -15.6L8.8 -16.6L7 -17.6L5.6 -18.6L4.7 -19.6L4.4 -20.6ZM4.4 -1.4L4.7 -0.4L5.6 0.6L7 1.6L8.8 2.6L10.9 3.6L13.1 4.6L15.2 5.6L17 6.6L18.4 7.6L19.3 8.6L19.6 9.6L19.6 12.4L19.3 11.4L18.4 10.4L17 9.4L15.2 8.4L13.1 7.4L10.9 6.4L8.8 5.4L7 4.4L5.6 3.4L4.7 2.4L4.4 1.4ZM4.4 20.6L4.7 21.6L5.6 22.6L7 23.6L8.8 24.6L10.9 25.6L13.1 26.6L15.2 27.6L17 28.6L18.4 29.6L19.3 30.6L19.6 31.6L19.6 34.4L19.3 33.4L18.4 32.4L17 31.4L15.2 30.4L13.1 29.4L10.9 28.4L8.8 27.4L7 26.4L5.6 25.4L4.7 24.4L4.4 23.4ZM4.4 42.6L4.7 43.6L5.6 44.6L7 45.6L8.8 46.6L10.9 47.6L13.1 48.6L15.2 49.6L17 50.6L18.4 51.6L19.3 52.6L19.6 53.6L19.6 56.4L19.3 55.4L18.4 54.4L17 53.4L15.2 52.4L13.1 51.4L10.9 50.4L8.8 49.4L7 48.4L5.6 47.4L4.7 46.4L4.4 45.4ZM4.4 64.6L4.7 65.6L5.6 66.6L7 67.6L8.8 68.6L10.9 69.6L13.1 70.6L15.2 71.6L17 72.6L18.4 73.6L19.3 74.6L19.6 75.6L19.6 78.4L19.3 77.4L18.4 76.4L17 75.4L15.2 74.4L13.1 73.4L10.9 72.4L8.8 71.4L7 70.4L5.6 69.4L4.7 68.4L4.4 67.4Z"/><path class="dna-rung-a" d="M18.6 -34.8H12M18.6 -31.2H12M5.4 -23.8H12M5.4 -20.2H12M18.6 -12.8H12M18.6 -9.2H12M5.4 -1.8H12M5.4 1.8H12M18.6 9.2H12M18.6 12.8H12M5.4 20.2H12M5.4 23.8H12M18.6 31.2H12M18.6 34.8H12M5.4 42.2H12M5.4 45.8H12M18.6 53.2H12M18.6 56.8H12M5.4 64.2H12M5.4 67.8H12M18.6 75.2H12M18.6 78.8H12"/><path class="dna-rung-b" d="M12 -34.8H5.4M12 -31.2H5.4M12 -23.8H18.6M12 -20.2H18.6M12 -12.8H5.4M12 -9.2H5.4M12 -1.8H18.6M12 1.8H18.6M12 9.2H5.4M12 12.8H5.4M12 20.2H18.6M12 23.8H18.6M12 31.2H5.4M12 34.8H5.4M12 42.2H18.6M12 45.8H18.6M12 53.2H5.4M12 56.8H5.4M12 64.2H18.6M12 67.8H18.6M12 75.2H5.4M12 78.8H5.4"/><path class="dna-b" d="M19.6 -23.4L19.3 -22.4L18.4 -21.4L17 -20.4L15.2 -19.4L13.1 -18.4L10.9 -17.4L8.8 -16.4L7 -15.4L5.6 -14.4L4.7 -13.4L4.4 -12.4L4.4 -9.6L4.7 -10.6L5.6 -11.6L7 -12.6L8.8 -13.6L10.9 -14.6L13.1 -15.6L15.2 -16.6L17 -17.6L18.4 -18.6L19.3 -19.6L19.6 -20.6ZM19.6 -1.4L19.3 -0.4L18.4 0.6L17 1.6L15.2 2.6L13.1 3.6L10.9 4.6L8.8 5.6L7 6.6L5.6 7.6L4.7 8.6L4.4 9.6L4.4 12.4L4.7 11.4L5.6 10.4L7 9.4L8.8 8.4L10.9 7.4L13.1 6.4L15.2 5.4L17 4.4L18.4 3.4L19.3 2.4L19.6 1.4ZM19.6 20.6L19.3 21.6L18.4 22.6L17 23.6L15.2 24.6L13.1 25.6L10.9 26.6L8.8 27.6L7 28.6L5.6 29.6L4.7 30.6L4.4 31.6L4.4 34.4L4.7 33.4L5.6 32.4L7 31.4L8.8 30.4L10.9 29.4L13.1 28.4L15.2 27.4L17 26.4L18.4 25.4L19.3 24.4L19.6 23.4ZM19.6 42.6L19.3 43.6L18.4 44.6L17 45.6L15.2 46.6L13.1 47.6L10.9 48.6L8.8 49.6L7 50.6L5.6 51.6L4.7 52.6L4.4 53.6L4.4 56.4L4.7 55.4L5.6 54.4L7 53.4L8.8 52.4L10.9 51.4L13.1 50.4L15.2 49.4L17 48.4L18.4 47.4L19.3 46.4L19.6 45.4ZM19.6 64.6L19.3 65.6L18.4 66.6L17 67.6L15.2 68.6L13.1 69.6L10.9 70.6L8.8 71.6L7 72.6L5.6 73.6L4.7 74.6L4.4 75.6L4.4 78.4L4.7 77.4L5.6 76.4L7 75.4L8.8 74.4L10.9 73.4L13.1 72.4L15.2 71.4L17 70.4L18.4 69.4L19.3 68.4L19.6 67.4Z"/><path class="dna-a" d="M19.6 -34.4L19.3 -33.4L18.4 -32.4L17 -31.4L15.2 -30.4L13.1 -29.4L10.9 -28.4L8.8 -27.4L7 -26.4L5.6 -25.4L4.7 -24.4L4.4 -23.4L4.4 -20.6L4.7 -21.6L5.6 -22.6L7 -23.6L8.8 -24.6L10.9 -25.6L13.1 -26.6L15.2 -27.6L17 -28.6L18.4 -29.6L19.3 -30.6L19.6 -31.6ZM19.6 -12.4L19.3 -11.4L18.4 -10.4L17 -9.4L15.2 -8.4L13.1 -7.4L10.9 -6.4L8.8 -5.4L7 -4.4L5.6 -3.4L4.7 -2.4L4.4 -1.4L4.4 1.4L4.7 0.4L5.6 -0.6L7 -1.6L8.8 -2.6L10.9 -3.6L13.1 -4.6L15.2 -5.6L17 -6.6L18.4 -7.6L19.3 -8.6L19.6 -9.6ZM19.6 9.6L19.3 10.6L18.4 11.6L17 12.6L15.2 13.6L13.1 14.6L10.9 15.6L8.8 16.6L7 17.6L5.6 18.6L4.7 19.6L4.4 20.6L4.4 23.4L4.7 22.4L5.6 21.4L7 20.4L8.8 19.4L10.9 18.4L13.1 17.4L15.2 16.4L17 15.4L18.4 14.4L19.3 13.4L19.6 12.4ZM19.6 31.6L19.3 32.6L18.4 33.6L17 34.6L15.2 35.6L13.1 36.6L10.9 37.6L8.8 38.6L7 39.6L5.6 40.6L4.7 41.6L4.4 42.6L4.4 45.4L4.7 44.4L5.6 43.4L7 42.4L8.8 41.4L10.9 40.4L13.1 39.4L15.2 38.4L17 37.4L18.4 36.4L19.3 35.4L19.6 34.4ZM19.6 53.6L19.3 54.6L18.4 55.6L17 56.6L15.2 57.6L13.1 58.6L10.9 59.6L8.8 60.6L7 61.6L5.6 62.6L4.7 63.6L4.4 64.6L4.4 67.4L4.7 66.4L5.6 65.4L7 64.4L8.8 63.4L10.9 62.4L13.1 61.4L15.2 60.4L17 59.4L18.4 58.4L19.3 57.4L19.6 56.4Z"/></g></g></svg></template>
 <div id="workspace">
   <div id="strand" aria-hidden="true"></div>
+  <div id="topHotzone" aria-hidden="true"></div>
   <header id="bar">
     <a id="skip" class="skip" href="#input">Skip to the message box</a>
     <button type="button" id="navToggle" class="icon-btn quiet" aria-controls="sidebar" aria-expanded="true" aria-label="Chat history" title="Toggle chat history"><svg class="ic" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
     <button type="button" id="brand" title="New chat" aria-label="HELIX, new chat"><span>HELIX</span></button>
-    <div id="status" data-state="idle"><i class="led" aria-hidden="true"></i><span id="statusText">Ready</span><span id="statusModel"></span></div>
+    <div id="status" data-state="online" title="Live model"><i class="led" aria-hidden="true"></i><span id="statusModel"></span><span id="statusText" hidden></span></div>
     <span class="grow"></span>
     <button type="button" id="paletteBtn" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span class="lbl">Search</span><kbd id="paletteKey">Ctrl K</kbd></button>
     <button type="button" id="accountBtn"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span class="lbl" id="accountLabel">Sign in</span></button>
@@ -646,22 +651,14 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
             <button type="button" id="attach" title="Attach images, audio, video, text or code files" aria-label="Attach files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach</span></button>
             <button type="button" id="mic" title="Voice input" aria-label="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Mic</span></button>
-            <button type="button" id="commandBtn" title="Commands" aria-label="Commands" aria-expanded="false" aria-controls="commands"><svg class="ic" aria-hidden="true"><use href="#i-slash"/></svg><span class="lbl">Commands</span></button>
             <button type="button" id="thinkBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
             <button type="button" id="toolsBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
             <button type="button" id="webBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span></button>
-            <button id="send" type="submit" disabled><span>Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
-            <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span>Stop</span></button>
+            <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
+            <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
           </div>
           <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
         </form>
-        <div id="telemetry">
-          <span class="cell" id="tpsCell" title="Generation speed in tokens per second"><b id="tpsVal">&mdash;</b> tok/s</span>
-          <span class="cell wide" id="genCell" hidden><b id="genVal">0</b> tokens</span>
-          <span class="cell wide" id="ttftCell" hidden>first token <b id="ttftVal">&mdash;</b></span>
-          <span class="cell" id="ctxCell" title="How much of the model's context window this conversation uses">ctx <span class="meter" id="ctxMeter" aria-hidden="true"></span><b id="ctxVal">&mdash;</b></span>
-          <span class="cell wide" id="cacheCell" hidden title="Prompt KV cache reuse for the latest turn">kv <span class="meter" id="cacheMeter" aria-hidden="true"></span><b id="cacheVal">&mdash;</b></span>
-        </div>
         <p id="feedback" role="status" hidden></p>
         <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
       </div>
@@ -797,6 +794,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const features = chatConfig.features || {};
 const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:false, panel:null, stream:null,
   chats:[], pinned:true, epoch:0, context:{used:0, max:Number(chatConfig.context_tokens) || 0, estimate:false},
+  telemetry:{tps:null, tokens:0, ttftMs:0, cachePct:null, cacheCached:0, cacheEval:0},
+  liveModel:chatConfig.default_model || '', online:true, settingsTab:'',
   lastUser:null, accountNotice:'', opening:0, voiceOff:false, undoDelete:null, stale:false};
 const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', research:'helix.useResearch',
   voice:'helix.voice', rate:'helix.voiceRate', autoSpeak:'helix.autoSpeak', autoSendVoice:'helix.autoSendVoice',
@@ -976,9 +975,24 @@ function feedback(message, action) {
 function announce(message) {
   $('announce').textContent = message;
 }
+function activeModelName() {
+  return (chatConfig.model_routing && (prefs.model || '').trim()) || state.liveModel || chatConfig.default_model || 'HELIX';
+}
+function syncModelPill() {
+  const pill = $('status'), model = $('statusModel');
+  const name = activeModelName();
+  model.textContent = name;
+  const st = pill.dataset.state || 'online';
+  const health = st === 'offline' || st === 'error' ? 'offline / degraded' : 'online';
+  pill.title = name + ' (' + health + ')';
+}
 function setStatus(kind, text) {
   $('status').dataset.state = kind;
-  $('statusText').textContent = text;
+  syncModelPill();
+  const label = $('statusText');
+  const clean = String(text || '').trim();
+  label.textContent = clean;
+  label.hidden = !clean;
 }
 // The browser tab says when HELIX is busy, and when a reply landed while the
 // person was looking at another tab. An empty note puts the plain name back.
@@ -991,8 +1005,21 @@ function sentence(text) {
   return clean[0].toUpperCase() + clean.slice(1) + (/[.!?:…]$/.test(clean) ? '' : '.');
 }
 function idleStatus() {
-  if (state.identity) setStatus('idle','Ready');
-  else setStatus('idle','Signed out');
+  if (state.stale || !state.online) setStatus('offline','');
+  else setStatus('online','');
+}
+async function refreshLiveModel() {
+  if (!state.identity || state.stale) return;
+  try {
+    const info = await api('/api/status');
+    if (info && typeof info.model === 'string' && info.model.trim()) state.liveModel = info.model.trim();
+    const healthy = Boolean(info && info.ok !== false && info.model_ok !== false && info.status !== 'offline' && info.status !== 'error');
+    state.online = healthy;
+  } catch {
+    state.online = false;
+  }
+  if (!state.busy) idleStatus();
+  else syncModelPill();
 }
 
 /* ---------- requests ---------- */
@@ -1051,8 +1078,9 @@ function saveDraftForReload() {
 function sessionStale() {
   if (state.stale) return;
   state.stale = true;
+  state.online = false;
   if (state.stream) stopStream();
-  setStatus('error','Reload');
+  setStatus('offline','Reload');
   feedback('HELIX was restarted. Reload the page to sign in again.',
     {label:'Reload',run:() => {saveDraftForReload(); location.reload();}});
 }
@@ -1060,8 +1088,10 @@ function sessionStale() {
 function setIdentity(me) {
   state.identity = me;
   state.lastUser = me.name;
+  state.online = true;
   syncIdentity();
   refreshChats();
+  refreshLiveModel();
 }
 function syncIdentity() {
   const identity = state.identity;
@@ -2347,8 +2377,11 @@ function resetChat() {
   $('jump').hidden = true;
   setContext(0,state.context.max,false);
   setRate(null);
-  $('genCell').hidden = $('ttftCell').hidden = true;
-  if ($('cacheCell')) $('cacheCell').hidden = true;
+  state.telemetry.tokens = 0;
+  state.telemetry.ttftMs = 0;
+  state.telemetry.cachePct = null;
+  state.telemetry.cacheCached = 0;
+  state.telemetry.cacheEval = 0;
   feedback('');
   syncComposer();
   renderChats();
@@ -2420,40 +2453,22 @@ function showSavedChat(saved) {
 
 /* ---------- telemetry ---------- */
 function setRate(value) {
-  $('tpsVal').textContent = Number.isFinite(value) && value > 0 ? value.toFixed(value < 100 ? 1 : 0) : '—';
+  state.telemetry.tps = Number.isFinite(value) && value > 0 ? value : null;
 }
 function setContext(used, max, estimate) {
   state.context = {used:used || 0,max:max || state.context.max || 0,estimate:Boolean(estimate)};
-  const {used:u,max:m} = state.context;
-  const meter = $('ctxMeter');
-  if (!meter.childElementCount) for (let i = 0; i < 12; i++) meter.append(node(document,'i'));
-  const share = m ? Math.min(1,u / m) : 0;
-  const lit = u && m ? Math.max(1,Math.round(share * 12)) : 0;
-  [...meter.children].forEach((cell,i) => {cell.className = i < lit ? (share > .8 ? 'hot' : 'on') : '';});
-  $('ctxVal').textContent = (state.context.estimate && u ? '~' : '') + compact(u) + (m ? ' / ' + compact(m) : '');
-  $('ctxCell').title = m
-    ? 'This conversation uses about ' + u.toLocaleString() + ' of ' + m.toLocaleString() + ' tokens (' + (share * 100).toFixed(share < .1 ? 1 : 0) + '% of the context window)'
-    : 'Tokens in this conversation';
 }
 function setCacheHit(cached, evaluated, ratioOverride) {
-  const cell = $('cacheCell'), meter = $('cacheMeter'), val = $('cacheVal');
-  if (!cell || !meter || !val) return;
   const c = Number(cached), e = Number(evaluated);
   const total = (Number.isFinite(c) && c >= 0 ? c : 0) + (Number.isFinite(e) && e >= 0 ? e : 0);
   let ratio = Number(ratioOverride);
   if (!Number.isFinite(ratio)) {
-    if (!(total > 0) || !Number.isFinite(c)) {cell.hidden = true; return;}
+    if (!(total > 0) || !Number.isFinite(c)) {state.telemetry.cachePct = null; return;}
     ratio = Math.max(0,Math.min(1,c / total));
   } else ratio = Math.max(0,Math.min(1,ratio));
-  if (!meter.childElementCount) for (let i = 0; i < 12; i++) meter.append(node(document,'i'));
-  const lit = ratio > 0 ? Math.max(1,Math.round(ratio * 12)) : 0;
-  [...meter.children].forEach((bar,i) => {bar.className = i < lit ? (ratio >= .5 ? 'cache' : 'on') : '';});
-  const pct = Math.round(ratio * 100);
-  val.textContent = pct + '%';
-  cell.title = total > 0
-    ? 'KV prompt cache: ' + Math.round(c).toLocaleString() + ' cached · ' + Math.round(e).toLocaleString() + ' evaluated (' + pct + '% reused)'
-    : 'KV prompt cache reuse: ' + pct + '%';
-  cell.hidden = false;
+  state.telemetry.cachePct = Math.round(ratio * 100);
+  state.telemetry.cacheCached = Number.isFinite(c) && c >= 0 ? Math.round(c) : 0;
+  state.telemetry.cacheEval = Number.isFinite(e) && e >= 0 ? Math.round(e) : 0;
 }
 
 /* ---------- sending and streaming ---------- */
@@ -2517,8 +2532,7 @@ function liveView() {
     if (!view.firstToken) {
       view.firstToken = performance.now();
       waiting.remove();
-      $('ttftCell').hidden = false;
-      $('ttftVal').textContent = duration(view.firstToken - view.started);
+      state.telemetry.ttftMs = view.firstToken - view.started;
     }
   }
   function closeThoughts() {
@@ -2619,8 +2633,7 @@ function liveView() {
     }
     if (view.firstToken && view.tokens > 1) {
       setRate((view.tokens - 1) / ((now - view.firstToken) / 1000));
-      $('genCell').hidden = false;
-      $('genVal').textContent = compact(Math.max(view.tokens,view.serverTokens));
+      state.telemetry.tokens = Math.max(view.tokens,view.serverTokens);
     }
   };
   view.timer = setInterval(view.tick,250);
@@ -2644,10 +2657,11 @@ function showStats(view, info) {
   let rate = Number(info.tokens_per_second);
   if (!(rate > 0) && tokens > 1 && seconds > 0) rate = tokens / seconds;
   if (rate > 0) setRate(rate);
-  if (tokens > 0) {$('genCell').hidden = false; $('genVal').textContent = compact(tokens);}
+  if (tokens > 0) state.telemetry.tokens = tokens;
   const prompt = Number(usage.prompt_tokens ?? info.prompt_tokens);
   const total = Number(usage.total_tokens) || ((prompt || 0) + (tokens || 0));
   if (total > 0) setContext(total,Number(info.context_tokens) || state.context.max,false);
+  state.telemetry.cachePct = null;
   const timings = info.timings && typeof info.timings === 'object' ? info.timings : null;
   if (timings && (Number.isFinite(Number(timings.cache_n)) || Number.isFinite(Number(timings.prompt_n)))) {
     setCacheHit(Number(timings.cache_n) || 0,Number(timings.prompt_n) || 0,info.cache_hit_ratio);
@@ -2660,6 +2674,7 @@ function showStats(view, info) {
   const parts = [];
   if (rate > 0) parts.push(rate.toFixed(1) + ' tok/s');
   if (tokens > 0) parts.push(compact(tokens) + ' tokens');
+  if (state.telemetry.cachePct !== null) parts.push('KV ' + state.telemetry.cachePct + '%');
   parts.push(duration(performance.now() - view.started));
   view.shell.stamp.textContent = parts.join(' · ');
 }
@@ -2680,6 +2695,10 @@ async function send(event, replay) {
   if (!state.identity) {openPanel('Account'); return;}
   const identity = state.identity, epoch = state.epoch;
   let job = replay, files = [];
+  if (!job) {
+    const draft = $('input').value.trim();
+    if (draft.startsWith('/') && !state.files.length && runClientCommand(draft)) return;
+  }
   state.busy = true;
   try {
     if (!job) {
@@ -2735,7 +2754,7 @@ async function send(event, replay) {
     return;
   }
   feedback('');
-  setPopup('commands','commandBtn',false);
+  setPopup('commands',null,false);
   // Retry, Continue and Regenerate belong to the newest reply only.
   for (const old of $('thread').querySelectorAll('.acts .latest')) old.remove();
   let asked = null;
@@ -2852,8 +2871,8 @@ async function send(event, replay) {
     if (state.stream === stream) state.stream = null;
     syncComposer();
   }
-  if (failure && !stopped && !signedOut) setStatus('error','Error');
-  else idleStatus();
+  if (failure && !stopped && !signedOut) {state.online = false; setStatus('offline','');}
+  else {if (!failure && !state.stale) state.online = true; idleStatus();}
   announce(stopped ? 'Reply stopped.' : signedOut ? 'Your sign-in ended. Sign in again to carry on.'
     : failure ? 'Reply failed: ' + failureText(failure) : 'Reply finished.');
   // A reply that landed while the person was in another tab says so in the tab.
@@ -3043,17 +3062,48 @@ async function signOut() {
 }
 
 /* ---------- popups ---------- */
+let barHideTimer = 0;
+function barPinned() {
+  const bar = $('bar');
+  return !$('menu').hidden || $('palette').open || (bar && bar.contains(document.activeElement));
+}
+function showTopBar() {
+  clearTimeout(barHideTimer);
+  $('workspace').classList.add('bar-shown');
+}
+function scheduleHideTopBar(ms) {
+  clearTimeout(barHideTimer);
+  barHideTimer = setTimeout(() => {if (!barPinned()) $('workspace').classList.remove('bar-shown');},ms ?? 220);
+}
+function wireAutoHideBar() {
+  const bar = $('bar'), hot = $('topHotzone');
+  const nearTop = y => y <= 18;
+  const inZone = (y, target) => y <= 78 || bar.contains(target) || $('menu').contains(target);
+  if (hot) hot.addEventListener('pointerenter',showTopBar);
+  bar.addEventListener('mouseenter',showTopBar);
+  bar.addEventListener('mouseleave',() => scheduleHideTopBar(220));
+  bar.addEventListener('focusin',showTopBar);
+  bar.addEventListener('focusout',() => scheduleHideTopBar(140));
+  document.addEventListener('mousemove',event => {
+    if (nearTop(event.clientY)) showTopBar();
+    else if ($('workspace').classList.contains('bar-shown')) {
+      if (inZone(event.clientY,event.target)) clearTimeout(barHideTimer);
+      else scheduleHideTopBar(220);
+    }
+  },{passive:true});
+  document.documentElement.addEventListener('mouseleave',() => scheduleHideTopBar(180));
+}
 function setPopup(id, trigger, show) {
   $(id).hidden = !show;
-  $(trigger).setAttribute('aria-expanded',String(show));
+  if (trigger && $(trigger)) $(trigger).setAttribute('aria-expanded',String(show));
+  if (id === 'menu') {if (show) showTopBar(); else scheduleHideTopBar(220);}
 }
 function wirePopup(id, trigger) {
   const activeButtons = () => [...$(id).querySelectorAll('button')].filter(button => !button.disabled && button.offsetParent !== null);
   $(trigger).onclick = () => {
     const show = $(id).hidden;
     setPopup('menu','menuBtn',false);
-    setPopup('commands','commandBtn',false);
-    if (id === 'commands' && show) {fillCommands(''); placeCommands();}
+    setPopup('commands',null,false);
     setPopup(id,trigger,show);
     if (show) activeButtons()[0]?.focus();
   };
@@ -3084,44 +3134,172 @@ function wirePopup(id, trigger) {
     }
   });
 }
-// [command, what it does, operator only]. The server enforces the last column;
-// hiding those from members just keeps the list honest.
-// [command, what it does, operator only, takes no arguments]. The server
-// enforces the third; the fourth lets Enter send a complete no-argument command.
+function wireCommandsPopup() {
+  const box = $('commands');
+  const activeButtons = () => [...box.querySelectorAll('button')].filter(button => !button.disabled && button.offsetParent !== null);
+  box.onkeydown = event => {
+    const buttons = activeButtons();
+    const index = buttons.indexOf(document.activeElement);
+    if (['ArrowDown','ArrowUp','Home','End'].includes(event.key) && buttons.length) {
+      event.preventDefault();
+      const next = {ArrowDown:index + 1,ArrowUp:index - 1,Home:0,End:buttons.length - 1}[event.key];
+      buttons[(next + buttons.length) % buttons.length].focus();
+    }
+  };
+  box.addEventListener('focusout',event => {
+    if (box.hidden) return;
+    const to = event.relatedTarget;
+    if (to && (box.contains(to) || to === $('input'))) return;
+    setPopup('commands',null,false);
+  });
+  document.addEventListener('pointerdown',event => {
+    if (!box.hidden && !box.contains(event.target) && event.target !== $('input')) setPopup('commands',null,false);
+  });
+  document.addEventListener('keydown',event => {
+    if (!box.hidden && event.key === 'Escape') {
+      const inside = box.contains(document.activeElement);
+      setPopup('commands',null,false);
+      if (inside) $('input').focus();
+    }
+  });
+}
+function parseToggleArg(arg, current) {
+  const clean = String(arg || '').trim().toLowerCase();
+  if (['on','true','1','yes','enable'].includes(clean)) return true;
+  if (['off','false','0','no','disable'].includes(clean)) return false;
+  return !current;
+}
+function openSettingsTab(tab) {
+  state.settingsTab = tab || '';
+  openPanel(state.identity ? 'Settings' : 'Account');
+}
+function speakLatestReply() {
+  const turns = [...$('thread').querySelectorAll('.turn.assistant')];
+  const last = turns.reverse().find(turn => turn.record && typeof turn.record.read === 'function' && turn.record.read().trim());
+  if (!last) {feedback('There is no reply to read aloud yet.'); return;}
+  const btn = last.querySelector('.turn-foot .acts button[aria-pressed]');
+  speakReply(last.record.read(),btn || null);
+}
+function switchThemeCommand(arg) {
+  const clean = String(arg || '').trim().toLowerCase();
+  const alias = {black:'dark',dark:'dark',paper:'light',light:'light',desert:'desert',forest:'forest'};
+  let nextId = alias[clean];
+  if (!nextId) {
+    const cur = THEMES.findIndex(([id]) => id === (prefs.theme || 'dark'));
+    nextId = THEMES[(cur + 1) % THEMES.length][0];
+  }
+  prefs.theme = nextId;
+  savePrefs();
+  applyTheme();
+  const label = (THEMES.find(([id]) => id === nextId) || [nextId,nextId])[1];
+  feedback('Theme switched to ' + label + '.');
+}
+// [command, what it does, operator only, takes no arguments, icon, local client handler]
+// Backend commands send to the server; local commands execute UI/workspace actions immediately.
 const COMMANDS = [
-  ['/help','List every command',false,true],['/search','Search the web'],['/explore','Research a topic from public sources',true],
-  ['/goals','Create, list or advance long-term goals'],['/note','Leave or list sticky notes'],
-  ['/tools','List the maths engines',false,true],['/tool','Explain one maths engine'],
-  ['/compact','Archive this conversation and start fresh',false,true],['/clear','Forget this conversation',false,true],
-  ['/status','Which engines are loaded',false,true],['/bench','Time how fast this server answers',false,true],
-  ['/learn','Research a topic, or run a numbers study',true],['/memory','How memories are scored',true],
-  ['/act','Run one recorded action',true],['/mail','Messages between HELIX instances'],
-  ['/team','Manage multi-agent teams, sessions, channels & tasks',true],
-  ['/brain','Show the learned policy',false,true],['/policy','Propose or undo a learned change',true],
-  ['/prompt','Propose a prompt change',true],['/tune','Tune a parameter',true],['/grade','Mark a result good or bad',true],
-  ['/dataset','Export the verified dataset',true,true],['/quantum','Quantum cost estimates']
+  ['/help','List every server command',false,true,'slash'],
+  ['/new','Start a fresh conversation',false,true,'plus',() => newChat()],
+  ['/clear','Forget this conversation context',false,true,'x'],
+  ['/compact','Archive context to memory and trim notes',false,true,'layers'],
+  ['/export','Download this conversation as Markdown',false,true,'download',() => exportChat()],
+  ['/attach','Attach images, audio, video, text or code',false,true,'clip',() => $('files').click()],
+  ['/search','Search the web through SearXNG',false,false,'search'],
+  ['/think','Toggle Thinking mode (on / off)',false,true,'spark',arg => {
+    if (!features.thinking) {feedback('Thinking toggle is not enabled on this server.'); return;}
+    const on = parseToggleArg(arg,wantsThinking());
+    prefs.thinking = on ? '' : 'false'; savePrefs(); syncToggles();
+    feedback('Thinking turned ' + (on ? 'on.' : 'off.'));
+  }],
+  ['/web','Toggle Web Search in chat (on / off)',false,true,'globe',arg => {
+    if (!features.web_search) {feedback('Web search is not enabled on this server.'); return;}
+    const on = parseToggleArg(arg,wantsWeb());
+    prefs.webSearch = on ? '' : 'false'; savePrefs(); syncToggles();
+    feedback('Web search turned ' + (on ? 'on.' : 'off.'));
+  }],
+  ['/usetools','Toggle chat tool calling (on / off)',false,true,'tool',arg => {
+    if (!features.tools) {feedback('Chat tools are not enabled on this server.'); return;}
+    const on = parseToggleArg(arg,wantsTools());
+    prefs.tools = on ? '' : 'false'; savePrefs(); syncToggles();
+    feedback('Chat tools turned ' + (on ? 'on.' : 'off.'));
+  }],
+  ['/theme','Switch theme (dark, light, desert, forest)',false,true,'theme',switchThemeCommand],
+  ['/speak','Read the latest reply aloud',false,true,'speak',speakLatestReply],
+  ['/find','Open command palette search',false,true,'search',() => openPalette()],
+  ['/history','Show or hide the chat history sidebar',false,true,'history',() => setNav(!navOpen())],
+  ['/chats','Open saved chat history manager',false,true,'chat',() => openPanel(state.identity ? 'Chats' : 'Account')],
+  ['/studio','Open Multi-Agent Team Studio',false,true,'users',() => openPanel(state.identity ? 'Team studio' : 'Account')],
+  ['/team','Manage multi-agent teams, sessions, channels & tasks',true,false,'users'],
+  ['/media','Open Image/Video Lab & Listen & Watch',false,true,'image',() => openPanel(state.identity ? 'Image/Video lab' : 'Account')],
+  ['/geometry','Open Geometry Lab',false,true,'shape',() => openPanel(state.identity ? 'Geometry lab' : 'Account')],
+  ['/omni','Open Model & Omni brain tuning',false,true,'cpu',() => openSettingsTab('chat')],
+  ['/voice','Open Voice I/O settings',false,true,'speak',() => openSettingsTab('voice')],
+  ['/settings','Open Settings',false,true,'gear',() => openSettingsTab('')],
+  ['/health','Open live Status & diagnostics panel',false,true,'pulse',() => openPanel(state.identity ? 'Status' : 'Account')],
+  ['/status','Show loaded server engines in chat',false,true,'pulse'],
+  ['/bench','Time how fast this server answers',false,true,'pulse'],
+  ['/research','Open Research notebook & autonomous runs',false,true,'book',() => openPanel(state.identity ? 'Research' : 'Account')],
+  ['/explore','Research a topic from public sources',true,false,'book'],
+  ['/learn','Research a topic, or run a numbers study',true,false,'layers'],
+  ['/learning','Open Learning, policies & adapters panel',false,true,'layers',() => openPanel(state.identity ? 'Learning' : 'Account')],
+  ['/memory','Inspect or propose memory scoring policy',true,false,'db'],
+  ['/memories','Open Memory notes & recall panel',false,true,'db',() => openPanel(state.identity ? 'Memory' : 'Account')],
+  ['/hierarchy','Open Hierarchy & background workers panel',false,true,'tree',() => openPanel(state.identity ? 'Hierarchy' : 'Account')],
+  ['/extensions','Open Agent Extensions dashboards',false,true,'grid',() => openPanel(state.identity ? 'Extensions' : 'Account')],
+  ['/access','Open API access & OpenAI endpoint info',false,true,'key',() => openPanel(state.identity ? 'API access' : 'Account')],
+  ['/goals','Create, list or advance long-term goals',false,false,'spark'],
+  ['/note','Leave or list sticky notes',false,false,'book'],
+  ['/mail','Messages between HELIX instances',false,false,'chat'],
+  ['/tools','List the maths engines',false,true,'tool'],
+  ['/tool','Explain one maths engine',false,false,'tool'],
+  ['/brain','Show the learned policy',false,true,'cpu'],
+  ['/quantum','Quantum cost estimates',false,false,'cube'],
+  ['/act','Run one recorded agent action',true,false,'spark'],
+  ['/policy','Propose or undo a learned change',true,false,'layers'],
+  ['/prompt','Propose a prompt change',true,false,'text'],
+  ['/tune','Tune a parameter',true,false,'gear'],
+  ['/grade','Mark a result good or bad',true,false,'check'],
+  ['/dataset','Export the verified dataset',true,true,'download'],
+  ['/account','Open Account & sign-in panel',false,true,'user',() => openPanel('Account')],
+  ['/signout','Sign out of this session',false,true,'logout',() => signOut()]
 ];
 const myCommands = () => COMMANDS.filter(([, ,restricted]) => !restricted || state.identity?.role === 'operator');
-// Keep the list between the header and the message box so it never runs off
+function runClientCommand(draft) {
+  const match = /^(\/[a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(draft);
+  if (!match) return false;
+  const cmd = match[1].toLowerCase(), arg = (match[2] || '').trim();
+  const entry = myCommands().find(item => item[0] === cmd && typeof item[5] === 'function');
+  if (!entry) return false;
+  setPopup('commands',null,false);
+  $('input').value = '';
+  growInput();
+  syncComposer();
+  entry[5](arg);
+  return true;
+}
+// Keep the list between the top edge/header and the message box so it never runs off
 // the top of the screen (the empty-state phone had /help above the viewport).
 function placeCommands() {
-  const top = $('bar').getBoundingClientRect().bottom;
+  const barVisible = $('workspace').classList.contains('bar-shown') || narrow.matches;
+  const top = barVisible ? $('bar').getBoundingClientRect().bottom : 8;
   const room = $('compose').getBoundingClientRect().top - top - 12;
-  $('commands').style.maxHeight = Math.max(180,Math.min(560,room)) + 'px';
+  $('commands').style.maxHeight = Math.max(180,Math.min(520,room)) + 'px';
 }
 function fillCommands(prefix) {
   const box = $('commands');
-  const rows = myCommands().filter(([name]) => name.startsWith(prefix || '/'));
-  // An exact match leads, so Enter never picks a longer command (/tool, not /tools).
-  rows.sort((a,b) => Number(b[0] === prefix) - Number(a[0] === prefix));
+  const q = (prefix || '/').toLowerCase();
+  const stem = q.slice(1);
+  const rows = myCommands().filter(([name,help]) => name.startsWith(q) || (stem && (name.includes(stem) || help.toLowerCase().includes(stem))));
+  // Exact match leads, then prefix matches, then substring/description matches.
+  rows.sort((a,b) => (Number(b[0] === q) - Number(a[0] === q)) || (Number(b[0].startsWith(q)) - Number(a[0].startsWith(q))));
   box.replaceChildren();
-  rows.forEach(([name,help],i) => {
+  rows.forEach(([name,help,,,ic],i) => {
     const button = node(document,'button');
     button.type = 'button';
-    button.append(node(document,'span',name),node(document,'small',help));
-    button.setAttribute('aria-selected',String(i === 0 && Boolean(prefix)));
+    if (ic) button.append(icon(ic));
+    button.append(node(document,'span',name,'cmd-name'),node(document,'small',help));
+    button.setAttribute('aria-selected',String(i === 0));
     button.onclick = () => {
-      setPopup('commands','commandBtn',false);
+      setPopup('commands',null,false);
       setDraft(name + ' ');
     };
     box.append(button);
@@ -3129,19 +3307,19 @@ function fillCommands(prefix) {
   return rows.length;
 }
 function suggestCommands() {
-  const typed = /^\/[a-z]*$/i.exec($('input').value);
+  const typed = /^\/[a-z0-9_-]*$/i.exec($('input').value);
   if (!typed || !state.identity) {
     if ($('commands').contains(document.activeElement)) return;
-    setPopup('commands','commandBtn',false);
+    setPopup('commands',null,false);
     return;
   }
   const show = fillCommands(typed[0].toLowerCase()) > 0;
   if (show) placeCommands();
-  setPopup('commands','commandBtn',show);
+  setPopup('commands',null,show);
 }
 function commandKey(event) {
   // Arrow keys and Enter drive the suggestion list while the caret stays in the message box.
-  if ($('commands').hidden || !/^\/[a-z]*$/i.test($('input').value)) return false;
+  if ($('commands').hidden || !/^\/[a-z0-9_-]*$/i.test($('input').value)) return false;
   const buttons = [...$('commands').querySelectorAll('button')];
   if (!buttons.length) return false;
   const index = Math.max(0,buttons.findIndex(button => button.getAttribute('aria-selected') === 'true'));
@@ -3153,13 +3331,13 @@ function commandKey(event) {
   }
   if (event.key === 'Tab') {buttons[index].click(); return true;}
   if (event.key === 'Enter' && !event.shiftKey) {
-    // A complete command that takes no arguments is sent, not filled in again.
-    const entry = COMMANDS.find(command => command[0] === $('input').value.trim().toLowerCase());
-    if (entry && entry[3]) {setPopup('commands','commandBtn',false); return false;}
+    // A complete command that takes no arguments runs right away instead of filling in again.
+    const entry = myCommands().find(command => command[0] === $('input').value.trim().toLowerCase());
+    if (entry && entry[3]) {setPopup('commands',null,false); return false;}
     buttons[index].click();
     return true;
   }
-  if (event.key === 'Escape') {setPopup('commands','commandBtn',false); return true;}
+  if (event.key === 'Escape') {setPopup('commands',null,false); return true;}
   return false;
 }
 
@@ -3236,7 +3414,7 @@ function openPanel(name, tab) {
   if (!spec) return;
   if (spec.url && preferFullPageApp()) {
     setPopup('menu','menuBtn',false);
-    setPopup('commands','commandBtn',false);
+    setPopup('commands',null,false);
     if ($('palette').open) $('palette').close();
     saveDraftForReload();
     location.assign(spec.url);
@@ -3245,7 +3423,7 @@ function openPanel(name, tab) {
   const opener = state.panel?.opener || ($('modal').open ? null : document.activeElement);
   disposePanel();
   setPopup('menu','menuBtn',false);
-  setPopup('commands','commandBtn',false);
+  setPopup('commands',null,false);
   if ($('palette').open) $('palette').close();
   const p = {name,tab,opener,controller:new AbortController()};
   state.panel = p;
@@ -3498,21 +3676,28 @@ function ago(seconds) {
 }
 async function loadStatus(p) {
   const doc = p.doc, main = p.main;
-  const [status,autonomy,metrics,stats,omni] = await Promise.all([
+  const [status,autonomy,metrics,stats] = await Promise.all([
     p.api('/api/status'),p.api('/api/autonomy').catch(() => null),p.api('/api/metrics').catch(() => null),
-    p.api('/api/memory/stats').catch(() => null),p.api('/api/omni/status').catch(() => null)]);
+    p.api('/api/memory/stats').catch(() => null)]);
   const service = status.service || {}, memory = stats || status.memory || {}, learning = status.learning || {};
+  if (typeof status.model === 'string' && status.model.trim()) state.liveModel = status.model.trim();
+  state.online = status.ok !== false && status.model_ok !== false;
+  if (!state.busy) idleStatus();
   const working = Boolean(status.activity && status.activity.active);
   const last = autonomy && autonomy.last;
-  const omniMaxCtx = Number(omni && (omni.infer_max_ctx || omni.max_context_tokens || omni.context_tokens)) || 0;
-  const omniNote = omni
-    ? [omni.checkpoint_kind ? humanKey(omni.checkpoint_kind) : '', omniMaxCtx ? compact(omniMaxCtx) + ' ctx' : '',
-        chatConfig.omni_chat ? 'chat routing on' : 'chat routing off'].filter(Boolean).join(' · ')
-    : '';
+  const omniNote = [
+    service.omni_gateway_configured ? 'dedicated gateway configured' : 'in-process runtime',
+    chatConfig.omni_chat ? 'chat routing on' : 'chat routing off'
+  ].join(' · ');
+  const sessParts = [];
+  if (state.context.used > 0) sessParts.push((state.context.estimate ? '~' : '') + compact(state.context.used) + (state.context.max ? ' / ' + compact(state.context.max) + ' tokens' : ' tokens'));
+  if (state.telemetry.tps) sessParts.push(state.telemetry.tps.toFixed(1) + ' tok/s');
+  if (state.telemetry.cachePct !== null) sessParts.push('KV cache ' + state.telemetry.cachePct + '%');
   main.append(factBox(doc,'Right now',[
     fact(doc,'Model',status.model),
     fact(doc,'HELIX is',state.busy ? 'Answering you' : working ? 'Working on a task' : 'Idle'),
-    omni && fact(doc,'Unified Omni',omni.ok !== false && (omni.infer_verified || omni.ready || omni.available || omni.checkpoint_kind) ? 'Ready' : 'Standby',omniNote),
+    sessParts.length ? fact(doc,'Current chat',sessParts.join(' · ')) : null,
+    fact(doc,'Unified Omni',chatConfig.omni_chat || service.omni_gateway_configured || features.omni_generate ? 'Ready' : 'Standby',omniNote),
     autonomy && fact(doc,'Background work',autonomy.enabled ? 'On' : 'Paused',
       autonomy.enabled ? 'HELIX picks its own goals between your messages. Chat always goes first.' : 'Manage under Settings → System.'),
     last && fact(doc,'Last background cycle',ago(last.at) || '—',last.status ? 'Result: ' + humanKey(last.status) : ''),
@@ -4657,6 +4842,11 @@ async function loadSettings(p) {
       show(next.dataset.tab);
     };
   });
+  if (state.settingsTab) {
+    const wanted = state.settingsTab;
+    state.settingsTab = '';
+    if (tabs.some(tab => tab.dataset.tab === wanted)) show(wanted);
+  }
   // Chat and Voice apply the moment a control changes, with a small "Saved" flash.
   const field = control => control.closest('label');
   const temp = p.get('temperature'), model = p.get('model'), modelRow = p.get('modelRow');
@@ -4668,7 +4858,7 @@ async function loadSettings(p) {
     modelRow.hidden = false;
     model.value = prefs.model;
     model.placeholder = chatConfig.default_model || 'Default route';
-    model.onchange = () => {prefs.model = model.value.trim(); savePrefs(); flashSaved(field(model));};
+    model.onchange = () => {prefs.model = model.value.trim(); savePrefs(); syncModelPill(); flashSaved(field(model));};
   } else {
     model.remove();
     if (chatConfig.default_model) {modelRow.hidden = false; modelRow.append(node(p.doc,'span',chatConfig.default_model,'ro'));}
@@ -5020,7 +5210,10 @@ function paletteItems() {
   if (features.web_search) add(wantsWeb() ? 'Turn web search off' : 'Turn web search on','Action',() => $('webBtn').click(),'internet browse','globe');
   for (const [name,spec] of Object.entries(panels)) add(name,'Panel',() => openPanel(state.identity ? name : 'Account'),'open ' + (spec.find || ''),spec.icon);
   for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; savePrefs(); applyTheme();},'appearance colour color ' + id,'theme');
-  for (const [name,help] of myCommands()) add(name,'Command',() => setDraft(name + ' '),help,'slash');
+  for (const [name,help,,,ic,localRun] of myCommands()) {
+    const runCmd = () => localRun ? localRun('') : setDraft(name + ' ');
+    add(name,'Command',runCmd,help,ic || 'slash');
+  }
   for (const chat of state.chats) add(chatTitle(chat),'Chat',() => openChat(chat.chat_id),'','chat');
   if (state.identity) add('Sign out','Action',signOut,'','logout');
   return items;
@@ -5052,7 +5245,7 @@ function openPalette() {
   if ($('palette').open) return;
   if ($('modal').open) closePanel();
   setPopup('menu','menuBtn',false);
-  setPopup('commands','commandBtn',false);
+  setPopup('commands',null,false);
   $('paletteInput').value = '';
   fillPalette();
   $('palette').showModal();
@@ -5315,10 +5508,11 @@ async function boot() {
   syncNav();
   syncKeyHint();
   setContext(0,state.context.max,false);
-  $('statusModel').textContent = chatConfig.default_model ? '· ' + chatConfig.default_model : '';
+  idleStatus();
   if (/Mac|iPhone|iPad/.test(navigator.platform || '')) $('paletteKey').textContent = '⌘K';
+  wireAutoHideBar();
   wirePopup('menu','menuBtn');
-  wirePopup('commands','commandBtn');
+  wireCommandsPopup();
   const MENU_GROUPS = [
     ['System', ['Settings','Status','API access'], false],
     ['Workspace', ['Team studio','Memory','Research','Learning','Tools','Hierarchy','Extensions'], false],
@@ -5455,6 +5649,7 @@ async function boot() {
     catch (error) {problem = error;}
   }
   if (!me) {
+    state.online = false;
     syncIdentity();
     feedback('HELIX could not be reached' + (problem && problem.status ? ': ' + problem.message : '.') + ' Reload the page to try again.');
   } else if (me.logged_in && !me.legacy) setIdentity(me);

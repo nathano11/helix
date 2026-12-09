@@ -66,6 +66,9 @@ def test_inline_svg_lil_icons_are_complete_and_rendered() -> None:
     used_icons |= set(re.findall(r"icon:['\"]([a-z0-9_-]+)['\"]", js_part))
     used_icons |= set(re.findall(r"action\([^,]+,[^,]+,'([a-z0-9_-]+)'", js_part))
     used_icons |= set(re.findall(r"add\([^)]+,'([a-z0-9_-]+)'\)", js_part))
+    used_icons |= set(re.findall(r"ic \|\| '([a-z0-9_-]+)'", js_part))
+    cmd_block = js_part.split("const COMMANDS = [", 1)[1].split("];", 1)[0]
+    used_icons |= set(re.findall(r"\['/[a-z0-9_-]+','[^']*',[^,]+,[^,]+,'([a-z0-9_-]+)'", cmd_block))
     used_icons |= set(re.findall(r"#i-([a-z0-9_-]+)", js_part))
     if "copyButton(" in js_part:
         used_icons.add("copy")
@@ -151,10 +154,53 @@ def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
     assert "(Image|Attachment|Audio|Video)" in js_part
     assert "(?:Image|Attachment|Audio|Video)" in js_part
 
-    # 4. Wave 3 Live KV Prefix-Cache Strip in #telemetry
-    for dom_id in ("cacheCell", "cacheMeter", "cacheVal"):
-        assert f'id="{dom_id}"' in html_part, f"Missing KV cache telemetry element #{dom_id}"
+    # 4. Bottom #telemetry strip removed cleanly while KV cache telemetry remains recorded in turn stamp & Status
+    assert 'id="telemetry"' not in html_part
     assert "function setCacheHit(" in js_part and "timings.cache_n" in js_part
+    assert "'KV ' + state.telemetry.cachePct + '%'" in js_part
+
+
+def test_user_ui_polish_top_bar_auto_hide_model_pill_composer_labels_and_slash_catalog() -> None:
+    txt = UI_PATH.read_text(encoding="utf-8")
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Bottom telemetry strip and composer Commands button removed
+    assert 'id="telemetry"' not in html_part
+    assert 'id="commandBtn"' not in html_part
+    assert "commandBtn" not in js_part
+
+    # 2. Think, Tools, and Web buttons keep visible text labels at all viewports (including <=640px)
+    assert '#thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}' in html_part
+    for btn_id, label in (("thinkBtn", "Think"), ("toolsBtn", "Tools"), ("webBtn", "Web")):
+        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', html_part, re.S)
+        assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0)
+
+    # 3. Expanded slash-command catalog (>= 40 wired commands) auto-opens on '/' with local & server commands
+    ui_cmds = set(re.findall(r"\['(/[a-z0-9_-]+)'", js_part))
+    assert len(ui_cmds) >= 40, f"Expected expanded slash catalog (>=40), got {len(ui_cmds)}"
+    for expected in (
+        "/help", "/new", "/export", "/attach", "/think", "/web", "/usetools",
+        "/theme", "/speak", "/find", "/history", "/chats", "/studio", "/team",
+        "/media", "/geometry", "/omni", "/voice", "/settings", "/health",
+        "/status", "/research", "/learning", "/memories", "/hierarchy",
+        "/extensions", "/access", "/account", "/signout",
+    ):
+        assert expected in ui_cmds, f"Missing slash command: {expected}"
+    assert "function runClientCommand(" in js_part and "function wireCommandsPopup(" in js_part
+
+    # 4. Top-bar live model pill replaces 'Ready' with green (online) / red (offline) model name
+    assert ">Ready<" not in html_part
+    assert "setStatus('idle','Ready')" not in js_part
+    assert "--green:" in html_part and "--green-ink:" in html_part
+    assert "#status[data-state=online]{color:var(--green-ink)" in html_part
+    assert "#status[data-state=offline],#status[data-state=error]{color:var(--red-ink)" in html_part
+    assert "function refreshLiveModel(" in js_part and "function syncModelPill(" in js_part
+
+    # 5. Desktop auto-hide top bar (mouse-near-top + focus/menu pin + touch/mobile fallback)
+    assert 'id="topHotzone"' in html_part
+    assert "@media(min-width:901px) and (hover:hover) and (pointer:fine)" in html_part
+    assert "#workspace.bar-shown #bar,#bar:focus-within{transform:none;opacity:1;pointer-events:auto}" in html_part
+    assert "function wireAutoHideBar(" in js_part
 
 
 def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:

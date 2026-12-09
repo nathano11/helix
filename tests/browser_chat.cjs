@@ -111,9 +111,9 @@ async function main() {
     await composer.press('Enter');
     await page.getByText('Conversation retained.', {exact: true}).waitFor();
 
-    // A slash command runs and shows a result.
-    await page.locator('#commandBtn').click();
-    // Each row's accessible name is its command plus its description ("/help List every command").
+    // Typing / opens the slash-command list automatically and runs a command.
+    await composer.fill('/');
+    // Each row's accessible name is its command plus its description ("/help List every server command").
     await page.locator('#commands').getByRole('button', {name: /^\/help\b/}).click();
     assert.equal((await composer.inputValue()).trim(), '/help');
     await composer.press('Enter');

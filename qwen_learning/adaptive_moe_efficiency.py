@@ -72,6 +72,8 @@ from .blackwell_triton_kernels import (
     triton_bitnet158_lut243_gemv,
     triton_fwht_e8_gemv,
     triton_fwht_nvfp4_lorc_gemv,
+    triton_grouped_moe_b1_megakernel,
+    triton_persistent_moe_b1_megakernel,
 )
 from .e8_lattice_compressor import ActivationWeightedE8Compressor, PackedE8Weight
 from .matrix_shortcuts import randomized_svd_fast
@@ -352,16 +354,36 @@ class EntropyAdaptiveMoERouter:
         experts_down: torch.Tensor,
         *,
         experts_gate: torch.Tensor | None = None,
+        use_megakernel: bool = True,
+        prefer_1launch: bool = True,
+        force_torch: bool = False,
     ) -> torch.Tensor:
         """Execute MoE forward over dense ``(E, H, D)`` / ``(E, D, H)`` expert tensors.
 
-        Skips zero-weighted slots cleanly so inactive experts perform zero matvecs!
+        For single-token `B=1` decode (`use_megakernel=True`), dispatches directly to the
+        1-launch persistent Blackwell SMEM MoE megakernel (or 2-launch full-48-SM grouped
+        megakernel when `H > 2048` or `prefer_1launch=False`). Skips zero-weighted slots
+        cleanly so inactive experts perform zero matvecs!
         """
         orig_shape = hidden.shape
         d_model = int(hidden.shape[-1])
         x_flat = hidden.to(torch.float32).reshape(-1, d_model)
         idx_flat = topk_indices.reshape(-1, topk_indices.shape[-1])
         w_flat = topk_weights.to(torch.float32).reshape(-1, topk_weights.shape[-1])
+
+        if use_megakernel and int(x_flat.shape[0]) == 1:
+            y_b1, _ = triton_persistent_moe_b1_megakernel(
+                x_flat[0],
+                idx_flat[0],
+                w_flat[0],
+                experts_up,
+                experts_down,
+                experts_gate=experts_gate,
+                prefer_1launch=prefer_1launch,
+                force_torch=force_torch,
+            )
+            return y_b1.reshape(orig_shape).to(dtype=hidden.dtype)
+
         out = torch.zeros_like(x_flat)
 
         up_f = experts_up.to(torch.float32)
@@ -771,6 +793,10 @@ class CrossExpertSharedBasisCompressor:
         core_mode: str = "diagonal",
         residual_codec: str = "bitnet158",
         e8_use_so8_alignment: bool = False,
+        e8_use_spin8_rotors: bool = False,
+        e8_spin8_row_group_size: int | None = None,
+        e8_zero_tile_skip_ratio: float = 0.0,
+        e8_zero_tile_threshold: float | None = None,
         e8_orbit_radii: str | tuple[float, float, float] | None = None,
         e8_cubic_gamma: float | str = 0.0,
         activations: torch.Tensor | None = None,
@@ -903,6 +929,10 @@ class CrossExpertSharedBasisCompressor:
                     use_hadamard=True,
                     seed=int(seed) + 10_000 + pos,
                     use_so8_alignment=e8_use_so8_alignment,
+                    use_spin8_rotors=e8_use_spin8_rotors,
+                    spin8_row_group_size=e8_spin8_row_group_size,
+                    zero_tile_skip_ratio=e8_zero_tile_skip_ratio,
+                    zero_tile_threshold=e8_zero_tile_threshold,
                     orbit_radii=e8_orbit_radii if residual_codec == "e8_1bit" else None,
                     cubic_gamma=e8_cubic_gamma,
                 )
@@ -1085,14 +1115,20 @@ class CompressedMoELayer:
         router: EntropyAdaptiveMoERouter | None = None,
         top_k: int = 8,
         use_fused_kernels: bool = True,
+        use_megakernel: bool = True,
+        prefer_1launch: bool = True,
         force_torch: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Execute MoE forward through Hero/Cold experts via fused Blackwell Triton kernels + EntropyAdaptiveMoERouter.
 
-        When `use_fused_kernels=True` (default), dispatches Hero experts to `triton_fwht_nvfp4_lorc_gemv`
-        and Cold experts to amortized shared `W_mean` (`triton_fwht_nvfp4_lorc_gemv`) + low-rank
-        `(U_shared, V_shared)` + `triton_bitnet158_lut243_gemv` or `triton_fwht_e8_gemv` with ZERO
-        dense `(H, D)` / `(D, H)` weight materialization!
+        When `use_fused_kernels=True` (default):
+          - For single-token interactive decode (`B == 1`) with `use_megakernel=True`, collapses
+            all active `k_act` (`2..8`) experts' `Gate+Up+SwiGLU+Down+Scatter` into a single
+            1-launch persistent Blackwell SMEM megakernel (`H <= 2048`) or 2-launch full-48-SM
+            grouped megakernel (`H > 2048`), eliminating ~24-40 per-expert kernel launches/layer!
+          - For batched prefill (`B > 1`) or `use_megakernel=False`, dispatches Hero experts to
+            `triton_fwht_nvfp4_lorc_gemv` and Cold experts to amortized shared `W_mean` + low-rank
+            `(U_shared, V_shared)` + `triton_bitnet158_lut243_gemv` / `triton_fwht_e8_gemv`.
         """
         orig_shape = hidden.shape
         d_model = int(hidden.shape[-1])
@@ -1121,7 +1157,11 @@ class CompressedMoELayer:
             }
 
         dispatch_counts = {"nvfp4_lorc": 0, "bitnet158_lut243": 0, "e8_lattice": 0}
-        route_meta["kernel_dispatch"] = {"fused_kernels_used": bool(use_fused_kernels), **dispatch_counts}
+        route_meta["kernel_dispatch"] = {
+            "fused_kernels_used": bool(use_fused_kernels),
+            "megakernel_used": False,
+            **dispatch_counts,
+        }
 
         out = torch.zeros_like(x_flat)
         active_mask = w_flat > 0.0
@@ -1146,6 +1186,62 @@ class CompressedMoELayer:
                 y_e = F.linear(h_e, dn)
                 out.index_add_(0, t_sel, y_e * w_sel)
             return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
+
+        # B=1 Single-Token Persistent SMEM / Grouped Blackwell MoE Megakernel (1 or 2 launches total!)
+        if use_megakernel and int(x_flat.shape[0]) == 1:
+            eid_to_local = {int(e): i for i, e in enumerate(unique_eids)}
+            up_list: list[torch.Tensor] = []
+            dn_list: list[torch.Tensor] = []
+            gt_list: list[torch.Tensor] = []
+            has_gate_any = False
+            for eid in unique_eids:
+                up_m, dn_m, gt_m = self.reconstruct_expert_mats(int(eid))
+                up_list.append(up_m)
+                dn_list.append(dn_m)
+                if gt_m is not None:
+                    gt_list.append(gt_m)
+                    has_gate_any = True
+                if int(eid) in self.hero_up:
+                    dispatch_counts["nvfp4_lorc"] += 1
+                elif self.cold_up is not None and int(eid) in self.cold_up.experts:
+                    res_k = "e8_lattice" if self.cold_up.experts[int(eid)].residual_e8 is not None else "bitnet158_lut243"
+                    dispatch_counts[res_k] += 1
+            up_slab = torch.stack(up_list, dim=0)
+            dn_slab = torch.stack(dn_list, dim=0)
+            gt_slab = torch.stack(gt_list, dim=0) if (has_gate_any and len(gt_list) == len(unique_eids)) else None
+            local_ids = torch.tensor(
+                [eid_to_local[int(e)] for e in exp_ids.tolist()],
+                dtype=torch.int64,
+                device=x_flat.device,
+            )
+            if prefer_1launch:
+                y_b1, mk_meta = triton_persistent_moe_b1_megakernel(
+                    x_flat[0],
+                    local_ids,
+                    slot_w,
+                    up_slab,
+                    dn_slab,
+                    experts_gate=gt_slab,
+                    prefer_1launch=True,
+                    force_torch=force_torch,
+                )
+            else:
+                y_b1, mk_meta = triton_grouped_moe_b1_megakernel(
+                    x_flat[0],
+                    local_ids,
+                    slot_w,
+                    up_slab,
+                    dn_slab,
+                    experts_gate=gt_slab,
+                    force_torch=force_torch,
+                )
+            route_meta["kernel_dispatch"] = {
+                "fused_kernels_used": True,
+                "megakernel_used": True,
+                **mk_meta,
+                **dispatch_counts,
+            }
+            return y_b1.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
 
         # Pre-amortize shared Cold W_mean and V_shared projections ONCE across all tokens routed to Cold experts!
         cold_up_mean_all: torch.Tensor | None = None
@@ -1222,7 +1318,7 @@ class CompressedMoELayer:
 
             out.index_add_(0, t_sel, y_e * w_sel)
 
-        route_meta["kernel_dispatch"] = {"fused_kernels_used": True, **dispatch_counts}
+        route_meta["kernel_dispatch"] = {"fused_kernels_used": True, "megakernel_used": False, **dispatch_counts}
         return out.reshape(orig_shape).to(dtype=hidden.dtype), route_meta
 
 
@@ -1245,6 +1341,8 @@ class StreamingZeroLossMoECompressor:
         cold_shared_rank: int = 16,
         cold_core_mode: str = "diagonal",
         cold_residual_codec: str = "bitnet158",
+        e8_use_spin8_rotors: bool = False,
+        e8_zero_tile_skip_ratio: float = 0.0,
         use_full_hessian: bool = False,
         min_hero_cosine: float = 0.9990,
         min_cold_cosine: float = 0.85,
@@ -1265,6 +1363,8 @@ class StreamingZeroLossMoECompressor:
                 f"got {cold_residual_codec!r}"
             )
         self.cold_residual_codec = str(cold_residual_codec)
+        self.e8_use_spin8_rotors = bool(e8_use_spin8_rotors)
+        self.e8_zero_tile_skip_ratio = float(e8_zero_tile_skip_ratio)
         self.use_full_hessian = bool(use_full_hessian)
         self.min_hero_cosine = float(min_hero_cosine)
         self.min_cold_cosine = float(min_cold_cosine)
@@ -1395,6 +1495,8 @@ class StreamingZeroLossMoECompressor:
                 shared_rank=self.cold_shared_rank,
                 core_mode=self.cold_core_mode,
                 residual_codec=self.cold_residual_codec,
+                e8_use_spin8_rotors=self.e8_use_spin8_rotors,
+                e8_zero_tile_skip_ratio=self.e8_zero_tile_skip_ratio,
                 activations=x_cal,
                 seed=self.seed + layer.layer_idx * 2027,
             )
@@ -1405,6 +1507,8 @@ class StreamingZeroLossMoECompressor:
                 shared_rank=self.cold_shared_rank,
                 core_mode=self.cold_core_mode,
                 residual_codec=self.cold_residual_codec,
+                e8_use_spin8_rotors=self.e8_use_spin8_rotors,
+                e8_zero_tile_skip_ratio=self.e8_zero_tile_skip_ratio,
                 activations=None,
                 seed=self.seed + layer.layer_idx * 2027 + 1,
             )
@@ -1416,6 +1520,8 @@ class StreamingZeroLossMoECompressor:
                     shared_rank=self.cold_shared_rank,
                     core_mode=self.cold_core_mode,
                     residual_codec=self.cold_residual_codec,
+                    e8_use_spin8_rotors=self.e8_use_spin8_rotors,
+                    e8_zero_tile_skip_ratio=self.e8_zero_tile_skip_ratio,
                     activations=x_cal,
                     seed=self.seed + layer.layer_idx * 2027 + 2,
                 )
@@ -1610,6 +1716,8 @@ class StreamingZeroLossMoECompressor:
                 "cold_shared_rank": self.cold_shared_rank,
                 "cold_core_mode": self.cold_core_mode,
                 "cold_residual_codec": self.cold_residual_codec,
+                "e8_use_spin8_rotors": self.e8_use_spin8_rotors,
+                "e8_zero_tile_skip_ratio": self.e8_zero_tile_skip_ratio,
                 "min_hero_cosine": self.min_hero_cosine,
                 "min_cold_cosine": self.min_cold_cosine,
                 "min_layer_output_cosine": self.min_layer_output_cosine,

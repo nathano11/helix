@@ -1120,6 +1120,351 @@ if TRITON_AVAILABLE:
             acc += tl.load(bias_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
         tl.store(y_ptr + pid_b * stride_yb + offs_m, acc, mask=mask_m)
 
+    @triton.jit
+    def _triton_octonion_mul_inline(
+        a0, a1, a2, a3, a4, a5, a6, a7,
+        b0, b1, b2, b3, b4, b5, b6, b7,
+    ):
+        """Exact Fano-plane `Spin(8)` octonion product purely in registers (zero SMEM matrix loads!)."""
+        c0 = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3 - a4 * b4 - a5 * b5 - a6 * b6 - a7 * b7
+        c1 = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2 + a4 * b5 - a5 * b4 - a6 * b7 + a7 * b6
+        c2 = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1 + a4 * b6 + a5 * b7 - a6 * b4 - a7 * b5
+        c3 = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0 + a4 * b7 - a5 * b6 + a6 * b5 - a7 * b4
+        c4 = a0 * b4 - a1 * b5 - a2 * b6 - a3 * b7 + a4 * b0 + a5 * b1 + a6 * b2 + a7 * b3
+        c5 = a0 * b5 + a1 * b4 - a2 * b7 + a3 * b6 - a4 * b1 + a5 * b0 - a6 * b3 + a7 * b2
+        c6 = a0 * b6 + a1 * b7 + a2 * b4 - a3 * b5 - a4 * b2 + a5 * b3 + a6 * b0 - a7 * b1
+        c7 = a0 * b7 - a1 * b6 + a2 * b5 + a3 * b4 - a4 * b3 - a5 * b2 + a6 * b1 + a7 * b0
+        return c0, c1, c2, c3, c4, c5, c6, c7
+
+    @triton.jit
+    def _triton_e8_sparse_spin8_gemv_kernel(
+        codes_ptr,        # compacted or dense packed codes (uint8 for 1bit/1p6bit, uint16 for 2bit)
+        codebook_ptr,     # (256, 8) float32 (only used for MODE_ID == 0)
+        row_scales_ptr,   # (M,) fp16/fp32
+        x_rot_ptr,        # (B, N_pad) float32
+        nz_mask_ptr,      # (M, N_mask_bytes) uint8 (dummy if not HAS_ZERO_SKIP)
+        row_tptr_ptr,     # (M + 1,) int32 CSR tile cursor (dummy if not HAS_ZERO_SKIP)
+        ul_ptr,           # (G_rows, 8) fp32 unit-normalized Spin(8) left rotors (dummy if not HAS_SPIN8_L)
+        ur_ptr,           # (G_rows, 8) fp32 unit-normalized Spin(8) right rotors (dummy if not HAS_SPIN8_R)
+        u_tower_ptr,      # (M, R) bf16/fp32
+        z_tower_ptr,      # (B, R) float32
+        bias_ptr,         # (M,) float32
+        y_ptr,            # (B, M) float32
+        M,
+        b_per_row,
+        n_tiles,
+        n_mask_bytes,
+        spin8_rg,
+        R,
+        shift_val,
+        cubic_gamma,
+        stride_xb,
+        stride_um,
+        stride_zb,
+        stride_yb,
+        MODE_ID: tl.constexpr,        # 0=e8_1bit, 1=e8_2bit, 2=e8_1p6bit
+        BLOCK_M: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        HAS_ZERO_SKIP: tl.constexpr,
+        HAS_SPIN8_L: tl.constexpr,
+        HAS_SPIN8_R: tl.constexpr,
+        HAS_TOWER: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        HAS_CUBIC: tl.constexpr,
+    ):
+        """Fused 1-bit zero-tile spectral-ripple skip + in-register `Spin(8)` octonion Fano-plane E8 GEMV!"""
+        pid_m = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask_m = offs_m < M
+        offs_8 = tl.arange(0, 8)
+        offs_next = tl.minimum(offs_8 + 1, 7)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        # Load per-row Spin(8) unit octonion rotors once into registers (ZERO SMEM 8x8 matrix!)
+        if HAS_SPIN8_L:
+            rg_id = offs_m // spin8_rg
+            ul0 = tl.load(ul_ptr + rg_id * 8 + 0, mask=mask_m, other=1.0).to(tl.float32)
+            ul1 = tl.load(ul_ptr + rg_id * 8 + 1, mask=mask_m, other=0.0).to(tl.float32)
+            ul2 = tl.load(ul_ptr + rg_id * 8 + 2, mask=mask_m, other=0.0).to(tl.float32)
+            ul3 = tl.load(ul_ptr + rg_id * 8 + 3, mask=mask_m, other=0.0).to(tl.float32)
+            ul4 = tl.load(ul_ptr + rg_id * 8 + 4, mask=mask_m, other=0.0).to(tl.float32)
+            ul5 = tl.load(ul_ptr + rg_id * 8 + 5, mask=mask_m, other=0.0).to(tl.float32)
+            ul6 = tl.load(ul_ptr + rg_id * 8 + 6, mask=mask_m, other=0.0).to(tl.float32)
+            ul7 = tl.load(ul_ptr + rg_id * 8 + 7, mask=mask_m, other=0.0).to(tl.float32)
+        if HAS_SPIN8_R:
+            rg_id_r = offs_m // spin8_rg
+            ur0 = tl.load(ur_ptr + rg_id_r * 8 + 0, mask=mask_m, other=1.0).to(tl.float32)
+            ur1 = tl.load(ur_ptr + rg_id_r * 8 + 1, mask=mask_m, other=0.0).to(tl.float32)
+            ur2 = tl.load(ur_ptr + rg_id_r * 8 + 2, mask=mask_m, other=0.0).to(tl.float32)
+            ur3 = tl.load(ur_ptr + rg_id_r * 8 + 3, mask=mask_m, other=0.0).to(tl.float32)
+            ur4 = tl.load(ur_ptr + rg_id_r * 8 + 4, mask=mask_m, other=0.0).to(tl.float32)
+            ur5 = tl.load(ur_ptr + rg_id_r * 8 + 5, mask=mask_m, other=0.0).to(tl.float32)
+            ur6 = tl.load(ur_ptr + rg_id_r * 8 + 6, mask=mask_m, other=0.0).to(tl.float32)
+            ur7 = tl.load(ur_ptr + rg_id_r * 8 + 7, mask=mask_m, other=0.0).to(tl.float32)
+
+        if HAS_ZERO_SKIP:
+            cursor = tl.load(row_tptr_ptr + offs_m, mask=mask_m, other=0).to(tl.int64)
+        else:
+            cursor = offs_m.to(tl.int64) * n_tiles
+
+        for t in range(0, n_tiles):
+            if HAS_ZERO_SKIP:
+                byte_val = tl.load(nz_mask_ptr + offs_m * n_mask_bytes + (t >> 3), mask=mask_m, other=0).to(tl.int32)
+                is_nz = (byte_val >> (t & 7)) & 1
+                row_active = mask_m & (is_nz != 0)
+                tile_any = tl.max(is_nz, axis=0) != 0
+            else:
+                is_nz = tl.full((BLOCK_M,), 1, dtype=tl.int32)
+                row_active = mask_m
+                tile_any = True
+
+            if tile_any:
+                for sub in tl.static_range(0, 8):
+                    v = t * 8 + sub
+                    if v < b_per_row:
+                        x_base = pid_b * stride_xb + v * 8
+                        if HAS_SPIN8_L:
+                            xv0 = tl.load(x_rot_ptr + x_base + 0).to(tl.float32)
+                            xv1 = tl.load(x_rot_ptr + x_base + 1).to(tl.float32)
+                            xv2 = tl.load(x_rot_ptr + x_base + 2).to(tl.float32)
+                            xv3 = tl.load(x_rot_ptr + x_base + 3).to(tl.float32)
+                            xv4 = tl.load(x_rot_ptr + x_base + 4).to(tl.float32)
+                            xv5 = tl.load(x_rot_ptr + x_base + 5).to(tl.float32)
+                            xv6 = tl.load(x_rot_ptr + x_base + 6).to(tl.float32)
+                            xv7 = tl.load(x_rot_ptr + x_base + 7).to(tl.float32)
+                            z0, z1, z2, z3, z4, z5, z6, z7 = _triton_octonion_mul_inline(
+                                ul0, ul1, ul2, ul3, ul4, ul5, ul6, ul7,
+                                xv0, xv1, xv2, xv3, xv4, xv5, xv6, xv7,
+                            )
+                            if HAS_SPIN8_R:
+                                z0, z1, z2, z3, z4, z5, z6, z7 = _triton_octonion_mul_inline(
+                                    z0, z1, z2, z3, z4, z5, z6, z7,
+                                    ur0, ur1, ur2, ur3, ur4, ur5, ur6, ur7,
+                                )
+                            x_tile = tl.reshape(
+                                tl.join(
+                                    tl.join(tl.join(z0, z4), tl.join(z2, z6)),
+                                    tl.join(tl.join(z1, z5), tl.join(z3, z7)),
+                                ),
+                                (BLOCK_M, 8),
+                            )
+                        else:
+                            x_tile = tl.load(x_rot_ptr + x_base + offs_8).to(tl.float32)[None, :]
+
+                        vec_slot = (cursor * 8 + sub) if HAS_ZERO_SKIP else (offs_m.to(tl.int64) * b_per_row + v)
+                        if MODE_ID == 0:
+                            code = tl.load(codes_ptr + vec_slot, mask=row_active, other=0).to(tl.int32)
+                            c_vec = tl.load(
+                                codebook_ptr + code[:, None] * 8 + offs_8[None, :],
+                                mask=row_active[:, None],
+                                other=0.0,
+                            ).to(tl.float32)
+                        elif MODE_ID == 1:
+                            code16 = tl.load(codes_ptr + vec_slot, mask=row_active, other=0).to(tl.int32) & 0xFFFF
+                            k_cur = ((code16[:, None] >> (2 * offs_8[None, :])) & 3).to(tl.float32)
+                            k_next = ((code16[:, None] >> (2 * offs_next[None, :])) & 3).to(tl.float32)
+                            k7 = ((code16 >> 14) & 3).to(tl.float32)[:, None]
+                            z = tl.where(
+                                offs_8[None, :] == 0,
+                                2.0 * k_cur - k_next,
+                                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+                            ) + 0.5 * k7
+                            c_vec = _triton_e8_voronoi_snap_inline(z, offs_8, 0.25, 4.0) + shift_val
+                            if HAS_CUBIC:
+                                c_vec = c_vec * (1.0 + cubic_gamma * c_vec * c_vec)
+                            c_vec = tl.where(row_active[:, None], c_vec, 0.0)
+                        else:
+                            base_t = vec_slot * 8
+                            t_cur = base_t[:, None] + offs_8[None, :]
+                            b_cur = t_cur // 5
+                            s_cur = (t_cur - b_cur * 5).to(tl.int32)
+                            p_cur = tl.where(s_cur == 0, 1, tl.where(s_cur == 1, 3, tl.where(s_cur == 2, 9, tl.where(s_cur == 3, 27, 81))))
+                            k_cur = ((tl.load(codes_ptr + b_cur, mask=row_active[:, None], other=0).to(tl.int32) // p_cur) % 3).to(tl.float32)
+
+                            t_nxt = base_t[:, None] + offs_next[None, :]
+                            b_nxt = t_nxt // 5
+                            s_nxt = (t_nxt - b_nxt * 5).to(tl.int32)
+                            p_nxt = tl.where(s_nxt == 0, 1, tl.where(s_nxt == 1, 3, tl.where(s_nxt == 2, 9, tl.where(s_nxt == 3, 27, 81))))
+                            k_next = ((tl.load(codes_ptr + b_nxt, mask=row_active[:, None], other=0).to(tl.int32) // p_nxt) % 3).to(tl.float32)
+
+                            t_k7 = base_t + 7
+                            b_k7 = t_k7 // 5
+                            s_k7 = (t_k7 - b_k7 * 5).to(tl.int32)
+                            p_k7 = tl.where(s_k7 == 0, 1, tl.where(s_k7 == 1, 3, tl.where(s_k7 == 2, 9, tl.where(s_k7 == 3, 27, 81))))
+                            k7 = ((tl.load(codes_ptr + b_k7, mask=row_active, other=0).to(tl.int32) // p_k7) % 3).to(tl.float32)[:, None]
+
+                            z = tl.where(
+                                offs_8[None, :] == 0,
+                                2.0 * k_cur - k_next,
+                                tl.where(offs_8[None, :] < 6, k_cur - k_next, tl.where(offs_8[None, :] == 6, k_cur, 0.0)),
+                            ) + 0.5 * k7
+                            c_vec = _triton_e8_voronoi_snap_inline(z, offs_8, 1.0 / 3.0, 3.0) + shift_val
+                            if HAS_CUBIC:
+                                c_vec = c_vec * (1.0 + cubic_gamma * c_vec * c_vec)
+                            c_vec = tl.where(row_active[:, None], c_vec, 0.0)
+
+                        acc += tl.sum(c_vec * x_tile, axis=1)
+                if HAS_ZERO_SKIP:
+                    cursor += is_nz.to(tl.int64)
+
+        r_scale = tl.load(row_scales_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        acc = acc * r_scale
+        if HAS_TOWER:
+            offs_r = tl.arange(0, BLOCK_R)
+            mask_r = offs_r < R
+            z_vec = tl.load(z_tower_ptr + pid_b * stride_zb + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+            u_tile = tl.load(
+                u_tower_ptr + offs_m[:, None] * stride_um + offs_r[None, :],
+                mask=mask_m[:, None] & mask_r[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(u_tile * z_vec[None, :], axis=1)
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_b * stride_yb + offs_m, acc, mask=mask_m)
+
+    @triton.jit
+    def _triton_persistent_moe_b1_megakernel(
+        x_ptr,            # (D,) float32
+        topk_ids_ptr,     # (K_active,) int64
+        topk_w_ptr,       # (K_active,) float32
+        w_up_ptr,         # (E, H, D) fp16/bf16/fp32
+        w_gate_ptr,       # (E, H, D) fp16/bf16/fp32 (dummy if not HAS_GATE)
+        w_down_ptr,       # (E, D, H) fp16/bf16/fp32
+        y_out_ptr,        # (D,) float32 (zero-initialized before launch)
+        k_active,
+        D,
+        H,
+        stride_ue, stride_uh,
+        stride_ge, stride_gh,
+        stride_de, stride_dd,
+        H_PAD: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+        NUM_CTAS: tl.constexpr,
+    ):
+        """1-Launch Persistent Blackwell B=1 SMEM MoE Megakernel (Gate+Up+SwiGLU+Down+Scatter, ZERO inter HBM!)."""
+        pid = tl.program_id(0)
+        offs_h = tl.arange(0, H_PAD)
+        mask_h = offs_h < H
+
+        for k_slot in range(pid, k_active, NUM_CTAS):
+            route_w = tl.load(topk_w_ptr + k_slot).to(tl.float32)
+            if route_w > 0.0:
+                eid = tl.load(topk_ids_ptr + k_slot).to(tl.int64)
+                up_acc = tl.zeros((H_PAD,), dtype=tl.float32)
+                gt_acc = tl.zeros((H_PAD,), dtype=tl.float32)
+
+                for d_start in range(0, D, BLOCK_D):
+                    offs_d = d_start + tl.arange(0, BLOCK_D)
+                    mask_d = offs_d < D
+                    mask_hd = mask_h[:, None] & mask_d[None, :]
+                    x_tile = tl.load(x_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                    u_w = tl.load(
+                        w_up_ptr + eid * stride_ue + offs_h[:, None] * stride_uh + offs_d[None, :],
+                        mask=mask_hd,
+                        other=0.0,
+                    ).to(tl.float32)
+                    up_acc += tl.sum(u_w * x_tile[None, :], axis=1)
+                    if HAS_GATE:
+                        g_w = tl.load(
+                            w_gate_ptr + eid * stride_ge + offs_h[:, None] * stride_gh + offs_d[None, :],
+                            mask=mask_hd,
+                            other=0.0,
+                        ).to(tl.float32)
+                        gt_acc += tl.sum(g_w * x_tile[None, :], axis=1)
+
+                if HAS_GATE:
+                    h_vec = (gt_acc * tl.sigmoid(gt_acc)) * up_acc
+                else:
+                    h_vec = up_acc * tl.sigmoid(up_acc)
+                h_vec = tl.where(mask_h, h_vec, 0.0)
+
+                for d_start in range(0, D, BLOCK_D):
+                    offs_d = d_start + tl.arange(0, BLOCK_D)
+                    mask_d = offs_d < D
+                    mask_dh = mask_d[:, None] & mask_h[None, :]
+                    d_w = tl.load(
+                        w_down_ptr + eid * stride_de + offs_d[:, None] * stride_dd + offs_h[None, :],
+                        mask=mask_dh,
+                        other=0.0,
+                    ).to(tl.float32)
+                    y_tile = tl.sum(d_w * h_vec[None, :], axis=1) * route_w
+                    tl.atomic_add(y_out_ptr + offs_d, y_tile, mask=mask_d)
+
+    @triton.jit
+    def _triton_grouped_moe_b1_gate_up_kernel(
+        x_ptr,            # (D,) float32
+        topk_ids_ptr,     # (K_active,) int64
+        topk_w_ptr,       # (K_active,) float32
+        w_up_ptr,         # (E, H, D)
+        w_gate_ptr,       # (E, H, D)
+        h_out_ptr,        # (K_active, H) float32
+        D,
+        H,
+        stride_ue, stride_uh,
+        stride_ge, stride_gh,
+        BLOCK_H: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        HAS_GATE: tl.constexpr,
+    ):
+        """Grouped Launch 1/2: Full-48-SM fused Gate + Up + SwiGLU across all K_active experts."""
+        pid_k = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        route_w = tl.load(topk_w_ptr + pid_k).to(tl.float32)
+        offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        mask_h = offs_h < H
+        if route_w <= 0.0:
+            tl.store(h_out_ptr + pid_k * H + offs_h, tl.zeros((BLOCK_H,), dtype=tl.float32), mask=mask_h)
+            return
+        eid = tl.load(topk_ids_ptr + pid_k).to(tl.int64)
+        up_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        gt_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for d_start in range(0, D, BLOCK_D):
+            offs_d = d_start + tl.arange(0, BLOCK_D)
+            mask_d = offs_d < D
+            mask_hd = mask_h[:, None] & mask_d[None, :]
+            x_tile = tl.load(x_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            u_w = tl.load(w_up_ptr + eid * stride_ue + offs_h[:, None] * stride_uh + offs_d[None, :], mask=mask_hd, other=0.0).to(tl.float32)
+            up_acc += tl.sum(u_w * x_tile[None, :], axis=1)
+            if HAS_GATE:
+                g_w = tl.load(w_gate_ptr + eid * stride_ge + offs_h[:, None] * stride_gh + offs_d[None, :], mask=mask_hd, other=0.0).to(tl.float32)
+                gt_acc += tl.sum(g_w * x_tile[None, :], axis=1)
+        h_tile = ((gt_acc * tl.sigmoid(gt_acc)) * up_acc) if HAS_GATE else (up_acc * tl.sigmoid(up_acc))
+        tl.store(h_out_ptr + pid_k * H + offs_h, h_tile, mask=mask_h)
+
+    @triton.jit
+    def _triton_grouped_moe_b1_down_scatter_kernel(
+        h_in_ptr,         # (K_active, H) float32
+        topk_ids_ptr,     # (K_active,) int64
+        topk_w_ptr,       # (K_active,) float32
+        w_down_ptr,       # (E, D, H)
+        y_out_ptr,        # (D,) float32
+        D,
+        H,
+        stride_de, stride_dd,
+        BLOCK_D: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Grouped Launch 2/2: Full-48-SM fused Down + Weighted Atomic Scatter across all K_active experts."""
+        pid_k = tl.program_id(0)
+        pid_d = tl.program_id(1)
+        route_w = tl.load(topk_w_ptr + pid_k).to(tl.float32)
+        if route_w <= 0.0:
+            return
+        eid = tl.load(topk_ids_ptr + pid_k).to(tl.int64)
+        offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for h_start in range(0, H, BLOCK_H):
+            offs_h = h_start + tl.arange(0, BLOCK_H)
+            mask_h = offs_h < H
+            h_tile = tl.load(h_in_ptr + pid_k * H + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+            d_w = tl.load(w_down_ptr + eid * stride_de + offs_d[:, None] * stride_dd + offs_h[None, :], mask=mask_d[:, None] & mask_h[None, :], other=0.0).to(tl.float32)
+            acc += tl.sum(d_w * h_tile[None, :], axis=1)
+        tl.atomic_add(y_out_ptr + offs_d, acc * route_w, mask=mask_d)
+
 
 # =============================================================================
 # Public API #0: Fused Signed In-Register FWHT
@@ -2042,6 +2387,9 @@ def _e8_single_stage_gemv(
         _unpack_trits_base3_u8,
         _unpack_u16_to_u2_8,
         _voronoi_decode_e8,
+        dequantize_unit_octonion_fp8,
+        octonion_sandwich,
+        unpack_zero_tile_bitmask,
     )
 
     m_rows = int(pkg.orig_shape[0])
@@ -2053,9 +2401,16 @@ def _e8_single_stage_gemv(
     cubic_gamma = float(getattr(pkg, "cubic_gamma", 0.0) or 0.0)
     so8_rot_q = getattr(pkg, "so8_rot_q", None)
     shell_radii = getattr(pkg, "shell_radii", None)
+    spin8_ul_fp8 = getattr(pkg, "spin8_u_left_fp8", None)
+    spin8_ur_fp8 = getattr(pkg, "spin8_u_right_fp8", None)
+    spin8_rg = int(getattr(pkg, "spin8_row_group_size", 0) or 0)
+    nz_mask_u8 = getattr(pkg, "block_nz_mask_u8", None)
+    row_tptr = getattr(pkg, "row_tile_ptr", None)
+    has_zero_skip = (nz_mask_u8 is not None) and (row_tptr is not None)
+    has_spin8_l = spin8_ul_fp8 is not None
+    has_spin8_r = has_spin8_l and (spin8_ur_fp8 is not None)
 
-    # Apply optional Kabsch-Procrustes SO(8) lattice rotation directly to tiny activations (0 weight bits!)
-    if so8_rot_q is not None:
+    if so8_rot_q is not None and not has_spin8_l:
         q8 = so8_rot_q.to(device=dev, dtype=torch.float32)
         x_aligned = (x_rot_2d.view(b_rows, b_per_row, 8) @ q8).reshape(b_rows, n_pad).contiguous()
     else:
@@ -2093,6 +2448,62 @@ def _e8_single_stage_gemv(
         grid = (triton.cdiv(m_rows, block_m), b_rows)
         scales_c = pkg.row_scales.contiguous()
         has_cubic = cubic_gamma != 0.0
+
+        if has_zero_skip or has_spin8_l:
+            mode_id = {"e8_1bit": 0, "e8_2bit": 1, "e8_1p6bit": 2}.get(mode)
+            if mode_id is None:
+                raise ValueError(f"Unsupported E8 mode {mode!r}")
+            n_tiles = (b_per_row + 7) // 8
+            n_mask_bytes = int(nz_mask_u8.shape[1]) if has_zero_skip else 1
+            nz_c = nz_mask_u8.contiguous().to(device=dev) if has_zero_skip else x_aligned
+            tp_c = row_tptr.contiguous().to(device=dev, dtype=torch.int32) if has_zero_skip else x_aligned
+            ul_c = dequantize_unit_octonion_fp8(spin8_ul_fp8, device=dev).contiguous() if has_spin8_l else x_aligned
+            ur_c = dequantize_unit_octonion_fp8(spin8_ur_fp8, device=dev).contiguous() if has_spin8_r else x_aligned
+            cb_c = (
+                _build_effective_e8_1bit_codebook(dev, shell_radii=shell_radii, cubic_gamma=cubic_gamma)
+                if mode_id == 0
+                else x_aligned
+            )
+            codes_c = pkg.packed_codes.contiguous().reshape(-1)
+            _launch_triton_kernel(
+                _triton_e8_sparse_spin8_gemv_kernel,
+                grid,
+                codes_c,
+                cb_c,
+                scales_c,
+                x_aligned,
+                nz_c,
+                tp_c,
+                ul_c,
+                ur_c,
+                u_c,
+                z_t,
+                bias_c,
+                y_out,
+                m_rows,
+                b_per_row,
+                n_tiles,
+                n_mask_bytes,
+                max(1, spin8_rg),
+                r_rank,
+                float(pkg.shift_val),
+                cubic_gamma,
+                x_aligned.stride(0),
+                u_c.stride(0) if has_tower else 0,
+                z_t.stride(0) if has_tower else 0,
+                y_out.stride(0),
+                MODE_ID=mode_id,
+                BLOCK_M=block_m,
+                BLOCK_R=block_r,
+                HAS_ZERO_SKIP=has_zero_skip,
+                HAS_SPIN8_L=has_spin8_l,
+                HAS_SPIN8_R=has_spin8_r,
+                HAS_TOWER=has_tower,
+                HAS_BIAS=has_bias,
+                HAS_CUBIC=has_cubic,
+                num_warps=4,
+            )
+            return y_out
 
         if mode == "e8_2bit":
             codes_2d = pkg.packed_codes.contiguous().view(m_rows, b_per_row)
@@ -2184,7 +2595,7 @@ def _e8_single_stage_gemv(
             return y_out
         raise ValueError(f"Unsupported E8 mode {mode!r}")
 
-    # Zero-(M, N)-HBM chunked PyTorch reference (exact algebraic match to dequantize(pkg) @ x)
+    # Zero-(M, N)-HBM chunked PyTorch reference (handles dense, zero-tile skip, and Spin(8) octonion rotors!)
     x_v8 = x_aligned.view(b_rows, b_per_row, 8)
     y_out = torch.empty((b_rows, m_rows), dtype=torch.float32, device=dev)
     scales_f = pkg.row_scales.to(device=dev, dtype=torch.float32)
@@ -2194,18 +2605,57 @@ def _e8_single_stage_gemv(
         if mode == "e8_1bit"
         else None
     )
+    ul_ref = dequantize_unit_octonion_fp8(spin8_ul_fp8, device=dev) if has_spin8_l else None
+    ur_ref = dequantize_unit_octonion_fp8(spin8_ur_fp8, device=dev) if has_spin8_r else None
+    nz_full = unpack_zero_tile_bitmask(nz_mask_u8.to(device=dev), n_pad // 64) if has_zero_skip else None
+    tptr_dev = row_tptr.to(device=dev, dtype=torch.long) if has_zero_skip else None
 
-    chunk_rows = 256
+    chunk_rows = 256 if not has_spin8_l else max(1, min(256, spin8_rg))
     for r0 in range(0, m_rows, chunk_rows):
         r1 = min(m_rows, r0 + chunk_rows)
         n_c = r1 - r0
         sc_c = scales_f[r0:r1]
-        if mode == "e8_2bit":
+
+        if has_zero_skip:
+            assert nz_full is not None and tptr_dev is not None
+            n_tiles = n_pad // 64
+            nz_c = nz_full[r0:r1]
+            t_start = int(tptr_dev[r0].item())
+            t_end = int(tptr_dev[r1].item())
+            n_act_c = t_end - t_start
+            c_tiles = torch.zeros((n_c, n_tiles, 8, 8), dtype=torch.float32, device=dev)
+            if n_act_c > 0:
+                if mode == "e8_2bit":
+                    k_act = _unpack_u16_to_u2_8(codes_dev[t_start * 8 : t_end * 8]).view(n_act_c, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act, torch.ones((n_act_c,), dtype=torch.float32, device=dev),
+                        modulus=4, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma,
+                    )
+                elif mode == "e8_1p6bit":
+                    tr0 = t_start * 64
+                    tr1 = t_end * 64
+                    bs = tr0 // 5
+                    be = (tr1 + 4) // 5
+                    off = tr0 - bs * 5
+                    trits_c = _unpack_trits_base3_u8(codes_dev[bs:be], off + (tr1 - tr0))[off:]
+                    k_act = trits_c.view(n_act_c, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act, torch.ones((n_act_c,), dtype=torch.float32, device=dev),
+                        modulus=3, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma,
+                    )
+                elif mode == "e8_1bit":
+                    assert cb_eff_ref is not None
+                    c_act = cb_eff_ref[codes_dev[t_start * 8 : t_end * 8].to(torch.long)].view(n_act_c, 8, 8)
+                else:
+                    raise ValueError(f"Unsupported E8 mode {mode!r}")
+                c_tiles[nz_c] = c_act
+            c_scaled = c_tiles.view(n_c, b_per_row, 8) * sc_c.view(n_c, 1, 1)
+        elif mode == "e8_2bit":
             c_slice = codes_dev.view(m_rows, b_per_row)[r0:r1].reshape(-1)
             k_mod = _unpack_u16_to_u2_8(c_slice).view(n_c, b_per_row, 8)
-            c_dec = _voronoi_decode_e8(k_mod, torch.ones_like(sc_c), modulus=4, shift_val=float(pkg.shift_val))
-            if cubic_gamma != 0.0:
-                c_dec = c_dec * (1.0 + cubic_gamma * c_dec * c_dec)
+            c_dec = _voronoi_decode_e8(
+                k_mod, torch.ones_like(sc_c), modulus=4, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma
+            )
             c_scaled = c_dec * sc_c.view(n_c, 1, 1)
         elif mode == "e8_1p6bit":
             t0 = r0 * b_per_row * 8
@@ -2215,9 +2665,9 @@ def _e8_single_stage_gemv(
             off = t0 - b_start * 5
             trits_chunk = _unpack_trits_base3_u8(codes_dev[b_start:b_end], off + (t1 - t0))[off:]
             k_mod = trits_chunk.view(n_c, b_per_row, 8)
-            c_dec = _voronoi_decode_e8(k_mod, torch.ones_like(sc_c), modulus=3, shift_val=float(pkg.shift_val))
-            if cubic_gamma != 0.0:
-                c_dec = c_dec * (1.0 + cubic_gamma * c_dec * c_dec)
+            c_dec = _voronoi_decode_e8(
+                k_mod, torch.ones_like(sc_c), modulus=3, shift_val=float(pkg.shift_val), cubic_gamma=cubic_gamma
+            )
             c_scaled = c_dec * sc_c.view(n_c, 1, 1)
         elif mode == "e8_1bit":
             assert cb_eff_ref is not None
@@ -2225,7 +2675,27 @@ def _e8_single_stage_gemv(
             c_scaled = cb_eff_ref[c_slice] * sc_c.view(n_c, 1, 1)
         else:
             raise ValueError(f"Unsupported E8 mode {mode!r}")
-        y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_v8, c_scaled)
+
+        if ul_ref is not None:
+            g_id = r0 // max(1, spin8_rg)
+            if (r1 - 1) // max(1, spin8_rg) == g_id:
+                x_rot_g = octonion_sandwich(
+                    ul_ref[g_id].view(1, 1, 8),
+                    x_v8,
+                    ur_ref[g_id].view(1, 1, 8) if ur_ref is not None else None,
+                )
+                y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_rot_g, c_scaled)
+            else:
+                for local_i, abs_r in enumerate(range(r0, r1)):
+                    gi = abs_r // max(1, spin8_rg)
+                    x_rot_g = octonion_sandwich(
+                        ul_ref[gi].view(1, 1, 8),
+                        x_v8,
+                        ur_ref[gi].view(1, 1, 8) if ur_ref is not None else None,
+                    )
+                    y_out[:, abs_r] = torch.einsum("bvd,vd->b", x_rot_g, c_scaled[local_i])
+        else:
+            y_out[:, r0:r1] = torch.einsum("bvd,cvd->bc", x_v8, c_scaled)
 
     if has_tower:
         assert u_tower is not None and v_tower is not None and x_orig_2d is not None
@@ -2310,6 +2780,206 @@ def triton_fwht_e8_gemv(
     if squeeze_1d:
         return y.squeeze(0).to(dtype=out_dtype)
     return y.reshape(*orig_prefix, m_rows).to(dtype=out_dtype)
+
+
+# =============================================================================
+# Public API #5: 1-Launch Persistent & 2-Launch Grouped Blackwell B=1 SMEM MoE Megakernel
+# =============================================================================
+def triton_persistent_moe_b1_megakernel(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    experts_up: torch.Tensor,
+    experts_down: torch.Tensor,
+    *,
+    experts_gate: torch.Tensor | None = None,
+    prefer_1launch: bool = True,
+    force_torch: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Execute B=1 MoE `Gate + Up + SwiGLU + Down + Weighted Scatter` in 1 Persistent (or 2 Grouped) launches!
+
+    Eliminates ~24-64 per-expert kernel launches/layer during interactive `B=1` decoding on DGX Spark GB10.
+    When `prefer_1launch=True` and intermediate `H <= 2048` (fitting cleanly inside Blackwell SMEM:
+    `2048 * 4 B = 8 KB`), dispatches `_triton_persistent_moe_b1_megakernel` in **EXACTLY 1 launch**
+    with ZERO intermediate `(K, H)` HBM write! For `H > 2048` or `prefer_1launch=False`, dispatches the
+    2-launch full-48-SM grouped megakernel (`_triton_grouped_moe_b1_gate_up_kernel` +
+    `_triton_grouped_moe_b1_down_scatter_kernel`).
+    """
+    squeeze_1d = x.ndim == 1
+    if x.ndim == 2 and int(x.shape[0]) == 1:
+        x_1d = x.squeeze(0)
+    elif x.ndim == 1:
+        x_1d = x
+    else:
+        raise ValueError(f"triton_persistent_moe_b1_megakernel expects B=1 input (D,) or (1, D), got {tuple(x.shape)}")
+
+    ids_1d = topk_ids.reshape(-1)
+    w_1d = topk_weights.reshape(-1).to(torch.float32)
+    if ids_1d.shape != w_1d.shape:
+        raise ValueError(f"topk_ids {tuple(ids_1d.shape)} != topk_weights {tuple(w_1d.shape)}")
+    e_cnt, h_inter, d_model = int(experts_up.shape[0]), int(experts_up.shape[1]), int(experts_up.shape[2])
+    if int(x_1d.shape[0]) != d_model:
+        raise ValueError(f"x dim {x_1d.shape[0]} != experts_up dim {d_model}")
+    if experts_down.shape != (e_cnt, d_model, h_inter):
+        raise ValueError(f"experts_down shape {tuple(experts_down.shape)} != {(e_cnt, d_model, h_inter)}")
+    has_gate = experts_gate is not None
+    if has_gate and experts_gate.shape != (e_cnt, h_inter, d_model):  # type: ignore[union-attr]
+        raise ValueError(f"experts_gate shape {tuple(experts_gate.shape)} != {(e_cnt, h_inter, d_model)}")  # type: ignore[union-attr]
+
+    out_dtype = x.dtype
+    dev = x_1d.device
+    active_mask = w_1d > 0.0
+    n_active = int(active_mask.sum().item())
+    naive_launches = n_active * (5 if has_gate else 4)
+    h_pad = 1 << max(4, (h_inter - 1).bit_length())
+    fits_smem_1launch = bool(prefer_1launch and h_pad <= 2048)
+    planned_launches = 1 if fits_smem_1launch else 2
+
+    if n_active == 0:
+        y_zero = torch.zeros_like(x_1d)
+        return (y_zero if squeeze_1d else y_zero.unsqueeze(0)), {
+            "megakernel_mode": "noop_zero_active",
+            "triton_used": False,
+            "launch_count": 0,
+            "active_experts": 0,
+            "naive_launches_saved": 0,
+            "smem_inter_bytes": 0,
+        }
+
+    act_ids = ids_1d[active_mask].to(device=dev, dtype=torch.int64).contiguous()
+    act_w = w_1d[active_mask].to(device=dev, dtype=torch.float32).contiguous()
+    k_act = int(act_ids.numel())
+
+    use_triton = (
+        not force_torch
+        and TRITON_AVAILABLE
+        and x_1d.is_cuda
+        and experts_up.is_cuda
+        and experts_down.is_cuda
+        and (not has_gate or experts_gate.is_cuda)  # type: ignore[union-attr]
+        and get_triton_backend_mode() != "unavailable"
+    )
+
+    if use_triton:
+        xf = x_1d.contiguous().to(torch.float32)
+        up_c = experts_up.contiguous()
+        dn_c = experts_down.contiguous()
+        gt_c = experts_gate.contiguous() if has_gate else up_c  # type: ignore[union-attr]
+        y_out = torch.zeros((d_model,), dtype=torch.float32, device=dev)
+        block_d = 64 if d_model <= 512 else 128
+
+        if fits_smem_1launch:
+            num_ctas = min(48, k_act)
+            block_d_1l = 32 if h_pad <= 256 else (16 if h_pad <= 1024 else 8)
+            n_warps_1l = 4 if h_pad <= 512 else 8
+            _launch_triton_kernel(
+                _triton_persistent_moe_b1_megakernel,
+                (num_ctas,),
+                xf,
+                act_ids,
+                act_w,
+                up_c,
+                gt_c,
+                dn_c,
+                y_out,
+                k_act,
+                d_model,
+                h_inter,
+                up_c.stride(0), up_c.stride(1),
+                gt_c.stride(0), gt_c.stride(1),
+                dn_c.stride(0), dn_c.stride(1),
+                H_PAD=h_pad,
+                BLOCK_D=block_d_1l,
+                HAS_GATE=has_gate,
+                NUM_CTAS=num_ctas,
+                num_warps=n_warps_1l,
+            )
+            mode_str = "persistent_1launch_smem"
+        else:
+            block_h = 64
+            h_buf = torch.empty((k_act, h_inter), dtype=torch.float32, device=dev)
+            _launch_triton_kernel(
+                _triton_grouped_moe_b1_gate_up_kernel,
+                (k_act, triton.cdiv(h_inter, block_h)),
+                xf,
+                act_ids,
+                act_w,
+                up_c,
+                gt_c,
+                h_buf,
+                d_model,
+                h_inter,
+                up_c.stride(0), up_c.stride(1),
+                gt_c.stride(0), gt_c.stride(1),
+                BLOCK_H=block_h,
+                BLOCK_D=block_d,
+                HAS_GATE=has_gate,
+                num_warps=4,
+            )
+            _launch_triton_kernel(
+                _triton_grouped_moe_b1_down_scatter_kernel,
+                (k_act, triton.cdiv(d_model, block_d)),
+                h_buf,
+                act_ids,
+                act_w,
+                dn_c,
+                y_out,
+                d_model,
+                h_inter,
+                dn_c.stride(0), dn_c.stride(1),
+                BLOCK_D=block_d,
+                BLOCK_H=block_h,
+                num_warps=4,
+            )
+            mode_str = "grouped_2launch_48sm"
+        y_res = y_out.to(dtype=out_dtype)
+    else:
+        xf = x_1d.to(torch.float32)
+        up_sel = experts_up.index_select(0, act_ids).to(torch.float32)
+        dn_sel = experts_down.index_select(0, act_ids).to(torch.float32)
+        up_out = torch.einsum("khd,d->kh", up_sel, xf)
+        if has_gate:
+            assert experts_gate is not None
+            gt_sel = experts_gate.index_select(0, act_ids).to(torch.float32)
+            gt_out = torch.einsum("khd,d->kh", gt_sel, xf)
+            h_act = F.silu(gt_out) * up_out
+        else:
+            h_act = F.silu(up_out)
+        y_per_k = torch.einsum("kdh,kh->kd", dn_sel, h_act)
+        y_res = (y_per_k * act_w.unsqueeze(-1)).sum(dim=0).to(dtype=out_dtype)
+        mode_str = "persistent_1launch_smem_ref" if fits_smem_1launch else "grouped_2launch_ref"
+
+    return (y_res if squeeze_1d else y_res.unsqueeze(0)), {
+        "megakernel_mode": mode_str,
+        "triton_used": bool(use_triton),
+        "launch_count": planned_launches,
+        "active_experts": k_act,
+        "naive_launches_saved": max(0, naive_launches - planned_launches),
+        "smem_inter_bytes": h_pad * 4 if fits_smem_1launch else 0,
+    }
+
+
+def triton_grouped_moe_b1_megakernel(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    experts_up: torch.Tensor,
+    experts_down: torch.Tensor,
+    *,
+    experts_gate: torch.Tensor | None = None,
+    force_torch: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """2-Launch Full-48-SM Grouped Blackwell B=1 MoE Megakernel (`Gate+Up+SwiGLU` + `Down+Scatter`)."""
+    return triton_persistent_moe_b1_megakernel(
+        x,
+        topk_ids,
+        topk_weights,
+        experts_up,
+        experts_down,
+        experts_gate=experts_gate,
+        prefer_1launch=False,
+        force_torch=force_torch,
+    )
 
 
 # =============================================================================
@@ -2451,7 +3121,9 @@ __all__ = [
     "triton_bitnet158_lut243_gemv",
     "triton_fwht_e8_gemv",
     "triton_fwht_nvfp4_lorc_gemv",
+    "triton_grouped_moe_b1_megakernel",
     "triton_hierarchical_xnor_k4v2_flash_decode",
+    "triton_persistent_moe_b1_megakernel",
     "triton_signed_fwht",
 ]
 

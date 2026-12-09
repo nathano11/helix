@@ -12,6 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from qwen_learning.adaptive_moe_efficiency import EntropyAdaptiveMoERouter
 from qwen_learning.blackwell_final_horizons import BlackwellNVFP4Microscaler
 from qwen_learning.blackwell_kv_kernel import (
     Blackwell4MConfig,
@@ -31,7 +32,9 @@ from qwen_learning.blackwell_triton_kernels import (
     triton_bitnet158_lut243_gemv,
     triton_fwht_e8_gemv,
     triton_fwht_nvfp4_lorc_gemv,
+    triton_grouped_moe_b1_megakernel,
     triton_hierarchical_xnor_k4v2_flash_decode,
+    triton_persistent_moe_b1_megakernel,
     triton_signed_fwht,
 )
 from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor, _blocked_fwht
@@ -437,3 +440,123 @@ def test_triton_fwht_e8_gemv_exact_parity_all_modes_and_ast() -> None:
     ):
         assert req in jit_names, f"Missing Triton kernel {req}"
 
+
+def test_sprint4_triton_e8_sparse_zero_skip_and_spin8_parity_and_ast() -> None:
+    import ast
+
+    torch.manual_seed(804)
+    m, n = 96, 256
+    w = torch.randn((m, n), dtype=torch.float32) * 0.05
+    bias = torch.randn((m,), dtype=torch.float32) * 0.01
+    x1 = torch.randn((n,), dtype=torch.float32)
+    x2 = torch.randn((3, n), dtype=torch.float32)
+
+    for mode in ("e8_1bit", "e8_1p6bit", "e8_2bit"):
+        pkg = ActivationWeightedE8Compressor.compress(
+            w,
+            mode=mode,
+            tower_rank=8,
+            use_hadamard=True,
+            use_spin8_rotors=True,
+            spin8_row_group_size=32,
+            zero_tile_skip_ratio=0.25,
+            cubic_gamma=0.02,
+            seed=2026,
+        )
+        w_deq = ActivationWeightedE8Compressor.dequantize(pkg, backend="pytorch")
+        y1_fused = triton_fwht_e8_gemv(x1, pkg, bias=bias, force_torch=True)
+        y1_ref = F.linear(x1, w_deq, bias)
+        assert float((y1_fused - y1_ref).abs().max().item()) < 1e-4
+
+        y2_fused = triton_fwht_e8_gemv(x2, pkg, bias=bias, force_torch=True)
+        y2_ref = F.linear(x2, w_deq, bias)
+        assert float((y2_fused - y2_ref).abs().max().item()) < 1e-4
+
+    # Verify all 5 Sprint 4 Barrier #2 @triton.jit kernels exist in blackwell_triton_kernels.py
+    tree = ast.parse((REPO_ROOT / "qwen_learning" / "blackwell_triton_kernels.py").read_text(encoding="utf-8"))
+    jit_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and any(isinstance(d, ast.Attribute) and d.attr == "jit" for d in node.decorator_list)
+    }
+    for req in (
+        "_triton_octonion_mul_inline",
+        "_triton_e8_sparse_spin8_gemv_kernel",
+        "_triton_persistent_moe_b1_megakernel",
+        "_triton_grouped_moe_b1_gate_up_kernel",
+        "_triton_grouped_moe_b1_down_scatter_kernel",
+    ):
+        assert req in jit_names, f"Missing Sprint 4 Triton kernel {req}"
+
+
+def test_sprint4_persistent_and_grouped_moe_b1_megakernel_exact_parity() -> None:
+    torch.manual_seed(805)
+    e_cnt, d_model = 16, 128
+
+    # 1. Persistent 1-launch SMEM megakernel for Qwen4-35B-A3B H=512 AND upper SMEM ceiling H=2048
+    router = EntropyAdaptiveMoERouter(tiers=(2, 4, 8), entropy_thresholds=(0.45, 0.78), min_mass_floor=0.90)
+    for h_inter in (512, 2048):
+        x = torch.randn((1, d_model), dtype=torch.float32)
+        logits = torch.randn((1, e_cnt), dtype=torch.float32) * 0.4  # high-entropy -> Top-8 active
+        rt = router.route(logits)
+        e_up = torch.randn((e_cnt, h_inter, d_model), dtype=torch.float32) * 0.05
+        e_dn = torch.randn((e_cnt, d_model, h_inter), dtype=torch.float32) * 0.05
+        e_gt = torch.randn((e_cnt, h_inter, d_model), dtype=torch.float32) * 0.05
+
+        for gate in (e_gt, None):
+            y_ref = EntropyAdaptiveMoERouter.execute_dense_moe(
+                x, rt.topk_indices, rt.topk_weights, e_up, e_dn, experts_gate=gate, use_megakernel=False
+            )
+            y_1l, meta_1l = triton_persistent_moe_b1_megakernel(
+                x, rt.topk_indices[0], rt.topk_weights[0], e_up, e_dn,
+                experts_gate=gate, prefer_1launch=True, force_torch=True,
+            )
+            assert y_1l.shape == (1, d_model)
+            assert float((y_1l - y_ref).abs().max().item()) < 1e-4
+            assert meta_1l["launch_count"] == 1
+            assert meta_1l["smem_inter_bytes"] == h_inter * 4
+            assert meta_1l["active_experts"] == int(rt.active_k[0].item())
+            if gate is not None and meta_1l["active_experts"] >= 4:
+                assert meta_1l["naive_launches_saved"] >= 19
+
+            # 2-launch grouped megakernel exact parity on the exact same inputs
+            y_2l, meta_2l = triton_grouped_moe_b1_megakernel(
+                x[0], rt.topk_indices[0], rt.topk_weights[0], e_up, e_dn,
+                experts_gate=gate, force_torch=True,
+            )
+            assert y_2l.shape == (d_model,)
+            assert float((y_2l - y_ref[0]).abs().max().item()) < 1e-4
+            assert meta_2l["launch_count"] == 2
+            assert meta_2l["smem_inter_bytes"] == 0
+
+    # 2. Automatic 2-launch fallback when H > 2048 (e.g. H=2560 exceeds 8 KB 1-launch SMEM cap) + zero-weighted slots
+    h_big = 2560
+    x_b = torch.randn((d_model,), dtype=torch.float32)
+    e_up_b = torch.randn((8, h_big, d_model), dtype=torch.float32) * 0.04
+    e_dn_b = torch.randn((8, d_model, h_big), dtype=torch.float32) * 0.04
+    e_gt_b = torch.randn((8, h_big, d_model), dtype=torch.float32) * 0.04
+    ids_sparse = torch.tensor([0, 3, 5, 7, 1, 2, 4, 6], dtype=torch.int64)
+    w_sparse = torch.tensor([0.4, 0.3, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    y_big, meta_big = triton_persistent_moe_b1_megakernel(
+        x_b, ids_sparse, w_sparse, e_up_b, e_dn_b, experts_gate=e_gt_b, prefer_1launch=True, force_torch=True
+    )
+    y_big_ref = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_b.unsqueeze(0), ids_sparse.unsqueeze(0), w_sparse.unsqueeze(0),
+        e_up_b, e_dn_b, experts_gate=e_gt_b, use_megakernel=False,
+    )[0]
+    assert float((y_big - y_big_ref).abs().max().item()) < 1e-4
+    assert meta_big["launch_count"] == 2
+    assert meta_big["active_experts"] == 4
+    assert meta_big["naive_launches_saved"] == 18
+
+    # 3. All-zero weights no-op + B>1 shape guard
+    y_noop, meta_noop = triton_persistent_moe_b1_megakernel(
+        x_b, ids_sparse, torch.zeros_like(w_sparse), e_up_b, e_dn_b, force_torch=True
+    )
+    assert meta_noop["launch_count"] == 0
+    assert float(y_noop.abs().max().item()) == 0.0
+    with pytest.raises(ValueError, match="B=1"):
+        triton_persistent_moe_b1_megakernel(
+            torch.randn((2, d_model)), ids_sparse, w_sparse, e_up_b, e_dn_b, force_torch=True
+        )

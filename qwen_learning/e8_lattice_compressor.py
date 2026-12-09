@@ -364,6 +364,240 @@ def fit_so8_lattice_alignment(
     }
 
 
+# =============================================================================
+# 1b. Spin(8) Unit-Octonion Fano-Plane Rotors & 1-Bit Zero-Tile Bitmask Helpers
+# =============================================================================
+
+
+def octonion_conj(a: torch.Tensor) -> torch.Tensor:
+    """Octonion conjugation `(a0, -a1, -a2, -a3, -a4, -a5, -a6, -a7)` (`||conj(a)|| == ||a||`)."""
+    if a.shape[-1] != 8:
+        raise ValueError(f"octonion_conj expects trailing dim 8, got {tuple(a.shape)}")
+    s = torch.tensor((1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0), dtype=a.dtype, device=a.device)
+    return a * s
+
+
+def octonion_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Exact Fano-plane Cayley-Dickson octonion product `a * b` (satisfies Degen's 8-square norm law).
+
+    Oriented Fano triples: `(1,2,3), (1,4,5), (1,7,6), (2,4,6), (2,5,7), (3,4,7), (3,6,5)`.
+    Zero 8x8 matrix storage — pure register-level bilinear algebra!
+    """
+    if a.shape[-1] != 8 or b.shape[-1] != 8:
+        raise ValueError(f"octonion_mul expects trailing dim 8, got {tuple(a.shape)} and {tuple(b.shape)}")
+    a0, a1, a2, a3, a4, a5, a6, a7 = a.unbind(-1)
+    b0, b1, b2, b3, b4, b5, b6, b7 = b.unbind(-1)
+    c0 = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3 - a4 * b4 - a5 * b5 - a6 * b6 - a7 * b7
+    c1 = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2 + a4 * b5 - a5 * b4 - a6 * b7 + a7 * b6
+    c2 = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1 + a4 * b6 + a5 * b7 - a6 * b4 - a7 * b5
+    c3 = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0 + a4 * b7 - a5 * b6 + a6 * b5 - a7 * b4
+    c4 = a0 * b4 - a1 * b5 - a2 * b6 - a3 * b7 + a4 * b0 + a5 * b1 + a6 * b2 + a7 * b3
+    c5 = a0 * b5 + a1 * b4 - a2 * b7 + a3 * b6 - a4 * b1 + a5 * b0 - a6 * b3 + a7 * b2
+    c6 = a0 * b6 + a1 * b7 + a2 * b4 - a3 * b5 - a4 * b2 + a5 * b3 + a6 * b0 - a7 * b1
+    c7 = a0 * b7 - a1 * b6 + a2 * b5 + a3 * b4 - a4 * b3 - a5 * b2 + a6 * b1 + a7 * b0
+    return torch.stack((c0, c1, c2, c3, c4, c5, c6, c7), dim=-1)
+
+
+def octonion_sandwich(u_left: torch.Tensor, x: torch.Tensor, u_right: torch.Tensor | None = None) -> torch.Tensor:
+    """Apply proper `SO(8)` `Spin(8)` octonion rotor `(u_L * x) * u_R` (`u_L, u_R in S^7`)."""
+    z = octonion_mul(u_left, x)
+    return octonion_mul(z, u_right) if u_right is not None else z
+
+
+def octonion_sandwich_inv(u_left: torch.Tensor, y: torch.Tensor, u_right: torch.Tensor | None = None) -> torch.Tensor:
+    """Exact inverse of `octonion_sandwich`: `conj(u_L) * (y * conj(u_R))` via octonion alternativity."""
+    z = octonion_mul(y, octonion_conj(u_right)) if u_right is not None else y
+    return octonion_mul(octonion_conj(u_left), z)
+
+
+def quantize_unit_octonion_fp8(u: torch.Tensor) -> torch.Tensor:
+    """Normalize `u` onto `S^7` and store in compact 1-byte/param FP8 E4M3 (`8 bytes/rotor`)."""
+    uf = u.detach().to(torch.float32)
+    un = uf / uf.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    if hasattr(torch, "float8_e4m3fn"):
+        return un.clamp(-1.0, 1.0).to(torch.float8_e4m3fn).contiguous()
+    # Fallback int8 Q7 representation if host PyTorch lacks float8_e4m3fn
+    return torch.round(un.clamp(-1.0, 1.0) * 127.0).to(torch.int8).contiguous()
+
+
+def dequantize_unit_octonion_fp8(u_fp8: torch.Tensor, *, device: torch.device | None = None) -> torch.Tensor:
+    """Unpack FP8 unit octonion and re-normalize onto `S^7` so `||u||_2 == 1.0` to FP32 machine precision."""
+    uf = u_fp8.to(device=device if device is not None else u_fp8.device, dtype=torch.float32)
+    if u_fp8.dtype == torch.int8:
+        uf = uf / 127.0
+    nrm = uf.norm(dim=-1, keepdim=True)
+    ident = torch.zeros_like(uf)
+    ident[..., 0] = 1.0
+    return torch.where(nrm > 1e-8, uf / nrm.clamp_min(1e-8), ident)
+
+
+def fit_spin8_octonion_rotors(
+    x_blocks: torch.Tensor,
+    *,
+    mode: str = "e8_2bit",
+    row_group_size: int | None = None,
+    sandwich: bool = True,
+    iters: int = 4,
+    alpha: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, int, dict[str, Any]]:
+    """Fit per-row-group `Spin(8)` unit-octonion rotors `(u_L, u_R) in S^7 x S^7` (`< 0.05 b/w`, ZERO SVD!).
+
+    Exploits the exact octonion adjoint identity `<u_L * x, c> = <u_L, c * conj(x)>` and
+    `<z * u_R, c> = <u_R, conj(z) * c>` so each Procrustes update is ONE closed-form vector sum!
+    Auto-selects `row_group_size` so FP8 rotor overhead is strictly `< 0.05 b/w` unless overridden.
+    """
+    t0 = time.perf_counter()
+    dev = x_blocks.device
+    m_rows, b_per_row, _ = x_blocks.shape
+    n_pad = b_per_row * 8
+    rotor_bytes = 16 if sandwich else 8
+    if row_group_size is None:
+        # Target strictly < 0.05 b/w: (8 * rotor_bytes) / (rg * n_pad) <= 0.045
+        min_rg = max(1, int(math.ceil((8.0 * float(rotor_bytes)) / (0.045 * float(max(1, n_pad))))))
+        rg = min(m_rows, min_rg)
+    else:
+        rg = max(1, min(m_rows, int(row_group_size)))
+    n_groups = (m_rows + rg - 1) // rg
+
+    a_use = float(alpha) if alpha is not None else _DEFAULT_ALPHA_BY_MODE.get(mode, 1.02)
+    cb256 = build_e8_shell_256_codebook(device=dev, dtype=torch.float32) if mode == "e8_1bit" else None
+    cb256_n2 = cb256.pow(2).sum(dim=-1).unsqueeze(0) if cb256 is not None else None
+
+    def _snap(y: torch.Tensor) -> torch.Tensor:
+        if mode == "e8_1bit":
+            assert cb256 is not None and cb256_n2 is not None
+            idx = (cb256_n2 - 2.0 * (y @ cb256.t())).argmin(dim=-1)
+            return cb256[idx]
+        return quantize_e8(y - _VORONOI_SHIFT_VAL, backend="pytorch") + _VORONOI_SHIFT_VAL
+
+    u_l_list: list[torch.Tensor] = []
+    u_r_list: list[torch.Tensor] = []
+    total_base_mse = 0.0
+    total_rot_mse = 0.0
+    ident = torch.tensor((1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), dtype=torch.float32, device=dev)
+
+    # Deterministic Fano-plane probe bank on S^7 to escape local E8 Voronoi minima around identity!
+    c_th, s_th = math.cos(math.pi / 7.0), math.sin(math.pi / 7.0)
+    probe_seeds: list[tuple[torch.Tensor, torch.Tensor | None]] = [(ident, ident if sandwich else None)]
+    for axis in range(1, 8):
+        p = torch.zeros((8,), dtype=torch.float32, device=dev)
+        p[0] = c_th
+        p[axis] = s_th
+        probe_seeds.append((p, ident if sandwich else None))
+    if sandwich:
+        p_mix = torch.full((8,), 1.0 / math.sqrt(8.0), dtype=torch.float32, device=dev)
+        probe_seeds.append((p_mix, ident))
+        probe_seeds.append((ident, p_mix))
+
+    for g_idx in range(n_groups):
+        r0 = g_idx * rg
+        r1 = min(m_rows, r0 + rg)
+        xg = x_blocks[r0:r1].detach().to(torch.float32).reshape(-1, 8)
+        std_g = float(xg.std().clamp_min(1e-7).item())
+        xn = xg / (a_use * std_g)
+        xn_sub = xn[: min(256, int(xn.shape[0]))]
+
+        def _eval_rot(ul: torch.Tensor, ur: torch.Tensor | None, x_in: torch.Tensor) -> tuple[float, torch.Tensor]:
+            y = octonion_sandwich(ul.unsqueeze(0), x_in, ur.unsqueeze(0) if ur is not None else None)
+            c = _snap(y)
+            sc = float((y * c).sum().item()) / max(1e-12, float(c.pow(2).sum().item()))
+            return float((y - sc * c).pow(2).mean().item()), sc * c
+
+        base_mse, base_c = _eval_rot(ident, ident if sandwich else None, xn)
+        best_ul = ident.clone()
+        best_ur = ident.clone() if sandwich else None
+        best_mse = base_mse
+
+        # Score deterministic S^7 probe bank on subsample, then refine top-2 seeds in full FP32
+        scored: list[tuple[float, int]] = []
+        for s_idx, (s_ul, s_ur) in enumerate(probe_seeds):
+            m_s, _ = _eval_rot(s_ul, s_ur, xn_sub)
+            scored.append((m_s, s_idx))
+        scored.sort(key=lambda t: t[0])
+        top_seed_ids = [0]
+        for _, s_idx in scored:
+            if s_idx not in top_seed_ids:
+                top_seed_ids.append(s_idx)
+            if len(top_seed_ids) >= 3:
+                break
+
+        n_iters = max(2, int(iters) + 2)
+        for s_idx in top_seed_ids:
+            ul_cur = probe_seeds[s_idx][0].clone()
+            ur_cur = probe_seeds[s_idx][1].clone() if sandwich and probe_seeds[s_idx][1] is not None else None
+            if s_idx == 0:
+                c_cur = base_c
+            else:
+                _, c_cur = _eval_rot(ul_cur, ur_cur, xn)
+
+            # Full-FP32 closed-form octonion Procrustes iterations (avoid premature FP8 rounding stall!)
+            for _ in range(n_iters):
+                c_left_tgt = octonion_mul(c_cur, octonion_conj(ur_cur).unsqueeze(0)) if ur_cur is not None else c_cur
+                ul_sum = octonion_mul(c_left_tgt, octonion_conj(xn)).sum(dim=0)
+                ul_n = float(ul_sum.norm().item())
+                if ul_n > 1e-8:
+                    ul_cur = ul_sum / ul_n
+                if sandwich:
+                    z_mid = octonion_mul(ul_cur.unsqueeze(0), xn)
+                    ur_sum = octonion_mul(octonion_conj(z_mid), c_cur).sum(dim=0)
+                    ur_n = float(ur_sum.norm().item())
+                    if ur_n > 1e-8:
+                        ur_cur = ur_sum / ur_n
+                _, c_cur = _eval_rot(ul_cur, ur_cur, xn)
+
+            # Quantize to FP8 E4M3 ONCE after convergence & enforce strict monotone post-FP8 improvement!
+            ul_q = dequantize_unit_octonion_fp8(quantize_unit_octonion_fp8(ul_cur), device=dev)
+            ur_q = dequantize_unit_octonion_fp8(quantize_unit_octonion_fp8(ur_cur), device=dev) if ur_cur is not None else None
+            cand_mse, _ = _eval_rot(ul_q, ur_q, xn)
+            if cand_mse < best_mse:
+                best_mse = cand_mse
+                best_ul = ul_q
+                best_ur = ur_q
+
+        total_base_mse += base_mse * (r1 - r0)
+        total_rot_mse += best_mse * (r1 - r0)
+        u_l_list.append(quantize_unit_octonion_fp8(best_ul))
+        if sandwich:
+            assert best_ur is not None
+            u_r_list.append(quantize_unit_octonion_fp8(best_ur))
+
+    u_l_fp8 = torch.stack(u_l_list, dim=0).contiguous()
+    u_r_fp8 = torch.stack(u_r_list, dim=0).contiguous() if sandwich else None
+    rotor_bpw = (8.0 * float(u_l_fp8.numel() + (u_r_fp8.numel() if u_r_fp8 is not None else 0))) / float(max(1, m_rows * n_pad))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    gain_pct = (1.0 - total_rot_mse / max(1e-12, total_base_mse)) * 100.0
+    return u_l_fp8, u_r_fp8, rg, {
+        "elapsed_ms": round(elapsed_ms, 4),
+        "n_groups": n_groups,
+        "row_group_size": rg,
+        "sandwich": bool(sandwich),
+        "rotor_bits_per_weight": round(rotor_bpw, 5),
+        "mse_gain_pct": round(gain_pct, 3),
+    }
+
+
+def pack_zero_tile_bitmask(nz_mask: torch.Tensor) -> torch.Tensor:
+    """Bit-pack `(M, N_tiles)` bool tile mask into `(M, ceil(N_tiles / 8))` `uint8` (`0.015625 b/w` @ tile=64)."""
+    if nz_mask.ndim != 2:
+        raise ValueError(f"Expected 2D (M, N_tiles) mask, got {tuple(nz_mask.shape)}")
+    m_rows, n_tiles = int(nz_mask.shape[0]), int(nz_mask.shape[1])
+    pad_t = (8 - (n_tiles % 8)) % 8
+    mb = nz_mask.to(torch.uint8)
+    if pad_t:
+        mb = F.pad(mb, (0, pad_t), value=0)
+    mb = mb.view(m_rows, -1, 8)
+    w_bits = torch.tensor((1, 2, 4, 8, 16, 32, 64, 128), dtype=torch.uint8, device=mb.device)
+    return (mb * w_bits).sum(dim=-1, dtype=torch.uint8).contiguous()
+
+
+def unpack_zero_tile_bitmask(mask_u8: torch.Tensor, n_tiles: int) -> torch.Tensor:
+    """Unpack `(M, ceil(N_tiles / 8))` `uint8` tile mask back to exact `(M, N_tiles)` bool tensor."""
+    m_rows = int(mask_u8.shape[0])
+    shifts = torch.arange(8, device=mask_u8.device, dtype=torch.uint8)
+    bits = ((mask_u8.unsqueeze(-1) >> shifts) & 1).reshape(m_rows, -1)[:, : int(n_tiles)]
+    return bits.bool()
+
+
 def is_valid_e8_point(x: torch.Tensor, *, tol: float = 1e-5) -> torch.Tensor:
     """Return boolean mask `(...,)` verifying each 8-vector lies strictly in `E8 = D8 U (D8 + 1/2)`."""
     if x.shape[-1] != 8:
@@ -728,6 +962,12 @@ class PackedE8Weight:
     cubic_gamma: float = 0.0                  # optional parametric cubic blend q * (1 + gamma * q^2)
     shell_radii: tuple[float, float, float] | None = None  # optional 3-orbit E8-256 radii (r_A, r_B, r_axis)
     dual_pkg: "PackedE8Weight | None" = None  # optional Golden-Angle Dual-Lattice residual stage (L_1 + R_gold * L_2)
+    spin8_u_left_fp8: torch.Tensor | None = None   # optional (G_rows, 8) FP8 Spin(8) left unit-octonion rotors
+    spin8_u_right_fp8: torch.Tensor | None = None  # optional (G_rows, 8) FP8 Spin(8) right unit-octonion rotors
+    spin8_row_group_size: int = 0                  # rows per Spin(8) rotor group
+    block_nz_mask_u8: torch.Tensor | None = None   # optional (M, ceil(N_tiles/8)) 1-bit/64-weight non-zero tile mask
+    row_tile_ptr: torch.Tensor | None = None       # optional (M + 1,) int32 CSR active-tile cursor for compacted codes
+    zero_tile_size: int = 64                       # weights per zero-skip tile (64 = 8 E8 vectors -> 0.015625 b/w)
 
     @property
     def payload_bytes(self) -> int:
@@ -737,8 +977,46 @@ class PackedE8Weight:
     @property
     def scale_bytes(self) -> int:
         extra = int(self.col_scales_fp16.numel() * self.col_scales_fp16.element_size()) if self.col_scales_fp16 is not None else 0
+        spin_b = (
+            (int(self.spin8_u_left_fp8.numel() * self.spin8_u_left_fp8.element_size()) if self.spin8_u_left_fp8 is not None else 0)
+            + (int(self.spin8_u_right_fp8.numel() * self.spin8_u_right_fp8.element_size()) if self.spin8_u_right_fp8 is not None else 0)
+        )
+        mask_b = (
+            (int(self.block_nz_mask_u8.numel() * self.block_nz_mask_u8.element_size()) if self.block_nz_mask_u8 is not None else 0)
+            + (int(self.row_tile_ptr.numel() * self.row_tile_ptr.element_size()) if self.row_tile_ptr is not None else 0)
+        )
         dual_sc = self.dual_pkg.scale_bytes if self.dual_pkg is not None else 0
-        return int(self.row_scales.numel() * self.row_scales.element_size()) + extra + dual_sc
+        return int(self.row_scales.numel() * self.row_scales.element_size()) + extra + spin_b + mask_b + dual_sc
+
+    @property
+    def spin8_rotor_bits_per_weight(self) -> float:
+        if self.spin8_u_left_fp8 is None:
+            return 0.0
+        b = int(self.spin8_u_left_fp8.numel()) + (int(self.spin8_u_right_fp8.numel()) if self.spin8_u_right_fp8 is not None else 0)
+        return round((8.0 * float(b)) / float(max(1, self.orig_shape[0] * self.orig_shape[1])), 5)
+
+    @property
+    def zero_tile_mask_bits_per_weight(self) -> float:
+        if self.block_nz_mask_u8 is None:
+            return 0.0
+        return round((8.0 * float(self.block_nz_mask_u8.numel())) / float(max(1, self.orig_shape[0] * self.orig_shape[1])), 5)
+
+    @property
+    def zero_tile_skip_fraction(self) -> float:
+        if self.block_nz_mask_u8 is None or self.row_tile_ptr is None:
+            return 0.0
+        n_tiles_tot = int(self.orig_shape[0]) * (int(self.padded_in_features) // max(1, int(self.zero_tile_size)))
+        active = int(self.row_tile_ptr[-1].item())
+        return round(max(0.0, 1.0 - float(active) / float(max(1, n_tiles_tot))), 4)
+
+    @property
+    def effective_hbm_speedup_x(self) -> float:
+        if self.block_nz_mask_u8 is None:
+            return 1.0
+        skip = self.zero_tile_skip_fraction
+        # Compare dense payload + scales vs compacted active payload + 0.015625 b/w mask
+        active_frac = max(0.05, 1.0 - skip + 0.015625)
+        return round(1.0 / active_frac, 3)
 
     @property
     def tower_bytes(self) -> int:
@@ -783,17 +1061,26 @@ class ActivationWeightedE8Compressor:
         alpha: float | None = None,
         use_so8_alignment: bool = False,
         so8_rot_q: torch.Tensor | None = None,
+        use_spin8_rotors: bool = False,
+        spin8_row_group_size: int | None = None,
+        spin8_sandwich: bool = True,
+        zero_tile_skip_ratio: float = 0.0,
+        zero_tile_threshold: float | None = None,
         cubic_gamma: float | str = 0.0,
         orbit_radii: str | tuple[float, float, float] | None = None,
         dual_lattice_mode: str | None = None,
     ) -> PackedE8Weight:
-        """Compress 2D matrix `(M, N)` into bit-exact `E8` codes (+ optional Tower / SO(8) / Cubic / Multi-Radius / Dual-Lattice)."""
+        """Compress 2D matrix `(M, N)` into bit-exact `E8` codes (+ Tower / SO(8) / Spin(8) / Zero-Tile / Cubic / Dual-Lattice)."""
         if weight.ndim != 2:
             raise ValueError(f"Expected 2D weight matrix, got shape {tuple(weight.shape)}")
         if mode not in cls.SUPPORTED_MODES:
             raise ValueError(f"Unsupported mode {mode!r}; expected one of {cls.SUPPORTED_MODES}")
         if dual_lattice_mode is not None and dual_lattice_mode not in cls.SUPPORTED_MODES:
             raise ValueError(f"Unsupported dual_lattice_mode {dual_lattice_mode!r}; expected one of {cls.SUPPORTED_MODES}")
+        if not (0.0 <= float(zero_tile_skip_ratio) < 0.95):
+            raise ValueError(f"zero_tile_skip_ratio must be in [0.0, 0.95), got {zero_tile_skip_ratio}")
+        if use_spin8_rotors and (use_so8_alignment or so8_rot_q is not None):
+            raise ValueError("Choose either global SO(8) alignment or per-tile Spin(8) octonion rotors, not both")
 
         m_rows, n_cols = int(weight.shape[0]), int(weight.shape[1])
         dev = weight.device
@@ -840,7 +1127,14 @@ class ActivationWeightedE8Compressor:
             w_quant_in = w_res
 
         # 2. Seeded Blocked-FWHT Gaussianization (zero padding waste on 1536/2048/5120/7168!)
+        use_zero_skip = (float(zero_tile_skip_ratio) > 0.0) or (zero_tile_threshold is not None)
         w_pad, n_pad, block_h = _pad_to_fwht_mult8(w_quant_in)
+        if use_zero_skip and (n_pad % 64) != 0:
+            n_pad_64 = ((n_pad + 63) // 64) * 64
+            w_pad = F.pad(w_pad, (0, n_pad_64 - n_pad), value=0.0)
+            n_pad = n_pad_64
+            if (n_pad % block_h) != 0:
+                block_h = 64
         if use_hadamard:
             signs = _fwht_sign_vector(n_pad, seed=seed, device=dev)
             w_rot = _blocked_fwht(w_pad, block_h=block_h, signs=signs, inverse=False)
@@ -850,13 +1144,60 @@ class ActivationWeightedE8Compressor:
         x_blocks_raw = w_rot.view(m_rows, n_pad // 8, 8)
         alpha_use = float(alpha) if alpha is not None else _DEFAULT_ALPHA_BY_MODE[mode]
 
-        # 2b. Optional Kabsch-Procrustes SO(8) Lattice Alignment (<0.5 ms fit, 0 extra weight bits!)
+        # 2b. Optional Global SO(8) Kabsch-Procrustes OR Per-Row-Group Spin(8) Unit-Octonion Rotors (<0.05 b/w!)
         q_rot: torch.Tensor | None = None
+        spin_ul_fp8: torch.Tensor | None = None
+        spin_ur_fp8: torch.Tensor | None = None
+        spin_rg = 0
         if so8_rot_q is not None:
             q_rot = so8_rot_q.detach().to(device=dev, dtype=torch.float32).contiguous()
+            x_blocks = x_blocks_raw @ q_rot
         elif use_so8_alignment:
             q_rot, _ = fit_so8_lattice_alignment(x_blocks_raw, mode=mode, alpha=alpha_use)
-        x_blocks = (x_blocks_raw @ q_rot) if q_rot is not None else x_blocks_raw
+            x_blocks = x_blocks_raw @ q_rot
+        elif use_spin8_rotors:
+            spin_ul_fp8, spin_ur_fp8, spin_rg, _ = fit_spin8_octonion_rotors(
+                x_blocks_raw,
+                mode=mode,
+                row_group_size=spin8_row_group_size,
+                sandwich=spin8_sandwich,
+                alpha=alpha_use,
+            )
+            ul_f = dequantize_unit_octonion_fp8(spin_ul_fp8, device=dev)
+            ur_f = dequantize_unit_octonion_fp8(spin_ur_fp8, device=dev) if spin_ur_fp8 is not None else None
+            row_gid = torch.arange(m_rows, device=dev) // spin_rg
+            x_blocks = octonion_sandwich(
+                ul_f[row_gid].unsqueeze(1),
+                x_blocks_raw,
+                ur_f[row_gid].unsqueeze(1) if ur_f is not None else None,
+            )
+        else:
+            x_blocks = x_blocks_raw
+
+        # 2b-ii. Optional 1-Bit Zero-Tile Spectral-Ripple Skip (64-weight tiles -> 0.015625 b/w mask!)
+        nz_mask: torch.Tensor | None = None
+        block_nz_mask_u8: torch.Tensor | None = None
+        row_tile_ptr: torch.Tensor | None = None
+        if use_zero_skip:
+            n_tiles = n_pad // 64
+            x_tiles = x_blocks.view(m_rows, n_tiles, 64)
+            tile_rms = x_tiles.pow(2).mean(dim=-1).sqrt()  # (M, n_tiles)
+            if zero_tile_threshold is not None:
+                nz_mask = tile_rms > float(zero_tile_threshold)
+            else:
+                flat_rms = tile_rms.reshape(-1)
+                q_val = float(torch.quantile(flat_rms, float(zero_tile_skip_ratio)).item())
+                nz_mask = tile_rms > q_val
+            # Protect non-zero rows from dropping every tile
+            row_nonzero = tile_rms.amax(dim=-1) > 0.0
+            all_dropped = row_nonzero & (~nz_mask.any(dim=-1))
+            if bool(all_dropped.any().item()):
+                best_t = tile_rms.argmax(dim=-1)
+                nz_mask[all_dropped, best_t[all_dropped]] = True
+            block_nz_mask_u8 = pack_zero_tile_bitmask(nz_mask)
+            counts_per_row = nz_mask.to(torch.int32).sum(dim=-1)
+            row_tile_ptr = torch.zeros((m_rows + 1,), dtype=torch.int32, device=dev)
+            row_tile_ptr[1:] = torch.cumsum(counts_per_row, dim=0)
 
         # 2c. Optional Multi-Radius phi-spaced / Lloyd-Max 3-orbit E8-256 shell radii (3 floats/layer!)
         resolved_radii: tuple[float, float, float] | None = None
@@ -900,18 +1241,41 @@ class ActivationWeightedE8Compressor:
             if gamma_use < 0.0:
                 raise ValueError(f"cubic_gamma must be >= 0.0, got {gamma_use}")
 
-        # 3. Bit-exact E8 encoding
+        # 3. Bit-exact E8 encoding (+ optional zero-tile CSR compaction for true <= 1.00 b/w + HBM skip!)
         if mode == "e8_2bit":
             k_mod, row_scales = _voronoi_encode_e8(
                 x_blocks, modulus=4, alpha=alpha_use, shift_val=_VORONOI_SHIFT_VAL, cubic_gamma=gamma_use
             )
-            packed = _pack_u2_8_to_u16(k_mod.reshape(-1, 8))
+            if nz_mask is not None:
+                # Re-fit row scales strictly over active tiles and compact codes to active tiles only!
+                c_full = _voronoi_decode_e8(
+                    k_mod, torch.ones_like(row_scales), modulus=4, shift_val=_VORONOI_SHIFT_VAL, cubic_gamma=gamma_use
+                ).to(torch.float64)
+                mask_v8 = nz_mask.unsqueeze(-1).expand(m_rows, n_pad // 64, 8).reshape(m_rows, n_pad // 8, 1)
+                c_act = c_full * mask_v8.to(torch.float64)
+                xd = x_blocks.to(torch.float64)
+                row_scales = ((xd * c_act).sum(dim=(1, 2)) / c_act.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)).to(torch.float16)
+                k_tiles = k_mod.view(m_rows, n_pad // 64, 8, 8)[nz_mask]  # (N_active_tiles, 8, 8)
+                packed = _pack_u2_8_to_u16(k_tiles.reshape(-1, 8))
+            else:
+                packed = _pack_u2_8_to_u16(k_mod.reshape(-1, 8))
             trit_count = 0
         elif mode == "e8_1p6bit":
             k_mod, row_scales = _voronoi_encode_e8(
                 x_blocks, modulus=3, alpha=alpha_use, shift_val=_VORONOI_SHIFT_VAL, cubic_gamma=gamma_use
             )
-            packed, trit_count = _pack_trits_base3_u8(k_mod.reshape(-1))
+            if nz_mask is not None:
+                c_full = _voronoi_decode_e8(
+                    k_mod, torch.ones_like(row_scales), modulus=3, shift_val=_VORONOI_SHIFT_VAL, cubic_gamma=gamma_use
+                ).to(torch.float64)
+                mask_v8 = nz_mask.unsqueeze(-1).expand(m_rows, n_pad // 64, 8).reshape(m_rows, n_pad // 8, 1)
+                c_act = c_full * mask_v8.to(torch.float64)
+                xd = x_blocks.to(torch.float64)
+                row_scales = ((xd * c_act).sum(dim=(1, 2)) / c_act.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)).to(torch.float16)
+                k_tiles = k_mod.view(m_rows, n_pad // 64, 8, 8)[nz_mask]
+                packed, trit_count = _pack_trits_base3_u8(k_tiles.reshape(-1))
+            else:
+                packed, trit_count = _pack_trits_base3_u8(k_mod.reshape(-1))
         else:  # e8_1bit: exact 256-entry E8 Shell-1 (240 kissing) + Shell-2 axis (16) -> 1 byte per 8 weights!
             cb = build_e8_shell_256_codebook(
                 device=dev, dtype=torch.float32, shell_radii=resolved_radii, cubic_gamma=gamma_use
@@ -925,10 +1289,17 @@ class ActivationWeightedE8Compressor:
                 xc = x_norm[s0 : s0 + 4096]
                 dist_proxy = cb_n2 - 2.0 * (xc @ cb.t())
                 idx_chunks.append(dist_proxy.argmin(dim=-1).to(torch.uint8))
-            packed = torch.cat(idx_chunks, dim=0)
-            c_sel = cb[packed.to(torch.long)].view(m_rows, n_pad // 8, 8).to(torch.float64)
+            packed_full = torch.cat(idx_chunks, dim=0)
+            c_sel = cb[packed_full.to(torch.long)].view(m_rows, n_pad // 8, 8).to(torch.float64)
             xd = x_blocks.to(torch.float64)
-            row_scales = ((xd * c_sel).sum(dim=(1, 2)) / c_sel.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)).to(torch.float16)
+            if nz_mask is not None:
+                mask_v8 = nz_mask.unsqueeze(-1).expand(m_rows, n_pad // 64, 8).reshape(m_rows, n_pad // 8, 1)
+                c_act = c_sel * mask_v8.to(torch.float64)
+                row_scales = ((xd * c_act).sum(dim=(1, 2)) / c_act.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)).to(torch.float16)
+                packed = packed_full.view(m_rows, n_pad // 64, 8)[nz_mask].reshape(-1)
+            else:
+                row_scales = ((xd * c_sel).sum(dim=(1, 2)) / c_sel.pow(2).sum(dim=(1, 2)).clamp_min(1e-12)).to(torch.float16)
+                packed = packed_full
             trit_count = 0
 
         pkg_primary = PackedE8Weight(
@@ -950,6 +1321,12 @@ class ActivationWeightedE8Compressor:
             cubic_gamma=gamma_use,
             shell_radii=resolved_radii,
             dual_pkg=None,
+            spin8_u_left_fp8=spin_ul_fp8,
+            spin8_u_right_fp8=spin_ur_fp8,
+            spin8_row_group_size=spin_rg,
+            block_nz_mask_u8=block_nz_mask_u8,
+            row_tile_ptr=row_tile_ptr,
+            zero_tile_size=64,
         )
 
         # 4. Optional Golden-Angle Dual-Lattice residual stage (`L_1 + R_gold * L_2`) in FWHT domain!
@@ -972,14 +1349,42 @@ class ActivationWeightedE8Compressor:
 
     @classmethod
     def _dequantize_rot_stage(cls, pkg: PackedE8Weight, *, backend: str = "auto") -> torch.Tensor:
-        """Dequantize a single E8 stage inside the FWHT-rotated domain (handling cubic, radii, and SO(8))."""
+        """Dequantize a single E8 stage inside the FWHT-rotated domain (cubic, radii, SO(8), Spin(8), zero-tile)."""
         m_rows = pkg.orig_shape[0]
         n_pad = pkg.padded_in_features
         b_per_row = n_pad // 8
         dev = pkg.packed_codes.device
         g_c = float(pkg.cubic_gamma)
 
-        if pkg.mode == "e8_2bit":
+        if pkg.block_nz_mask_u8 is not None and pkg.row_tile_ptr is not None:
+            # Compacted 1-bit zero-tile decode: expand ONLY active non-zero 64-weight tiles into zeros!
+            n_tiles = n_pad // 64
+            nz_mask = unpack_zero_tile_bitmask(pkg.block_nz_mask_u8, n_tiles)  # (M, n_tiles)
+            n_active = int(pkg.row_tile_ptr[-1].item())
+            w_tiles = torch.zeros((m_rows, n_tiles, 8, 8), dtype=torch.float32, device=dev)
+            if n_active > 0:
+                if pkg.mode == "e8_2bit":
+                    k_act = _unpack_u16_to_u2_8(pkg.packed_codes).view(n_active, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act, torch.ones((n_active,), dtype=torch.float32, device=dev),
+                        modulus=4, shift_val=pkg.shift_val, cubic_gamma=g_c,
+                    )
+                elif pkg.mode == "e8_1p6bit":
+                    k_act = _unpack_trits_base3_u8(pkg.packed_codes, pkg.packed_trit_count).view(n_active, 8, 8)
+                    c_act = _voronoi_decode_e8(
+                        k_act, torch.ones((n_active,), dtype=torch.float32, device=dev),
+                        modulus=3, shift_val=pkg.shift_val, cubic_gamma=g_c,
+                    )
+                elif pkg.mode == "e8_1bit":
+                    cb = build_e8_shell_256_codebook(
+                        device=dev, dtype=torch.float32, shell_radii=pkg.shell_radii, cubic_gamma=g_c
+                    )
+                    c_act = cb[pkg.packed_codes.to(torch.long)].view(n_active, 8, 8)
+                else:
+                    raise ValueError(f"Unknown PackedE8Weight mode: {pkg.mode!r}")
+                w_tiles[nz_mask] = c_act
+            w_aligned = w_tiles.view(m_rows, b_per_row, 8) * pkg.row_scales.to(torch.float32).view(m_rows, 1, 1)
+        elif pkg.mode == "e8_2bit":
             use_triton = bool(backend != "pytorch" and _TRITON_AVAILABLE and pkg.packed_codes.is_cuda)
             if backend == "triton" and not use_triton:
                 raise RuntimeError("backend='triton' requested for E8 2-bit decode but Triton/CUDA is unavailable")
@@ -1020,7 +1425,17 @@ class ActivationWeightedE8Compressor:
         else:
             raise ValueError(f"Unknown PackedE8Weight mode: {pkg.mode!r}")
 
-        if pkg.so8_rot_q is not None:
+        if pkg.spin8_u_left_fp8 is not None:
+            ul_f = dequantize_unit_octonion_fp8(pkg.spin8_u_left_fp8, device=dev)
+            ur_f = dequantize_unit_octonion_fp8(pkg.spin8_u_right_fp8, device=dev) if pkg.spin8_u_right_fp8 is not None else None
+            rg = max(1, int(pkg.spin8_row_group_size))
+            row_gid = torch.arange(m_rows, device=dev) // rg
+            w_rot = octonion_sandwich_inv(
+                ul_f[row_gid].unsqueeze(1),
+                w_aligned,
+                ur_f[row_gid].unsqueeze(1) if ur_f is not None else None,
+            ).reshape(m_rows, n_pad)
+        elif pkg.so8_rot_q is not None:
             q_t = pkg.so8_rot_q.to(device=dev, dtype=torch.float32).t()
             w_rot = (w_aligned @ q_t).reshape(m_rows, n_pad)
         else:
@@ -1599,6 +2014,48 @@ class LeechGolay24Prototype:
         }
 
 
+def compare_spin8_vs_global_so8(
+    weight: torch.Tensor,
+    *,
+    mode: str = "e8_1bit",
+    use_hadamard: bool = False,
+    spin8_row_group_size: int | None = None,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Ablate per-tile `Spin(8)` unit-octonion rotors (`<0.05 b/w`) vs global `SO(8)` vs plain `E8`."""
+    wf = weight.detach().to(torch.float32)
+    p_plain = ActivationWeightedE8Compressor.compress(wf, mode=mode, use_hadamard=use_hadamard, seed=seed)
+    p_so8 = ActivationWeightedE8Compressor.compress(
+        wf, mode=mode, use_hadamard=use_hadamard, use_so8_alignment=True, seed=seed
+    )
+    p_spin8 = ActivationWeightedE8Compressor.compress(
+        wf,
+        mode=mode,
+        use_hadamard=use_hadamard,
+        use_spin8_rotors=True,
+        spin8_row_group_size=spin8_row_group_size,
+        spin8_sandwich=True,
+        seed=seed,
+    )
+    m_plain = _eval_recon_metrics(wf, ActivationWeightedE8Compressor.dequantize(p_plain))
+    m_so8 = _eval_recon_metrics(wf, ActivationWeightedE8Compressor.dequantize(p_so8))
+    m_spin8 = _eval_recon_metrics(wf, ActivationWeightedE8Compressor.dequantize(p_spin8))
+    return {
+        "mode": mode,
+        "shape": list(wf.shape),
+        "plain_e8": {**m_plain, "bits_per_weight": p_plain.effective_bits_per_weight},
+        "global_so8": {**m_so8, "bits_per_weight": p_so8.effective_bits_per_weight},
+        "spin8_octonion": {
+            **m_spin8,
+            "bits_per_weight": p_spin8.effective_bits_per_weight,
+            "rotor_bits_per_weight": p_spin8.spin8_rotor_bits_per_weight,
+            "row_group_size": p_spin8.spin8_row_group_size,
+        },
+        "spin8_vs_global_so8_snr_gain_db": round(m_spin8["weight_snr_db"] - m_so8["weight_snr_db"], 3),
+        "spin8_vs_plain_snr_gain_db": round(m_spin8["weight_snr_db"] - m_plain["weight_snr_db"], 3),
+    }
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="HELIX Wave-5 Exact 8-D Gosset E8 Lattice Compressor CLI")
     p.add_argument("--verify-cpu", action="store_true", help="Run GPU-free E8 vs scalar comparison + Spark 128 GB budgets")
@@ -1658,17 +2115,27 @@ __all__ = [
     "build_extended_golay24_generator",
     "build_golden_angle_so8_rotation",
     "compare_e8_vs_scalar_baselines",
+    "compare_spin8_vs_global_so8",
     "cubic_compand_forward",
     "cubic_compand_inverse",
+    "dequantize_unit_octonion_fp8",
     "encode_golay24",
     "estimate_spark_128gb_frontier_moe_budgets",
     "fit_e8_256_orbit_radii",
     "fit_so8_lattice_alignment",
+    "fit_spin8_octonion_rotors",
     "is_valid_e8_point",
     "is_valid_leech24_point",
+    "octonion_conj",
+    "octonion_mul",
+    "octonion_sandwich",
+    "octonion_sandwich_inv",
+    "pack_zero_tile_bitmask",
     "quantize_d8",
     "quantize_e8",
     "quantize_leech24_golay",
+    "quantize_unit_octonion_fp8",
+    "unpack_zero_tile_bitmask",
 ]
 
 

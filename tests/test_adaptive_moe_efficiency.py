@@ -454,3 +454,111 @@ def test_8_fused_blackwell_triton_moe_dispatch_and_e8_cold_residual_codecs(tmp_p
         assert meta_f["kernel_dispatch"][expected_key] > 0
         assert meta_d["kernel_dispatch"]["fused_kernels_used"] is False
 
+
+def test_9_sprint4_b1_persistent_megakernel_and_e8_spin8_zero_skip_moe(tmp_path: Path) -> None:
+    torch.manual_seed(549)
+    # 1. EntropyAdaptiveMoERouter.execute_dense_moe B=1 megakernel exact parity (SwiGLU & SiLU, 2D & 3D)
+    e_cnt, d_model, h_inter = 16, 64, 128
+    router = ame.EntropyAdaptiveMoERouter(tiers=(2, 4, 8), entropy_thresholds=(0.45, 0.78), min_mass_floor=0.90)
+    x_b1 = torch.randn((1, d_model), dtype=torch.float32)
+    logits_b1 = torch.randn((1, e_cnt), dtype=torch.float32) * 0.3
+    rt = router.route(logits_b1)
+    e_up = torch.randn((e_cnt, h_inter, d_model), dtype=torch.float32) * 0.06
+    e_dn = torch.randn((e_cnt, d_model, h_inter), dtype=torch.float32) * 0.06
+    e_gt = torch.randn((e_cnt, h_inter, d_model), dtype=torch.float32) * 0.06
+
+    for gate in (e_gt, None):
+        y_mk = ame.EntropyAdaptiveMoERouter.execute_dense_moe(
+            x_b1, rt.topk_indices, rt.topk_weights, e_up, e_dn,
+            experts_gate=gate, use_megakernel=True, prefer_1launch=True, force_torch=True,
+        )
+        y_ref = ame.EntropyAdaptiveMoERouter.execute_dense_moe(
+            x_b1, rt.topk_indices, rt.topk_weights, e_up, e_dn,
+            experts_gate=gate, use_megakernel=False, force_torch=True,
+        )
+        assert float((y_mk - y_ref).abs().max().item()) < 1e-4
+
+    # 2. CrossExpertSharedBasisCompressor with e8_1bit + Spin(8) octonion rotors + 1-bit zero-tile skip!
+    g = torch.Generator().manual_seed(550)
+    n_cold, m, n, r_true = 24, 128, 256, 8
+    w_mean = torch.randn((m, n), generator=g) * 0.08
+    u_true, _ = torch.linalg.qr(torch.randn((m, r_true), generator=g))
+    v_true, _ = torch.linalg.qr(torch.randn((n, r_true), generator=g))
+    experts = [
+        w_mean + (u_true * (torch.randn((r_true,), generator=g) * 0.6).unsqueeze(0)) @ v_true.T
+        + torch.randn((m, n), generator=g) * 0.025
+        for _ in range(n_cold)
+    ]
+    grp_plain = ame.CrossExpertSharedBasisCompressor.compress_experts(
+        list(range(n_cold)), lambda i: experts[i], shared_rank=r_true, residual_codec="e8_1bit", seed=2026
+    )
+    grp_s4 = ame.CrossExpertSharedBasisCompressor.compress_experts(
+        list(range(n_cold)),
+        lambda i: experts[i],
+        shared_rank=r_true,
+        residual_codec="e8_1bit",
+        e8_use_spin8_rotors=True,
+        e8_spin8_row_group_size=32,
+        e8_zero_tile_skip_ratio=0.25,
+        seed=2026,
+    )
+    assert grp_s4.effective_bits_per_weight < grp_plain.effective_bits_per_weight
+    assert grp_s4.effective_bits_per_weight <= 1.45, grp_s4.effective_bits_per_weight
+    assert grp_s4.mean_weight_cosine >= 0.96
+    x_probe = torch.randn((4, n), generator=g)
+    y_fused = ame.CrossExpertSharedBasisCompressor.matmul_expert(grp_s4, 0, x_probe, force_torch=True)
+    y_dense = F.linear(x_probe, ame.CrossExpertSharedBasisCompressor.reconstruct_expert(grp_s4, 0))
+    assert float((y_fused - y_dense).abs().max().item()) < 1e-4
+
+    # 3. End-to-end StreamingZeroLossMoECompressor + CompressedMoELayer.forward_moe B=1 1-launch & 2-launch megakernel!
+    layers, lm_head, targets = _make_synthetic_moe_layers(n_layers=1, e_cnt=16, d_model=64, h_inter=128, seed=551)
+    layers[0].experts_gate = layers[0].experts_up * 0.85 + 0.01
+    comp = ame.StreamingZeroLossMoECompressor(
+        top_m_hero=4,
+        hero_svd_rank=12,
+        cold_shared_rank=8,
+        cold_residual_codec="e8_1bit",
+        e8_use_spin8_rotors=True,
+        e8_zero_tile_skip_ratio=0.20,
+        min_hero_cosine=0.9990,
+        min_cold_cosine=0.90,
+        min_layer_output_cosine=0.990,
+        max_ppl_ratio=1.02,
+        max_ram_gib=10.0,
+        auto_escalate=True,
+        fail_closed=True,
+    )
+    res = comp.compress_stream(
+        iter(layers), top_k=8, lm_head=lm_head, target_ids=targets, retain_layers=True,
+        state_dir=tmp_path, run_id="sprint4-b1-megakernel",
+    )
+    assert res["receipt"]["gate_passed"] is True
+    assert res["receipt"]["config"]["e8_use_spin8_rotors"] is True
+    assert res["receipt"]["config"]["e8_zero_tile_skip_ratio"] == 0.20
+    cmp_layer = res["layers"][0]
+
+    assert layers[0].calibration_hidden is not None
+    x_tok = layers[0].calibration_hidden[:1]  # B=1 single-token interactive decode!
+    y_1l, meta_1l = cmp_layer.forward_moe(
+        x_tok, router=router, use_fused_kernels=True, use_megakernel=True, prefer_1launch=True, force_torch=True
+    )
+    y_2l, meta_2l = cmp_layer.forward_moe(
+        x_tok, router=router, use_fused_kernels=True, use_megakernel=True, prefer_1launch=False, force_torch=True
+    )
+    y_nomk, meta_nomk = cmp_layer.forward_moe(
+        x_tok, router=router, use_fused_kernels=True, use_megakernel=False, force_torch=True
+    )
+    y_dense, _ = cmp_layer.forward_moe(
+        x_tok, router=router, use_fused_kernels=False, force_torch=True
+    )
+
+    assert float((y_1l - y_dense).abs().max().item()) < 1e-4
+    assert float((y_2l - y_dense).abs().max().item()) < 1e-4
+    assert float((y_nomk - y_dense).abs().max().item()) < 1e-4
+    assert meta_1l["kernel_dispatch"]["megakernel_used"] is True
+    assert meta_1l["kernel_dispatch"]["launch_count"] == 1
+    assert meta_1l["kernel_dispatch"]["smem_inter_bytes"] == 128 * 4
+    assert meta_1l["kernel_dispatch"]["naive_launches_saved"] > 0
+    assert meta_2l["kernel_dispatch"]["megakernel_used"] is True
+    assert meta_2l["kernel_dispatch"]["launch_count"] == 2
+    assert meta_nomk["kernel_dispatch"]["megakernel_used"] is False

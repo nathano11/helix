@@ -42,18 +42,28 @@ from qwen_learning.e8_lattice_compressor import (
     build_extended_golay24_generator,
     build_golden_angle_so8_rotation,
     compare_e8_vs_scalar_baselines,
+    compare_spin8_vs_global_so8,
     cubic_compand_forward,
     cubic_compand_inverse,
+    dequantize_unit_octonion_fp8,
     encode_golay24,
     estimate_spark_128gb_frontier_moe_budgets,
     fit_e8_256_orbit_radii,
     fit_so8_lattice_alignment,
+    fit_spin8_octonion_rotors,
     is_valid_e8_point,
     is_valid_leech24_point,
     main as e8_cli_main,
+    octonion_conj,
+    octonion_mul,
+    octonion_sandwich,
+    octonion_sandwich_inv,
+    pack_zero_tile_bitmask,
     quantize_d8,
     quantize_e8,
     quantize_leech24_golay,
+    quantize_unit_octonion_fp8,
+    unpack_zero_tile_bitmask,
 )
 
 
@@ -315,3 +325,146 @@ def test_sprint3_leech24_golay_exact_codewords_membership_and_prototype() -> Non
     assert rep["leech24_kissing_number"] == 196_560
     assert rep["leech24_metrics"]["weight_cosine"] > 0.85
 
+
+def test_sprint4_zero_tile_spectral_ripple_skip_sub_1bit_and_parity() -> None:
+    torch.manual_seed(541)
+
+    # 1. Exact 1-bit-per-64-weight bitmask packing round-trip across aligned and odd tile counts
+    for n_tiles in (1, 3, 7, 8, 13, 16):
+        mask = torch.rand((29, n_tiles)) > 0.35
+        packed = pack_zero_tile_bitmask(mask)
+        assert packed.dtype == torch.uint8
+        assert packed.shape == (29, (n_tiles + 7) // 8)
+        unpacked = unpack_zero_tile_bitmask(packed, n_tiles)
+        assert torch.equal(unpacked, mask)
+
+    # 2. Sub-1.00 b/w e8_1bit with >= 1.20x effective HBM speedup + exact zero-HBM GEMV parity across ALL 3 modes!
+    # Use n=512 (8 tiles/row = 1 exact byte/row -> 0.015625 b/w zero-padding waste, matching Qwen4 H=512!)
+    m, n = 128, 512
+    w = torch.randn((m, n), dtype=torch.float32) * 0.06
+    # Inject natural spectral/block sparsity (quiet 64-weight blocks)
+    w_tiles = w.view(m, n // 64, 64)
+    quiet = torch.rand((m, n // 64)) < 0.25
+    w_tiles[quiet] *= 0.02
+    w = w_tiles.reshape(m, n)
+    bias = torch.randn((m,), dtype=torch.float32) * 0.01
+    x1 = torch.randn((n,), dtype=torch.float32)
+    x3 = torch.randn((2, 3, n), dtype=torch.float32)
+
+    for mode in ("e8_1bit", "e8_1p6bit", "e8_2bit"):
+        pkg = ActivationWeightedE8Compressor.compress(
+            w,
+            mode=mode,
+            tower_rank=0,
+            use_hadamard=True,
+            zero_tile_skip_ratio=0.25,
+            seed=2026,
+        )
+        assert pkg.block_nz_mask_u8 is not None and pkg.row_tile_ptr is not None
+        assert pkg.zero_tile_mask_bits_per_weight == pytest.approx(0.015625, abs=1e-4)
+        assert pkg.zero_tile_skip_fraction >= 0.20
+        assert pkg.effective_hbm_speedup_x >= 1.20
+        if mode == "e8_1bit":
+            assert pkg.effective_bits_per_weight <= 1.00, f"Expected <=1.00 b/w, got {pkg.effective_bits_per_weight}"
+
+        w_deq = ActivationWeightedE8Compressor.dequantize(pkg, backend="pytorch")
+        y1_lf = ActivationWeightedE8Compressor.linear_forward(x1, pkg, bias=bias, backend="pytorch")
+        y1_ref = F.linear(x1, w_deq, bias)
+        assert float((y1_lf - y1_ref).abs().max().item()) < 1e-4
+
+        y3_lf = ActivationWeightedE8Compressor.linear_forward(x3, pkg, bias=bias, backend="pytorch")
+        y3_ref = F.linear(x3, w_deq, bias)
+        assert float((y3_lf - y3_ref).abs().max().item()) < 1e-4
+
+    # 3. Explicit zero_tile_threshold + non-multiple-of-64 width (n=130) padding & parity
+    w_odd = torch.randn((48, 130), dtype=torch.float32) * 0.05
+    x_odd = torch.randn((3, 130), dtype=torch.float32)
+    pkg_thr = ActivationWeightedE8Compressor.compress(
+        w_odd, mode="e8_1bit", zero_tile_threshold=0.04, seed=2026
+    )
+    assert (pkg_thr.padded_in_features % 64) == 0
+    y_thr = ActivationWeightedE8Compressor.linear_forward(x_odd, pkg_thr, backend="pytorch")
+    y_thr_ref = F.linear(x_odd, ActivationWeightedE8Compressor.dequantize(pkg_thr, backend="pytorch"))
+    assert float((y_thr - y_thr_ref).abs().max().item()) < 1e-4
+
+
+def test_sprint4_spin8_octonion_fano_rotors_identities_and_ablation() -> None:
+    torch.manual_seed(542)
+
+    # 1. Exact Fano-plane Spin(8) octonion algebraic identities in float64 (< 1e-12!)
+    u_l = torch.randn((16, 8), dtype=torch.float64)
+    u_l = u_l / u_l.norm(dim=-1, keepdim=True)
+    u_r = torch.randn((16, 8), dtype=torch.float64)
+    u_r = u_r / u_r.norm(dim=-1, keepdim=True)
+    x8 = torch.randn((16, 8), dtype=torch.float64)
+    c8 = torch.randn((16, 8), dtype=torch.float64)
+
+    # (a) Degen 8-square norm preservation: ||u_L * x|| == ||x||
+    lx = octonion_mul(u_l, x8)
+    assert float((lx.norm(dim=-1) - x8.norm(dim=-1)).abs().max().item()) < 1e-12
+
+    # (b) Exact sandwich inverse: inv(u_L, sandwich(u_L, x, u_R), u_R) == x
+    s_x = octonion_sandwich(u_l, x8, u_r)
+    x_rec = octonion_sandwich_inv(u_l, s_x, u_r)
+    assert float((x_rec - x8).abs().max().item()) < 1e-12
+
+    # (c) Exact GEMV adjoint: <inv(c), x> == <c, sandwich(x)> (zero 8x8 matrix needed in GEMV!)
+    lhs = (octonion_sandwich_inv(u_l, c8, u_r) * x8).sum(dim=-1)
+    rhs = (c8 * s_x).sum(dim=-1)
+    assert float((lhs - rhs).abs().max().item()) < 1e-12
+
+    # (d) Exact SO(8) orthogonality & det == +1
+    eye8 = torch.eye(8, dtype=torch.float64)
+    r_mat = octonion_sandwich(u_l[0].expand(8, 8), eye8, u_r[0].expand(8, 8))
+    assert float((r_mat.t() @ r_mat - eye8).abs().max().item()) < 1e-12
+    assert abs(float(torch.linalg.det(r_mat).item()) - 1.0) < 1e-12
+
+    # (e) FP8 E4M3 quantization + re-normalization onto S^7 preserves exact unit norm
+    u_fp8 = quantize_unit_octonion_fp8(u_l.float())
+    u_deq = dequantize_unit_octonion_fp8(u_fp8)
+    assert float((u_deq.norm(dim=-1) - 1.0).abs().max().item()) < 1e-5
+    assert float((octonion_conj(u_deq) * octonion_conj(u_deq)).sum(dim=-1).sub(1.0).abs().max().item()) < 1e-5
+
+    # 2. Per-row-group Spin(8) rotors (< 0.05 b/w!) strictly beat global SO(8) on multi-orientation E8 blocks
+    cb = build_e8_shell_256_codebook(dtype=torch.float32)
+    m, n = 128, 256
+    rg_true = 32
+    blocks = cb[torch.randint(0, 240, (m, n // 8))]
+    w_multi = torch.empty_like(blocks)
+    for g in range(m // rg_true):
+        ul_g = torch.randn((1, 1, 8), dtype=torch.float32)
+        ul_g = ul_g / ul_g.norm(dim=-1, keepdim=True)
+        ur_g = torch.randn((1, 1, 8), dtype=torch.float32)
+        ur_g = ur_g / ur_g.norm(dim=-1, keepdim=True)
+        w_multi[g * rg_true : (g + 1) * rg_true] = octonion_sandwich_inv(
+            ul_g, blocks[g * rg_true : (g + 1) * rg_true], ur_g
+        )
+    w_multi_2d = (w_multi + torch.randn_like(w_multi) * 0.08).reshape(m, n)
+
+    ablation = compare_spin8_vs_global_so8(
+        w_multi_2d, mode="e8_1bit", spin8_row_group_size=rg_true, use_hadamard=False, seed=2026
+    )
+    assert ablation["spin8_octonion"]["rotor_bits_per_weight"] < 0.05, ablation
+    assert ablation["spin8_vs_global_so8_snr_gain_db"] > 0.5, ablation
+    assert ablation["spin8_vs_plain_snr_gain_db"] > 0.5, ablation
+
+    # 3. Combined Spin(8) + 1-bit Zero-Tile Skip + BF16 Tower exact linear_forward parity across all 3 modes!
+    x_probe = torch.randn((4, n), dtype=torch.float32)
+    bias = torch.randn((m,), dtype=torch.float32) * 0.01
+    for mode in ("e8_1bit", "e8_1p6bit", "e8_2bit"):
+        pkg = ActivationWeightedE8Compressor.compress(
+            w_multi_2d,
+            mode=mode,
+            tower_rank=8,
+            use_hadamard=True,
+            use_spin8_rotors=True,
+            spin8_row_group_size=32,
+            zero_tile_skip_ratio=0.25,
+            seed=2026,
+        )
+        assert pkg.spin8_u_left_fp8 is not None and pkg.spin8_u_right_fp8 is not None
+        assert pkg.spin8_rotor_bits_per_weight < 0.05
+        assert pkg.block_nz_mask_u8 is not None
+        y_lf = ActivationWeightedE8Compressor.linear_forward(x_probe, pkg, bias=bias, backend="pytorch")
+        y_ref = F.linear(x_probe, ActivationWeightedE8Compressor.dequantize(pkg, backend="pytorch"), bias)
+        assert float((y_lf - y_ref).abs().max().item()) < 1e-4

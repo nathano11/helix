@@ -34,7 +34,8 @@ OPERATOR_POSTS = {"/api/exec/request", "/api/exec/result", "/api/agent/action", 
                   "/api/job-stream", "/api/solve", "/api/auto", "/api/policy", "/api/rollback",
                   "/api/compact", "/api/memory/remember", "/api/memory/forget", "/api/mcp",
                   "/api/research", "/api/projects", "/api/schedule", "/api/autopilot",
-                  "/api/neverending", "/api/converse", "/api/organism", "/api/vision", "/api/game-study"}
+                  "/api/neverending", "/api/converse", "/api/organism", "/api/vision", "/api/game-study",
+                  "/api/voice/identity"}
 
 
 class GateCase(unittest.TestCase):

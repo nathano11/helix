@@ -22,10 +22,12 @@ from qwen_learning.blackwell_trainer_turbo import (
     BlackwellMuonAdamWHybrid,
     BlackwellPrecisionConfig,
     ChunkedVocabCrossEntropy,
+    E8StraightThroughLinear,
     StaticCUDAGraphStep,
     _BenchMiniBackbone,
     blackwell_precision_context,
     chunked_cross_entropy,
+    convert_linear_to_e8_ste,
     convert_linear_to_fp8,
     detect_blackwell_turbo_capabilities,
     estimate_chunked_ce_vram,
@@ -38,6 +40,7 @@ from qwen_learning.blackwell_trainer_turbo import (
     polar_express_orthogonalize,
     run_turbo_benchmark,
 )
+from qwen_learning.e8_lattice_compressor import E8LatticeLinear
 from qwen_learning.unified_omni_model import UnifiedOmniBrainModel, UnifiedOmniConfig
 
 
@@ -426,3 +429,178 @@ def test_precision_context_static_cuda_graph_fallback_and_cpu_bench_cli() -> Non
     assert rc == 0
     parsed = json.loads(buf.getvalue())
     assert parsed["device"] == "cpu" and parsed["turbo_batched_blackwell"]["tok_per_s"] > 0.0
+
+
+def test_chunked_ce_dispatches_to_triton_when_eligible_and_liger_pytorch_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import qwen_learning.blackwell_triton_train_kernels as triton_train
+
+    torch.manual_seed(530)
+    b_sz, t_len, d_in, vocab = 2, 15, 24, 131
+    h0 = torch.randn(b_sz, t_len, d_in, dtype=torch.float64)
+    w0 = torch.randn(vocab, d_in, dtype=torch.float64) * 0.2
+    b0 = torch.randn(vocab, dtype=torch.float64) * 0.1
+    targets = torch.randint(0, vocab, (b_sz, t_len), dtype=torch.long)
+    targets[0, :3] = -100
+    targets[1, -2:] = -100
+
+    # 1. Exact float64 parity (< 1e-12) between backend='liger_pytorch' and backend='pytorch'
+    h1, w1, b1 = [t.detach().clone().requires_grad_(True) for t in (h0, w0, b0)]
+    loss_py = chunked_cross_entropy(
+        h1,
+        w1,
+        targets,
+        lm_head_bias=b1,
+        chunk_size=7,
+        label_smoothing=0.05,
+        z_loss_weight=1e-3,
+        shift_labels=True,
+        backend="pytorch",
+    )
+    loss_py.backward()
+
+    h2, w2, b2 = [t.detach().clone().requires_grad_(True) for t in (h0, w0, b0)]
+    loss_lg = chunked_cross_entropy(
+        h2,
+        w2,
+        targets,
+        lm_head_bias=b2,
+        chunk_size=7,
+        vocab_tile_size=29,
+        label_smoothing=0.05,
+        z_loss_weight=1e-3,
+        shift_labels=True,
+        backend="liger_pytorch",
+    )
+    loss_lg.backward()
+
+    assert abs(float(loss_py.item()) - float(loss_lg.item())) < 1e-12
+    assert float((h1.grad - h2.grad).abs().max().item()) < 1e-12
+    assert float((w1.grad - w2.grad).abs().max().item()) < 1e-12
+    assert float((b1.grad - b2.grad).abs().max().item()) < 1e-12
+
+    # 2. Invalid backend fails closed
+    with pytest.raises(ValueError, match="Unsupported backend"):
+        chunked_cross_entropy(h0.float(), w0.float(), targets, shift_labels=True, backend="bogus")
+
+    # 3. Auto-dispatch spy: eligible tensors route to triton_chunked_vocab_ce when prefer_triton=True
+    orig_triton_ce = triton_train.triton_chunked_vocab_ce
+    calls: list[dict[str, object]] = []
+
+    def _spy_triton_ce(*args: object, **kwargs: object) -> torch.Tensor:
+        calls.append({"backend": kwargs.get("backend"), "vocab_tile_size": kwargs.get("vocab_tile_size")})
+        fwd_kwargs = dict(kwargs)
+        fwd_kwargs["backend"] = "pytorch"
+        return orig_triton_ce(*args, **fwd_kwargs)
+
+    monkeypatch.setattr(triton_train, "is_triton_ce_eligible", lambda _h: True)
+    monkeypatch.setattr(triton_train, "triton_chunked_vocab_ce", _spy_triton_ce)
+
+    hf = h0.float().detach().clone().requires_grad_(True)
+    wf = w0.float().detach().clone().requires_grad_(True)
+    bf = b0.float().detach().clone().requires_grad_(True)
+    loss_auto = chunked_cross_entropy(
+        hf, wf, targets, lm_head_bias=bf, chunk_size=7, vocab_tile_size=32, shift_labels=True, prefer_triton=True
+    )
+    loss_auto.backward()
+    assert len(calls) == 1
+    assert calls[0]["backend"] == "auto" and calls[0]["vocab_tile_size"] == 32
+
+    lm_mod = nn.Linear(d_in, vocab, bias=True)
+    with torch.no_grad():
+        lm_mod.weight.copy_(w0.float())
+        lm_mod.bias.copy_(b0.float())
+    ce_mod = ChunkedVocabCrossEntropy(chunk_size=7, vocab_tile_size=32, shift_labels=True, prefer_triton=True)
+    loss_mod = ce_mod(h0.float(), lm_mod, targets)
+    assert len(calls) == 2
+    assert abs(float(loss_mod.item()) - float(loss_auto.item())) < 1e-5
+
+    # prefer_triton=False stays on _ChunkedVocabCEFunction without calling triton_chunked_vocab_ce
+    loss_no_triton = chunked_cross_entropy(
+        h0.float(), w0.float(), targets, lm_head_bias=b0.float(), chunk_size=7, shift_labels=True, prefer_triton=False
+    )
+    assert len(calls) == 2
+    assert abs(float(loss_no_triton.item()) - float(loss_auto.item())) < 1e-5
+
+
+def test_e8_straight_through_linear_qat_so8_cayley_and_export() -> None:
+    torch.manual_seed(531)
+
+    # 1. Step-0 exact identity when enable_e8_ste=False (R_8 == I_8, Cayley R == I_D) & clean state_dict
+    base = nn.Linear(32, 24, bias=True)
+    qat_id = E8StraightThroughLinear.from_linear(
+        base, cayley_rank=4, use_local_so8=True, enable_e8_ste=False, train_base_weight=True
+    )
+    x = torch.randn(4, 6, 32)
+    r8_0 = qat_id.local_so8_matrix()
+    assert float((r8_0 - torch.eye(8)).abs().max().item()) < 1e-6
+    assert abs(float(torch.linalg.det(r8_0).item()) - 1.0) < 1e-5
+    assert qat_id.cayley is not None
+    rc_0 = qat_id.cayley.rotation_matrix()
+    assert float((rc_0 - torch.eye(24)).abs().max().item()) < 1e-6
+    assert float((qat_id(x) - base(x)).abs().max().item()) < 1e-6
+
+    sd = qat_id.state_dict()
+    assert sum(1 for k in sd if k.endswith(".weight")) == 1
+    qat_id.load_state_dict(sd)
+
+    # 2. Active E8 STE QAT across divisible (32->24) and non-multiple-of-8 (29->20) shapes + BF16 autocast
+    for in_f, out_f in ((32, 24), (29, 20)):
+        lin = nn.Linear(in_f, out_f, bias=True)
+        qat = E8StraightThroughLinear.from_linear(
+            lin, cayley_rank=4, use_local_so8=True, enable_e8_ste=True, train_base_weight=True
+        )
+        xin = torch.randn(8, in_f)
+        target = torch.randn(8, out_f)
+
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+            y_bf16 = qat(xin)
+            loss_bf16 = F.mse_loss(y_bf16.float(), target)
+        loss_bf16.backward()
+
+        assert qat.base.weight.grad is not None and float(qat.base.weight.grad.abs().max().item()) > 0.0
+        assert qat.so8_raw is not None and qat.so8_raw.grad is not None
+        assert torch.isfinite(qat.so8_raw.grad).all() and float(qat.so8_raw.grad.abs().max().item()) > 0.0
+        assert qat.cayley is not None and qat.cayley.v_param.grad is not None
+        assert torch.isfinite(qat.cayley.v_param.grad).all() and float(qat.cayley.v_param.grad.abs().max().item()) > 0.0
+
+        # Train 8 Adam steps and verify loss decreases while preserving exact SO(8) & SO(D) orthogonality
+        opt = torch.optim.Adam(qat.parameters(), lr=3e-2)
+        losses: list[float] = []
+        for _ in range(8):
+            opt.zero_grad(set_to_none=True)
+            loss_step = F.mse_loss(qat(xin), target)
+            loss_step.backward()
+            opt.step()
+            losses.append(float(loss_step.detach().item()))
+        assert losses[-1] < losses[0], f"Expected E8 QAT loss drop for ({in_f}, {out_f}), got {losses[0]} -> {losses[-1]}"
+
+        metrics = qat.e8_quantization_metrics()
+        assert metrics["so8_orthogonality_err"] < 1e-5
+        assert metrics["cayley_orthogonality_err"] < 1e-5
+        assert metrics["e8_ste_cosine"] > 0.90
+
+        # Export merged Cayley + weight into packed E8LatticeLinear
+        exported = qat.merge_adapters_and_export_e8(mode="e8_2bit", tower_rank=2)
+        assert isinstance(exported, E8LatticeLinear)
+        with torch.no_grad():
+            y_qat = qat(xin)
+            y_exp = exported(xin)
+        assert y_exp.shape == (8, out_f) and torch.isfinite(y_exp).all()
+        cos_exp = float(F.cosine_similarity(y_qat.reshape(-1), y_exp.reshape(-1), dim=0).item())
+        assert cos_exp > 0.95
+
+    # 3. convert_linear_to_e8_ste respects min_dim, exclusions, and idempotency
+    net = nn.Sequential()
+    net.add_module("embed_proj", nn.Linear(64, 64))
+    net.add_module("hidden_ok", nn.Linear(64, 48))
+    net.add_module("tiny_skip", nn.Linear(16, 48))
+    net.add_module("lm_head", nn.Linear(48, 128))
+    n1 = convert_linear_to_e8_ste(net, min_dim=32, exclude_names=("lm_head", "embed"), cayley_rank=4)
+    assert n1 == 1
+    assert isinstance(net.hidden_ok, E8StraightThroughLinear)
+    assert not isinstance(net.embed_proj, E8StraightThroughLinear)
+    assert not isinstance(net.tiny_skip, E8StraightThroughLinear)
+    assert not isinstance(net.lm_head, E8StraightThroughLinear)
+    assert convert_linear_to_e8_ste(net, min_dim=32, exclude_names=("lm_head", "embed"), cayley_rank=4) == 0

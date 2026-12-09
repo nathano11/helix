@@ -392,6 +392,8 @@ class UnifiedOmniConfig:
     rvq_codebooks: int = 4
     rvq_vocab: int = 256
     enable_wild_cortex: bool = True
+    ce_chunk_size: int = 256
+    use_triton_deltanet: bool = False
     version: str = "helix-unified-omni-v2-4m-wild"
 
 
@@ -1014,10 +1016,18 @@ class UnifiedOmniBrainModel(nn.Module):
         labels: torch.Tensor | None = None,
         ple_input_ids: torch.Tensor | None = None,
         compute_logits: bool = True,
+        ce_chunk_size: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Run ONE unified forward pass through the shared Prefrontal backbone, returning (hidden, logits, loss)."""
+        """Run ONE unified forward pass through the shared Prefrontal backbone, returning (hidden, logits, loss).
+
+        When `labels is not None` and `compute_logits is False`, bypasses dense `lm_head(hidden)`
+        `(B, T, 248320)` logit materialization and dispatches straight to memory-bounded
+        `chunked_cross_entropy` (auto-dispatching to Liger-style `triton_chunked_vocab_ce` on CUDA+Triton!).
+        """
         b_dtype = next(self.backbone.parameters()).dtype
         emb = inputs_embeds.to(dtype=b_dtype)
+        eff_chunk = max(1, int(ce_chunk_size if ce_chunk_size is not None else getattr(self.cfg, "ce_chunk_size", 256)))
+
         # HuggingFace CausalLM path (Qwen2.5 / Qwen4-35B-A3B / Llama / etc.)
         if hasattr(self.backbone, "model") and hasattr(self.backbone, "lm_head"):
             model_kwargs: dict[str, Any] = {
@@ -1032,6 +1042,20 @@ class UnifiedOmniBrainModel(nn.Module):
             hidden = core.last_hidden_state
             if not compute_logits and labels is None:
                 return hidden, None, None
+            if not compute_logits and labels is not None:
+                from .blackwell_trainer_turbo import chunked_cross_entropy  # noqa: PLC0415
+
+                lm_head = self.backbone.lm_head
+                loss = chunked_cross_entropy(
+                    hidden,
+                    lm_head.weight,
+                    labels,
+                    lm_head_bias=getattr(lm_head, "bias", None),
+                    chunk_size=eff_chunk,
+                    shift_labels=True,
+                    prefer_triton=True,
+                )
+                return hidden, None, loss
             logits = self.backbone.lm_head(hidden)
             loss = None
             if labels is not None:
@@ -1043,17 +1067,37 @@ class UnifiedOmniBrainModel(nn.Module):
                     ignore_index=-100,
                 )
             return hidden, logits, loss
+
         # Lightweight test/custom transformer path
+        use_chunked_custom = bool(
+            not compute_logits and labels is not None and hasattr(self.backbone, "lm_head")
+        )
+        pass_labels = None if use_chunked_custom else labels
         if ple_input_ids is not None:
             out = self.backbone(
                 inputs_embeds=emb,
                 attention_mask=attention_mask,
-                labels=labels,
+                labels=pass_labels,
                 ple_input_ids=ple_input_ids.to(device=emb.device, dtype=torch.long),
             )
         else:
-            out = self.backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=labels)
-        return out["hidden_states"], out["logits"], out.get("loss")
+            out = self.backbone(inputs_embeds=emb, attention_mask=attention_mask, labels=pass_labels)
+        hidden = out["hidden_states"]
+        if use_chunked_custom:
+            from .blackwell_trainer_turbo import chunked_cross_entropy  # noqa: PLC0415
+
+            lm_head = self.backbone.lm_head
+            loss = chunked_cross_entropy(
+                hidden,
+                lm_head.weight,
+                labels,
+                lm_head_bias=getattr(lm_head, "bias", None),
+                chunk_size=eff_chunk,
+                shift_labels=True,
+                prefer_triton=True,
+            )
+            return hidden, None, loss
+        return hidden, out.get("logits"), out.get("loss")
 
     def _build_unified_inputs_with_aux(
         self,
@@ -1220,6 +1264,7 @@ class UnifiedOmniBrainModel(nn.Module):
         labels: torch.Tensor | None = None,
         decode_modalities: bool = True,
         compute_logits: bool = True,
+        ce_chunk_size: int | None = None,
         apply_wild_cortex: bool = False,
         wild_skill: str | None = None,
         phase_hint: torch.Tensor | None = None,
@@ -1243,6 +1288,7 @@ class UnifiedOmniBrainModel(nn.Module):
             fused_labels,
             ple_input_ids=aux.get("ple_input_ids"),
             compute_logits=compute_logits,
+            ce_chunk_size=ce_chunk_size,
         )
         h_f32 = hidden.float()
         h_pool = h_f32.mean(dim=1)
@@ -1294,6 +1340,100 @@ class UnifiedOmniBrainModel(nn.Module):
             out["native_music_harmony"] = music_harmony
             out["native_spatial_3d"] = self.spatial_3d.decode(h_pool)
         return out
+
+    def forward_omni_batched(
+        self,
+        items_or_batch: Any,
+        *,
+        pad_token_id: int = 0,
+        device: torch.device | str | None = None,
+        decode_modalities: bool = True,
+        use_chunked_ce: bool = True,
+        ce_chunk_size: int | None = None,
+        lm_loss_mode: str = "per_token",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Step-0-safe vectorized `B=N` multimodal forward hook delegating to `BatchedMultimodalVectorizer`."""
+        from .blackwell_trainer_turbo import (  # noqa: PLC0415
+            BatchedMultimodalVectorizer,
+            PaddedMultimodalBatch,
+            pad_multimodal_batch,
+        )
+
+        batch = (
+            items_or_batch
+            if isinstance(items_or_batch, PaddedMultimodalBatch)
+            else pad_multimodal_batch(items_or_batch, pad_token_id=pad_token_id, device=device)
+        )
+        eff_chunk = max(1, int(ce_chunk_size if ce_chunk_size is not None else getattr(self.cfg, "ce_chunk_size", 256)))
+        return BatchedMultimodalVectorizer.forward_omni_batched(
+            self,
+            batch,
+            decode_modalities=decode_modalities,
+            use_chunked_ce=use_chunked_ce,
+            ce_chunk_size=eff_chunk,
+            lm_loss_mode=lm_loss_mode,
+            **kwargs,
+        )
+
+    def build_turbo_optimizer(
+        self,
+        *,
+        include_backbone: bool = False,
+        muon_lr: float = 2e-2,
+        adamw_lr: float = 3e-4,
+        weight_decay: float = 0.01,
+        **kwargs: Any,
+    ) -> Any:
+        """Step-0-safe `BlackwellMuonAdamWHybrid` builder over cortical (or full) trainable parameters."""
+        from .blackwell_trainer_turbo import (  # noqa: PLC0415
+            BlackwellMuonAdamWHybrid,
+            partition_parameters_for_muon_adamw,
+        )
+
+        m_all, a_all, _ = partition_parameters_for_muon_adamw(self)
+        if not include_backbone:
+            bb_ids = {id(p) for p in self.backbone.parameters()}
+            m_all = [p for p in m_all if id(p) not in bb_ids]
+            a_all = [p for p in a_all if id(p) not in bb_ids]
+        return BlackwellMuonAdamWHybrid(
+            m_all,
+            a_all,
+            muon_lr=muon_lr,
+            adamw_lr=adamw_lr,
+            muon_weight_decay=weight_decay,
+            adamw_weight_decay=weight_decay,
+            **kwargs,
+        )
+
+    def run_deltanet_recurrence(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s0: torch.Tensor | None = None,
+        *,
+        chunk_size: int = 64,
+        use_triton: bool | None = None,
+        allow_tf32: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Step-0-safe GatedDeltaNet recurrence hook dispatching to SRAM-resident `triton_exact_adjoint_wy_deltanet`."""
+        from .blackwell_triton_train_kernels import triton_exact_adjoint_wy_deltanet  # noqa: PLC0415
+
+        want_triton = bool(self.cfg.use_triton_deltanet if use_triton is None else use_triton)
+        return triton_exact_adjoint_wy_deltanet(
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            s0,
+            chunk_size=chunk_size,
+            backend="auto" if want_triton else "pytorch",
+            allow_tf32=allow_tf32,
+        )
 
     def perceive_math_integer(
         self,
@@ -2227,6 +2367,8 @@ class UnifiedOmniBrainModel(nn.Module):
             rvq_codebooks=int(cfg_raw.get("rvq_codebooks", 4)),
             rvq_vocab=int(cfg_raw.get("rvq_vocab", 256)),
             enable_wild_cortex=bool(cfg_raw.get("enable_wild_cortex", True)),
+            ce_chunk_size=int(cfg_raw.get("ce_chunk_size", 256)),
+            use_triton_deltanet=bool(cfg_raw.get("use_triton_deltanet", False)),
         )
         model = cls(backbone, cfg)
         target_dev = torch.device(device)

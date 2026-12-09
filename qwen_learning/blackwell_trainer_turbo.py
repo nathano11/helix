@@ -359,17 +359,76 @@ def chunked_cross_entropy(
     *,
     lm_head_bias: torch.Tensor | None = None,
     chunk_size: int = 256,
+    vocab_tile_size: int = 4096,
     ignore_index: int = -100,
     label_smoothing: float = 0.0,
     z_loss_weight: float = 0.0,
     reduction: str = "mean",
     shift_labels: bool = False,
+    prefer_triton: bool = True,
+    backend: str = "auto",
 ) -> torch.Tensor:
     """Memory-bounded exact cross-entropy for large vocabularies (151k/248k).
 
-    Supports `(N, D)` + `(N,)` or `(B, T, D)` + `(B, T)`. Set `shift_labels=True` for
-    autoregressive CausalLM next-token prediction (`hidden[:, :-1]` predicting `targets[:, 1:]`).
+    Automatically dispatches to Liger-style `triton_chunked_vocab_ce` on CUDA+Triton (single-pass
+    online-logsumexp + in-place `dlogits`, zero backward `lm_head` recomputation), with exact
+    `_ChunkedVocabCEFunction` fallback on CPU/fp64.
     """
+    if backend not in ("auto", "triton", "liger_pytorch", "pytorch"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'triton', 'liger_pytorch', or 'pytorch'")
+
+    if backend in ("auto", "triton", "liger_pytorch"):
+        from .blackwell_triton_train_kernels import (  # noqa: PLC0415
+            is_triton_ce_eligible,
+            triton_chunked_vocab_ce,
+        )
+
+        if backend == "triton":
+            return triton_chunked_vocab_ce(
+                hidden,
+                lm_head_weight,
+                targets,
+                lm_head_bias=lm_head_bias,
+                chunk_size=chunk_size,
+                vocab_tile_size=vocab_tile_size,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                z_loss_weight=z_loss_weight,
+                reduction=reduction,
+                shift_labels=shift_labels,
+                backend="triton",
+            )
+        if backend == "liger_pytorch":
+            return triton_chunked_vocab_ce(
+                hidden,
+                lm_head_weight,
+                targets,
+                lm_head_bias=lm_head_bias,
+                chunk_size=chunk_size,
+                vocab_tile_size=vocab_tile_size,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                z_loss_weight=z_loss_weight,
+                reduction=reduction,
+                shift_labels=shift_labels,
+                backend="pytorch",
+            )
+        if prefer_triton and is_triton_ce_eligible(hidden):
+            return triton_chunked_vocab_ce(
+                hidden,
+                lm_head_weight,
+                targets,
+                lm_head_bias=lm_head_bias,
+                chunk_size=chunk_size,
+                vocab_tile_size=vocab_tile_size,
+                ignore_index=ignore_index,
+                label_smoothing=label_smoothing,
+                z_loss_weight=z_loss_weight,
+                reduction=reduction,
+                shift_labels=shift_labels,
+                backend="auto",
+            )
+
     if shift_labels:
         if hidden.ndim != 3 or targets.ndim != 2:
             raise ValueError("shift_labels=True requires 3D hidden (B, T, D) and 2D targets (B, T)")
@@ -399,27 +458,33 @@ def chunked_cross_entropy(
 
 
 class ChunkedVocabCrossEntropy(nn.Module):
-    """nn.Module wrapper around `chunked_cross_entropy` for drop-in LM loss replacement."""
+    """nn.Module wrapper around `chunked_cross_entropy` with automatic Blackwell Triton CE dispatch."""
 
     def __init__(
         self,
         *,
         chunk_size: int = 256,
+        vocab_tile_size: int = 4096,
         ignore_index: int = -100,
         label_smoothing: float = 0.0,
         z_loss_weight: float = 0.0,
         reduction: str = "mean",
         shift_labels: bool = True,
+        prefer_triton: bool = True,
+        backend: str = "auto",
     ) -> None:
         super().__init__()
         if int(chunk_size) <= 0:
             raise ValueError("chunk_size must be positive")
         self.chunk_size = int(chunk_size)
+        self.vocab_tile_size = int(vocab_tile_size)
         self.ignore_index = int(ignore_index)
         self.label_smoothing = float(label_smoothing)
         self.z_loss_weight = float(z_loss_weight)
         self.reduction = str(reduction)
         self.shift_labels = bool(shift_labels)
+        self.prefer_triton = bool(prefer_triton)
+        self.backend = str(backend)
 
     def forward(
         self,
@@ -439,11 +504,14 @@ class ChunkedVocabCrossEntropy(nn.Module):
             targets,
             lm_head_bias=b,
             chunk_size=self.chunk_size,
+            vocab_tile_size=self.vocab_tile_size,
             ignore_index=self.ignore_index,
             label_smoothing=self.label_smoothing,
             z_loss_weight=self.z_loss_weight,
             reduction=self.reduction,
             shift_labels=self.shift_labels,
+            prefer_triton=self.prefer_triton,
+            backend=self.backend,
         )
 
 
@@ -974,6 +1042,246 @@ def convert_linear_to_fp8(
                     )
                     converted += 1
             else:
+                _recurse(child, full_name)
+
+    _recurse(module, "")
+    return converted
+
+
+# =============================================================================
+# 4B. E8 Lattice Straight-Through QAT Linear + Cayley SO(D) & Local SO(8) Alignment
+# =============================================================================
+
+
+class E8StraightThroughLinear(nn.Module):
+    """Quantization-Aware Training (QAT) Linear using exact 8-D Gosset `E8` STE + Cayley orthogonal alignment.
+
+    Combines:
+      1. Exact Conway-Sloane `quantize_e8` (`D8 U (D8 + 1/2)`) Straight-Through Estimator on 8-D weight
+         blocks (read-only import from `e8_lattice_compressor.py`).
+      2. Optional learnable **local `SO(8)` Cayley rotation** `R_8 = (I + S_8)(I - S_8)^{-1}`
+         (`S_8 = 0.5*(A - A^T)`, initialized to `A=0 -> R_8 = I_8` at step 0!) aligning every 8-D
+         block to `E8`'s 240 kissing axes with exact non-zero task-loss gradients through the STE residual.
+      3. Optional spectral-preserving **`CayleyOrthogonalAdapter`** (`SO(out_features)` via exact
+         O(r D + r^3) Woodbury-Cayley identity from `mathematical_horizons.py:386`, exact `R = I`
+         at step 0!) adapting output geometry with 0.0% singular-value distortion.
+    """
+
+    def __init__(
+        self,
+        base: nn.Linear,
+        *,
+        e8_alpha: float = 1.02,
+        cayley_rank: int = 8,
+        use_local_so8: bool = True,
+        enable_e8_ste: bool = True,
+        train_base_weight: bool = True,
+    ) -> None:
+        super().__init__()
+        from .mathematical_horizons import CayleyOrthogonalAdapter  # noqa: PLC0415
+
+        self.in_features = int(base.in_features)
+        self.out_features = int(base.out_features)
+        self.e8_alpha = float(e8_alpha)
+        self.use_local_so8 = bool(use_local_so8)
+        self.enable_e8_ste = bool(enable_e8_ste)
+        self.cayley_rank = max(0, int(cayley_rank))
+
+        if self.cayley_rank > 0 and self.out_features >= 4:
+            self.cayley: CayleyOrthogonalAdapter | None = CayleyOrthogonalAdapter(base, rank=self.cayley_rank)
+            self._base_linear: nn.Linear | None = None
+        else:
+            self.cayley = None
+            self._base_linear = base
+
+        # Preserve QAT trainability of latent weight when train_base_weight=True (Cayley init freezes base by default)
+        self.base.weight.requires_grad_(bool(train_base_weight))
+        if self.base.bias is not None:
+            self.base.bias.requires_grad_(bool(train_base_weight))
+
+        dev = self.base.weight.device
+        # Local SO(8) skew-symmetric generator initialized to exact 0 -> R_8 == I_8 at step 0!
+        if self.use_local_so8:
+            self.so8_raw: nn.Parameter | None = nn.Parameter(torch.zeros((8, 8), dtype=torch.float32, device=dev))
+        else:
+            self.register_parameter("so8_raw", None)
+
+    @property
+    def base(self) -> nn.Linear:
+        """Underlying latent `nn.Linear` without registering duplicate `state_dict` keys."""
+        if self.cayley is not None:
+            return self.cayley.base
+        assert self._base_linear is not None
+        return self._base_linear
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        *,
+        e8_alpha: float = 1.02,
+        cayley_rank: int = 8,
+        use_local_so8: bool = True,
+        enable_e8_ste: bool = True,
+        train_base_weight: bool = True,
+    ) -> "E8StraightThroughLinear":
+        clone = nn.Linear(
+            linear.in_features,
+            linear.out_features,
+            bias=(linear.bias is not None),
+            device=linear.weight.device,
+            dtype=linear.weight.dtype,
+        )
+        with torch.no_grad():
+            clone.weight.copy_(linear.weight)
+            if linear.bias is not None and clone.bias is not None:
+                clone.bias.copy_(linear.bias)
+        return cls(
+            clone,
+            e8_alpha=e8_alpha,
+            cayley_rank=cayley_rank,
+            use_local_so8=use_local_so8,
+            enable_e8_ste=enable_e8_ste,
+            train_base_weight=train_base_weight,
+        )
+
+    def local_so8_matrix(self) -> torch.Tensor:
+        """Exact `SO(8)` orthogonal matrix `R_8 = (I - S_8)^{-1}(I + S_8)` (`R_8^T R_8 == I_8`, `det == +1`)."""
+        dev = self.base.weight.device
+        eye8 = torch.eye(8, dtype=torch.float32, device=dev)
+        if self.so8_raw is None:
+            return eye8
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            s8 = 0.5 * (self.so8_raw.float() - self.so8_raw.float().T)
+            return torch.linalg.solve(eye8 - s8, eye8 + s8)
+
+    def quantized_weight_ste(self) -> torch.Tensor:
+        """Return `(out_features, in_features)` weight with exact `E8` STE and local `SO(8)` alignment."""
+        w = self.base.weight
+        if not self.enable_e8_ste:
+            return w
+
+        from .e8_lattice_compressor import quantize_e8  # noqa: PLC0415
+
+        wf = w.float()
+        m_rows, n_cols = int(wf.shape[0]), int(wf.shape[1])
+        pad_n = (8 - (n_cols % 8)) % 8
+        w_pad = F.pad(wf, (0, pad_n), value=0.0) if pad_n > 0 else wf
+        w_blk = w_pad.view(m_rows, -1, 8)  # (M, B_8, 8)
+
+        with torch.amp.autocast(device_type=wf.device.type, enabled=False):
+            r8 = self.local_so8_matrix() if self.use_local_so8 else None
+            w_rot = torch.matmul(w_blk, r8) if r8 is not None else w_blk
+
+            with torch.no_grad():
+                row_std = w_rot.reshape(m_rows, -1).std(dim=-1, keepdim=True).clamp_min(1e-6)
+                scale = (row_std * self.e8_alpha).unsqueeze(-1)  # (M, 1, 1)
+                q_e8 = quantize_e8(w_rot / scale, backend="auto")
+                # Optimal per-row least-squares rescale minimizing ||w_rot - g * q_e8||^2
+                num = (w_rot * q_e8).sum(dim=(1, 2), keepdim=True)
+                den = q_e8.pow(2).sum(dim=(1, 2), keepdim=True).clamp_min(1e-12)
+                q_rot = q_e8 * (num / den)
+
+            # STE BEFORE inverse R_8^T so BOTH latent weight `w` AND `so8_raw` receive exact task gradients!
+            w_ste_rot = w_rot + (q_rot - w_rot).detach()
+            w_ste_blk = torch.matmul(w_ste_rot, r8.T) if r8 is not None else w_ste_rot
+            w_ste = w_ste_blk.reshape(m_rows, n_cols + pad_n)[:, :n_cols]
+        return w_ste.to(dtype=w.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_eff = self.quantized_weight_ste().to(dtype=x.dtype)
+        y = F.linear(x, w_eff, None)
+        if self.cayley is not None and self.cayley.enabled:
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                y = self.cayley.apply_rotation(y.float()).to(dtype=x.dtype)
+        if self.base.bias is not None:
+            y = y + self.base.bias.to(dtype=x.dtype)
+        return y
+
+    @torch.no_grad()
+    def e8_quantization_metrics(self) -> dict[str, float]:
+        """Measure live `E8` weight cosine, SNR (dB), and `SO(8)` / `Cayley` orthogonality errors."""
+        w_true = self.base.weight.detach().float()
+        w_q = self.quantized_weight_ste().detach().float()
+        cos = float(F.cosine_similarity(w_true.reshape(-1), w_q.reshape(-1), dim=0).item())
+        snr = float(10.0 * math.log10(float(w_true.pow(2).sum().item()) / max(1e-12, float((w_true - w_q).pow(2).sum().item()))))
+        r8 = self.local_so8_matrix()
+        so8_err = float((r8.T @ r8 - torch.eye(8, device=r8.device)).abs().max().item())
+        cay_err = 0.0
+        if self.cayley is not None and self.cayley.enabled:
+            rc = self.cayley.rotation_matrix()
+            cay_err = float((rc.T @ rc - torch.eye(self.out_features, device=rc.device)).abs().max().item())
+        return {
+            "e8_ste_cosine": round(cos, 6),
+            "e8_ste_snr_db": round(snr, 3),
+            "so8_orthogonality_err": so8_err,
+            "cayley_orthogonality_err": cay_err,
+        }
+
+    @torch.no_grad()
+    def merge_adapters_and_export_e8(
+        self,
+        *,
+        mode: str = "e8_2bit",
+        tower_rank: int = 0,
+        activations: torch.Tensor | None = None,
+        seed: int = 2026,
+    ) -> Any:
+        """Fold learned `CayleyOrthogonalAdapter` into weight and export a packed `E8LatticeLinear`."""
+        from .e8_lattice_compressor import ActivationWeightedE8Compressor, E8LatticeLinear  # noqa: PLC0415
+
+        w_merged = self.base.weight.detach().float()
+        if self.cayley is not None and self.cayley.enabled:
+            r_mat = self.cayley.rotation_matrix().to(device=w_merged.device, dtype=torch.float32)
+            w_merged = r_mat @ w_merged
+        pkg = ActivationWeightedE8Compressor.compress(
+            w_merged,
+            mode=mode,
+            tower_rank=tower_rank,
+            activations=activations,
+            seed=seed,
+        )
+        return E8LatticeLinear(pkg, bias=self.base.bias)
+
+
+def convert_linear_to_e8_ste(
+    module: nn.Module,
+    *,
+    min_dim: int = 32,
+    exclude_names: Sequence[str] = ("lm_head", "embed"),
+    e8_alpha: float = 1.02,
+    cayley_rank: int = 8,
+    use_local_so8: bool = True,
+    enable_e8_ste: bool = True,
+    train_base_weight: bool = True,
+) -> int:
+    """In-place convert eligible `nn.Linear` layers into `E8StraightThroughLinear` QAT modules."""
+    ex = tuple(s.lower() for s in exclude_names)
+    converted = 0
+
+    def _recurse(parent: nn.Module, prefix: str) -> None:
+        nonlocal converted
+        for child_name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            lname = full_name.lower()
+            if isinstance(child, nn.Linear) and not isinstance(child, (BlackwellFP8Linear, E8StraightThroughLinear)):
+                if any(tok in lname for tok in ex):
+                    continue
+                if child.in_features >= int(min_dim) and child.out_features >= int(min_dim):
+                    setattr(
+                        parent,
+                        child_name,
+                        E8StraightThroughLinear.from_linear(
+                            child,
+                            e8_alpha=e8_alpha,
+                            cayley_rank=cayley_rank,
+                            use_local_so8=use_local_so8,
+                            enable_e8_ste=enable_e8_ste,
+                            train_base_weight=train_base_weight,
+                        ),
+                    )
+                    converted += 1
+            elif not isinstance(child, E8StraightThroughLinear):
                 _recurse(child, full_name)
 
     _recurse(module, "")
@@ -1890,11 +2198,13 @@ __all__ = [
     "BlackwellMuonAdamWHybrid",
     "BlackwellPrecisionConfig",
     "ChunkedVocabCrossEntropy",
+    "E8StraightThroughLinear",
     "PackedMultimodalBatch",
     "PaddedMultimodalBatch",
     "StaticCUDAGraphStep",
     "blackwell_precision_context",
     "chunked_cross_entropy",
+    "convert_linear_to_e8_ste",
     "convert_linear_to_fp8",
     "detect_blackwell_turbo_capabilities",
     "estimate_chunked_ce_vram",

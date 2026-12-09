@@ -68,6 +68,25 @@ def detect_triton_train_capabilities() -> dict[str, Any]:
     }
 
 
+def is_triton_ce_eligible(hidden: torch.Tensor) -> bool:
+    """Return True when `triton_chunked_vocab_ce` can launch its fused Blackwell Triton kernel."""
+    return bool(_TRITON_AVAILABLE and hidden.is_cuda and hidden.dtype != torch.float64)
+
+
+def is_triton_deltanet_eligible(q: torch.Tensor, *, chunk_size: int = 64) -> bool:
+    """Return True when `triton_exact_adjoint_wy_deltanet` can launch its SRAM-resident Triton kernels."""
+    if q.ndim not in (2, 4):
+        return False
+    d = int(q.shape[-1])
+    return bool(
+        _TRITON_AVAILABLE
+        and q.is_cuda
+        and q.dtype != torch.float64
+        and int(chunk_size) in (16, 32, 64)
+        and 1 <= d <= 128
+    )
+
+
 # =============================================================================
 # 1. Triton 3.6.0 Blackwell `@triton.jit` Kernels (Active on Spark GB10 / CUDA)
 # =============================================================================
@@ -1564,6 +1583,8 @@ __all__ = [
     "TritonExactAdjointWYDeltaNet",
     "detect_triton_train_capabilities",
     "estimate_liger_ce_memory",
+    "is_triton_ce_eligible",
+    "is_triton_deltanet_eligible",
     "run_triton_train_verification",
     "serial_deltanet_reference",
     "triton_chunked_vocab_ce",

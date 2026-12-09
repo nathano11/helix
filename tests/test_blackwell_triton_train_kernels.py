@@ -24,12 +24,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from qwen_learning import blackwell_triton_train_kernels as triton_train_mod
 from qwen_learning.blackwell_triton_train_kernels import (
     TritonChunkedVocabCrossEntropy,
     TritonExactAdjointWYDeltaNet,
     _TRITON_AVAILABLE,
     detect_triton_train_capabilities,
     estimate_liger_ce_memory,
+    is_triton_ce_eligible,
+    is_triton_deltanet_eligible,
     main as triton_train_cli_main,
     run_triton_train_verification,
     serial_deltanet_reference,
@@ -276,3 +279,18 @@ def test_triton_kernel_ast_safety_and_verify_cpu_cli() -> None:
     assert rep["deltanet"]["parity_ok"] is True
     assert rep["chunked_vocab_ce"]["parity_ok"] is True
     assert rep["chunked_vocab_ce"]["analytical_248k_budget"]["vram_reduction_x"] >= 96.0
+
+
+def test_triton_eligibility_helpers() -> None:
+    # CPU tensors are never eligible for Blackwell Triton kernel launches
+    for dt in (torch.float32, torch.bfloat16, torch.float64):
+        assert is_triton_ce_eligible(torch.zeros((2, 8, 32), dtype=dt)) is False
+        assert is_triton_deltanet_eligible(torch.zeros((2, 2, 64, 32), dtype=dt), chunk_size=64) is False
+
+    # Invalid DeltaNet rank, chunk_size, or oversized head_dim fail closed
+    assert is_triton_deltanet_eligible(torch.zeros((2, 64, 32)), chunk_size=64) is False
+    assert is_triton_deltanet_eligible(torch.zeros((64, 32)), chunk_size=128) is False
+    assert is_triton_deltanet_eligible(torch.zeros((64, 256)), chunk_size=64) is False
+
+    assert "is_triton_ce_eligible" in triton_train_mod.__all__
+    assert "is_triton_deltanet_eligible" in triton_train_mod.__all__

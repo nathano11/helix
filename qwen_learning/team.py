@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -42,6 +44,8 @@ MAX_TASKS = 256
 MAX_RESOURCES = 128
 MAX_PROPOSALS = 64
 MAX_EVENTS = 1024
+MAX_EPISODES = 512
+MAX_RACE_CANDIDATES = 6
 MAX_TRANSCRIPT = 256
 MAX_TEXT = 4000
 MAX_TITLE = 180
@@ -52,9 +56,12 @@ MAX_RESOURCE_NAME = 260
 MAX_TIERS = 3
 DEFAULT_RESOURCE_TTL = 1800
 MAX_RESOURCE_TTL = 86400
+RLVR_EPISODE_SCHEMA = "helix-team-rlvr-v1"
+RLVR_SPLIT_SALT = "helix-frontier-split-v1"
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 CHANNEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+RACE_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 DEFAULT_CHANNEL = "general"
 SYSTEM_SENDER = "operator"
 
@@ -179,6 +186,28 @@ TEMPLATES: dict[str, dict] = {
              "persona": "You inspect work, verify correctness, and help peers converge cleanly."},
         ],
     },
+    "alpha_evolve": {
+        "label": "AlphaEvolve Kernel & Math Arena",
+        "description": "Three-session hybrid discovery squad (kernel-proposer, gpu-bench-verifier, correctness-auditor) for verified kernel/math evolution, speculative races, and RLVR episode emission.",
+        "topology": "hybrid",
+        "allow_peer_chat": True,
+        "channels": [
+            {"name": "general", "topic": "AlphaEvolve arena coordination"},
+            {"name": "proposals", "topic": "Candidate conjectures, heuristics & kernel mutations"},
+            {"name": "receipts", "topic": "Sealed verification receipts & benchmark deltas"},
+        ],
+        "sessions": [
+            {"name": "kernel-proposer", "role": "boss", "tier": 0, "parent": None,
+             "specialty": "Conjecture, heuristic & CUDA/Triton kernel synthesis",
+             "persona": "You synthesize bounded solver heuristics and kernel mutations, launch speculative verification races, and never claim an unverified speedup or proof."},
+            {"name": "gpu-bench-verifier", "role": "worker", "tier": 1, "parent": "kernel-proposer",
+             "specialty": "Sandboxed GPU benchmarking & latency/throughput measurement",
+             "persona": "You benchmark candidate kernels inside bounded sandboxes, measure exact speedups against baseline, and attach structured receipts."},
+            {"name": "correctness-auditor", "role": "worker", "tier": 1, "parent": "kernel-proposer",
+             "specialty": "Bit-exactness, Freivalds & ECPP independent verification",
+             "persona": "You independently verify mathematical certificates, bit-exactness, and Freivalds/edge-case invariants — rejecting any candidate with drift or missing proof."},
+        ],
+    },
 }
 
 
@@ -235,6 +264,10 @@ def _state_path(state_dir) -> Path:
 
 def _events_path(state_dir) -> Path:
     return Path(state_dir) / "team-events.jsonl"
+
+
+def _episodes_path(state_dir) -> Path:
+    return Path(state_dir) / "team-episodes.jsonl"
 
 
 def _transcript_path(state_dir, session_name: str) -> Path:
@@ -1243,10 +1276,157 @@ def _task_deps_met(state: dict, task: dict) -> bool:
     return all(dep in done for dep in deps)
 
 
+def _validate_race_group(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("race_group_id must be a string")
+    clean = value.strip().lower()
+    if not RACE_GROUP_RE.fullmatch(clean):
+        raise ValueError("race_group_id must match ^[a-z0-9][a-z0-9_-]{0,47}$")
+    return clean
+
+
+def _normalize_receipt(receipt) -> dict:
+    """Validate and normalize an independent verification receipt with deterministic SHA-256."""
+    if not isinstance(receipt, dict):
+        raise ValueError("receipt must be a JSON object")
+    checker = receipt.get("checker")
+    if not isinstance(checker, str) or not checker.strip() or len(checker.strip()) > 80:
+        raise ValueError("receipt.checker must be a non-empty string (<= 80 chars)")
+    passed = receipt.get("passed")
+    if type(passed) is not bool:
+        raise ValueError("receipt.passed must be a boolean")
+    independent = receipt.get("independent", True)
+    if type(independent) is not bool:
+        raise ValueError("receipt.independent must be a boolean")
+    norm: dict = {
+        "checker": checker.strip(),
+        "passed": passed,
+        "independent": independent,
+    }
+    for num_key in ("metric", "baseline_metric"):
+        val = receipt.get(num_key)
+        if val is not None:
+            if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"receipt.{num_key} must be a finite number")
+            norm[num_key] = float(val)
+    if "higher_is_better" in receipt:
+        hib = receipt["higher_is_better"]
+        if type(hib) is not bool:
+            raise ValueError("receipt.higher_is_better must be a boolean")
+        norm["higher_is_better"] = hib
+    if "metric" in norm and "baseline_metric" in norm:
+        norm["delta"] = round(norm["metric"] - norm["baseline_metric"], 6)
+    if receipt.get("artifact_path") is not None:
+        norm["artifact_path"] = _validate_resource(str(receipt["artifact_path"]))
+    if receipt.get("artifact_sha256") is not None:
+        raw_sha = str(receipt["artifact_sha256"]).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{8,64}", raw_sha):
+            raise ValueError("receipt.artifact_sha256 must be 8-64 hex characters")
+        norm["artifact_sha256"] = raw_sha
+    if receipt.get("detail") is not None:
+        norm["detail"] = _validate_text(str(receipt["detail"]), "receipt.detail", 400)
+    if receipt.get("problem") is not None:
+        prob = receipt["problem"]
+        if not isinstance(prob, dict) or not prob:
+            raise ValueError("receipt.problem must be a non-empty object")
+        encoded_prob = json.dumps(prob, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        if len(encoded_prob) > 2000:
+            raise ValueError("receipt.problem exceeds 2000 bytes")
+        norm["problem"] = json.loads(encoded_prob)
+    canonical = json.dumps(norm, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    norm["receipt_sha256"] = hashlib.sha256(canonical).hexdigest()[:32]
+    return norm
+
+
+def is_genuine_verified_receipt(receipt) -> bool:
+    """True iff `receipt` is a sealed, independent, passing verification receipt."""
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("passed") is True
+        and receipt.get("independent") is True
+        and isinstance(receipt.get("checker"), str)
+        and bool(receipt["checker"].strip())
+        and isinstance(receipt.get("receipt_sha256"), str)
+        and len(receipt["receipt_sha256"]) >= 16
+    )
+
+
+def _rlvr_split_for(problem: dict | None, title: str) -> str:
+    """Deterministic canonical split (train / val / frozen_eval) matching frontier_episodes."""
+    payload = problem if isinstance(problem, dict) and problem else {"kind": "team_task", "title": title}
+    try:
+        from . import frontier_episodes
+        return frontier_episodes.split_for(payload)
+    except Exception:  # noqa: BLE001
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256((RLVR_SPLIT_SALT + "|" + canonical).encode("utf-8")).digest()
+        bucket = int.from_bytes(digest[:4], "big") % 100
+        if bucket < 70:
+            return "train"
+        if bucket < 85:
+            return "val"
+        return "frozen_eval"
+
+
+def _build_rlvr_episode(*, task: dict, session: str, role: str, reward: float,
+                        receipt: dict | None, winner_task_id: str | None = None,
+                        now: int | None = None) -> dict:
+    ts = round(time.time()) if now is None else int(now)
+    problem = receipt.get("problem") if isinstance(receipt, dict) else None
+    return {
+        "schema": RLVR_EPISODE_SCHEMA,
+        "episode_id": uuid.uuid4().hex[:16],
+        "at": ts,
+        "split": _rlvr_split_for(problem, str(task.get("title") or "")),
+        "task_id": task.get("id"),
+        "race_group_id": task.get("race_group_id"),
+        "worktree_branch": task.get("worktree_branch"),
+        "session": session,
+        "role": role,
+        "reward": float(reward),
+        "verified": bool(is_genuine_verified_receipt(receipt)),
+        "title": str(task.get("title") or "")[:MAX_TITLE],
+        "summary": str(task.get("summary") or "")[:MAX_DESC],
+        "receipt": dict(receipt) if isinstance(receipt, dict) else None,
+        "winner_task_id": winner_task_id,
+    }
+
+
+def read_episodes(state_dir, *, role: str | None = None, race_group_id: str | None = None,
+                  split: str | None = None, limit: int = 100) -> list[dict]:
+    """Read emitted RLVR team discovery episodes (chronological, bounded)."""
+    path = _episodes_path(state_dir)
+    if not path.is_file():
+        return []
+    out = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            if role and item.get("role") != role:
+                continue
+            if race_group_id and item.get("race_group_id") != race_group_id:
+                continue
+            if split and item.get("split") != split:
+                continue
+            out.append(item)
+    except OSError:
+        return []
+    return out[-max(1, min(int(limit), MAX_EPISODES)):]
+
+
 def create_task(state_dir, *, title: str, description: str = "",
                 created_by: str = "operator", assignee: str | None = None,
                 priority: str = "normal", parent_task_id: str | None = None,
-                depends_on: list[str] | None = None, channel: str = DEFAULT_CHANNEL) -> dict:
+                depends_on: list[str] | None = None, channel: str = DEFAULT_CHANNEL,
+                race_group_id: str | None = None,
+                worktree_branch: str | None = None) -> dict:
     """Create a task on the shared board (open if assignee is None, else assigned + notified)."""
     clean_title = _validate_text(title, "title", MAX_TITLE)
     clean_desc = _validate_text(description, "description", MAX_DESC) if description and str(description).strip() else ""
@@ -1254,6 +1434,8 @@ def create_task(state_dir, *, title: str, description: str = "",
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {PRIORITIES}")
     chan = _validate_channel(channel)
+    clean_race = _validate_race_group(race_group_id) if race_group_id is not None and str(race_group_id).strip() else None
+    clean_branch = _validate_resource(worktree_branch)[:120] if worktree_branch is not None and str(worktree_branch).strip() else None
     now = round(time.time())
 
     with _team_lock(state_dir):
@@ -1285,8 +1467,14 @@ def create_task(state_dir, *, title: str, description: str = "",
             "status": "assigned" if target else "open",
             "parent_task_id": parent_task_id,
             "depends_on": clean_deps,
+            "race_group_id": clean_race,
+            "worktree_branch": clean_branch,
+            "race_outcome": None,
+            "winner_task_id": None,
             "summary": None,
             "verified": False,
+            "receipt": None,
+            "episode_id": None,
             "escalation": None,
             "channel": chan,
             "created_at": now,
@@ -1300,6 +1488,8 @@ def create_task(state_dir, *, title: str, description: str = "",
     # Notify assignee or channel
     notice = (f"[{task['id']}] Task assigned to @{target}: {clean_title}"
               if target else f"[{task['id']}] Open task ({priority}): {clean_title}")
+    if clean_race:
+        notice += f" [race:{clean_race}]"
     if clean_desc:
         notice += f" — {clean_desc[:300]}"
     post_message(
@@ -1307,13 +1497,16 @@ def create_task(state_dir, *, title: str, description: str = "",
         to_session=target, channel=(None if target else chan),
         kind="task", task_id=task["id"],
     )
-    _audit(state_dir, "team_task_created", {"id": task["id"], "assignee": target, "priority": priority})
+    _audit(state_dir, "team_task_created", {"id": task["id"], "assignee": target,
+                                            "priority": priority, "race_group_id": clean_race})
     return {"task": task, "seq": event["seq"]}
 
 
 def delegate_task(state_dir, *, from_session: str, to_session: str, title: str,
                   description: str = "", parent_task_id: str | None = None,
-                  priority: str = "normal", depends_on: list[str] | None = None) -> dict:
+                  priority: str = "normal", depends_on: list[str] | None = None,
+                  race_group_id: str | None = None,
+                  worktree_branch: str | None = None) -> dict:
     """Delegate a task to another session (checks strict hierarchy reporting line when enabled)."""
     sender = SYSTEM_SENDER if from_session == SYSTEM_SENDER else _validate_name(from_session, "from_session")
     target = _validate_name(to_session, "to_session")
@@ -1326,8 +1519,81 @@ def delegate_task(state_dir, *, from_session: str, to_session: str, title: str,
     return create_task(
         state_dir, title=title, description=description, created_by=sender,
         assignee=target, priority=priority, parent_task_id=parent_task_id,
-        depends_on=depends_on,
+        depends_on=depends_on, race_group_id=race_group_id,
+        worktree_branch=worktree_branch,
     )
+
+
+def launch_race(state_dir, *, title: str, candidates: list,
+                description: str = "", created_by: str = "operator",
+                priority: str = "high", parent_task_id: str | None = None,
+                race_group_id: str | None = None,
+                channel: str = DEFAULT_CHANNEL) -> dict:
+    """Launch 2..6 parallel speculative tasks sharing one `race_group_id`.
+
+    Each item in `candidates` may be a session name string or a dict
+    `{assignee, label?, description?, worktree_branch?}`. The first candidate to
+    complete with a genuine verified receipt wins the race and emits an RLVR
+    positive episode; losing / failed attempts emit preference negatives.
+    """
+    if not isinstance(candidates, (list, tuple)) or not 2 <= len(candidates) <= MAX_RACE_CANDIDATES:
+        raise ValueError(f"candidates must be a list of 2..{MAX_RACE_CANDIDATES} racers")
+    clean_title = _validate_text(title, "title", MAX_TITLE)
+    group_id = _validate_race_group(race_group_id) if race_group_id else f"race-{uuid.uuid4().hex[:10]}"
+    chan = _validate_channel(channel)
+    created_tasks = []
+    for idx, spec in enumerate(candidates, start=1):
+        if isinstance(spec, str):
+            assignee = spec
+            label = f"candidate-{idx}"
+            extra_desc = ""
+            branch = f"spec/{group_id}/{spec}"
+        elif isinstance(spec, dict):
+            assignee = spec.get("assignee")
+            label = str(spec.get("label") or f"candidate-{idx}")[:48]
+            extra_desc = str(spec.get("description") or "").strip()
+            branch = spec.get("worktree_branch") or (f"spec/{group_id}/{assignee or label}")
+        else:
+            raise ValueError("each candidate must be a session name or dict")
+        full_title = f"{clean_title} [{label}]"[:MAX_TITLE]
+        full_desc = (description + ("\n" + extra_desc if extra_desc else "")).strip()[:MAX_DESC]
+        res = create_task(
+            state_dir, title=full_title, description=full_desc,
+            created_by=created_by, assignee=assignee, priority=priority,
+            parent_task_id=parent_task_id, channel=chan,
+            race_group_id=group_id, worktree_branch=branch,
+        )
+        created_tasks.append(res["task"])
+    with _team_lock(state_dir):
+        state = _load_state(state_dir)
+        event = _emit(state_dir, state, "race_launched", {
+            "race_group_id": group_id,
+            "title": clean_title,
+            "task_ids": [t["id"] for t in created_tasks],
+            "assignees": [t.get("assignee") for t in created_tasks],
+        })
+    return {"race_group_id": group_id, "tasks": created_tasks, "seq": event["seq"]}
+
+
+def race_status(state_dir, race_group_id: str) -> dict:
+    """Read-only summary of one speculative race group (winner, tasks, RLVR episodes)."""
+    gid = _validate_race_group(race_group_id)
+    state = _load_state(state_dir)
+    tasks = [dict(t) for t in state["tasks"] if t.get("race_group_id") == gid]
+    winner = next((t for t in tasks if t.get("race_outcome") == "winner"), None)
+    episodes = read_episodes(state_dir, race_group_id=gid, limit=50)
+    return {
+        "race_group_id": gid,
+        "resolved": winner is not None,
+        "winner_task_id": winner["id"] if winner else None,
+        "winner_session": winner.get("assignee") if winner else None,
+        "winner_receipt": winner.get("receipt") if winner else None,
+        "task_count": len(tasks),
+        "tasks": tasks,
+        "episodes": episodes,
+        "positive_episodes": sum(1 for e in episodes if e.get("role") == "positive"),
+        "negative_episodes": sum(1 for e in episodes if e.get("role") == "negative"),
+    }
 
 
 def claim_task(state_dir, session: str, *, task_id: str | None = None) -> dict | None:
@@ -1501,11 +1767,24 @@ def submit_review(state_dir, task_id: str, *, from_session: str, summary: str,
 
 
 def complete_task(state_dir, task_id: str, *, from_session: str, summary: str,
-                  verified: bool = False) -> dict:
-    """Complete a task, notify its assigner/channel, and report newly unblocked dependent tasks."""
+                  verified: bool = False, receipt: dict | None = None,
+                  episode_emit: bool = False, cancel_losers: bool = True) -> dict:
+    """Complete a task with optional structured verification receipt, RLVR episode
+    emission, and atomic speculative `race_group_id` winner/loser resolution.
+
+    Honesty rule: when `receipt` is provided, `task["verified"]` is strictly bound
+    to `is_genuine_verified_receipt(receipt)` (a failing or non-independent receipt
+    can never mark a task verified or win a speculative race).
+    """
     sender = SYSTEM_SENDER if from_session == SYSTEM_SENDER else _validate_name(from_session, "from_session")
     clean_summary = _validate_text(summary, "summary", MAX_DESC)
+    norm_receipt = _normalize_receipt(receipt) if receipt is not None else None
+    genuine_receipt = is_genuine_verified_receipt(norm_receipt)
+    effective_verified = genuine_receipt if norm_receipt is not None else bool(verified)
     now = round(time.time())
+    emitted_episodes: list[dict] = []
+    cancelled_siblings: list[str] = []
+
     with _team_lock(state_dir):
         state = _load_state(state_dir)
         if sender != SYSTEM_SENDER and _find_session(state, sender) is None:
@@ -1513,21 +1792,133 @@ def complete_task(state_dir, task_id: str, *, from_session: str, summary: str,
         task = _find_task(state, task_id)
         if task is None:
             raise ValueError(f"unknown task {task_id!r}")
+        if task["status"] == "cancelled" and task.get("race_outcome") == "superseded":
+            # A racing sibling finished right after another candidate already won:
+            # cleanly record its preference-negative RLVR episode instead of failing!
+            task["summary"] = clean_summary
+            if norm_receipt is not None:
+                task["receipt"] = norm_receipt
+            task["race_outcome"] = "loser"
+            task["updated_at"] = now
+            neg_ep = _build_rlvr_episode(
+                task=task, session=sender, role="negative", reward=0.0,
+                receipt=norm_receipt, winner_task_id=task.get("winner_task_id"), now=now,
+            )
+            task["episode_id"] = neg_ep["episode_id"]
+            _append_bounded_jsonl(_episodes_path(state_dir), neg_ep, MAX_EPISODES)
+            ev = _emit(state_dir, state, "race_loser_recorded", {
+                "task_id": task_id, "race_group_id": task.get("race_group_id"),
+                "winner_task_id": task.get("winner_task_id"), "episode_id": neg_ep["episode_id"],
+            })
+            return {
+                "task": dict(task),
+                "unblocked": [],
+                "verified_receipt": False,
+                "race_outcome": "loser",
+                "cancelled_siblings": [],
+                "episodes": [neg_ep],
+                "seq": ev["seq"],
+            }
         if task["status"] in ("completed", "cancelled"):
             raise ValueError(f"task {task_id!r} is already {task['status']!r}")
         task["status"] = "completed"
         task["summary"] = clean_summary
-        task["verified"] = bool(verified)
+        task["verified"] = effective_verified
+        task["receipt"] = norm_receipt
         task["completed_at"] = now
         task["updated_at"] = now
+        detail_prefix = "verified: " if effective_verified else ""
+        if norm_receipt is not None:
+            detail_prefix = (f"receipt({norm_receipt['checker']}, "
+                             f"passed={norm_receipt['passed']}): ")
         task.setdefault("history", []).append({
             "at": now, "actor": sender, "action": "completed",
-            "detail": ("verified: " if verified else "") + clean_summary[:200],
+            "detail": (detail_prefix + clean_summary)[:200],
         })
         owner = _find_session(state, task.get("assignee") or "")
         if owner and owner.get("current_task_id") == task_id:
             owner["current_task_id"] = None
             owner["status"] = "idle"
+
+        race_group = task.get("race_group_id")
+        if race_group:
+            siblings = [t for t in state["tasks"]
+                        if t.get("race_group_id") == race_group and t.get("id") != task_id]
+            existing_winner = next((t for t in siblings if t.get("race_outcome") == "winner"), None)
+            if existing_winner is None and genuine_receipt:
+                task["race_outcome"] = "winner"
+                task["winner_task_id"] = task_id
+                pos_ep = _build_rlvr_episode(
+                    task=task, session=sender, role="positive", reward=1.0,
+                    receipt=norm_receipt, winner_task_id=task_id, now=now,
+                )
+                task["episode_id"] = pos_ep["episode_id"]
+                emitted_episodes.append(pos_ep)
+                for sib in siblings:
+                    sib["winner_task_id"] = task_id
+                    if sib.get("status") in ("open", "assigned", "claimed", "in_review", "blocked"):
+                        if cancel_losers:
+                            sib["status"] = "cancelled"
+                            sib["race_outcome"] = "superseded"
+                            sib["updated_at"] = now
+                            sib.setdefault("history", []).append({
+                                "at": now, "actor": sender, "action": "race_superseded",
+                                "detail": f"won by {task_id}",
+                            })
+                            cancelled_siblings.append(sib["id"])
+                            sib_owner = _find_session(state, sib.get("assignee") or "")
+                            if sib_owner and sib_owner.get("current_task_id") == sib["id"]:
+                                sib_owner["current_task_id"] = None
+                                sib_owner["status"] = "idle"
+                            if sib.get("summary") and not sib.get("episode_id"):
+                                neg_ep = _build_rlvr_episode(
+                                    task=sib, session=str(sib.get("assignee") or sender),
+                                    role="negative", reward=0.0, receipt=sib.get("receipt"),
+                                    winner_task_id=task_id, now=now,
+                                )
+                                sib["episode_id"] = neg_ep["episode_id"]
+                                emitted_episodes.append(neg_ep)
+                    elif sib.get("status") == "completed" and sib.get("race_outcome") != "winner":
+                        sib["race_outcome"] = "loser"
+                        if not sib.get("episode_id"):
+                            neg_ep = _build_rlvr_episode(
+                                task=sib, session=str(sib.get("assignee") or sender),
+                                role="negative", reward=0.0, receipt=sib.get("receipt"),
+                                winner_task_id=task_id, now=now,
+                            )
+                            sib["episode_id"] = neg_ep["episode_id"]
+                            emitted_episodes.append(neg_ep)
+            elif existing_winner is not None:
+                task["race_outcome"] = "loser"
+                task["winner_task_id"] = existing_winner["id"]
+                neg_ep = _build_rlvr_episode(
+                    task=task, session=sender, role="negative", reward=0.0,
+                    receipt=norm_receipt, winner_task_id=existing_winner["id"], now=now,
+                )
+                task["episode_id"] = neg_ep["episode_id"]
+                emitted_episodes.append(neg_ep)
+            else:
+                task["race_outcome"] = "failed" if norm_receipt is not None else "unverified"
+                if episode_emit or norm_receipt is not None:
+                    neg_ep = _build_rlvr_episode(
+                        task=task, session=sender, role="negative", reward=0.0,
+                        receipt=norm_receipt, winner_task_id=None, now=now,
+                    )
+                    task["episode_id"] = neg_ep["episode_id"]
+                    emitted_episodes.append(neg_ep)
+        elif episode_emit:
+            ep_role = "positive" if genuine_receipt else "negative"
+            ep_reward = 1.0 if genuine_receipt else 0.0
+            ep = _build_rlvr_episode(
+                task=task, session=sender, role=ep_role, reward=ep_reward,
+                receipt=norm_receipt, winner_task_id=task_id if genuine_receipt else None, now=now,
+            )
+            task["episode_id"] = ep["episode_id"]
+            emitted_episodes.append(ep)
+
+        for ep in emitted_episodes:
+            _append_bounded_jsonl(_episodes_path(state_dir), ep, MAX_EPISODES)
+
         unblocked = [
             t["id"] for t in state["tasks"]
             if t.get("status") in ("open", "assigned")
@@ -1535,16 +1926,73 @@ def complete_task(state_dir, task_id: str, *, from_session: str, summary: str,
             and _task_deps_met(state, t)
         ]
         event = _emit(state_dir, state, "task_completed", {
-            "task": dict(task), "unblocked": unblocked,
+            "task": dict(task),
+            "unblocked": unblocked,
+            "verified_receipt": genuine_receipt,
+            "race_outcome": task.get("race_outcome"),
+            "cancelled_siblings": cancelled_siblings,
+            "episodes_emitted": len(emitted_episodes),
         })
-    notify_target = (task.get("created_by")
-                     if task.get("created_by") not in (None, SYSTEM_SENDER, sender) else None)
+        task_snapshot = dict(task)
+    notify_target = (task_snapshot.get("created_by")
+                     if task_snapshot.get("created_by") not in (None, SYSTEM_SENDER, sender) else None)
     msg = f"[{task_id}] done: {clean_summary}"
+    if task_snapshot.get("race_outcome") == "winner":
+        msg = f"[{task_id}] RACE WINNER ({norm_receipt['checker']}): {clean_summary}"
     post_message(state_dir, from_session=sender, to_session=notify_target,
-                 channel=(None if notify_target else task.get("channel") or DEFAULT_CHANNEL),
-                 text=msg, kind="status", task_id=task_id)
-    _audit(state_dir, "team_task_completed", {"id": task_id, "by": sender, "verified": bool(verified)})
-    return {"task": dict(task), "unblocked": unblocked, "seq": event["seq"]}
+                 channel=(None if notify_target else task_snapshot.get("channel") or DEFAULT_CHANNEL),
+                 text=msg, kind=("decision" if task_snapshot.get("race_outcome") == "winner" else "status"),
+                 task_id=task_id)
+    _audit(state_dir, "team_task_completed", {
+        "id": task_id, "by": sender, "verified": effective_verified,
+        "verified_receipt": genuine_receipt,
+        "race_group_id": task_snapshot.get("race_group_id"),
+        "race_outcome": task_snapshot.get("race_outcome"),
+        "episodes_emitted": len(emitted_episodes),
+    })
+    return {
+        "task": task_snapshot,
+        "unblocked": unblocked,
+        "verified_receipt": genuine_receipt,
+        "race_outcome": task_snapshot.get("race_outcome"),
+        "cancelled_siblings": cancelled_siblings,
+        "episodes": emitted_episodes,
+        "seq": event["seq"],
+    }
+
+
+def record_race_loser(state_dir, task_id: str, *, from_session: str,
+                      summary: str, receipt: dict | None = None) -> dict:
+    """Record a losing/superseded race attempt's RLVR preference-negative episode cleanly."""
+    sender = SYSTEM_SENDER if from_session == SYSTEM_SENDER else _validate_name(from_session, "from_session")
+    clean_summary = _validate_text(summary, "summary", MAX_DESC)
+    norm_receipt = _normalize_receipt(receipt) if receipt is not None else None
+    now = round(time.time())
+    with _team_lock(state_dir):
+        state = _load_state(state_dir)
+        task = _find_task(state, task_id)
+        if task is None:
+            raise ValueError(f"unknown task {task_id!r}")
+        if not task.get("race_group_id"):
+            raise ValueError(f"task {task_id!r} is not part of a speculative race")
+        if task.get("race_outcome") == "winner":
+            raise ValueError(f"task {task_id!r} is already the race winner")
+        task["summary"] = clean_summary
+        if norm_receipt is not None:
+            task["receipt"] = norm_receipt
+        task["race_outcome"] = "loser"
+        task["updated_at"] = now
+        ep = _build_rlvr_episode(
+            task=task, session=sender, role="negative", reward=0.0,
+            receipt=norm_receipt, winner_task_id=task.get("winner_task_id"), now=now,
+        )
+        task["episode_id"] = ep["episode_id"]
+        _append_bounded_jsonl(_episodes_path(state_dir), ep, MAX_EPISODES)
+        event = _emit(state_dir, state, "race_loser_recorded", {
+            "task_id": task_id, "race_group_id": task["race_group_id"],
+            "winner_task_id": task.get("winner_task_id"), "episode_id": ep["episode_id"],
+        })
+        return {"task": dict(task), "episode": ep, "seq": event["seq"]}
 
 
 def cancel_task(state_dir, task_id: str, *, actor: str = "operator", reason: str = "") -> dict:
@@ -1571,7 +2019,8 @@ def cancel_task(state_dir, task_id: str, *, actor: str = "operator", reason: str
 
 
 def list_tasks(state_dir, *, status_filter: str | None = None,
-               assignee: str | None = None, parent_task_id: str | None = None) -> list[dict]:
+               assignee: str | None = None, parent_task_id: str | None = None,
+               race_group_id: str | None = None) -> list[dict]:
     state = _load_state(state_dir)
     out = []
     for task in state["tasks"]:
@@ -1580,6 +2029,8 @@ def list_tasks(state_dir, *, status_filter: str | None = None,
         if assignee and task.get("assignee") != assignee:
             continue
         if parent_task_id and task.get("parent_task_id") != parent_task_id:
+            continue
+        if race_group_id and task.get("race_group_id") != race_group_id:
             continue
         item = dict(task)
         item["dependencies_met"] = _task_deps_met(state, task)
@@ -1794,6 +2245,8 @@ def status(state_dir) -> dict:
     ]
     tasks = [{**t, "dependencies_met": _task_deps_met(state, t)} for t in state["tasks"]]
     task_counts = {st: sum(1 for t in tasks if t.get("status") == st) for st in TASK_STATUSES}
+    verified_receipts = sum(1 for t in tasks if is_genuine_verified_receipt(t.get("receipt")))
+    episodes = read_episodes(state_dir, limit=MAX_EPISODES)
     return {
         "ok": True,
         "version": VERSION,
@@ -1808,6 +2261,8 @@ def status(state_dir) -> dict:
         "message_count": len(state["messages"]),
         "tasks": tasks,
         "task_counts": task_counts,
+        "verified_receipts": verified_receipts,
+        "episode_count": len(episodes),
         "resources": active_resources,
         "proposals": list(state["proposals"]),
         "org": org_graph(state_dir),

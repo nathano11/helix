@@ -37,6 +37,7 @@ MAX_PROMPT_CHARS = 10000
 MAX_REPLY_CHARS = 3600
 MAX_ERROR_CHARS = 300
 PING_PONG_LIMIT = 6  # max consecutive agent-to-agent messages without task progress
+MAX_RECEIPT_RESETS = 16  # hard upper bound on verified-receipt ping-pong resets per campaign/daemon
 
 
 def _bounded_error(exc: BaseException) -> str:
@@ -317,7 +318,8 @@ def _execute_session_tool(call: dict, *, team_state_dir, session_state_dir,
 # ---------------------------------------------------------------------------
 def run_session_turn(state_dir, session_name: str, *, client=None, client_factory=None,
                      max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
-                     claim_open: bool = True, mission_hint: str | None = None,
+                     claim_open: bool = True, auto_complete: bool = True,
+                     mission_hint: str | None = None,
                      force_prompt: str | None = None,
                      stop_event: threading.Event | None = None) -> dict:
     """Run one bounded collaborative turn for `session_name`."""
@@ -503,7 +505,7 @@ def run_session_turn(state_dir, session_name: str, *, client=None, client_factor
     if active_task is not None:
         current_tasks = team.list_tasks(state_dir, parent_task_id=active_task["id"])
         pending_children = any(t.get("status") not in ("completed", "cancelled") for t in current_tasks)
-    if active_task is not None and not task_mutated_in_turn and not delegated_in_turn and not pending_children and answer:
+    if auto_complete and active_task is not None and not task_mutated_in_turn and not delegated_in_turn and not pending_children and answer:
         try:
             team.complete_task(
                 state_dir, active_task["id"], from_session=sname,
@@ -588,6 +590,8 @@ class TeamOrchestrator:
         self._last_step_at: int | None = None
         self._last_error: str | None = None
         self._consecutive_chatter = 0
+        self._receipt_resets = 0
+        self._verified_receipts_seen = 0
 
     def _eligible_sessions(self, snap: dict, *, only: list[str] | None = None) -> list[str]:
         allowed = set(only) if only else None
@@ -665,7 +669,8 @@ class TeamOrchestrator:
 
     def run_mission(self, goal: str, *, mode: str | None = None,
                     max_rounds: int = 4, max_total_turns: int = 16,
-                    parallel: bool = True, wall_seconds: float = 180.0) -> dict:
+                    parallel: bool = True, wall_seconds: float = 180.0,
+                    max_receipt_resets: int = 4) -> dict:
         """Execute an end-to-end bounded multi-agent team mission in flat, hierarchy, or hybrid mode."""
         clean_goal = team._validate_text(goal, "goal", team.MAX_DESC)
         if mode is not None:
@@ -675,8 +680,10 @@ class TeamOrchestrator:
         boss = snap["boss"]
         rounds_cap = max(1, min(int(max_rounds), MAX_MISSION_ROUNDS))
         turns_cap = max(1, min(int(max_total_turns), MAX_TOTAL_TURNS))
+        resets_cap = max(0, min(int(max_receipt_resets), MAX_RECEIPT_RESETS))
         started = time.monotonic()
         start_seq = snap["seq"]
+        start_episodes = len(team.read_episodes(self.state_dir, limit=team.MAX_EPISODES))
 
         # Kick off mission according to topology
         if topology == "flat":
@@ -703,6 +710,8 @@ class TeamOrchestrator:
         rounds_run = 0
         stopped_reason = "completed"
         chatter_rounds = 0
+        receipt_resets = 0
+        verified_receipts_gained = 0
 
         for round_idx in range(rounds_cap):
             if self._stop_event.is_set():
@@ -714,7 +723,9 @@ class TeamOrchestrator:
             if len(all_turns) >= turns_cap:
                 stopped_reason = "max_total_turns"
                 break
-            before_completed = sum(1 for t in team.list_tasks(self.state_dir) if t["status"] == "completed")
+            before_tasks = team.list_tasks(self.state_dir)
+            before_completed = sum(1 for t in before_tasks if t["status"] == "completed")
+            before_verified = sum(1 for t in before_tasks if team.is_genuine_verified_receipt(t.get("receipt")))
             # Round 0 in hierarchy mode runs Boss first so it decomposes cleanly before workers wake
             only = [boss] if (round_idx == 0 and topology != "flat") else None
             step = self.step_once(only=only, parallel=parallel, mission_hint=clean_goal)
@@ -728,9 +739,18 @@ class TeamOrchestrator:
                 break
             after_tasks = team.list_tasks(self.state_dir)
             after_completed = sum(1 for t in after_tasks if t["status"] == "completed")
+            after_verified = sum(1 for t in after_tasks if team.is_genuine_verified_receipt(t.get("receipt")))
+            new_verified = max(0, after_verified - before_verified)
             subtasks = [t for t in after_tasks if t.get("parent_task_id") == root_task_id]
             root_task = next((t for t in after_tasks if t["id"] == root_task_id), None)
-            if after_completed == before_completed and not any(t.get("delegated") for t in step["turns"]):
+            if new_verified > 0:
+                verified_receipts_gained += new_verified
+                if receipt_resets < resets_cap:
+                    chatter_rounds = 0
+                    receipt_resets += 1
+                else:
+                    chatter_rounds += 1
+            elif after_completed == before_completed and not any(t.get("delegated") for t in step["turns"]):
                 chatter_rounds += 1
             else:
                 chatter_rounds = 0
@@ -787,6 +807,7 @@ class TeamOrchestrator:
             if isinstance(t, dict) and isinstance(t.get("kv_prefix"), dict) and t["kv_prefix"].get("sha256")
         ]
         unique_prefixes = sorted(set(prefix_hashes))
+        end_episodes = len(team.read_episodes(self.state_dir, limit=team.MAX_EPISODES))
         return {
             "ok": stopped_reason not in ("model_unavailable",),
             "topology": topology,
@@ -800,6 +821,9 @@ class TeamOrchestrator:
             "messages": new_msgs,
             "tasks": final_snap["tasks"],
             "turns": all_turns,
+            "verified_receipts": verified_receipts_gained,
+            "receipt_resets": receipt_resets,
+            "episodes_emitted": max(0, end_episodes - start_episodes),
             "kv_prefix_reuse": {
                 "turns_measured": len(prefix_hashes),
                 "unique_prefixes": len(unique_prefixes),
@@ -807,6 +831,95 @@ class TeamOrchestrator:
                 "sha256s": unique_prefixes,
             },
         }
+
+    def run_speculative_race(self, goal: str, *, candidates: list, evaluator,
+                             description: str = "", race_group_id: str | None = None,
+                             parallel: bool = True, cancel_losers: bool = True) -> dict:
+        """Run a speculative parallel race across 2..6 candidate sessions under one
+        `race_group_id`, independently verify each candidate with `evaluator`, crown
+        the first genuine verified winner (RLVR positive), and emit preference-negative
+        episodes for losing or failed attempts."""
+        if not callable(evaluator):
+            raise ValueError("evaluator must be callable(task, turn_result) -> receipt_dict")
+        launched = team.launch_race(
+            self.state_dir, title=goal[:team.MAX_TITLE], candidates=candidates,
+            description=description or goal, created_by="operator",
+            race_group_id=race_group_id,
+        )
+        gid = launched["race_group_id"]
+        race_tasks = launched["tasks"]
+
+        def _execute_racer(task: dict) -> dict:
+            sname = task.get("assignee")
+            if not sname:
+                return {"task_id": task["id"], "ok": False, "error": "unassigned racer"}
+            turn = run_session_turn(
+                self.state_dir, sname,
+                client_factory=self.client_factory,
+                max_tool_rounds=self.max_tool_rounds,
+                claim_open=False,
+                auto_complete=False,
+                mission_hint=goal,
+                force_prompt=(
+                    f"Speculative race [{gid}] candidate task [{task['id']}]: {task['title']}\n"
+                    f"Details: {task.get('description') or goal}\n"
+                    "Produce your best concise candidate solution/kernel/proof now."
+                ),
+                stop_event=self._stop_event,
+            )
+            summary = turn.get("reply") or "no candidate reply"
+            try:
+                receipt = evaluator(task, turn)
+            except Exception as exc:  # noqa: BLE001
+                receipt = {"checker": "evaluator", "passed": False, "independent": True,
+                           "detail": _bounded_error(exc)}
+            # Complete via team.complete_task (if auto-completed inside turn without receipt,
+            # record_race_loser/receipt path handles cleanly; here racers use force_prompt
+            # while task is still assigned so we claim & complete with the sealed receipt!)
+            current = next((t for t in team.list_tasks(self.state_dir, race_group_id=gid)
+                            if t["id"] == task["id"]), None)
+            if current and current["status"] in ("open", "assigned", "claimed", "in_review"):
+                outcome = team.complete_task(
+                    self.state_dir, task["id"], from_session=sname,
+                    summary=summary[:team.MAX_DESC], receipt=receipt,
+                    episode_emit=True, cancel_losers=cancel_losers,
+                )
+            elif current and current["status"] == "cancelled" and current.get("race_outcome") == "superseded":
+                outcome = team.record_race_loser(
+                    self.state_dir, task["id"], from_session=sname,
+                    summary=summary[:team.MAX_DESC], receipt=receipt,
+                )
+            else:
+                outcome = {"task": current, "race_outcome": (current or {}).get("race_outcome")}
+            return {"task_id": task["id"], "session": sname, "turn": turn, "outcome": outcome}
+
+        results = []
+        if parallel and len(race_tasks) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(race_tasks), self.max_workers)) as pool:
+                futs = [pool.submit(_execute_racer, t) for t in race_tasks]
+                for fut in concurrent.futures.as_completed(futs):
+                    results.append(fut.result())
+        else:
+            for t in race_tasks:
+                results.append(_execute_racer(t))
+
+        summary = team.race_status(self.state_dir, gid)
+        prefix_hashes = [
+            r["turn"]["kv_prefix"]["sha256"]
+            for r in results
+            if isinstance(r.get("turn"), dict)
+            and isinstance(r["turn"].get("kv_prefix"), dict)
+            and r["turn"]["kv_prefix"].get("sha256")
+        ]
+        unique_prefixes = sorted(set(prefix_hashes))
+        summary["results"] = results
+        summary["kv_prefix_reuse"] = {
+            "turns_measured": len(prefix_hashes),
+            "unique_prefixes": len(unique_prefixes),
+            "prefix_invariant": len(unique_prefixes) == 1 if prefix_hashes else False,
+            "sha256s": unique_prefixes,
+        }
+        return summary
 
     # -- Background reactive runner -----------------------------------------
     def _loop(self) -> None:
@@ -818,22 +931,32 @@ class TeamOrchestrator:
                 except queue.Empty:
                     continue
                 etype = event.get("type") if isinstance(event, dict) else None
+                data = event.get("data") if isinstance(event, dict) and isinstance(event.get("data"), dict) else {}
+                # Genuine verified receipts reset the ping-pong chatter counter (bounded by MAX_RECEIPT_RESETS)
+                if etype == "task_completed":
+                    task_obj = data.get("task") if isinstance(data.get("task"), dict) else {}
+                    if data.get("verified_receipt") is True and team.is_genuine_verified_receipt(task_obj.get("receipt")):
+                        with self._lock:
+                            self._verified_receipts_seen += 1
+                            if self._receipt_resets < MAX_RECEIPT_RESETS:
+                                self._consecutive_chatter = 0
+                                self._receipt_resets += 1
+                    continue
                 if etype not in ("message", "task_created", "task_handoff", "task_escalated", "task_in_review"):
                     continue
-                if self._consecutive_chatter >= PING_PONG_LIMIT:
-                    # Reset guard only on explicit operator message or new task
-                    data = event.get("data") or {}
-                    msg = data.get("message") or {}
-                    if etype == "task_created" or msg.get("from") == team.SYSTEM_SENDER:
-                        self._consecutive_chatter = 0
-                    else:
-                        continue
+                with self._lock:
+                    if self._consecutive_chatter >= PING_PONG_LIMIT:
+                        # Reset guard only on explicit operator message or new task
+                        msg = data.get("message") or {}
+                        if etype == "task_created" or msg.get("from") == team.SYSTEM_SENDER:
+                            self._consecutive_chatter = 0
+                        else:
+                            continue
                 try:
                     res = self.step_once(parallel=True)
-                    if res.get("acted"):
-                        self._consecutive_chatter += 1
-                    else:
-                        self._consecutive_chatter = 0
+                    with self._lock:
+                        if res.get("acted"):
+                            self._consecutive_chatter += 1
                 except Exception as exc:  # noqa: BLE001
                     self._last_error = _bounded_error(exc)
         finally:
@@ -847,6 +970,7 @@ class TeamOrchestrator:
                 return self.runner_status()
             self._stop_event.clear()
             self._consecutive_chatter = 0
+            self._receipt_resets = 0
             self._running = True
             self._thread = threading.Thread(
                 target=self._loop, name="helix-team-orchestrator", daemon=True
@@ -872,6 +996,9 @@ class TeamOrchestrator:
                 "last_step_at": self._last_step_at,
                 "last_error": self._last_error,
                 "max_workers": self.max_workers,
+                "consecutive_chatter": self._consecutive_chatter,
+                "receipt_resets": self._receipt_resets,
+                "verified_receipts_seen": self._verified_receipts_seen,
             }
 
 

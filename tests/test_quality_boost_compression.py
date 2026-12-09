@@ -505,6 +505,19 @@ def test_ldlq_cached_hessian_fp32_batched_triton_mirror_and_ast(
     with pytest.raises(ValueError):
         ldlq_e8_quantize(experts[0], hessian_ctx=ctx_f32, use_hadamard=False, skip_baseline_eval=True)
 
+    # Device normalization guard: implicit `cuda` (index=None) matches concrete `cuda:0`!
+    assert qbc._devices_match(torch.device("cuda"), torch.device("cuda:0")) is True
+    assert qbc._devices_match(torch.device("cuda:0"), torch.device("cuda")) is True
+    assert qbc._devices_match(torch.device("cuda:0"), torch.device("cuda:1")) is False
+    assert qbc._devices_match(torch.device("cuda"), torch.device("cpu")) is False
+    assert qbc._devices_match(torch.device("cpu"), torch.device("cpu:0")) is True
+    assert qbc._normalize_device(torch.device("cuda")).index == 0
+    # Concrete tensor device stored in ctx & rejects mismatched cuda ctx on CPU weight
+    assert ctx_f32.device == ctx_f32.l_blk_gemm_work.device
+    ctx_fake_cuda = LDLQHessianContext(**{**ctx_f32.__dict__, "device": torch.device("cuda")})
+    with pytest.raises(ValueError, match="device"):
+        ldlq_e8_quantize_batch([experts[0]], hessian_ctx=ctx_fake_cuda, mode="e8_1p6bit")
+
     # 5. Exact CPU mirror of fused `@triton.jit` Voronoi coset-snap + pullback kernel (bulk + tail + 1e4 outliers!)
     w_probe = torch.randn(256, 8, dtype=torch.float32) * 1.4
     w_probe[:8] *= 12.0   # radial pullback required

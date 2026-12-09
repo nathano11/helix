@@ -367,6 +367,24 @@ _VORONOI_COSET_LUT_CPU_F64: dict[int, torch.Tensor] = {}
 _VORONOI_COSET_LUT_CACHE: dict[tuple[int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+def _normalize_device(device: torch.device | str) -> torch.device:
+    """Normalize implicit accelerator indices (e.g. `torch.device('cuda')` -> `torch.device('cuda:0')`)."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        idx = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+        return torch.device("cuda", idx)
+    return dev
+
+
+def _devices_match(a: torch.device | str, b: torch.device | str) -> bool:
+    """Compare two devices after normalizing implicit accelerator indices (`cuda` == `cuda:0`)."""
+    da = _normalize_device(a)
+    db = _normalize_device(b)
+    if da.type != db.type:
+        return False
+    return (0 if da.index is None else int(da.index)) == (0 if db.index is None else int(db.index))
+
+
 def _get_voronoi_coset_lut(
     modulus: int,
     device: torch.device,
@@ -376,7 +394,8 @@ def _get_voronoi_coset_lut(
     m_int = int(modulus)
     if m_int not in (3, 4):
         raise ValueError(f"Unsupported Voronoi modulus {m_int}; expected 3 or 4")
-    key = (m_int, str(device), dtype)
+    dev = _normalize_device(device)
+    key = (m_int, str(dev), dtype)
     cached = _VORONOI_COSET_LUT_CACHE.get(key)
     if cached is not None:
         return cached
@@ -391,8 +410,8 @@ def _get_voronoi_coset_lut(
         lut_cpu = (z - float(m_int) * quantize_e8((z + eps) / float(m_int), backend="pytorch")).contiguous()
         _VORONOI_COSET_LUT_CPU_F64[m_int] = lut_cpu
 
-    lut_dev = lut_cpu.to(device=device, dtype=dtype).contiguous()
-    radix_dev = torch.tensor([m_int ** i for i in range(8)], dtype=torch.int64, device=device)
+    lut_dev = lut_cpu.to(device=dev, dtype=dtype).contiguous()
+    radix_dev = torch.tensor([m_int ** i for i in range(8)], dtype=torch.int64, device=dev)
     _VORONOI_COSET_LUT_CACHE[key] = (lut_dev, radix_dev)
     return lut_dev, radix_dev
 
@@ -693,12 +712,12 @@ def prepare_ldlq_hessian_context(
         raise ValueError(f"n_cols must be > 0, got {n_c}")
 
     if device is not None:
-        dev = torch.device(device)
+        dev = _normalize_device(device)
     elif activations is not None:
-        dev = activations.device
+        dev = _normalize_device(activations.device)
     else:
         assert hessian is not None
-        dev = hessian.device
+        dev = _normalize_device(hessian.device)
     work_dtype = _resolve_ldlq_compute_dtype(dev, compute_dtype)
 
     with torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -779,7 +798,7 @@ def prepare_ldlq_hessian_context(
         use_hadamard=bool(use_hadamard),
         hadamard_seed=int(seed),
         damp_ratio=float(damp_ratio),
-        device=dev,
+        device=l_blk_gemm_work.device,
         work_dtype=work_dtype,
         h_spd_f64=h_spd,
         col_scales_fp16=cs_fp16,
@@ -1109,7 +1128,7 @@ def ldlq_e8_quantize_batch(
     for idx_w, w_i in enumerate(w_list):
         if w_i.ndim != 2 or int(w_i.shape[1]) != n_cols:
             raise ValueError(f"weights[{idx_w}] shape {tuple(w_i.shape)} incompatible with width {n_cols}")
-        if w_i.device != dev:
+        if not _devices_match(w_i.device, dev):
             raise ValueError(f"weights[{idx_w}] device {w_i.device} != {dev}")
         row_counts.append(int(w_i.shape[0]))
 
@@ -1130,7 +1149,7 @@ def ldlq_e8_quantize_batch(
             ctx = hessian_ctx
             if ctx.n_cols != n_cols:
                 raise ValueError(f"hessian_ctx.n_cols ({ctx.n_cols}) != weight width ({n_cols})")
-            if ctx.device != dev:
+            if not _devices_match(ctx.device, dev):
                 raise ValueError(f"hessian_ctx.device ({ctx.device}) != weight device ({dev})")
             if ctx.use_hadamard != bool(use_hadamard):
                 raise ValueError(f"hessian_ctx.use_hadamard ({ctx.use_hadamard}) != use_hadamard ({use_hadamard})")
@@ -1264,7 +1283,7 @@ def ldlq_e8_quantize(
                 ctx = hessian_ctx
                 if ctx.n_cols != n_cols:
                     raise ValueError(f"hessian_ctx.n_cols ({ctx.n_cols}) != weight width ({n_cols})")
-                if ctx.device != dev:
+                if not _devices_match(ctx.device, dev):
                     raise ValueError(f"hessian_ctx.device ({ctx.device}) != weight device ({dev})")
                 if ctx.use_hadamard != bool(use_hadamard):
                     raise ValueError(f"hessian_ctx.use_hadamard ({ctx.use_hadamard}) != use_hadamard ({use_hadamard})")
@@ -1394,7 +1413,7 @@ def ldlq_e8_quantize(
         can_reuse_ctx = (
             hessian_ctx is not None
             and hessian_ctx.n_cols == n_cols
-            and hessian_ctx.device == dev
+            and _devices_match(hessian_ctx.device, dev)
             and hessian_ctx.use_hadamard == bool(use_hadamard)
             and hessian_ctx.hadamard_seed == int(seed)
             and (

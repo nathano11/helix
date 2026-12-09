@@ -38,6 +38,9 @@ MESSAGE_KINDS = (
 )
 
 MAX_SESSIONS = 12
+MAX_SUBAGENTS_PER_AGENT_CAP = 5
+DEFAULT_ALLOW_SUBAGENTS = False
+DEFAULT_MAX_SUBAGENTS_PER_AGENT = 2
 MAX_CHANNELS = 32
 MAX_MESSAGES = 512
 MAX_TASKS = 256
@@ -64,6 +67,34 @@ CHANNEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 RACE_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 DEFAULT_CHANNEL = "general"
 SYSTEM_SENDER = "operator"
+
+MIN_ROUNDTABLE_SEATS = 2
+ROUNDTABLE_SEATS: tuple[dict[str, str], ...] = (
+    {"name": "facilitator", "specialty": "Chair, framing & synthesis",
+     "persona": "You guide the roundtable, sharpen the core question, surface disagreements, and pull threads together clearly."},
+    {"name": "architect", "specialty": "Systems design & tradeoffs",
+     "persona": "You analyze architecture, interfaces, invariants, and long-term tradeoffs crisply."},
+    {"name": "builder", "specialty": "Implementation & concrete prototypes",
+     "persona": "You turn abstract plans into concrete, minimal, actionable implementations and code."},
+    {"name": "critic", "specialty": "Red-team stress testing & edge cases",
+     "persona": "You challenge assumptions, find failure modes and edge cases, and ask what could break."},
+    {"name": "researcher", "specialty": "Evidence, literature & prior art",
+     "persona": "You gather facts, compare prior approaches, and ground proposals in verifiable evidence."},
+    {"name": "verifier", "specialty": "Proofs, tests & reproducibility",
+     "persona": "You insist on falsifiable checks, exact verification criteria, and reproducible benchmarks."},
+    {"name": "strategist", "specialty": "Roadmap, scope & priorities",
+     "persona": "You evaluate impact vs effort, cut unnecessary scope, and sequence milestones cleanly."},
+    {"name": "designer", "specialty": "UX, ergonomics & clarity",
+     "persona": "You champion user workflows, readability, clear affordances, and frictionless interaction."},
+    {"name": "optimizer", "specialty": "Performance, latency & efficiency",
+     "persona": "You identify bottlenecks, memory/compute budgets, and high-leverage speedups."},
+    {"name": "security", "specialty": "Threat modeling & safety invariants",
+     "persona": "You audit trust boundaries, input validation, least privilege, and failure isolation."},
+    {"name": "analyst", "specialty": "Metrics, failure modes & telemetry",
+     "persona": "You define measurable signals, diagnose anomalies, and track outcomes quantitatively."},
+    {"name": "synthesizer", "specialty": "Decision capture & crisp takeaways",
+     "persona": "You distill multi-agent debate into clear decisions, owners, and concrete next steps."},
+)
 
 TEMPLATES: dict[str, dict] = {
     "flat_trio": {
@@ -449,6 +480,8 @@ def _default_state() -> dict:
         "seq": 0,
         "topology": "flat",
         "allow_peer_chat": True,
+        "allow_subagents": DEFAULT_ALLOW_SUBAGENTS,
+        "max_subagents_per_agent": DEFAULT_MAX_SUBAGENTS_PER_AGENT,
         "boss": "helix",
         "sessions": [
             {
@@ -497,6 +530,10 @@ def _load_state(state_dir) -> dict:
     if raw.get("topology") in TOPOLOGIES:
         base["topology"] = raw["topology"]
     base["allow_peer_chat"] = bool(raw.get("allow_peer_chat", True))
+    base["allow_subagents"] = bool(raw.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS))
+    raw_max_sub = raw.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT)
+    if type(raw_max_sub) is int and 0 <= raw_max_sub <= MAX_SUBAGENTS_PER_AGENT_CAP:
+        base["max_subagents_per_agent"] = raw_max_sub
     if isinstance(raw.get("boss"), str) and raw["boss"]:
         base["boss"] = raw["boss"][:32]
     if isinstance(raw.get("sessions"), list) and raw["sessions"]:
@@ -619,16 +656,66 @@ def list_templates() -> list[dict]:
     ]
 
 
+def _validate_max_subagents(value) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"max_subagents_per_agent must be an integer 0..{MAX_SUBAGENTS_PER_AGENT_CAP}")
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"max_subagents_per_agent must be an integer 0..{MAX_SUBAGENTS_PER_AGENT_CAP}")
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_subagents_per_agent must be an integer 0..{MAX_SUBAGENTS_PER_AGENT_CAP}") from exc
+    if limit < 0 or limit > MAX_SUBAGENTS_PER_AGENT_CAP:
+        raise ValueError(f"max_subagents_per_agent must be between 0 and {MAX_SUBAGENTS_PER_AGENT_CAP}")
+    return limit
+
+
+def set_subagent_policy(state_dir, *, allow_subagents: bool | None = None,
+                        max_subagents_per_agent: int | None = None,
+                        actor: str = "operator") -> dict:
+    """Configure whether agents may spawn bounded subagents in flat, hierarchy, or hybrid mode."""
+    validated_max = (
+        _validate_max_subagents(max_subagents_per_agent)
+        if max_subagents_per_agent is not None
+        else None
+    )
+    with _team_lock(state_dir):
+        state = _load_state(state_dir)
+        if allow_subagents is not None:
+            state["allow_subagents"] = bool(allow_subagents)
+        if validated_max is not None:
+            state["max_subagents_per_agent"] = validated_max
+        event = _emit(state_dir, state, "subagent_policy_changed", {
+            "allow_subagents": state["allow_subagents"],
+            "max_subagents_per_agent": state["max_subagents_per_agent"],
+            "max_sessions": MAX_SESSIONS,
+            "actor": str(actor)[:64],
+        })
+    _audit(state_dir, "team_subagent_policy_changed", event["data"])
+    return status(state_dir)
+
+
 def set_topology(state_dir, topology: str, *, allow_peer_chat: bool | None = None,
-                 boss: str | None = None, actor: str = "operator") -> dict:
+                 boss: str | None = None, allow_subagents: bool | None = None,
+                 max_subagents_per_agent: int | None = None,
+                 actor: str = "operator") -> dict:
     """Switch coordination topology between flat, hierarchy, and hybrid without deleting history."""
     if topology not in TOPOLOGIES:
         raise ValueError(f"topology must be one of {TOPOLOGIES}")
+    validated_max = (
+        _validate_max_subagents(max_subagents_per_agent)
+        if max_subagents_per_agent is not None
+        else None
+    )
     with _team_lock(state_dir):
         state = _load_state(state_dir)
         state["topology"] = topology
         if allow_peer_chat is not None:
             state["allow_peer_chat"] = bool(allow_peer_chat)
+        if allow_subagents is not None:
+            state["allow_subagents"] = bool(allow_subagents)
+        if validated_max is not None:
+            state["max_subagents_per_agent"] = validated_max
         if boss is not None:
             boss_name = _validate_name(boss, "boss")
             if _find_session(state, boss_name) is None:
@@ -655,11 +742,19 @@ def set_topology(state_dir, topology: str, *, allow_peer_chat: bool | None = Non
                 if s.get("role") == "peer":
                     s["role"] = "worker"
                 if not s.get("parent") or _find_session(state, s["parent"]) is None:
-                    s["parent"] = state["boss"]
-                    s["tier"] = 1
+                    spawner = s.get("spawned_by")
+                    parent_sess = _find_session(state, spawner) if spawner and spawner != s["name"] else None
+                    if parent_sess is not None and int(parent_sess.get("tier", 0)) < MAX_TIERS:
+                        s["parent"] = parent_sess["name"]
+                        s["tier"] = int(parent_sess.get("tier", 0)) + 1
+                    else:
+                        s["parent"] = state["boss"]
+                        s["tier"] = 1
         event = _emit(state_dir, state, "topology_changed", {
             "topology": topology,
             "allow_peer_chat": state["allow_peer_chat"],
+            "allow_subagents": state["allow_subagents"],
+            "max_subagents_per_agent": state["max_subagents_per_agent"],
             "boss": state["boss"],
             "actor": str(actor)[:64],
         })
@@ -681,6 +776,8 @@ def apply_template(state_dir, template_id: str, *, provision_instances: bool = T
         state["seq"] = prev.get("seq", 0)
         state["topology"] = tpl["topology"]
         state["allow_peer_chat"] = bool(tpl.get("allow_peer_chat", True))
+        state["allow_subagents"] = bool(prev.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS))
+        state["max_subagents_per_agent"] = int(prev.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT))
         state["channels"] = [
             {"name": ch["name"], "topic": ch.get("topic", ""), "created_at": now, "created_by": actor}
             for ch in tpl.get("channels", [])
@@ -730,6 +827,156 @@ def apply_template(state_dir, template_id: str, *, provision_instances: bool = T
     return status(state_dir)
 
 
+def launch_roundtable(state_dir, *, seats: int = 3, topology: str = "flat",
+                      topic: str = "", allow_peer_chat: bool | None = None,
+                      allow_subagents: bool | None = None,
+                      max_subagents_per_agent: int | None = None,
+                      keep_messages: bool = False, provision_instances: bool = True,
+                      actor: str = "operator") -> dict:
+    """Seat N (2..MAX_SESSIONS) distinct agents around a multi-agent roundtable."""
+    if isinstance(seats, bool):
+        raise ValueError(f"seats must be an integer between {MIN_ROUNDTABLE_SEATS} and {MAX_SESSIONS}")
+    try:
+        seat_count = int(seats)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"seats must be an integer between {MIN_ROUNDTABLE_SEATS} and {MAX_SESSIONS}") from exc
+    if isinstance(seats, float) and not seats.is_integer():
+        raise ValueError(f"seats must be an integer between {MIN_ROUNDTABLE_SEATS} and {MAX_SESSIONS}")
+    if seat_count < MIN_ROUNDTABLE_SEATS or seat_count > MAX_SESSIONS:
+        raise ValueError(f"seats must be between {MIN_ROUNDTABLE_SEATS} and {MAX_SESSIONS}")
+    if topology not in TOPOLOGIES:
+        raise ValueError(f"topology must be one of {TOPOLOGIES}")
+    validated_max_sub = (
+        _validate_max_subagents(max_subagents_per_agent)
+        if max_subagents_per_agent is not None
+        else None
+    )
+    raw_topic = str(topic or "").strip()
+    clean_topic = _validate_text(raw_topic, "topic", MAX_TEXT - 80) if raw_topic else ""
+
+    now = round(time.time())
+    rt_topic_meta = (clean_topic[:180] if clean_topic else f"{seat_count}-agent multi-agent conversation table")
+    channels_spec = [
+        {"name": "general", "topic": "Main team coordination room"},
+        {"name": "roundtable", "topic": rt_topic_meta},
+        {"name": "decisions", "topic": "Agreements, votes & next actions"},
+    ]
+    channel_names = [c["name"] for c in channels_spec]
+    peer_chat = (
+        bool(allow_peer_chat)
+        if allow_peer_chat is not None
+        else (topology != "hierarchy")
+    )
+
+    chosen = ROUNDTABLE_SEATS[:seat_count]
+    sessions = []
+    use_leads = topology != "flat" and seat_count >= 6
+    boss_name = chosen[0]["name"]
+    lead_names = [chosen[1]["name"], chosen[2]["name"]] if use_leads else []
+
+    for idx, spec in enumerate(chosen):
+        sname = _validate_name(spec["name"], "session")
+        if topology == "flat":
+            role = "peer"
+            parent = None
+            tier = 0 if idx == 0 else 1
+        elif idx == 0:
+            role = "boss"
+            parent = None
+            tier = 0
+        elif use_leads and idx in (1, 2):
+            role = "lead"
+            parent = boss_name
+            tier = 1
+        elif use_leads:
+            role = "worker"
+            parent = lead_names[(idx - 3) % len(lead_names)]
+            tier = 2
+        else:
+            role = "worker"
+            parent = boss_name
+            tier = 1
+        inst_dir = (_provision_instance_dir(sname, parent=parent, tier=tier, actor=actor)
+                    if provision_instances else None)
+        sessions.append({
+            "name": sname,
+            "role": role,
+            "tier": tier,
+            "parent": parent,
+            "specialty": spec["specialty"][:MAX_SPECIALTY],
+            "persona": spec["persona"][:MAX_PERSONA],
+            "model": None,
+            "status": "idle",
+            "client_kind": "local_llm",
+            "channels": list(channel_names),
+            "current_task_id": None,
+            "turns_completed": 0,
+            "created_at": now,
+            "last_active_at": now,
+            "builtin": False,
+            "instance_state_dir": inst_dir,
+        })
+
+    with _team_lock(state_dir):
+        prev = _load_state(state_dir)
+        state = _default_state()
+        state["seq"] = prev.get("seq", 0)
+        state["topology"] = topology
+        state["allow_peer_chat"] = peer_chat
+        state["allow_subagents"] = (
+            bool(allow_subagents)
+            if allow_subagents is not None
+            else bool(prev.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS))
+        )
+        state["max_subagents_per_agent"] = (
+            validated_max_sub
+            if validated_max_sub is not None
+            else int(prev.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT))
+        )
+        state["channels"] = [
+            {"name": c["name"], "topic": c["topic"], "created_at": now, "created_by": str(actor)[:64]}
+            for c in channels_spec
+        ]
+        state["boss"] = boss_name
+        state["sessions"] = sessions
+        if keep_messages:
+            state["messages"] = prev.get("messages", [])
+        event = _emit(state_dir, state, "roundtable_launched", {
+            "seats": seat_count,
+            "topology": topology,
+            "allow_peer_chat": peer_chat,
+            "topic": clean_topic[:200],
+            "sessions": [s["name"] for s in sessions],
+            "actor": str(actor)[:64],
+        })
+
+    opening_msg = None
+    if clean_topic:
+        posted = post_message(
+            state_dir,
+            from_session=SYSTEM_SENDER,
+            to_session="all",
+            channel="roundtable",
+            kind="broadcast",
+            text=f"Roundtable ({seat_count} agents, {topology}): {clean_topic}",
+        )
+        opening_msg = posted.get("message")
+
+    _sync_company_mode(state_dir, topology)
+    _audit(state_dir, "team_roundtable_launched", event["data"])
+    snap = status(state_dir)
+    snap["roundtable"] = {
+        "seats": seat_count,
+        "topology": topology,
+        "allow_peer_chat": peer_chat,
+        "topic": clean_topic,
+        "channel": "roundtable",
+        "sessions": [s["name"] for s in sessions],
+        "opening_message_id": opening_msg["id"] if isinstance(opening_msg, dict) else None,
+    }
+    return snap
+
+
 # ---------------------------------------------------------------------------
 # Session lifecycle
 # ---------------------------------------------------------------------------
@@ -749,8 +996,9 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
                   parent: str | None = None, tier: int | None = None,
                   specialty: str = "", persona: str = "", model: str | None = None,
                   client_kind: str = "local_llm", channels: list[str] | None = None,
+                  spawned_by: str | None = None,
                   provision_instance: bool = True, actor: str = "operator") -> dict:
-    """Spawn a new named agent session into the team."""
+    """Spawn a new named agent session into the team (enforcing subagent limits atomically)."""
     if client_kind not in CLIENT_KINDS:
         raise ValueError(f"client_kind must be one of {CLIENT_KINDS}")
     now = round(time.time())
@@ -762,11 +1010,37 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
         sname = _auto_session_name(existing) if not name else _validate_name(name, "name")
         if sname in existing:
             raise ValueError(f"session {sname!r} already exists")
+
+        # Determine whether this is an agent-initiated subagent spawn
+        spawner_name: str | None = None
+        if spawned_by is not None and str(spawned_by).strip():
+            spawner_name = _validate_name(spawned_by, "spawned_by")
+        elif isinstance(actor, str) and actor in existing:
+            spawner_name = actor
+        elif actor == "agent":
+            raise ValueError("subagent spawn requires a known parent session")
+
+        spawner_sess = None
+        if spawner_name is not None:
+            spawner_sess = _find_session(state, spawner_name)
+            if spawner_sess is None:
+                raise ValueError(f"spawner session {spawner_name!r} does not exist")
+            if not state.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS):
+                raise ValueError("subagent spawning is disabled; enable Allow Subagents in Team Studio first")
+            max_per = int(state.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT))
+            if max_per <= 0:
+                raise ValueError("max_subagents_per_agent is 0; increase the per-agent subagent limit")
+            owned = sum(1 for s in state["sessions"] if s.get("spawned_by") == spawner_name)
+            if owned >= max_per:
+                raise ValueError(f"@{spawner_name} reached its subagent limit ({owned}/{max_per})")
+
         topology = state["topology"]
         if role is None:
             role = "peer" if topology == "flat" else "worker"
         if role not in ROLES:
             raise ValueError(f"role must be one of {ROLES}")
+        if spawner_name is not None and role == "boss":
+            raise ValueError("agents cannot spawn a new boss session")
         if topology == "flat":
             parent_name = None
             chosen_tier = 1
@@ -776,7 +1050,8 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
                 chosen_tier = 0
                 state["boss"] = sname
             else:
-                parent_name = _validate_name(parent, "parent") if parent else state["boss"]
+                default_parent = spawner_name if spawner_name else state["boss"]
+                parent_name = _validate_name(parent, "parent") if parent else default_parent
                 parent_sess = _find_session(state, parent_name)
                 if parent_sess is None:
                     raise ValueError(f"parent session {parent_name!r} does not exist")
@@ -793,6 +1068,11 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
                 cname = _validate_channel(ch)
                 if cname in known and cname not in valid_channels:
                     valid_channels.append(cname)
+        elif spawner_sess is not None:
+            known = {c["name"] for c in state["channels"]}
+            for ch in spawner_sess.get("channels") or []:
+                if ch in known and ch not in valid_channels:
+                    valid_channels.append(ch)
         inst_dir = (_provision_instance_dir(sname, parent=parent_name, tier=chosen_tier, actor=actor)
                     if provision_instance else None)
         session = {
@@ -800,6 +1080,7 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
             "role": role,
             "tier": chosen_tier,
             "parent": parent_name,
+            "spawned_by": spawner_name,
             "specialty": str(specialty or "").strip()[:MAX_SPECIALTY],
             "persona": str(persona or "").strip()[:MAX_PERSONA],
             "model": (str(model).strip()[:128] if isinstance(model, str) and model.strip() else None),
@@ -815,10 +1096,46 @@ def spawn_session(state_dir, *, name: str | None = None, role: str | None = None
         }
         state["sessions"].append(session)
         event = _emit(state_dir, state, "session_spawned", {
-            "session": dict(session), "actor": str(actor)[:64],
+            "session": dict(session),
+            "spawned_by": spawner_name,
+            "actor": str(actor)[:64],
         })
-    _audit(state_dir, "team_session_spawned", {"name": sname, "role": role, "parent": parent_name, "actor": actor})
+    _audit(state_dir, "team_session_spawned", {
+        "name": sname, "role": role, "parent": parent_name,
+        "spawned_by": spawner_name, "actor": actor,
+    })
     return {"session": session, "seq": event["seq"]}
+
+
+def spawn_subagent(state_dir, *, parent_session: str, name: str | None = None,
+                   specialty: str = "", persona: str = "", model: str | None = None,
+                   task_title: str = "", task_description: str = "",
+                   provision_instance: bool = True) -> dict:
+    """Spawn a bounded subagent owned by `parent_session` (works in flat, hierarchy, and hybrid modes)."""
+    owner = _validate_name(parent_session, "parent_session")
+    res = spawn_session(
+        state_dir,
+        name=name,
+        parent=owner,
+        specialty=specialty or f"Subagent helper for @{owner}",
+        persona=persona,
+        model=model,
+        spawned_by=owner,
+        provision_instance=provision_instance,
+        actor=owner,
+    )
+    created_task = None
+    clean_task = str(task_title or "").strip()
+    if clean_task:
+        delegated = delegate_task(
+            state_dir,
+            from_session=owner,
+            to_session=res["session"]["name"],
+            title=clean_task,
+            description=str(task_description or ""),
+        )
+        created_task = delegated.get("task")
+    return {"session": res["session"], "spawned_by": owner, "task": created_task, "seq": res["seq"]}
 
 
 def join_session(state_dir, *, name: str, role: str | None = None, parent: str | None = None,
@@ -2219,6 +2536,10 @@ def org_graph(state_dir) -> dict:
     return {
         "topology": state["topology"],
         "allow_peer_chat": state["allow_peer_chat"],
+        "allow_subagents": bool(state.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS)),
+        "max_subagents_per_agent": int(state.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT)),
+        "max_subagents_cap": MAX_SUBAGENTS_PER_AGENT_CAP,
+        "max_sessions": MAX_SESSIONS,
         "boss": state["boss"],
         "roots": roots,
         "edges": edges,
@@ -2230,8 +2551,14 @@ def status(state_dir) -> dict:
     state = _load_state(state_dir)
     now = round(time.time())
     sessions = []
+    subagent_counts: dict[str, int] = {}
+    for s in state["sessions"]:
+        owner = s.get("spawned_by")
+        if owner:
+            subagent_counts[owner] = subagent_counts.get(owner, 0) + 1
     for s in state["sessions"]:
         item = dict(s)
+        item["subagent_count"] = subagent_counts.get(item["name"], 0)
         item["unread"] = sum(
             1 for m in state["messages"]
             if item["name"] not in (m.get("read_by") or [])
@@ -2253,6 +2580,10 @@ def status(state_dir) -> dict:
         "seq": state["seq"],
         "topology": state["topology"],
         "allow_peer_chat": state["allow_peer_chat"],
+        "allow_subagents": bool(state.get("allow_subagents", DEFAULT_ALLOW_SUBAGENTS)),
+        "max_subagents_per_agent": int(state.get("max_subagents_per_agent", DEFAULT_MAX_SUBAGENTS_PER_AGENT)),
+        "max_subagents_cap": MAX_SUBAGENTS_PER_AGENT_CAP,
+        "max_sessions": MAX_SESSIONS,
         "boss": state["boss"],
         "sessions": sessions,
         "session_count": len(sessions),

@@ -79,6 +79,25 @@ header.topbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10
 .actions{display:flex;flex-wrap:wrap;gap:4px;margin-top:7px}
 .mission-box{padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .mission-box input{flex:1;min-width:220px}
+.persist-btn{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;font:600 12px/1 var(--f-ui);border-radius:999px;background:var(--panel-2);border:1px solid var(--line-2);color:var(--muted)}
+.persist-btn:hover{border-color:var(--green);color:var(--ink)}
+.persist-btn.on{background:var(--green-bg);border-color:var(--green);color:var(--green)}
+.subagent-bar{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)}
+.subagent-bar.on{border-color:var(--purple);background:var(--purple-bg)}
+.subagent-bar select{padding:2px 6px;font-size:12px}
+.pill.subagent{background:var(--purple-bg);color:var(--purple);border-color:transparent}
+.roundtable-box{padding:10px 14px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
+.rt-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rt-title{font:700 12px/1 var(--f-mono);text-transform:uppercase;letter-spacing:.05em;color:var(--accent);background:var(--accent-bg);padding:4px 8px;border-radius:999px}
+.rt-seats{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.rt-lbl{font-size:12px;color:var(--muted)}
+.rt-range{width:96px;padding:0;border:none;background:transparent;accent-color:var(--accent);cursor:pointer}
+.rt-num{width:56px;padding:4px 6px;font:600 12px/1 var(--f-mono);text-align:center}
+.rt-quick{display:inline-flex;gap:3px}
+.rt-chip{padding:3px 7px;font:600 11px/1 var(--f-mono);border-radius:999px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted)}
+.rt-chip.active{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
+.rt-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.rt-row input{flex:1;min-width:200px}
 .chan-bar{display:flex;align-items:center;gap:6px;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto}
 .chan-pill{padding:4px 10px;border-radius:999px;font:500 12px/1 var(--f-mono);background:var(--panel-2);border:1px solid var(--line);color:var(--muted);white-space:nowrap}
 .chan-pill.active{background:var(--accent-bg);border-color:var(--accent);color:var(--accent)}
@@ -126,18 +145,29 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
       <span id="liveBadge" class="live-pill off"><span class="dot"></span><span id="liveText">Connecting</span></span>
     </div>
     <div class="seg" id="topoSeg" role="group" aria-label="Coordination topology">
-      <button type="button" data-topo="flat">Flat Peers</button>
-      <button type="button" data-topo="hierarchy">Hierarchy</button>
-      <button type="button" data-topo="hybrid">Hybrid</button>
+      <button type="button" data-topo="flat">Flat Roundtable</button>
+      <button type="button" data-topo="hierarchy">Hierarchy Delegation</button>
+      <button type="button" data-topo="hybrid">Hybrid Squad</button>
     </div>
     <label class="chk" id="strictWrap" hidden><input type="checkbox" id="strictChk"><span>Strict chain</span></label>
+    <div class="subagent-bar" id="subagentBar" title="Allow agents to spawn their own bounded subagents in both Flat and Hierarchy modes">
+      <label class="chk"><input type="checkbox" id="allowSubagentsChk"><span>Allow Subagents</span></label>
+      <select id="maxSubagentsSel" aria-label="Max subagents per agent">
+        <option value="0">0 / agent</option>
+        <option value="1">1 / agent</option>
+        <option value="2" selected>2 / agent</option>
+        <option value="3">3 / agent</option>
+        <option value="4">4 / agent</option>
+        <option value="5">5 / agent</option>
+      </select>
+    </div>
     <div class="bar-group">
       <select id="tplSelect" aria-label="Team template"></select>
       <button type="button" id="tplApplyBtn" class="sm">Apply Preset</button>
     </div>
     <div class="spacer"></div>
     <div class="bar-group">
-      <button type="button" id="runnerBtn" class="sm">Start Auto-Runner</button>
+      <button type="button" id="runnerBtn" class="persist-btn" aria-pressed="false" title="Keep agents conversing and reacting persistently in the background until stopped"><span class="dot"></span><span id="runnerLabel">Persistent Mode: OFF</span></button>
       <button type="button" id="stepBtn" class="sm">Step Once</button>
       <button type="button" id="refreshBtn" class="sm ghost">Refresh</button>
     </div>
@@ -175,8 +205,35 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
     </section>
 
     <section class="col col-comms">
+      <form id="roundtableForm" class="roundtable-box">
+        <div class="rt-head">
+          <span class="rt-title">Multi-Agent Roundtable</span>
+          <div class="rt-seats">
+            <label class="rt-lbl" for="rtSeatsRange">Agents at table</label>
+            <input id="rtSeatsRange" class="rt-range" type="range" min="2" max="12" step="1" value="3" aria-label="Number of agents at the table">
+            <input id="rtSeatsNum" class="rt-num" type="number" min="2" max="12" step="1" value="3" aria-label="Exact number of agents at the table">
+            <div class="rt-quick" id="rtQuickPicks" role="group" aria-label="Quick seat counts">
+              <button type="button" class="rt-chip" data-seats="2">2</button>
+              <button type="button" class="rt-chip active" data-seats="3">3</button>
+              <button type="button" class="rt-chip" data-seats="5">5</button>
+              <button type="button" class="rt-chip" data-seats="8">8</button>
+              <button type="button" class="rt-chip" data-seats="12">12</button>
+            </div>
+          </div>
+          <select id="rtTopo" aria-label="Roundtable topology">
+            <option value="flat">Flat Roundtable (equal peers)</option>
+            <option value="hierarchy">Hierarchy Delegation (boss -> leads -> workers)</option>
+            <option value="hybrid">Hybrid Squad (tree + peer chat)</option>
+          </select>
+          <label class="chk" title="Start persistent reactive mode immediately after seating the table"><input type="checkbox" id="rtPersistent" checked><span>Persistent Mode</span></label>
+        </div>
+        <div class="rt-row">
+          <input id="rtTopic" placeholder="Roundtable conversation topic or question for all seated agents (optional)...">
+          <button type="submit" id="rtLaunchBtn" class="primary sm">Seat 3 Agents</button>
+        </div>
+      </form>
       <form id="missionForm" class="mission-box">
-        <input id="missionGoal" placeholder="Launch a multi-agent team mission (flat peer collaboration or boss delegation)...">
+        <input id="missionGoal" placeholder="Run a bounded multi-turn team mission (flat peer collaboration or boss delegation)...">
         <button type="submit" id="missionBtn" class="primary">Run Mission</button>
       </form>
       <div class="chan-bar" id="chanBar"></div>
@@ -346,6 +403,18 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
     strictWrap.hidden = topo !== 'hierarchy';
     strictChk.checked = !snap.allow_peer_chat;
 
+    const allowSub = Boolean(snap.allow_subagents);
+    const maxSub = Number.isInteger(snap.max_subagents_per_agent) ? snap.max_subagents_per_agent : 2;
+    const subBar = document.getElementById('subagentBar');
+    const subChk = document.getElementById('allowSubagentsChk');
+    const subSel = document.getElementById('maxSubagentsSel');
+    if (subBar) subBar.classList.toggle('on', allowSub);
+    if (subChk) subChk.checked = allowSub;
+    if (subSel) {
+      subSel.value = String(Math.min(5, Math.max(0, maxSub)));
+      subSel.disabled = !allowSub;
+    }
+
     const tplSelect = document.getElementById('tplSelect');
     const templates = Array.isArray(snap.templates) ? snap.templates : [];
     if (tplSelect.options.length !== templates.length) {
@@ -358,17 +427,26 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
       }
     }
     const runner = snap.runner || {};
+    const running = Boolean(runner.running);
     const rbtn = document.getElementById('runnerBtn');
-    rbtn.textContent = runner.running ? 'Stop Auto-Runner' : 'Start Auto-Runner';
-    rbtn.classList.toggle('primary', Boolean(runner.running));
+    const rlbl = document.getElementById('runnerLabel');
+    rbtn.classList.toggle('on', running);
+    rbtn.setAttribute('aria-pressed', running ? 'true' : 'false');
+    if (rlbl) {
+      const cycles = Number(runner.cycles || 0);
+      rlbl.textContent = running
+        ? ('Persistent Mode: ON' + (cycles > 0 ? ' · ' + cycles : ''))
+        : 'Persistent Mode: OFF';
+    }
   }
 
-  function buildSessionCard(s, depth) {
+  function buildSessionCard(s, depth, snap) {
     const card = el('div', null, 'card tree-node');
     if (depth > 0) card.style.marginLeft = Math.min(depth * 14, 42) + 'px';
     const top = el('div', null, 'sess-top');
     top.append(el('span', '@' + s.name, 'sess-name'));
     top.append(el('span', s.role || 'peer', 'pill ' + (s.role || 'peer')));
+    if (s.spawned_by) top.append(el('span', 'subagent of @' + s.spawned_by, 'pill subagent'));
     top.append(el('span', s.status || 'idle', 'pill ' + (s.status || 'idle')));
     if (s.unread > 0) top.append(el('span', s.unread + ' unread', 'pill unread'));
     card.append(top);
@@ -378,6 +456,10 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
     if (s.parent) bits.push('reports to @' + s.parent);
     if (s.model) bits.push('model: ' + s.model);
     if (s.client_kind === 'external_ide') bits.push('IDE/MCP');
+    const allowSub = Boolean(snap?.allow_subagents);
+    const maxSub = Number.isInteger(snap?.max_subagents_per_agent) ? snap.max_subagents_per_agent : 2;
+    const ownedSub = Number(s.subagent_count || 0);
+    if (allowSub) bits.push('subagents: ' + ownedSub + '/' + maxSub);
     bits.push((s.turns_completed || 0) + ' turns');
     card.append(el('div', bits.join(' · '), 'meta'));
 
@@ -402,6 +484,30 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
     logBtn.type = 'button';
     logBtn.onclick = () => openTranscript(s.name);
     acts.append(dmBtn, prBtn, logBtn);
+    if (allowSub) {
+      const totalSessions = Number(snap?.session_count || (snap?.sessions || []).length);
+      const maxSessions = Number(snap?.max_sessions || 12);
+      const subBtn = el('button', '+ Subagent', 'sm');
+      subBtn.type = 'button';
+      subBtn.disabled = maxSub <= 0 || ownedSub >= maxSub || totalSessions >= maxSessions;
+      subBtn.title = subBtn.disabled
+        ? 'Subagent limit reached (' + ownedSub + '/' + maxSub + ' per agent, ' + totalSessions + '/' + maxSessions + ' total)'
+        : 'Spawn a bounded subagent owned by @' + s.name;
+      subBtn.onclick = async () => {
+        const spec = window.prompt('Specialty for @' + s.name + '\'s subagent (optional):', '');
+        if (spec === null) return;
+        try {
+          const res = await apiPost({
+            op: 'spawn_subagent',
+            parent_session: s.name,
+            specialty: spec.trim(),
+          });
+          notify('Spawned subagent @' + res.session.name + ' under @' + s.name);
+          await refresh();
+        } catch (err) { notify(err.message, true); }
+      };
+      acts.append(subBtn);
+    }
     if (!s.builtin) {
       const rmBtn = el('button', 'Remove', 'sm danger');
       rmBtn.type = 'button';
@@ -420,12 +526,16 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
 
   function renderRoster(snap) {
     const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+    const maxSeats = Number(snap.max_sessions || 12);
+    const modeLabel = snap.topology === 'flat'
+      ? 'Flat Roundtable'
+      : (snap.topology === 'hierarchy' ? 'Hierarchy Tree' : 'Hybrid Squad');
     document.getElementById('rosterTitle').textContent =
-      (snap.topology === 'flat' ? 'Peer Mesh' : 'Org Tree') + ' (' + sessions.length + ')';
+      modeLabel + ' (' + sessions.length + '/' + maxSeats + ')';
     const list = document.getElementById('rosterList');
     list.replaceChildren();
     if (snap.topology === 'flat') {
-      for (const s of sessions) list.append(buildSessionCard(s, 0));
+      for (const s of sessions) list.append(buildSessionCard(s, 0, snap));
     } else {
       const byName = new Map(sessions.map(s => [s.name, s]));
       const children = new Map();
@@ -439,7 +549,7 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
         }
       }
       const walk = (node, depth) => {
-        list.append(buildSessionCard(node, depth));
+        list.append(buildSessionCard(node, depth, snap));
         for (const child of (children.get(node.name) || [])) walk(child, depth + 1);
       };
       for (const r of roots) walk(r, 0);
@@ -901,6 +1011,24 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
       renderAll(snap);
     } catch (err) { notify(err.message, true); }
   };
+  async function updateSubagentPolicy() {
+    const allow = Boolean(document.getElementById('allowSubagentsChk').checked);
+    const maxPer = parseInt(document.getElementById('maxSubagentsSel').value, 10);
+    try {
+      const snap = await apiPost({
+        op: 'set_subagent_policy',
+        allow_subagents: allow,
+        max_subagents_per_agent: Number.isFinite(maxPer) ? maxPer : 2,
+      });
+      renderAll(snap);
+      notify(allow ? ('Subagents enabled (up to ' + snap.max_subagents_per_agent + '/agent)') : 'Subagent spawning disabled');
+    } catch (err) {
+      notify(err.message, true);
+      await refresh();
+    }
+  }
+  document.getElementById('allowSubagentsChk').onchange = updateSubagentPolicy;
+  document.getElementById('maxSubagentsSel').onchange = updateSubagentPolicy;
   document.getElementById('tplApplyBtn').onclick = async () => {
     const id = document.getElementById('tplSelect').value;
     if (!id) return;
@@ -915,8 +1043,72 @@ body.embedded .brand-title,body.embedded .back-link{display:none}
     try {
       await apiPost({op: running ? 'stop_runner' : 'start_runner'});
       await refresh();
-      notify(running ? 'Auto-runner stopped' : 'Auto-runner started');
+      notify(running ? 'Persistent Mode OFF' : 'Persistent Mode ON — agents will keep collaborating reactively');
     } catch (err) { notify(err.message, true); }
+  };
+
+  function syncRoundtableSeats(rawVal) {
+    const parsed = parseInt(String(rawVal || '3'), 10);
+    const n = Number.isFinite(parsed) ? Math.min(12, Math.max(2, parsed)) : 3;
+    document.getElementById('rtSeatsRange').value = String(n);
+    document.getElementById('rtSeatsNum').value = String(n);
+    document.getElementById('rtLaunchBtn').textContent = 'Seat ' + n + ' Agents';
+    for (const chip of document.querySelectorAll('#rtQuickPicks .rt-chip')) {
+      chip.classList.toggle('active', Number(chip.dataset.seats) === n);
+    }
+    return n;
+  }
+  document.getElementById('rtSeatsRange').oninput = (ev) => syncRoundtableSeats(ev.target.value);
+  document.getElementById('rtSeatsNum').onchange = (ev) => syncRoundtableSeats(ev.target.value);
+  document.getElementById('rtSeatsNum').oninput = (ev) => {
+    const raw = ev.target.value;
+    if (raw === '') return;
+    const parsed = parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 12) syncRoundtableSeats(parsed);
+  };
+  for (const chip of document.querySelectorAll('#rtQuickPicks .rt-chip')) {
+    chip.onclick = () => syncRoundtableSeats(chip.dataset.seats);
+  }
+  document.getElementById('roundtableForm').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const seats = syncRoundtableSeats(document.getElementById('rtSeatsNum').value);
+    const topology = document.getElementById('rtTopo').value || 'flat';
+    const topicEl = document.getElementById('rtTopic');
+    const topic = topicEl.value.trim();
+    const startPersistent = Boolean(document.getElementById('rtPersistent').checked);
+    const btn = document.getElementById('rtLaunchBtn');
+    btn.disabled = true;
+    btn.textContent = 'Seating ' + seats + '...';
+    const parsedMaxSub = parseInt(document.getElementById('maxSubagentsSel').value, 10);
+    try {
+      const res = await apiPost({
+        op: 'launch_roundtable',
+        seats,
+        topology,
+        topic,
+        allow_subagents: Boolean(document.getElementById('allowSubagentsChk').checked),
+        max_subagents_per_agent: Number.isFinite(parsedMaxSub) ? parsedMaxSub : 2,
+        start_persistent: startPersistent,
+      });
+      topicEl.value = '';
+      state.activeChannel = 'roundtable';
+      state.dmFilter = null;
+      renderAll(res);
+      const msgTo = document.getElementById('msgTo');
+      if ([...msgTo.options].some(o => o.value === '#roundtable')) msgTo.value = '#roundtable';
+      notify(
+        'Seated ' + seats + ' agents around #roundtable' +
+        (startPersistent ? ' (Persistent Mode ON)' : '')
+      );
+      if (topic && startPersistent) {
+        apiPost({op: 'step'}).then(() => refresh()).catch((err) => notify('Roundtable turn: ' + err.message, true));
+      }
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      btn.disabled = false;
+      syncRoundtableSeats(document.getElementById('rtSeatsNum').value);
+    }
   };
   document.getElementById('stepBtn').onclick = async () => {
     try {

@@ -685,6 +685,44 @@ class TeamApiAndUiTests(TeamTestCase):
         self.assertNotIn("<script src", html.lower())
         self.assertNotIn("<link ", html.lower())
         self.assertIn("__TOKEN__", html)
+        # Roundtable N-seat launcher & prominent Persistent Mode toggle contracts
+        for token in (
+            'id="roundtableForm"',
+            'id="rtSeatsRange"',
+            'id="rtSeatsNum"',
+            'id="rtTopo"',
+            'id="rtPersistent"',
+            'id="rtTopic"',
+            'id="rtLaunchBtn"',
+            'id="runnerBtn"',
+            'id="runnerLabel"',
+            "Persistent Mode: OFF",
+            "launch_roundtable",
+            'id="allowSubagentsChk"',
+            'id="maxSubagentsSel"',
+            "set_subagent_policy",
+            "spawn_subagent",
+            "Flat Roundtable",
+            "Hierarchy Delegation",
+            ':root[data-theme="light"]',
+            "body.embedded",
+        ):
+            self.assertIn(token, html)
+        # Verify inline JS parses cleanly with node --check when node is available
+        match = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+        self.assertIsNotNone(match)
+        js_src = match.group(1).replace("__TOKEN__", '"test-token"')
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tmp:
+                tmp.write(js_src)
+                js_path = tmp.name
+            try:
+                proc = subprocess.run(["node", "--check", js_path], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            finally:
+                os.unlink(js_path)
+        except FileNotFoundError:
+            pass
 
     def test_service_app_team_routes_and_sse_mount(self):
         from qwen_learning.service import ServiceApp
@@ -891,6 +929,253 @@ class TeamApiAndUiTests(TeamTestCase):
         self.assertEqual(feed["count"], 2)
         self.assertEqual([m["from"] for m in feed["messages"]], ["win-alpha", "win-beta"])
         self.assertEqual([m["kind"] for m in feed["messages"]], ["handoff", "status"])
+
+    def test_roundtable_dynamic_n_seats_topologies_and_validation(self):
+        # 2-seat flat roundtable (minimum)
+        r2 = team.launch_roundtable(
+            self.state, seats=2, topology="flat", provision_instances=False,
+        )
+        self.assertEqual(r2["topology"], "flat")
+        self.assertTrue(r2["allow_peer_chat"])
+        self.assertEqual(r2["session_count"], 2)
+        self.assertEqual([s["name"] for s in r2["sessions"]], ["facilitator", "architect"])
+        self.assertTrue(all(s["role"] == "peer" and s["parent"] is None for s in r2["sessions"]))
+        self.assertIn("roundtable", [c["name"] for c in r2["channels"]])
+
+        # 5-seat flat roundtable with opening topic broadcast
+        r5 = team.launch_roundtable(
+            self.state, seats=5, topology="flat",
+            topic="Compare SQLite vs DuckDB for local telemetry",
+            provision_instances=False,
+        )
+        self.assertEqual(r5["session_count"], 5)
+        self.assertEqual(r5["roundtable"]["seats"], 5)
+        self.assertEqual(r5["roundtable"]["channel"], "roundtable")
+        self.assertIsNotNone(r5["roundtable"]["opening_message_id"])
+        rt_msgs = team.read_feed(self.state, channel="roundtable", limit=10)
+        self.assertEqual(len(rt_msgs), 1)
+        self.assertEqual(rt_msgs[0]["to"], "all")
+        self.assertEqual(len(rt_msgs[0]["notify"]), 5)
+        self.assertIn("Compare SQLite vs DuckDB", rt_msgs[0]["text"])
+
+        # 7-seat hierarchy roundtable creates 1 boss, 2 leads, and 4 workers under the leads
+        r7 = team.launch_roundtable(
+            self.state, seats=7, topology="hierarchy", provision_instances=False,
+        )
+        self.assertEqual(r7["topology"], "hierarchy")
+        self.assertFalse(r7["allow_peer_chat"])
+        roles = [s["role"] for s in r7["sessions"]]
+        self.assertEqual(roles.count("boss"), 1)
+        self.assertEqual(roles.count("lead"), 2)
+        self.assertEqual(roles.count("worker"), 4)
+        lead_names = {s["name"] for s in r7["sessions"] if s["role"] == "lead"}
+        for s in r7["sessions"]:
+            if s["role"] == "worker":
+                self.assertIn(s["parent"], lead_names)
+
+        # 12-seat hybrid roundtable (maximum) keeps peer chat enabled and all names unique
+        r12 = team.launch_roundtable(
+            self.state, seats=12, topology="hybrid", topic="Full 12-seat architecture review",
+            provision_instances=False,
+        )
+        self.assertEqual(r12["session_count"], 12)
+        self.assertTrue(r12["allow_peer_chat"])
+        names12 = [s["name"] for s in r12["sessions"]]
+        self.assertEqual(len(set(names12)), 12)
+
+        # Validation rejects out-of-range, non-integer, boolean, bad topology, and HTML-like topics
+        for bad_kwargs in (
+            {"seats": 1},
+            {"seats": 13},
+            {"seats": True},
+            {"seats": 3.5},
+            {"seats": "abc"},
+            {"seats": 4, "topology": "mesh"},
+            {"seats": 3, "topic": "<script>alert(1)</script>"},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    team.launch_roundtable(self.state, provision_instances=False, **bad_kwargs)
+
+    def test_team_api_launch_roundtable_and_persistent_mode_toggle(self):
+        client = ScriptedClient(lambda _m, _c: {"content": "I have joined the roundtable and agree on next steps."})
+        factory = lambda *_a, **_kw: client
+        try:
+            # Non-operator cannot launch a roundtable
+            code403, _err = team_api.handle_team_post(
+                self.state,
+                {"op": "launch_roundtable", "seats": 4, "topology": "flat"},
+                actor="alice", is_operator=False, client_factory=factory,
+            )
+            self.assertEqual(code403, 403)
+
+            # Operator launches 4-seat roundtable with topic + start_persistent=True + run_now=True
+            code, res = team_api.handle_team_post(
+                self.state,
+                {
+                    "op": "launch_roundtable",
+                    "seats": 4,
+                    "topology": "flat",
+                    "topic": "Plan the multi-window desktop rollout",
+                    "start_persistent": True,
+                    "run_now": True,
+                    "parallel": False,
+                },
+                actor="operator", is_operator=True, client_factory=factory,
+            )
+            self.assertEqual(code, 200, res)
+            self.assertEqual(res["session_count"], 4)
+            self.assertEqual(res["roundtable"]["seats"], 4)
+            self.assertTrue(res["runner"]["running"])
+            self.assertEqual(res["step"]["acted"], 4)
+
+            # Stopping Persistent Mode via API cleanly flips runner.running to False
+            code_stop, stopped = team_api.handle_team_post(
+                self.state, {"op": "stop_runner"},
+                actor="operator", is_operator=True, client_factory=factory,
+            )
+            self.assertEqual(code_stop, 200)
+            self.assertFalse(stopped["running"])
+        finally:
+            team_api.handle_team_post(
+                self.state, {"op": "stop_runner"},
+                actor="operator", is_operator=True, client_factory=factory,
+            )
+
+    def test_subagent_spawning_policy_and_limits_in_flat_and_hierarchy_modes(self):
+        # 1. Default policy disables agent-initiated subagent spawning
+        snap = team.launch_roundtable(self.state, seats=3, topology="flat", provision_instances=False)
+        self.assertFalse(snap["allow_subagents"])
+        self.assertEqual(snap["max_subagents_per_agent"], team.DEFAULT_MAX_SUBAGENTS_PER_AGENT)
+        self.assertEqual(snap["max_sessions"], team.MAX_SESSIONS)
+        with self.assertRaisesRegex(ValueError, "subagent spawning is disabled"):
+            team.spawn_subagent(self.state, parent_session="architect", name="sub-a1", provision_instance=False)
+        with self.assertRaisesRegex(ValueError, "subagent spawning is disabled"):
+            team.spawn_session(self.state, name="sub-a1", actor="architect", provision_instance=False)
+
+        # 2. Flat mode: enable subagents (max 2/agent) and enforce per-agent limits atomically
+        pol = team.set_subagent_policy(self.state, allow_subagents=True, max_subagents_per_agent=2)
+        self.assertTrue(pol["allow_subagents"])
+        self.assertEqual(pol["max_subagents_per_agent"], 2)
+
+        s1 = team.spawn_subagent(
+            self.state, parent_session="architect", name="sub-a1",
+            specialty="Schema helper", provision_instance=False,
+        )
+        self.assertEqual(s1["session"]["role"], "peer")
+        self.assertEqual(s1["session"]["spawned_by"], "architect")
+        self.assertIn("roundtable", s1["session"]["channels"])
+
+        # Agent calling spawn_session directly (like harness_team_session) also enforces quota
+        s2 = team.spawn_session(
+            self.state, name="sub-a2", specialty="API helper",
+            actor="architect", provision_instance=False,
+        )
+        self.assertEqual(s2["session"]["spawned_by"], "architect")
+
+        # 3rd subagent by @architect is atomically refused (2/2 limit)
+        with self.assertRaisesRegex(ValueError, "subagent limit"):
+            team.spawn_subagent(self.state, parent_session="architect", name="sub-a3", provision_instance=False)
+
+        # Sibling @builder still has its own independent 2-subagent budget
+        sb1 = team.spawn_subagent(self.state, parent_session="builder", name="sub-b1", provision_instance=False)
+        self.assertEqual(sb1["session"]["spawned_by"], "builder")
+
+        # Removing one subagent frees a slot for @architect
+        team.remove_session(self.state, "sub-a1")
+        s3 = team.spawn_subagent(self.state, parent_session="architect", name="sub-a3", provision_instance=False)
+        self.assertEqual(s3["session"]["name"], "sub-a3")
+
+        # Switching flat -> hierarchy preserves spawned_by parent linkage
+        h_snap = team.set_topology(self.state, "hierarchy")
+        by_name = {s["name"]: s for s in h_snap["sessions"]}
+        self.assertEqual(by_name["sub-a2"]["parent"], "architect")
+        self.assertEqual(by_name["architect"]["subagent_count"], 2)
+
+        # 3. Hierarchy mode: boss and workers can spawn bounded subagents + delegate initial task
+        team.launch_roundtable(
+            self.state, seats=3, topology="hierarchy",
+            allow_subagents=True, max_subagents_per_agent=2, provision_instances=False,
+        )
+        hb = team.spawn_subagent(
+            self.state, parent_session="facilitator", name="sub-boss1",
+            task_title="Audit latency budget", provision_instance=False,
+        )
+        self.assertEqual(hb["session"]["role"], "worker")
+        self.assertEqual(hb["session"]["parent"], "facilitator")
+        self.assertEqual(hb["session"]["tier"], 1)
+        self.assertIsNotNone(hb["task"])
+        self.assertEqual(hb["task"]["assignee"], "sub-boss1")
+
+        # Worker (tier 1) spawns tier-2 subagent under itself
+        hw = team.spawn_subagent(
+            self.state, parent_session="architect", name="sub-w1", provision_instance=False,
+        )
+        self.assertEqual(hw["session"]["parent"], "architect")
+        self.assertEqual(hw["session"]["tier"], 2)
+
+        # Agents cannot escalate role to boss
+        with self.assertRaisesRegex(ValueError, "boss"):
+            team.spawn_session(
+                self.state, name="rogue-boss", role="boss",
+                actor="architect", provision_instance=False,
+            )
+
+        # max_subagents_per_agent == 0 refuses spawning even if allow_subagents=True
+        team.set_subagent_policy(self.state, allow_subagents=True, max_subagents_per_agent=0)
+        with self.assertRaisesRegex(ValueError, "max_subagents_per_agent is 0"):
+            team.spawn_subagent(self.state, parent_session="builder", name="sub-zero", provision_instance=False)
+
+        # Invalid max_subagents_per_agent values rejected
+        for bad in (-1, team.MAX_SUBAGENTS_PER_AGENT_CAP + 1, True, 1.5, "two"):
+            with self.subTest(bad_max_subagents=bad):
+                with self.assertRaises(ValueError):
+                    team.set_subagent_policy(self.state, max_subagents_per_agent=bad)
+
+        # 4. Hard total-session cap (MAX_SESSIONS=12) overrides generous per-agent limit
+        team.launch_roundtable(
+            self.state, seats=11, topology="flat",
+            allow_subagents=True, max_subagents_per_agent=5, provision_instances=False,
+        )
+        team.spawn_subagent(self.state, parent_session="facilitator", name="seat-12", provision_instance=False)
+        with self.assertRaisesRegex(ValueError, "team is full"):
+            team.spawn_subagent(self.state, parent_session="facilitator", name="seat-13", provision_instance=False)
+
+        # 5. API policy + spawn_subagent endpoints + member role gating
+        code403, _ = team_api.handle_team_post(
+            self.state, {"op": "set_subagent_policy", "allow_subagents": False},
+            actor="alice", is_operator=False,
+        )
+        self.assertEqual(code403, 403)
+        code403_sp, _ = team_api.handle_team_post(
+            self.state, {"op": "spawn_subagent", "parent_session": "facilitator"},
+            actor="alice", is_operator=False,
+        )
+        self.assertEqual(code403_sp, 403)
+
+        team.launch_roundtable(self.state, seats=3, topology="flat", provision_instances=False)
+        code_pol, res_pol = team_api.handle_team_post(
+            self.state, {"op": "set_subagent_policy", "allow_subagents": True, "max_subagents_per_agent": 1},
+            actor="operator", is_operator=True,
+        )
+        self.assertEqual(code_pol, 200)
+        self.assertTrue(res_pol["allow_subagents"])
+        self.assertEqual(res_pol["max_subagents_per_agent"], 1)
+        self.assertIn("runner", res_pol)
+
+        code_sp1, res_sp1 = team_api.handle_team_post(
+            self.state, {"op": "spawn_subagent", "parent_session": "facilitator", "name": "api-sub1"},
+            actor="operator", is_operator=True,
+        )
+        self.assertEqual(code_sp1, 200)
+        self.assertEqual(res_sp1["session"]["spawned_by"], "facilitator")
+
+        code_sp2, err_sp2 = team_api.handle_team_post(
+            self.state, {"op": "spawn_subagent", "parent_session": "facilitator", "name": "api-sub2"},
+            actor="operator", is_operator=True,
+        )
+        self.assertEqual(code_sp2, 400)
+        self.assertIn("subagent limit", err_sp2["error"])
 
 
 if __name__ == "__main__":

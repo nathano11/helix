@@ -38,6 +38,8 @@ TEAM_POST_KEYS = frozenset({
     "resource", "session", "ttl_seconds", "force",
     "proposal_id", "options", "choice", "rationale",
     "goal", "mode", "max_rounds", "max_total_turns", "parallel", "only", "limit",
+    "seats", "start_persistent", "run_now",
+    "allow_subagents", "max_subagents_per_agent", "parent_session", "task_title",
 })
 
 READ_ONLY_OPS = frozenset({"status", "templates", "transcript", "runner_status"})
@@ -119,17 +121,54 @@ def handle_team_post(state_dir, payload: dict, *, actor: str = "operator",
         if op == "templates":
             return 200, {"ok": True, "templates": team.list_templates()}
         if op == "set_mode":
-            return 200, team.set_topology(
+            res = team.set_topology(
                 state, str(payload.get("topology", "flat")),
                 allow_peer_chat=payload.get("allow_peer_chat"),
-                boss=payload.get("boss"), actor=actor,
+                boss=payload.get("boss"),
+                allow_subagents=payload.get("allow_subagents"),
+                max_subagents_per_agent=payload.get("max_subagents_per_agent"),
+                actor=actor,
             )
+            res["runner"] = team_runner.get_orchestrator(state, client_factory=client_factory).runner_status()
+            return 200, res
+        if op == "set_subagent_policy":
+            res = team.set_subagent_policy(
+                state,
+                allow_subagents=payload.get("allow_subagents"),
+                max_subagents_per_agent=payload.get("max_subagents_per_agent"),
+                actor=actor,
+            )
+            res["runner"] = team_runner.get_orchestrator(state, client_factory=client_factory).runner_status()
+            return 200, res
         if op == "apply_template":
-            return 200, team.apply_template(
+            res = team.apply_template(
                 state, str(payload.get("template_id", "")),
                 keep_messages=bool(payload.get("keep_messages", False)),
                 actor=actor,
             )
+            res["runner"] = team_runner.get_orchestrator(state, client_factory=client_factory).runner_status()
+            return 200, res
+        if op == "launch_roundtable":
+            topic = str(payload.get("topic") or payload.get("goal") or "")
+            res = team.launch_roundtable(
+                state,
+                seats=payload.get("seats", 3),
+                topology=str(payload.get("topology") or "flat"),
+                topic=topic,
+                allow_peer_chat=payload.get("allow_peer_chat"),
+                allow_subagents=payload.get("allow_subagents"),
+                max_subagents_per_agent=payload.get("max_subagents_per_agent"),
+                keep_messages=bool(payload.get("keep_messages", False)),
+                actor=actor,
+            )
+            orch = team_runner.get_orchestrator(state, client_factory=client_factory)
+            if bool(payload.get("run_now", False)) and topic.strip():
+                res["step"] = orch.step_once(parallel=bool(payload.get("parallel", True)))
+                res = {**team.status(state), "roundtable": res.get("roundtable"), "step": res["step"]}
+            if bool(payload.get("start_persistent", False)):
+                orch.start()
+            res["runner"] = orch.runner_status()
+            return 200, res
         if op == "reset":
             return 200, team.reset_team(state, actor=actor)
         if op == "create_channel":
@@ -145,7 +184,20 @@ def handle_team_post(state_dir, payload: dict, *, actor: str = "operator",
                 persona=str(payload.get("persona", "")),
                 model=payload.get("model") or None,
                 client_kind=str(payload.get("client_kind", "local_llm")),
-                channels=payload.get("channels"), actor=actor,
+                channels=payload.get("channels"),
+                spawned_by=payload.get("parent_session") or None,
+                actor=actor,
+            )
+        if op == "spawn_subagent":
+            return 200, team.spawn_subagent(
+                state,
+                parent_session=str(payload.get("parent_session") or payload.get("parent") or who),
+                name=payload.get("name") or None,
+                specialty=str(payload.get("specialty", "")),
+                persona=str(payload.get("persona", "")),
+                model=payload.get("model") or None,
+                task_title=str(payload.get("task_title") or payload.get("title") or ""),
+                task_description=str(payload.get("description", "")),
             )
         if op == "join_session":
             return 200, team.join_session(

@@ -16,8 +16,8 @@ param(
     [string]$OmniCheckpoint = "",
     [ValidateSet("fractal100m", "e8kv")]
     [string]$KvMode = "fractal100m",
-    [ValidateSet("1b", "100m")]
-    [string]$KvTier = "1b",
+    [ValidateSet("10b", "1b", "100m")]
+    [string]$KvTier = "10b",
     [string]$Device = "auto",
     [string]$ModelHost = "127.0.0.1",
     [int]$ModelPort = 8000,
@@ -58,9 +58,15 @@ if (-not $ModelDir) {
 }
 
 if (-not $OmniCheckpoint) {
-    $DefaultOmni = Join-Path $RepoRoot "state\release\helix-unified-omni-1.5b"
-    if (Test-Path -LiteralPath (Join-Path $DefaultOmni "unified_omni_config.json") -PathType Leaf) {
-        $OmniCheckpoint = $DefaultOmni
+    $OmniCandidates = @(
+        (Join-Path $RepoRoot "state\release\helix-unified-omni-qwen4-35b-a3b"),
+        (Join-Path $RepoRoot "state\release\helix-unified-omni-1.5b")
+    )
+    foreach ($OmniCand in $OmniCandidates) {
+        if (Test-Path -LiteralPath (Join-Path $OmniCand "unified_omni_config.json") -PathType Leaf) {
+            $OmniCheckpoint = $OmniCand
+            break
+        }
     }
 }
 

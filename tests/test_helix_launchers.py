@@ -108,7 +108,7 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
     ps = _powershell_exe()
     assert ps is not None
 
-    # Default -DryRun
+    # Default -DryRun (kv_tier == "10b")
     res = subprocess.run(
         [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(LAUNCH_5090_PS1), "-DryRun"],
         capture_output=True,
@@ -124,17 +124,43 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
     assert payload["model_server"]["url"] == "http://127.0.0.1:8000"
     assert payload["model_server"]["health_url"] == "http://127.0.0.1:8000/health"
     assert payload["model_server"]["kv_mode"] == "fractal100m"
-    assert payload["model_server"]["kv_tier"] == "1b"
+    assert payload["model_server"]["kv_tier"] == "10b"
     args_default = [str(a) for a in payload["model_server"]["args"]]
     assert any("serve_compressed_5090.py" in a for a in args_default)
     assert "--kv-tier" in args_default
-    assert args_default[args_default.index("--kv-tier") + 1] == "1b"
+    assert args_default[args_default.index("--kv-tier") + 1] == "10b"
     assert payload["ui_server"]["module"] == "qwen_learning"
     assert payload["ui_server"]["url"] == "http://127.0.0.1:8094/"
     assert payload["ui_server"]["health_url"] == "http://127.0.0.1:8094/health"
     assert payload["open_browser"] is True
 
-    # Custom flags -DryRun (including -KvTier 100m)
+    # Explicit -KvTier 1b -DryRun
+    res_1b = subprocess.run(
+        [
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(LAUNCH_5090_PS1),
+            "-KvTier",
+            "1b",
+            "-DryRun",
+        ],
+        capture_output=True,
+        text=True,
+        env=_cpu_env(),
+        timeout=30,
+    )
+    assert res_1b.returncode == 0, f"stdout:\n{res_1b.stdout}\nstderr:\n{res_1b.stderr}"
+    payload_1b = json.loads(res_1b.stdout)
+    assert payload_1b["model_server"]["kv_mode"] == "fractal100m"
+    assert payload_1b["model_server"]["kv_tier"] == "1b"
+    args_1b = [str(a) for a in payload_1b["model_server"]["args"]]
+    assert "--kv-tier" in args_1b
+    assert args_1b[args_1b.index("--kv-tier") + 1] == "1b"
+
+    # Custom flags -DryRun (including -KvMode e8kv and -KvTier 100m)
     res2 = subprocess.run(
         [
             ps,
@@ -174,6 +200,26 @@ def test_launch_helix_5090_dry_run_default_and_custom_flags() -> None:
     assert "--adaptive-router" in args_custom
     assert payload2["ui_server"]["url"] == "http://127.0.0.1:8099/"
     assert payload2["open_browser"] is False
+
+    # Invalid -KvTier must be rejected by ValidateSet("10b", "1b", "100m")
+    res_bad = subprocess.run(
+        [
+            ps,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(LAUNCH_5090_PS1),
+            "-KvTier",
+            "100b",
+            "-DryRun",
+        ],
+        capture_output=True,
+        text=True,
+        env=_cpu_env(),
+        timeout=30,
+    )
+    assert res_bad.returncode != 0, f"Expected invalid -KvTier to fail, got rc=0 stdout={res_bad.stdout!r}"
 
 
 @pytest.mark.skipif(sys.platform != "win32" and _powershell_exe() is None, reason="PowerShell unavailable")

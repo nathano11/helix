@@ -1200,3 +1200,147 @@ def test_13_wave6_cross_expert_motif_stack_all_sub_0p30_bpw_and_llm_vs_omni_mode
         )
 
 
+def test_14_device_resolution_auto_cpu_cuda_passthrough_and_hero_svd_rank_32(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `--device auto|cpu|cuda` resolution, fail-closed CUDA error, passthrough, `--resume` invariance & rank-32 Hero."""
+    # A. Device resolution contract when CUDA is unavailable
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert scm.resolve_compression_device("auto") == torch.device("cpu")
+    assert scm.resolve_compression_device("cpu") == torch.device("cpu")
+    with pytest.raises(RuntimeError, match="CUDA is not available"):
+        scm.resolve_compression_device("cuda")
+    with pytest.raises(ValueError, match="Unsupported device"):
+        scm.resolve_compression_device("tpu")
+
+    # B. Device resolution & empty_cache cleanup contract when CUDA is reported available (mocked — zero GPU touch!)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    assert scm.resolve_compression_device("auto") == torch.device("cuda")
+    assert scm.resolve_compression_device("cpu") == torch.device("cpu")
+    assert scm.resolve_compression_device("cuda") == torch.device("cuda")
+    assert scm.resolve_compression_device("cuda:0") == torch.device("cuda:0")
+    with pytest.raises(ValueError, match="CUDA device index"):
+        scm.resolve_compression_device("cuda:2")
+
+    empty_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+    scm._cleanup_device_cache(torch.device("cpu"))
+    assert empty_calls == []
+    scm._cleanup_device_cache(torch.device("cuda"))
+    assert len(empty_calls) == 1
+
+    # Verify recursive `_offload_to_cpu` preserves nested dataclass/dict/tuple/list structure cleanly
+    sample_t = torch.zeros((4, 4), dtype=torch.float32)
+    sample_nested = {"a": [sample_t], "b": (sample_t, 7)}
+    assert scm._offload_to_cpu(sample_nested) is sample_nested
+
+    # Restore CPU-only availability for real end-to-end execution
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    src = tmp_path / "src_dev_test"
+    _make_sharded_per_expert_hf_checkpoint(
+        src, n_moe_layers=1, include_dense_prefix=False, e_cnt=12, d_model=64, h_inter=128, seed=2026,
+    )
+
+    # C. CLI `--device cuda` fails closed cleanly (exit 2, zero shards) when CUDA is unavailable
+    dst_cuda_fail = tmp_path / "dst_cuda_fail"
+    rc_cuda_fail = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_cuda_fail),
+        "--device", "cuda",
+    ])
+    err_txt = capsys.readouterr().err
+    assert rc_cuda_fail == 2
+    assert "ERROR (device):" in err_txt
+    assert not dst_cuda_fail.exists()
+
+    # D. End-to-end `--device auto` fallback + `--codec e8_tans_ldlq` + `--hero-svd-rank 32` + device passthrough check
+    seen_devices: list[torch.device] = []
+    orig_single_layer = scm._compress_single_layer_streaming
+
+    def _spy_single_layer(*args: Any, **kwargs: Any) -> Any:
+        seen_devices.append(scm.resolve_compression_device(kwargs.get("device", "cpu")))
+        return orig_single_layer(*args, **kwargs)
+
+    monkeypatch.setattr(scm, "_compress_single_layer_streaming", _spy_single_layer)
+
+    dst_auto = tmp_path / "dst_auto_e8_r32"
+    rc_auto = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_auto),
+        "--device", "auto",
+        "--codec", "e8_tans_ldlq",
+        "--hero-svd-rank", "32",
+        "--top-m-hero", "2",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "8",
+        "--min-hero-cosine", "0.9990",
+        "--min-cold-cosine", "0.950",
+        "--min-layer-output-cosine", "0.960",
+        "--json",
+    ])
+    assert rc_auto == 0
+    m_auto = json.loads(capsys.readouterr().out)
+    assert seen_devices == [torch.device("cpu")]
+    assert m_auto["device_requested"] == "auto"
+    assert m_auto["device_resolved"] == "cpu"
+    assert m_auto["config"]["hero_svd_rank"] == 32
+    assert m_auto["layers"][0]["device"] == "cpu"
+    assert m_auto["min_hero_cosine"] >= 0.9990
+    assert scm.verify_compressed_checkpoint(dst_auto)["ok"] is True
+    cfg_auto = json.loads((dst_auto / "config.json").read_text(encoding="utf-8"))
+    assert cfg_auto["helix_moe_compression"]["hero_svd_rank"] == 32
+
+    # E. `--resume` is device-invariant (switching `--device auto` -> `--device cpu` reuses verified shards!)
+    rc_resume = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_auto),
+        "--device", "cpu",
+        "--codec", "e8_tans_ldlq",
+        "--hero-svd-rank", "32",
+        "--top-m-hero", "2",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "8",
+        "--min-hero-cosine", "0.9990",
+        "--min-cold-cosine", "0.950",
+        "--min-layer-output-cosine", "0.960",
+        "--resume",
+        "--json",
+    ])
+    assert rc_resume == 0
+    m_res = json.loads(capsys.readouterr().out)
+    assert m_res["layers_resumed"] == [0]
+    assert m_res["layers_compressed_this_run"] == []
+    assert m_res["device_requested"] == "cpu"
+    assert m_res["device_resolved"] == "cpu"
+
+    # F. End-to-end `--device cpu --stack-all --hero-svd-rank 32` verifies cross_expert_motif + rank-32 Hero + embeddings
+    monkeypatch.setattr(scm, "_compress_single_layer_streaming", orig_single_layer)
+    dst_stack = tmp_path / "dst_cpu_stack_r32"
+    rc_stack = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_stack),
+        "--device", "cpu",
+        "--stack-all",
+        "--hero-svd-rank", "32",
+        "--top-m-hero", "2",
+        "--top-m-warm", "0",
+        "--min-hero-cosine", "0.990",
+        "--min-cold-cosine", "0.900",
+        "--min-layer-output-cosine", "0.930",
+        "--json",
+    ])
+    assert rc_stack == 0
+    m_stack = json.loads(capsys.readouterr().out)
+    assert m_stack["device_requested"] == "cpu"
+    assert m_stack["device_resolved"] == "cpu"
+    assert m_stack["stack_all"] is True
+    assert m_stack["cold_codec"] == "cross_expert_motif"
+    assert m_stack["config"]["hero_svd_rank"] == 32
+    assert scm.verify_compressed_checkpoint(dst_stack)["ok"] is True
+
+
+

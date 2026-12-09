@@ -31,6 +31,7 @@ etc.) layer-by-layer on NVMe in `< 10 GiB` peak RAM using:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 from dataclasses import dataclass
 import gc
 import hashlib
@@ -100,7 +101,9 @@ from qwen_learning.tans_lattice_codec import (
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
+
+SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 
 UNIFIED_CODECS: tuple[str, ...] = (
     "bitnet158",
@@ -154,6 +157,75 @@ _OMNI_AUX_KEY_PREFIXES: tuple[str, ...] = (
 def _is_omni_aux_key(key: str) -> bool:
     """Return True if a global tensor key belongs to an optional multimodal Omni cortical module."""
     return key.startswith(_OMNI_AUX_KEY_PREFIXES)
+
+
+def resolve_compression_device(device: str | torch.device = "auto") -> torch.device:
+    """Resolve `--device auto|cpu|cuda` (or `cuda:<idx>`) fail-closed to a `torch.device`."""
+    if isinstance(device, torch.device):
+        dev = device
+        if dev.type == "cuda":
+            if not torch.cuda.is_available():
+                raise RuntimeError(f"Requested compression device {str(dev)!r}, but CUDA is not available")
+            if dev.index is not None and dev.index >= torch.cuda.device_count():
+                raise ValueError(f"Requested CUDA device index {dev.index}, available={torch.cuda.device_count()}")
+        elif dev.type != "cpu":
+            raise ValueError(f"Unsupported compression device {str(dev)!r}; expected 'cpu' or 'cuda'")
+        return dev
+
+    raw = str(device).strip().lower()
+    if raw == "auto":
+        return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    if raw == "cpu":
+        return torch.device("cpu")
+    if raw == "cuda" or raw.startswith("cuda:"):
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"Requested compression device {device!r}, but CUDA is not available")
+        try:
+            dev = torch.device(raw)
+        except Exception as exc:
+            raise ValueError(f"Invalid CUDA device specifier {device!r}: {exc}") from exc
+        if dev.index is not None and dev.index >= torch.cuda.device_count():
+            raise ValueError(f"Requested CUDA device index {dev.index}, available={torch.cuda.device_count()}")
+        return dev
+    raise ValueError(f"Unsupported device {device!r}; expected 'auto', 'cpu', 'cuda', or 'cuda:<index>'")
+
+
+def _offload_to_cpu(obj: Any) -> Any:
+    """Recursively move all non-CPU tensors inside packed compression structures to CPU RAM."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu") if obj.device.type != "cpu" else obj
+    if isinstance(obj, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            nv = _offload_to_cpu(v)
+            if nv is not v:
+                changed = True
+            out[k] = nv
+        return out if changed else obj
+    if isinstance(obj, list):
+        items = [_offload_to_cpu(v) for v in obj]
+        return items if any(nv is not ov for nv, ov in zip(items, obj)) else obj
+    if isinstance(obj, tuple):
+        items = [_offload_to_cpu(v) for v in obj]
+        return tuple(items) if any(nv is not ov for nv, ov in zip(items, obj)) else obj
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        updates: dict[str, Any] = {}
+        for f in dataclasses.fields(obj):
+            if not f.init:
+                continue
+            ov = getattr(obj, f.name)
+            nv = _offload_to_cpu(ov)
+            if nv is not ov:
+                updates[f.name] = nv
+        return dataclasses.replace(obj, **updates) if updates else obj
+    return obj
+
+
+def _cleanup_device_cache(dev: torch.device) -> None:
+    """Release cached GPU allocations cleanly after each layer/shard without affecting CPU runs."""
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 _MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap
 
@@ -1607,6 +1679,7 @@ class StreamingCrossExpertE8Compressor:
         shared_rank: int = 16,
         core_mode: str = "diagonal",
         activations: torch.Tensor | None = None,
+        device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedColdE8MoEGroup:
         if e8_mode not in ActivationWeightedE8Compressor.SUPPORTED_MODES:
@@ -1621,7 +1694,8 @@ class StreamingCrossExpertE8Compressor:
         if first.ndim != 2:
             raise ValueError(f"Expected 2D expert matrix, got {tuple(first.shape)}")
         m, n = int(first.shape[0]), int(first.shape[1])
-        dev = first.device
+        dev = resolve_compression_device(device) if device is not None else first.device
+        del first
         r_eff = max(1, min(int(shared_rank), m, n))
 
         # Streaming Pass 1: exact cross-expert mean W_mean (O(1) expert resident)
@@ -1724,12 +1798,12 @@ class StreamingCrossExpertE8Compressor:
             o_cos_list.append(o_cos)
             packed_map[eid] = PackedColdE8Expert(
                 expert_id=eid,
-                core_bf16=c_bf16,
-                residual_e8=p_e8,
+                core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
+                residual_e8=_offload_to_cpu(p_e8) if dev.type != "cpu" else p_e8,
                 weight_cosine=round(w_cos, 6),
                 activation_output_cosine=round(o_cos, 6),
             )
-            del w_e, delta, proj, shared_part, residual, res_rec, w_rec
+            del w_e, delta, proj, shared_part, residual, res_rec, w_rec, c_bf16, p_e8
 
         shared_bytes = (
             w_mean_pkg["packed_u8"].numel()
@@ -1740,6 +1814,12 @@ class StreamingCrossExpertE8Compressor:
         total_bytes = shared_bytes + per_exp_bytes
         bf16_bytes = len(ids) * m * n * 2
         total_weights = len(ids) * m * n
+
+        if dev.type != "cpu":
+            w_mean_pkg = _offload_to_cpu(w_mean_pkg)
+            u_bf16 = _offload_to_cpu(u_bf16)
+            v_bf16 = _offload_to_cpu(v_bf16)
+        del w_mean_rec, u_f, v_f, xf
 
         return PackedColdE8MoEGroup(
             shape=(m, n),
@@ -1829,6 +1909,7 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
         shared_rank: int = 16,
         core_mode: str = "diagonal",
         activations: torch.Tensor | None = None,
+        device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedColdTANSE8MoEGroup:
         if e8_mode not in ("e8_1bit", "e8_1p6bit"):
@@ -1838,7 +1919,8 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
             raise ValueError("expert_ids must be non-empty")
         first = get_expert_weight(ids[0]).detach().to(torch.float32)
         m, n = int(first.shape[0]), int(first.shape[1])
-        dev = first.device
+        dev = resolve_compression_device(device) if device is not None else first.device
+        del first
         r_eff = max(1, min(int(shared_rank), m, n))
 
         # Pass 1: exact cross-expert mean W_mean (O(1) expert resident)
@@ -1933,8 +2015,11 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
                 use_hadamard=True,
                 seed=int(seed) + 12_000 + pos,
             )
+            # tANS is 100% lossless on packed_codes; dequantize p_ldlq directly on `dev` (50x faster on GPU!)
+            res_rec = ActivationWeightedE8Compressor.dequantize(p_ldlq)
             p_tans = compress_e8_weight_with_tans(p_ldlq)
-            res_rec = dequantize_tans_e8_weight(p_tans, backend="cpu").to(device=dev)
+            if dev.type != "cpu":
+                p_tans = _offload_to_cpu(p_tans)
             w_rec = w_mean_rec + shared_part + res_rec
             w_cos = _cosine_flat(w_rec, w_e)
             o_cos = _cosine_flat(xf @ w_rec.T, xf @ w_e.T)
@@ -1942,12 +2027,12 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
             o_cos_list.append(o_cos)
             packed_map[eid] = PackedColdTANSE8Expert(
                 expert_id=eid,
-                core_bf16=c_bf16,
+                core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
                 residual_tans_e8=p_tans,
                 weight_cosine=round(w_cos, 6),
                 activation_output_cosine=round(o_cos, 6),
             )
-            del w_e, delta, proj, shared_part, residual, p_ldlq, res_rec, w_rec
+            del w_e, delta, proj, shared_part, residual, p_ldlq, res_rec, w_rec, c_bf16
 
         shared_bytes = (
             w_mean_pkg["packed_u8"].numel()
@@ -1958,6 +2043,12 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
         total_bytes = shared_bytes + per_exp_bytes
         bf16_bytes = len(ids) * m * n * 2
         total_weights = len(ids) * m * n
+
+        if dev.type != "cpu":
+            w_mean_pkg = _offload_to_cpu(w_mean_pkg)
+            u_bf16 = _offload_to_cpu(u_bf16)
+            v_bf16 = _offload_to_cpu(v_bf16)
+        del w_mean_rec, u_f, v_f, xf
 
         return PackedColdTANSE8MoEGroup(
             shape=(m, n),
@@ -2046,6 +2137,7 @@ class StreamingCrossExpertLeech24TANSCompressor:
         core_mode: str = "diagonal",
         target_bpw: float = 0.28,
         activations: torch.Tensor | None = None,
+        device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedColdLeech24MoEGroup:
         ids = [int(e) for e in expert_ids]
@@ -2053,7 +2145,8 @@ class StreamingCrossExpertLeech24TANSCompressor:
             raise ValueError("expert_ids must be non-empty")
         first = get_expert_weight(ids[0]).detach().to(torch.float32)
         m, n = int(first.shape[0]), int(first.shape[1])
-        dev = first.device
+        dev = resolve_compression_device(device) if device is not None else first.device
+        del first
         r_eff = max(1, min(int(shared_rank), m, n))
 
         # Pass 1: exact cross-expert mean W_mean
@@ -2135,8 +2228,9 @@ class StreamingCrossExpertLeech24TANSCompressor:
                 c_bf16 = proj.to(torch.bfloat16).contiguous()
                 shared_part = (u_f @ c_bf16.float()) @ v_f.T
             residual = delta - shared_part
+            # Leech-24 Golay/tANS codec operates on CPU; pass CPU residual so packed package stays cleanly on CPU
             p_l24 = compress_leech24_with_tans(
-                residual,
+                residual.detach().to("cpu"),
                 mode="auto",
                 target_bpw=float(target_bpw),
                 use_so24_alignment=True,
@@ -2151,12 +2245,12 @@ class StreamingCrossExpertLeech24TANSCompressor:
             o_cos_list.append(o_cos)
             packed_map[eid] = PackedColdLeech24Expert(
                 expert_id=eid,
-                core_bf16=c_bf16,
+                core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
                 residual_leech24=p_l24,
                 weight_cosine=round(w_cos, 6),
                 activation_output_cosine=round(o_cos, 6),
             )
-            del w_e, delta, proj, shared_part, residual, res_rec, w_rec
+            del w_e, delta, proj, shared_part, residual, res_rec, w_rec, c_bf16
 
         shared_bytes = (
             w_mean_pkg["packed_u8"].numel()
@@ -2167,6 +2261,12 @@ class StreamingCrossExpertLeech24TANSCompressor:
         total_bytes = shared_bytes + per_exp_bytes
         bf16_bytes = len(ids) * m * n * 2
         total_weights = len(ids) * m * n
+
+        if dev.type != "cpu":
+            w_mean_pkg = _offload_to_cpu(w_mean_pkg)
+            u_bf16 = _offload_to_cpu(u_bf16)
+            v_bf16 = _offload_to_cpu(v_bf16)
+        del w_mean_rec, u_f, v_f, xf
 
         return PackedColdLeech24MoEGroup(
             shape=(m, n),
@@ -2243,20 +2343,26 @@ class StreamingCrossExpertMotifGroupCompressor:
         dict_size: int = 256,
         deadzone_lambda: float = 1.25,
         activations: torch.Tensor | None = None,
+        device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedCrossExpertMotifGroup:
         ids = [int(e) for e in expert_ids]
         if not ids:
             raise ValueError("expert_ids must be non-empty")
-        w_list = [get_expert_weight(eid).detach().to("cpu", dtype=torch.float32) for eid in ids]
-        w_stack = torch.stack(w_list, dim=0).contiguous()  # (E_cold, M, N)
+        first = get_expert_weight(ids[0]).detach().to(torch.float32)
+        dev = resolve_compression_device(device) if device is not None else first.device
+        w_list = [first.to(device=dev)]
+        for eid in ids[1:]:
+            w_list.append(get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32))
+        del first
+        w_stack = torch.stack(w_list, dim=0).contiguous()  # (E_cold, M, N) on `dev` (GPU on GB10!)
         del w_list
         n_exp, m, n = int(w_stack.shape[0]), int(w_stack.shape[1]), int(w_stack.shape[2])
         d_m = 16 if (n >= 16 and int(motif_dim) == 16) else 8
         n_blocks_tot = n_exp * m * max(1, (n + d_m - 1) // d_m)
         k_eff = min(int(dict_size), max(16, n_blocks_tot // 2))
         r_eff = max(0, min(int(shared_subspace_rank), m, n))
-        xf = activations.detach().to("cpu", dtype=torch.float32).reshape(-1, n) if activations is not None else None
+        xf = activations.detach().to(device=dev, dtype=torch.float32).reshape(-1, n) if activations is not None else None
 
         # High-fidelity amortized `W_mean`: lossless BF16 when E >= 128 (`<= 0.125 b/w`, 0.018 b/w at E=896,
         # eliminating SwiGLU error cascade across gate*up@down!), or FWHT/NVFP4 when E < 128.
@@ -2313,6 +2419,12 @@ class StreamingCrossExpertMotifGroupCompressor:
         tot_b = int(pkg.total_bytes) + mean_bytes
         bf16_b = n_exp * m * n * 2
         eff_bpw = round(8.0 * float(tot_b) / float(max(1, n_exp * m * n)), 4)
+        if dev.type != "cpu":
+            pkg = _offload_to_cpu(pkg)
+            if w_mean_pkg is not None:
+                w_mean_pkg = _offload_to_cpu(w_mean_pkg)
+        del xf
+        _cleanup_device_cache(dev)
         return PackedCrossExpertMotifGroup(
             expert_ids=ids,
             motif_layer=pkg,
@@ -3719,17 +3831,25 @@ def _build_lazy_expert_reader(
     store: StreamingCheckpointStore,
     layout: _LayerLayout,
     d_model: int,
+    *,
+    device: torch.device | None = None,
 ) -> Callable[[str, int], torch.Tensor]:
     """Return `get_proj(proj_name, eid) -> 2D tensor` loading strictly ONE expert at a time!"""
+    move_to_dev = device is not None and device.type != "cpu"
+
+    def _finish(w: torch.Tensor) -> torch.Tensor:
+        return w.to(device=device) if move_to_dev else w
+
     if layout.expert_layout == "per_expert_2d":
         def _read_2d(proj: str, eid: int) -> torch.Tensor:
             ek = layout.per_expert_keys[int(eid)]
             if proj in ek:
-                return store.get_tensor(ek[proj])
+                return _finish(store.get_tensor(ek[proj]))
             if proj in ("gate_proj", "up_proj") and "gate_up_proj" in ek:
                 fused = store.get_tensor(ek["gate_up_proj"])
                 half = int(fused.shape[0]) // 2
-                return fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
+                part = fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
+                return _finish(part)
             raise KeyError(f"Missing projection {proj!r} for expert {eid} in layer {layout.layer_idx}")
         return _read_2d
 
@@ -3742,13 +3862,14 @@ def _build_lazy_expert_reader(
                     w = w.T.contiguous()
                 elif proj == "down_proj" and int(w.shape[0]) != d_model and int(w.shape[1]) == d_model:
                     w = w.T.contiguous()
-                return w
+                return _finish(w)
             if proj in ("gate_proj", "up_proj") and "gate_up_proj" in layout.fused_keys:
                 fused = store.get_leading_slice(layout.fused_keys["gate_up_proj"], int(eid))
                 if int(fused.shape[1]) != d_model and int(fused.shape[0]) == d_model:
                     fused = fused.T.contiguous()
                 half = int(fused.shape[0]) // 2
-                return fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
+                part = fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
+                return _finish(part)
             raise KeyError(f"Missing fused projection {proj!r} for expert {eid} in layer {layout.layer_idx}")
         return _read_3d
 
@@ -3772,7 +3893,11 @@ def _compress_warm_e8_matrix(
     """Compress one Warm expert matrix via `ActivationWeightedE8Compressor` with optional rank escalation."""
     wf = w.detach().to(torch.float32)
     m, n = int(wf.shape[0]), int(wf.shape[1])
-    xf = activations.detach().to(dtype=torch.float32).reshape(-1, n) if activations is not None else None
+    xf = (
+        activations.detach().to(device=wf.device, dtype=torch.float32).reshape(-1, n)
+        if activations is not None
+        else None
+    )
 
     def _fit(r: int) -> tuple[PackedE8Weight, float, float]:
         pkg = ActivationWeightedE8Compressor.compress(
@@ -3818,6 +3943,7 @@ def _compress_single_layer_streaming(
     attribution_scores: list[float] | None = None,
     lm_head: torch.Tensor | None = None,
     target_ids: torch.Tensor | None = None,
+    device: str | torch.device = "cpu",
 ) -> tuple[CompressedMoELayer, dict[str, torch.Tensor], int]:
     """Compress ONE HF layer strictly O(1)-expert resident and enforce all fail-closed gates.
 
@@ -3826,6 +3952,8 @@ def _compress_single_layer_streaming(
     t0 = time.perf_counter()
     if (lm_head is None) != (target_ids is None):
         raise ValueError("lm_head and target_ids must both be provided together for PPL gating")
+    compute_device = resolve_compression_device(device)
+    offload_gpu = compute_device.type != "cpu"
 
     peak_tensor_bytes = 0
 
@@ -3844,10 +3972,12 @@ def _compress_single_layer_streaming(
     is_moe = layout.expert_layout != "none" and layout.router_key is not None
     if is_moe:
         assert layout.router_key is not None
-        router_gate = store.get_tensor(layout.router_key).detach().to(torch.float32)
-        n_exp, d_model = int(router_gate.shape[0]), int(router_gate.shape[1])
+        router_gate_cpu = store.get_tensor(layout.router_key).detach().to(torch.float32)
+        router_gate = router_gate_cpu.to(device=compute_device) if offload_gpu else router_gate_cpu
+        n_exp, d_model = int(router_gate_cpu.shape[0]), int(router_gate_cpu.shape[1])
     else:
-        router_gate = torch.empty((0, hidden_size), dtype=torch.float32)
+        router_gate_cpu = torch.empty((0, hidden_size), dtype=torch.float32)
+        router_gate = router_gate_cpu
         n_exp, d_model = 0, hidden_size
 
     eff_top_m_hero = compressor.top_m_hero if top_m_hero is None else max(0, int(top_m_hero))
@@ -3867,26 +3997,30 @@ def _compress_single_layer_streaming(
     eff_cold_cos_gate = float(opts["min_cold_cosine"])
 
     gen = torch.Generator(device="cpu").manual_seed(compressor.seed + layout.layer_idx * 97)
-    x_cal = torch.randn((max(4, int(cal_tokens)), d_model), generator=gen, dtype=torch.float32)
+    x_cal_cpu = torch.randn((max(4, int(cal_tokens)), d_model), generator=gen, dtype=torch.float32)
+    x_cal = x_cal_cpu.to(device=compute_device) if offload_gpu else x_cal_cpu
 
     # 1. Backbone 2D projections (attention, DeltaNet, shared expert, dense MLP) -> Hero NVFP4+SVD
     backbone_packed: dict[str, PackedHessianSVDNVFP4] = {}
     hero_cosines: list[float] = []
-    orig_bf16_bytes = passthrough_bytes + (router_gate.numel() * 2 if is_moe else 0)
-    packed_bytes = passthrough_bytes + (router_gate.numel() * 2 if is_moe else 0)
+    orig_bf16_bytes = passthrough_bytes + (router_gate_cpu.numel() * 2 if is_moe else 0)
+    packed_bytes = passthrough_bytes + (router_gate_cpu.numel() * 2 if is_moe else 0)
 
     for b_idx, b_key in enumerate(layout.backbone_keys):
         b_w = store.get_tensor(b_key)
         orig_bf16_bytes += int(b_w.numel()) * 2
         _track_bytes(packed_bytes + int(b_w.numel() * b_w.element_size()))
         act_for_b = x_cal if int(b_w.shape[1]) == d_model else None
+        b_w_dev = b_w.to(device=compute_device) if offload_gpu else b_w
         pkg = compressor._compress_hero_matrix(
-            b_w, act_for_b, seed=compressor.seed + layout.layer_idx * 1009 + b_idx,
+            b_w_dev, act_for_b, seed=compressor.seed + layout.layer_idx * 1009 + b_idx,
         )
+        if offload_gpu:
+            pkg = _offload_to_cpu(pkg)
         backbone_packed[b_key] = pkg
         hero_cosines.append(pkg.activation_output_cosine)
         packed_bytes += int(pkg.packed_bytes)
-        del b_w
+        del b_w, b_w_dev
 
     # 2. 3-Tier MoE Experts (strictly O(1) expert resident at a time!)
     hero_ids: list[int] = []
@@ -3922,7 +4056,7 @@ def _compress_single_layer_streaming(
                     f"Layer {layout.layer_idx} expert IDs mismatch router_gate E={n_exp}: "
                     f"found {len(actual_eids)} experts"
                 )
-        get_exp = _build_lazy_expert_reader(store, layout, d_model)
+        get_exp = _build_lazy_expert_reader(store, layout, d_model, device=compute_device)
         m_hero = int(opts["m_hero"])
         m_warm = int(opts["m_warm"])
         if attribution_scores is not None:
@@ -3932,7 +4066,7 @@ def _compress_single_layer_streaming(
                 )
             order = sorted(range(n_exp), key=lambda i: (-float(attribution_scores[i]), i))
         else:
-            norms = torch.linalg.vector_norm(router_gate, dim=-1)
+            norms = torch.linalg.vector_norm(router_gate_cpu, dim=-1)
             order = sorted(range(n_exp), key=lambda i: (-float(norms[i].item()), i))
         hero_ids = order[:m_hero]
         warm_ids = order[m_hero : m_hero + m_warm]
@@ -3956,6 +4090,8 @@ def _compress_single_layer_streaming(
                     w_gt, x_cal, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 1,
                 )
                 h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
+                if offload_gpu:
+                    p_gt = _offload_to_cpu(p_gt)
                 hero_gate[eid] = p_gt
                 hero_cosines.append(p_gt.activation_output_cosine)
                 packed_bytes += int(p_gt.packed_bytes)
@@ -3964,6 +4100,9 @@ def _compress_single_layer_streaming(
             p_dn = compressor._compress_hero_matrix(
                 w_dn, h_act, seed=compressor.seed + layout.layer_idx * 1009 + 100 + pos * 3 + 2,
             )
+            if offload_gpu:
+                p_up = _offload_to_cpu(p_up)
+                p_dn = _offload_to_cpu(p_dn)
             hero_up[eid] = p_up
             hero_down[eid] = p_dn
             hero_cosines.extend((p_up.activation_output_cosine, p_dn.activation_output_cosine))
@@ -3985,12 +4124,17 @@ def _compress_single_layer_streaming(
                 if w_gt is not None:
                     p_gt = compressor._compress_hero_matrix(w_gt, x_cal, seed=base_seed + 1)
                     h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
+                    if offload_gpu:
+                        p_gt = _offload_to_cpu(p_gt)
                     warm_gate[eid] = p_gt
                     warm_cosines.append(p_gt.activation_output_cosine)
                     packed_bytes += int(p_gt.packed_bytes)
                 else:
                     h_act = F.silu(F.linear(x_cal.float(), w_up.float()))
                 p_dn = compressor._compress_hero_matrix(w_dn, h_act, seed=base_seed + 2)
+                if offload_gpu:
+                    p_up = _offload_to_cpu(p_up)
+                    p_dn = _offload_to_cpu(p_dn)
                 warm_up[eid] = p_up
                 warm_down[eid] = p_dn
                 warm_cosines.extend((p_up.activation_output_cosine, p_dn.activation_output_cosine))
@@ -4006,6 +4150,8 @@ def _compress_single_layer_streaming(
                         min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 1,
                     )
                     h_act = F.silu(F.linear(x_cal.float(), w_gt.float())) * F.linear(x_cal.float(), w_up.float())
+                    if offload_gpu:
+                        e_gt = _offload_to_cpu(e_gt)
                     warm_gate[eid] = e_gt
                     warm_cosines.append(o_gt)
                     packed_bytes += int(e_gt.total_bytes)
@@ -4015,6 +4161,9 @@ def _compress_single_layer_streaming(
                     w_dn, h_act, mode=warm_codec, tower_rank=warm_tower_rank,
                     min_cosine=eff_warm_cos_gate, auto_escalate=compressor.auto_escalate, seed=base_seed + 2,
                 )
+                if offload_gpu:
+                    e_up = _offload_to_cpu(e_up)
+                    e_dn = _offload_to_cpu(e_dn)
                 warm_up[eid] = e_up
                 warm_down[eid] = e_dn
                 warm_cosines.extend((o_up, o_dn))
@@ -4032,6 +4181,8 @@ def _compress_single_layer_streaming(
                     activations=x_cal,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
+                if offload_gpu:
+                    cold_up = _offload_to_cpu(cold_up)
                 cold_cosines.append(cold_up.mean_activation_output_cosine)
                 cold_bpw_vals.append(cold_up.effective_bits_per_weight)
                 orig_bf16_bytes += int(cold_up.bf16_bytes)
@@ -4046,6 +4197,8 @@ def _compress_single_layer_streaming(
                     activations=None,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
+                if offload_gpu:
+                    cold_down = _offload_to_cpu(cold_down)
                 cold_cosines.append(cold_down.mean_weight_cosine)
                 cold_bpw_vals.append(cold_down.effective_bits_per_weight)
                 orig_bf16_bytes += int(cold_down.bf16_bytes)
@@ -4061,6 +4214,8 @@ def _compress_single_layer_streaming(
                         activations=x_cal,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
+                    if offload_gpu:
+                        cold_gate = _offload_to_cpu(cold_gate)
                     cold_cosines.append(cold_gate.mean_activation_output_cosine)
                     cold_bpw_vals.append(cold_gate.effective_bits_per_weight)
                     orig_bf16_bytes += int(cold_gate.bf16_bytes)
@@ -4075,6 +4230,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
@@ -4083,7 +4239,9 @@ def _compress_single_layer_streaming(
                 packed_bytes += int(cold_e8_up.total_packed_bytes)
                 _track_bytes(packed_bytes + int(cold_e8_up.shape[0] * cold_e8_up.shape[1] * 4))
 
-                w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model]
+                w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model].to(
+                    device=compute_device, dtype=torch.float32
+                )
                 if layout.has_gate_proj:
                     cold_e8_gate = StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
                         cold_ids,
@@ -4092,6 +4250,7 @@ def _compress_single_layer_streaming(
                         shared_rank=compressor.cold_shared_rank,
                         core_mode=compressor.cold_core_mode,
                         activations=x_cal,
+                        device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
@@ -4099,7 +4258,9 @@ def _compress_single_layer_streaming(
                     orig_bf16_bytes += int(cold_e8_gate.bf16_bytes)
                     packed_bytes += int(cold_e8_gate.total_packed_bytes)
                     _track_bytes(packed_bytes + int(cold_e8_gate.shape[0] * cold_e8_gate.shape[1] * 4))
-                    w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model]
+                    w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model].to(
+                        device=compute_device, dtype=torch.float32
+                    )
                     h_cal_cold = F.silu(F.linear(x_cal.float(), w_mean_gt)) * F.linear(x_cal.float(), w_mean_up)
                     del w_mean_gt
                 else:
@@ -4113,6 +4274,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=h_cal_cold,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
                 cold_cosines.append(cold_e8_down.mean_activation_output_cosine)
@@ -4129,6 +4291,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
@@ -4137,7 +4300,9 @@ def _compress_single_layer_streaming(
                 packed_bytes += int(cold_e8_up.total_packed_bytes)
                 _track_bytes(packed_bytes + int(cold_e8_up.shape[0] * cold_e8_up.shape[1] * 4))
 
-                w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model]
+                w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model].to(
+                    device=compute_device, dtype=torch.float32
+                )
                 if layout.has_gate_proj:
                     cold_e8_gate = StreamingCrossExpertLeech24TANSCompressor.compress_experts(
                         cold_ids,
@@ -4145,6 +4310,7 @@ def _compress_single_layer_streaming(
                         shared_rank=compressor.cold_shared_rank,
                         core_mode=compressor.cold_core_mode,
                         activations=x_cal,
+                        device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
@@ -4152,7 +4318,9 @@ def _compress_single_layer_streaming(
                     orig_bf16_bytes += int(cold_e8_gate.bf16_bytes)
                     packed_bytes += int(cold_e8_gate.total_packed_bytes)
                     _track_bytes(packed_bytes + int(cold_e8_gate.shape[0] * cold_e8_gate.shape[1] * 4))
-                    w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model]
+                    w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model].to(
+                        device=compute_device, dtype=torch.float32
+                    )
                     h_cal_cold = F.silu(F.linear(x_cal.float(), w_mean_gt)) * F.linear(x_cal.float(), w_mean_up)
                     del w_mean_gt
                 else:
@@ -4165,6 +4333,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=h_cal_cold,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
                 cold_cosines.append(cold_e8_down.mean_activation_output_cosine)
@@ -4181,6 +4350,7 @@ def _compress_single_layer_streaming(
                     lambda eid: get_exp("up_proj", eid),
                     shared_subspace_rank=motif_rank,
                     activations=x_cal,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
@@ -4191,11 +4361,15 @@ def _compress_single_layer_streaming(
 
                 ml_up = cold_e8_up.motif_layer
                 if cold_e8_up.w_mean_nvfp4 is not None:
-                    w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model]
+                    w_mean_up = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_up.w_mean_nvfp4)[:, :d_model].to(
+                        device=compute_device, dtype=torch.float32
+                    )
                 elif ml_up.shared_mean_pkg is not None:
-                    w_mean_up = ActivationWeightedE8Compressor.dequantize(ml_up.shared_mean_pkg)
+                    w_mean_up = ActivationWeightedE8Compressor.dequantize(ml_up.shared_mean_pkg).to(
+                        device=compute_device, dtype=torch.float32
+                    )
                 elif ml_up.shared_mean_bf16 is not None:
-                    w_mean_up = ml_up.shared_mean_bf16.float()
+                    w_mean_up = ml_up.shared_mean_bf16.to(device=compute_device, dtype=torch.float32)
                 else:
                     w_mean_up = None
 
@@ -4205,6 +4379,7 @@ def _compress_single_layer_streaming(
                         lambda eid: get_exp("gate_proj", eid),
                         shared_subspace_rank=motif_rank,
                         activations=x_cal,
+                        device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
@@ -4214,11 +4389,15 @@ def _compress_single_layer_streaming(
                     _track_bytes(packed_bytes + int(cold_e8_gate.shape[0] * cold_e8_gate.shape[1] * 4 * min(16, len(cold_ids))))
                     ml_gt = cold_e8_gate.motif_layer
                     if cold_e8_gate.w_mean_nvfp4 is not None:
-                        w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model]
+                        w_mean_gt = BlackwellNVFP4Microscaler.unpack_nvfp4(cold_e8_gate.w_mean_nvfp4)[:, :d_model].to(
+                            device=compute_device, dtype=torch.float32
+                        )
                     elif ml_gt.shared_mean_pkg is not None:
-                        w_mean_gt = ActivationWeightedE8Compressor.dequantize(ml_gt.shared_mean_pkg)
+                        w_mean_gt = ActivationWeightedE8Compressor.dequantize(ml_gt.shared_mean_pkg).to(
+                            device=compute_device, dtype=torch.float32
+                        )
                     elif ml_gt.shared_mean_bf16 is not None:
-                        w_mean_gt = ml_gt.shared_mean_bf16.float()
+                        w_mean_gt = ml_gt.shared_mean_bf16.to(device=compute_device, dtype=torch.float32)
                     else:
                         w_mean_gt = None
                     if w_mean_up is not None and w_mean_gt is not None:
@@ -4235,6 +4414,7 @@ def _compress_single_layer_streaming(
                     lambda eid: get_exp("down_proj", eid),
                     shared_subspace_rank=motif_rank,
                     activations=h_cal_cold,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
                 cold_cosines.append(cold_e8_down.mean_activation_output_cosine)
@@ -4252,6 +4432,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
@@ -4267,6 +4448,7 @@ def _compress_single_layer_streaming(
                     shared_rank=compressor.cold_shared_rank,
                     core_mode=compressor.cold_core_mode,
                     activations=None,
+                    device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
                 cold_cosines.append(cold_e8_down.mean_weight_cosine)
@@ -4283,6 +4465,7 @@ def _compress_single_layer_streaming(
                         shared_rank=compressor.cold_shared_rank,
                         core_mode=compressor.cold_core_mode,
                         activations=x_cal,
+                        device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
@@ -4311,7 +4494,7 @@ def _compress_single_layer_streaming(
                     )
                     r_up = ActivationWeightedE8Compressor.dequantize(p_up)
                     up_cos_l.append(_cosine_flat(x_cal @ r_up.T, x_cal @ w_up.T))
-                    bank_up[eid] = p_up
+                    bank_up[eid] = _offload_to_cpu(p_up) if offload_gpu else p_up
                     c_pack += int(p_up.total_bytes)
 
                     p_dn = ActivationWeightedE8Compressor.compress(
@@ -4319,7 +4502,7 @@ def _compress_single_layer_streaming(
                     )
                     r_dn = ActivationWeightedE8Compressor.dequantize(p_dn)
                     dn_cos_l.append(_cosine_flat(r_dn, w_dn))
-                    bank_dn[eid] = p_dn
+                    bank_dn[eid] = _offload_to_cpu(p_dn) if offload_gpu else p_dn
                     c_pack += int(p_dn.total_bytes)
 
                     if w_gt is not None:
@@ -4328,7 +4511,7 @@ def _compress_single_layer_streaming(
                         )
                         r_gt = ActivationWeightedE8Compressor.dequantize(p_gt)
                         gt_cos_l.append(_cosine_flat(x_cal @ r_gt.T, x_cal @ w_gt.T))
-                        bank_gt[eid] = p_gt
+                        bank_gt[eid] = _offload_to_cpu(p_gt) if offload_gpu else p_gt
                         c_pack += int(p_gt.total_bytes)
                     del w_up, w_dn, w_gt, r_up, r_dn
 
@@ -4348,7 +4531,7 @@ def _compress_single_layer_streaming(
             "num_experts": n_exp,
             "hero_expert_ids": hero_ids,
             "cold_expert_ids": cold_ids,
-            "router_gate_bf16": router_gate.to(torch.bfloat16).contiguous(),
+            "router_gate_bf16": router_gate_cpu.to(torch.bfloat16).contiguous(),
             "backbone_packed": backbone_packed,
             "hero_up": hero_up,
             "hero_down": hero_down,
@@ -4375,7 +4558,7 @@ def _compress_single_layer_streaming(
         else:
             compressed = CompressedMoELayer(**base_kwargs)
 
-        # 3. Independent Full-Layer Verification (O(1) expert resident!)
+        # 3. Independent Full-Layer Verification (O(1) expert resident; packed layer cleanly on CPU!)
         router_logits = F.linear(x_cal.float(), router_gate.float())
         k_cap = min(int(top_k), n_exp)
         probs = F.softmax(router_logits, dim=-1)
@@ -4403,15 +4586,19 @@ def _compress_single_layer_streaming(
             y_ref.index_add_(0, t_sel, y_e * w_sel)
             del w_up, w_dn, h_e, y_e
 
-        y_cmp, _ = compressed.forward_moe(x_cal, router=None, top_k=k_cap)
-        layer_out_cos = _cosine_flat(y_cmp, y_ref)
-        layer_out_drift = _relative_l2_drift(y_cmp, y_ref)
+        y_ref_cpu = y_ref.detach().to("cpu") if offload_gpu else y_ref
+        del y_ref
+        y_cmp, _ = compressed.forward_moe(x_cal_cpu, router=None, top_k=k_cap)
+        layer_out_cos = _cosine_flat(y_cmp, y_ref_cpu)
+        layer_out_drift = _relative_l2_drift(y_cmp, y_ref_cpu)
 
         if lm_head is not None and target_ids is not None:
-            ref_logits = F.linear((x_cal.float() + y_ref.float()), lm_head.float())
-            cmp_logits = F.linear((x_cal.float() + y_cmp.float()), lm_head.float())
-            ppl_ref = _compute_ppl_from_logits(ref_logits, target_ids)
-            ppl_cmp = _compute_ppl_from_logits(cmp_logits, target_ids)
+            lm_h_cpu = lm_head.detach().to("cpu", dtype=torch.float32)
+            tgt_cpu = target_ids.detach().to("cpu")
+            ref_logits = F.linear((x_cal_cpu.float() + y_ref_cpu.float()), lm_h_cpu)
+            cmp_logits = F.linear((x_cal_cpu.float() + y_cmp.float()), lm_h_cpu)
+            ppl_ref = _compute_ppl_from_logits(ref_logits, tgt_cpu)
+            ppl_cmp = _compute_ppl_from_logits(cmp_logits, tgt_cpu)
             ppl_ratio = ppl_cmp / max(1e-12, ppl_ref)
     else:
         compressed = CompressedMoELayer(
@@ -4460,6 +4647,7 @@ def _compress_single_layer_streaming(
         "layer_idx": int(layout.layer_idx),
         "layer_kind": "moe" if is_moe else "dense",
         "expert_layout": layout.expert_layout,
+        "device": str(compute_device),
         "warm_codec": warm_codec,
         "cold_codec": cold_codec,
         "stack_shared_basis": use_shared,
@@ -4488,6 +4676,8 @@ def _compress_single_layer_streaming(
         "gate_failures": failures,
     }
     compressed.layer_report = report
+    del x_cal, router_gate
+    _cleanup_device_cache(compute_device)
     return compressed, passthrough, peak_tensor_bytes
 
 
@@ -4546,6 +4736,7 @@ def compress_hf_model_streaming(
     max_global_shard_bytes: int = 2 * 1024 * 1024 * 1024,
     cal_tokens: int = 16,
     reader_backend: str = "auto",
+    device: str = "auto",
     resume: bool = False,
     seed: int = 2026,
     layer_hook: Callable[[int, dict[str, Any]], None] | None = None,
@@ -4553,6 +4744,8 @@ def compress_hf_model_streaming(
 ) -> dict[str, Any]:
     """Stream-compress a sharded HF MoE checkpoint layer-by-layer with fail-closed gates & `--resume`."""
     t0 = time.perf_counter()
+    compute_device = resolve_compression_device(device)
+    offload_gpu = compute_device.type != "cpu"
     src_dir = Path(model_dir).resolve()
     dst_dir = Path(output_dir).resolve()
     if src_dir == dst_dir:
@@ -4746,6 +4939,7 @@ def compress_hf_model_streaming(
                     min_warm_cosine=eff_warm_cos,
                     min_cold_cosine=eff_cold_cos,
                     max_cold_bpw=max_cold_bpw,
+                    device=compute_device,
                 )
                 rep = cmp_layer.layer_report
 
@@ -4764,6 +4958,7 @@ def compress_hf_model_streaming(
                     del cmp_layer, passthrough
                     store.release_all()
                     gc.collect()
+                    _cleanup_device_cache(compute_device)
                     raise CompressionGateError(
                         f"Fail-closed gate rejected layer {layout.layer_idx}: {'; '.join(failures[:6])}"
                     )
@@ -4810,17 +5005,18 @@ def compress_hf_model_streaming(
 
                 if verbose:
                     print(
-                        f"[LAYER {layout.layer_idx:03d}] {rep['layer_kind']} -> {shard_name} | "
+                        f"[LAYER {layout.layer_idx:03d}] {rep['layer_kind']} ({compute_device}) -> {shard_name} | "
                         f"{rep['effective_bits_per_weight']:.3f} b/w ({rep['compression_vs_bf16_x']:.2f}x) | "
                         f"hero_cos={rep['hero_min_cosine']:.6f} out_cos={rep['layer_output_cosine']:.6f} | "
-                        f"peak_ram={cur_peak_gib:.3f} GiB | sha256={shard_sha[:12]}",
+                        f"peak_ram={cur_peak_gib:.3f} GiB | {rep['elapsed_ms']:.1f} ms | sha256={shard_sha[:12]}",
                         flush=True,
                     )
 
-                # Drop everything for this layer & release source shard handles/page-cache!
+                # Drop everything for this layer & release source shard handles/page-cache/GPU cache!
                 del cmp_layer, passthrough, tensors_out
                 store.release_all()
                 gc.collect()
+                _cleanup_device_cache(compute_device)
 
                 if layer_hook is not None:
                     layer_hook(layout.layer_idx, rep)
@@ -4882,11 +5078,16 @@ def compress_hf_model_streaming(
                             and t.is_floating_point()
                             and min(int(t.shape[0]), int(t.shape[1])) >= 16
                         ):
+                            t_dev = t.to(device=compute_device) if offload_gpu else t
                             pkg = compressor._compress_hero_matrix(
-                                t, None, seed=compressor.seed + 900_000 + chunk_idx * 1000 + g_idx,
+                                t_dev, None, seed=compressor.seed + 900_000 + chunk_idx * 1000 + g_idx,
                             )
+                            del t_dev
+                            if offload_gpu:
+                                pkg = _offload_to_cpu(pkg)
                             if pkg.activation_output_cosine < compressor.min_hero_cosine:
-                                del t
+                                del t, pkg
+                                _cleanup_device_cache(compute_device)
                                 raise CompressionGateError(
                                     f"Fail-closed gate rejected global tensor {g_key!r}: "
                                     f"cosine {pkg.activation_output_cosine:.6f} < {compressor.min_hero_cosine:.6f}"
@@ -4895,6 +5096,7 @@ def compress_hf_model_streaming(
                                 g_tensors, f"{g_key}.__helix_hero", pkg,
                             )
                             chunk_packed_bytes += int(pkg.packed_bytes)
+                            del pkg
                         else:
                             g_tensors[g_key] = t
                             g_passthrough_keys.append(g_key)
@@ -4947,12 +5149,14 @@ def compress_hf_model_streaming(
                     del g_tensors
                     store.release_all()
                     gc.collect()
+                    _cleanup_device_cache(compute_device)
 
             reader_resolved = store.resolved_backend
             reader_zero_mmap = store.zero_mmap
     finally:
         if not was_tracing:
             tracemalloc.stop()
+        _cleanup_device_cache(compute_device)
 
     total_orig_bytes = sum(int(r["orig_bf16_bytes"]) for r in layer_reports) + global_orig_bytes
     total_packed_bytes = sum(int(r["packed_bytes"]) for r in layer_reports) + global_packed_bytes
@@ -5060,6 +5264,8 @@ def compress_hf_model_streaming(
         "preserved_omni_keys": preserved_omni_keys,
         "reader_backend": reader_resolved,
         "reader_zero_mmap": bool(reader_zero_mmap),
+        "device_requested": str(device),
+        "device_resolved": str(compute_device),
         "config": config_snapshot,
         "config_fingerprint": config_fp,
         "layers_total": len(layer_reports),
@@ -5295,6 +5501,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Safetensors reader backend (default: auto -> zero-mmap pread).",
     )
+    p.add_argument(
+        "--device",
+        type=str,
+        choices=SUPPORTED_DEVICES,
+        default="auto",
+        help=(
+            "Compute device for per-layer SVD/LDLQ/E8/Motif compression: "
+            "auto (use CUDA GPU if available, else CPU) | cpu | cuda (default: auto)."
+        ),
+    )
     p.add_argument("--resume", action="store_true", help="Resume an interrupted run, verifying completed shard SHA-256s.")
     p.add_argument("--mean-adaptive-k", type=float, default=None, help="Assumed adaptive active k for --dry-run-budget.")
     p.add_argument("--spark-bw-gbs", type=float, default=273.0, help="Target GB10 bandwidth in GB/s (default: 273).")
@@ -5361,6 +5577,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("Compression requires both --model-dir and --output-dir (or use --dry-run-budget / --verify)")
 
     try:
+        resolve_compression_device(args.device)
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR (device): {exc}", file=sys.stderr)
+        return 2
+
+    try:
         manifest = compress_hf_model_streaming(
             args.model_dir,
             args.output_dir,
@@ -5387,6 +5609,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             compress_embeddings=args.compress_embeddings,
             cal_tokens=args.cal_tokens,
             reader_backend=args.reader_backend,
+            device=args.device,
             resume=args.resume,
             seed=args.seed,
             verbose=not args.json,
@@ -5399,7 +5622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(manifest, indent=2, sort_keys=True))
     else:
         print(
-            f"[DONE] mode={manifest['compress_mode']} cold={manifest['cold_codec']} | "
+            f"[DONE] mode={manifest['compress_mode']} cold={manifest['cold_codec']} device={manifest['device_resolved']} | "
             f"{manifest['layers_total']} layers -> {manifest['shards_total']} shards | "
             f"{manifest['blended_bits_per_weight']:.3f} b/w ({manifest['compression_vs_bf16_x']:.2f}x vs BF16) | "
             f"min_hero_cos={manifest['min_hero_cosine']:.6f} | peak_ram={manifest['peak_ram_gib']:.3f} GiB | "

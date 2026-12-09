@@ -286,3 +286,234 @@ def test_unified_omni_sprint3_custom_backbone_batched_optimizer_deltanet_and_che
     reloaded_legacy = UnifiedOmniBrainModel.load_unified_checkpoint(ckpt_dir, bb, load_full_weights=False)
     assert reloaded_legacy.cfg.ce_chunk_size == 256
     assert reloaded_legacy.cfg.use_triton_deltanet is False
+
+
+def test_phase_b_voice_identity_fused_step0_zero_drift_gradients_adapt_and_legacy_compat(
+    tmp_path: Path,
+) -> None:
+    """Lock Phase B: LearnableVoiceIdentityHead fused inside ONE UnifiedOmniBrainModel."""
+    import base64
+    from safetensors.torch import load_file, save_file
+
+    from qwen_learning.omni_voice_identity import (
+        VOICE_EMBEDDING_DIM,
+        VoiceProsodyControls,
+        make_preset_voice_profile,
+    )
+
+    torch.manual_seed(540)
+    d_model, vocab = 64, 128
+    bb = _BenchMiniBackbone(vocab_size=vocab, d_model=d_model, n_layers=1, n_heads=4)
+    cfg = _make_small_cfg(d_model, audio_sample_rate=16000)
+    omni = UnifiedOmniBrainModel(bb, cfg=cfg)
+    omni.eval()
+
+    # 1. Config & parameter_summary + omni_cortical_state_dict wiring
+    assert cfg.enable_voice_identity is True
+    assert cfg.voice_speaker_dim == VOICE_EMBEDDING_DIM
+    assert float(omni.voice_identity_gate.detach().item()) == 0.0
+
+    ps = omni.parameter_summary()
+    assert ps["voice_identity_params"] > 0
+    expected_total = (
+        ps["backbone_params"]
+        + ps["cortical_bridges_params"]
+        + ps["native_vision_codec_params"]
+        + ps["native_video_codec_params"]
+        + ps["native_audio_codec_params"]
+        + ps["native_music_codec_params"]
+        + ps["native_spatial_3d_codec_params"]
+        + ps["native_4m_context_bridge_params"]
+        + ps["wild_cortex_params"]
+        + ps["voice_identity_params"]
+        + ps["fusion_contrastive_params"]
+    )
+    assert ps["total_single_model_params"] == expected_total
+
+    cort_sd = omni.omni_cortical_state_dict()
+    assert "voice_identity_gate" in cort_sd
+    assert any(k.startswith("voice_identity.") for k in cort_sd)
+    assert "voice_identity.signature_embedding" in cort_sd
+
+    # 2. Step-0 exact 0.000000 drift on forward_omni, speak_to_pcm, and generate_media("voice")
+    ids = torch.randint(1, vocab, (2, 10), dtype=torch.long)
+    rgb = torch.rand(2, 3, cfg.image_size, cfg.image_size)
+    with torch.no_grad():
+        out_off = omni.forward_omni(
+            input_ids=ids,
+            rgb_images=rgb,
+            decode_modalities=False,
+            compute_logits=False,
+            apply_voice_identity=False,
+        )
+        out_on = omni.forward_omni(
+            input_ids=ids,
+            rgb_images=rgb,
+            decode_modalities=False,
+            compute_logits=False,
+            apply_voice_identity=True,
+        )
+        assert "voice_identity" not in out_off
+        assert "voice_identity" in out_on
+        assert out_on["voice_identity"]["brain_injection_token"].shape == (2, 1, d_model)
+        assert torch.allclose(out_off["pooled_hidden"], out_on["pooled_hidden"], atol=1e-6, rtol=0.0)
+        assert torch.allclose(out_off["joint_embed"], out_on["joint_embed"], atol=1e-6, rtol=0.0)
+
+        h_pool = out_off["pooled_hidden"]
+        ref_mel = omni.audio_decoder.decode_mel(h_pool.float())
+        ref_pcm = omni.audio_decoder.mel_to_pcm(ref_mel)
+        mel0, pcm0 = omni.speak_to_pcm(h_pool, speed=1.0, temperature=0.0, seed=7)
+        assert torch.equal(mel0, ref_mel)
+        assert torch.equal(pcm0, ref_pcm)
+
+        gen0 = omni.generate_media(hidden_states=h_pool[:1], modalities=("voice",))
+        assert gen0["ok"] is True and gen0["single_linked_brain"] is True
+        assert gen0["artifacts"]["voice"]["voice_identity_active"] is False
+        assert gen0["artifacts"]["voice"]["voice_identity_gate"] == 0.0
+        wav0 = base64.b64decode(gen0["artifacts"]["voice"]["data_uri"].split(",", 1)[1])
+        assert wav0[:4] == b"RIFF" and wav0[8:12] == b"WAVE"
+
+    # 3. ONE linked gradient graph across backbone + vision_encoder + voice_identity + voice_identity_gate
+    omni.train()
+    with torch.no_grad():
+        omni.voice_identity_gate.fill_(0.5)
+    omni.zero_grad(set_to_none=True)
+    out_g = omni.forward_omni(
+        input_ids=ids,
+        rgb_images=rgb,
+        decode_modalities=False,
+        compute_logits=False,
+        apply_voice_identity=True,
+        voice_prosody=VoiceProsodyControls(warmth=0.75, pitch_shift_st=-1.5),
+    )
+    vi_pcm_g, vi_meta_g = omni.voice_identity.synthesize_pcm(out_g["pooled_hidden"], duration_s=0.4, seed=11)
+    loss_g = (
+        out_g["pooled_hidden"].pow(2).mean()
+        + out_g["joint_embed"].pow(2).mean()
+        + vi_pcm_g.pow(2).mean()
+        + vi_meta_g["log_mel"].pow(2).mean()
+    )
+    loss_g.backward()
+
+    assert omni.backbone.embed_tokens.weight.grad is not None
+    assert float(omni.backbone.embed_tokens.weight.grad.abs().max().item()) > 0.0
+    assert any(p.grad is not None and float(p.grad.abs().max().item()) > 0.0 for p in omni.vision_encoder.parameters())
+    assert omni.voice_identity.signature_embedding.grad is not None
+    assert float(omni.voice_identity.signature_embedding.grad.abs().max().item()) > 0.0
+    assert omni.voice_identity.voice_bank.grad is not None
+    assert float(omni.voice_identity.voice_bank.grad.abs().max().item()) > 0.0
+    assert omni.voice_identity_gate.grad is not None
+    assert float(omni.voice_identity_gate.grad.abs().max().item()) > 0.0
+
+    # Reset gate to 0.0 before testing profile sync + adapt_voice_identity auto-activation
+    with torch.no_grad():
+        omni.voice_identity_gate.zero_()
+    omni.eval()
+
+    # 4. Profile sync/export + inject_voice_identity_token + adapt_voice_identity + prosody responsiveness
+    preset = make_preset_voice_profile("helix-velvet-narrator")
+    omni.sync_voice_profile(preset)
+    exported = omni.export_voice_profile(base=preset)
+    assert exported.voice_id == "helix-velvet-narrator"
+    assert abs(exported.base_f0_hz - preset.base_f0_hz) < 1e-2
+
+    tok = omni.inject_voice_identity_token(h_pool, prosody={"warmth": 0.8})
+    assert tok.shape == (2, 1, d_model) and torch.isfinite(tok).all()
+
+    target_fp = {
+        "speaker_embedding": make_preset_voice_profile("helix-warm-studio").speaker_embedding,
+        "f0_hz": 118.0,
+        "formant_hz": [460.0, 1320.0, 2380.0],
+        "spectral_tilt": -0.68,
+    }
+    adapt_rep = omni.adapt_voice_identity(h_pool, target_fp, steps=24, lr=0.04, activate_gate=True)
+    assert adapt_rep["ok"] is True
+    assert adapt_rep["loss_after"] < adapt_rep["loss_before"]
+    assert adapt_rep["cosine_after"] > 0.90
+    assert adapt_rep["voice_identity_gate"] > 0.40
+
+    # Active gate -> generate_media("voice") activates learned voice identity & responds to prosody
+    gen_warm = omni.generate_media(
+        input_ids=ids[:1],
+        modalities=("voice",),
+        voice_prosody={"pitch_shift_st": -4.0, "warmth": 0.9},
+    )
+    gen_bright = omni.generate_media(
+        input_ids=ids[:1],
+        modalities=("voice",),
+        voice_prosody={"pitch_shift_st": 4.0, "warmth": 0.1},
+    )
+    assert gen_warm["artifacts"]["voice"]["voice_identity_active"] is True
+    assert gen_warm["artifacts"]["voice"]["voice_identity_gate"] > 0.40
+    assert gen_bright["artifacts"]["voice"]["voice_identity_active"] is True
+    wav_warm = base64.b64decode(gen_warm["artifacts"]["voice"]["data_uri"].split(",", 1)[1])
+    wav_bright = base64.b64decode(gen_bright["artifacts"]["voice"]["data_uri"].split(",", 1)[1])
+    assert wav_warm[:4] == b"RIFF" and wav_warm[8:12] == b"WAVE"
+    assert wav_bright[:4] == b"RIFF" and wav_bright[8:12] == b"WAVE"
+    assert wav_warm != wav_bright
+
+    # Explicit opt-out (`use_voice_identity=False`) falls back cleanly even while gate > 0
+    gen_optout = omni.generate_media(
+        hidden_states=h_pool[:1],
+        modalities=("voice",),
+        use_voice_identity=False,
+    )
+    assert gen_optout["artifacts"]["voice"]["voice_identity_active"] is False
+
+    # 5. BF16 + NVFP4 checkpoint round-trip AND pre-Phase-B legacy checkpoint backward compatibility
+    ckpt_dir = tmp_path / "unified_phase_b_ckpt"
+    save_rep = omni.save_unified_checkpoint(
+        ckpt_dir,
+        include_full_backbone=False,
+        export_nvfp4_cortical=True,
+    )
+    assert save_rep["cortical_nvfp4_mean_cosine"] >= 0.99
+    sig_before = omni.voice_identity.normalized_signature().detach().clone()
+    gate_before = float(omni.voice_identity_gate.detach().item())
+
+    reloaded = UnifiedOmniBrainModel.load_unified_checkpoint(ckpt_dir, bb, load_full_weights=False)
+    assert reloaded.cfg.enable_voice_identity is True
+    assert reloaded.cfg.voice_speaker_dim == VOICE_EMBEDDING_DIM
+    assert abs(float(reloaded.voice_identity_gate.detach().item()) - gate_before) < 1e-2
+    cos_reload = float(
+        F.cosine_similarity(reloaded.voice_identity.normalized_signature(), sig_before, dim=0).item()
+    )
+    assert cos_reload > 0.999
+
+    # Strip voice_identity.* + voice_identity_gate + config keys into a clean dir to simulate a pre-Phase-B checkpoint!
+    cfg_path = ckpt_dir / "unified_omni_config.json"
+    cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    legacy_dir = tmp_path / "unified_phase_b_legacy_ckpt"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_cfg = dict(cfg_json)
+    legacy_cfg.pop("enable_voice_identity", None)
+    legacy_cfg.pop("voice_speaker_dim", None)
+    (legacy_dir / "unified_omni_config.json").write_text(json.dumps(legacy_cfg, indent=2), encoding="utf-8")
+
+    bf16_path = ckpt_dir / "omni_cortical_modules_bf16.safetensors"
+    sd_legacy = {
+        k: v.clone()
+        for k, v in load_file(str(bf16_path), device="cpu").items()
+        if not k.startswith(("voice_identity.", "voice_identity_gate"))
+    }
+    save_file(sd_legacy, str(legacy_dir / "omni_cortical_modules_bf16.safetensors"))
+
+    reloaded_legacy = UnifiedOmniBrainModel.load_unified_checkpoint(legacy_dir, bb, load_full_weights=False)
+    assert reloaded_legacy.cfg.enable_voice_identity is True
+    assert reloaded_legacy.cfg.voice_speaker_dim == VOICE_EMBEDDING_DIM
+    assert float(reloaded_legacy.voice_identity_gate.detach().item()) == 0.0
+
+    # Also verify NVFP4-only fallback path when BF16 cortical file is absent
+    nvfp4_dir = tmp_path / "unified_phase_b_nvfp4_ckpt"
+    nvfp4_dir.mkdir(parents=True, exist_ok=True)
+    (nvfp4_dir / "unified_omni_config.json").write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    (nvfp4_dir / "omni_cortical_modules_nvfp4.safetensors").write_bytes(
+        (ckpt_dir / "omni_cortical_modules_nvfp4.safetensors").read_bytes()
+    )
+    reloaded_nvfp4 = UnifiedOmniBrainModel.load_unified_checkpoint(nvfp4_dir, bb, load_full_weights=False)
+    assert abs(float(reloaded_nvfp4.voice_identity_gate.detach().item()) - gate_before) < 1e-2
+    cos_nvfp4 = float(
+        F.cosine_similarity(reloaded_nvfp4.voice_identity.normalized_signature(), sig_before, dim=0).item()
+    )
+    assert cos_nvfp4 > 0.999

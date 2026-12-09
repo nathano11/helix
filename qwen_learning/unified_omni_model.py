@@ -52,6 +52,12 @@ from .omni_media_heads import (
     rgb_tensor_to_png_bytes,
     video_frames_to_gif_bytes,
 )
+from .omni_voice_identity import (
+    VOICE_EMBEDDING_DIM,
+    VoiceIdentityProfile,
+    VoiceProsodyControls,
+    build_learnable_voice_identity_head,
+)
 from .omni_wild_brain_cortex import (
     MATH_TRIAGE_ARMS,
     OmniWildBrainCortex,
@@ -392,6 +398,8 @@ class UnifiedOmniConfig:
     rvq_codebooks: int = 4
     rvq_vocab: int = 256
     enable_wild_cortex: bool = True
+    enable_voice_identity: bool = True
+    voice_speaker_dim: int = VOICE_EMBEDDING_DIM
     ce_chunk_size: int = 256
     use_triton_deltanet: bool = False
     version: str = "helix-unified-omni-v2-4m-wild"
@@ -947,6 +955,16 @@ class UnifiedOmniBrainModel(nn.Module):
         # Step-0 exact identity gate so pre-Phase-4C checkpoints load with 0.000000 output drift!
         self.wild_cortex_gate = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
 
+        # Native Learnable Voice Identity Head fused inside ONE linked brain (step-0 exact identity gate!)
+        self.voice_identity = build_learnable_voice_identity_head(
+            d_model=d_model,
+            speaker_dim=int(cfg.voice_speaker_dim),
+            n_mels=cfg.audio_n_mels,
+            out_frames=cfg.audio_out_frames,
+            sample_rate=cfg.audio_sample_rate,
+        )
+        self.voice_identity_gate = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+
         # Modality-type embeddings + RMS-calibrated scales + learned boundary tokens (zero-corrupt text!)
         self.modality_embed = nn.Embedding(4, d_model)
         nn.init.zeros_(self.modality_embed.weight)
@@ -1268,8 +1286,10 @@ class UnifiedOmniBrainModel(nn.Module):
         apply_wild_cortex: bool = False,
         wild_skill: str | None = None,
         phase_hint: torch.Tensor | None = None,
+        apply_voice_identity: bool = False,
+        voice_prosody: VoiceProsodyControls | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """ONE unified multimodal forward pass across ALL sensory inputs, Wild Brain cortex & motor heads."""
+        """ONE unified multimodal forward pass across ALL sensory inputs, Wild Brain cortex, voice identity & motor heads."""
         fused_emb, attn_mask, fused_labels, spans, aux = self._build_unified_inputs_with_aux(
             input_ids=input_ids,
             rgb_images=rgb_images,
@@ -1309,6 +1329,12 @@ class UnifiedOmniBrainModel(nn.Module):
             )
             h_pool = h_pool + torch.tanh(self.wild_cortex_gate).float() * wild_out["pooled_hidden"].float()
 
+        voice_id_out: dict[str, Any] | None = None
+        run_voice_id = bool(apply_voice_identity or voice_prosody is not None)
+        if run_voice_id and self.cfg.enable_voice_identity:
+            voice_id_out = self.voice_identity(h_pool, prosody=voice_prosody)
+            h_pool = h_pool + torch.tanh(self.voice_identity_gate).float() * voice_id_out["brain_injection_token"].squeeze(1).float()
+
         route_out = self.cortex.route(h_pool)
         joint_embed = F.normalize(self.contrastive_proj(h_pool), dim=-1, eps=1e-6)
 
@@ -1329,6 +1355,8 @@ class UnifiedOmniBrainModel(nn.Module):
             out["number_synesthesia"] = aux["number_synesthesia"]
         if wild_out is not None:
             out["wild_cortex"] = wild_out
+        if voice_id_out is not None:
+            out["voice_identity"] = voice_id_out
         if decode_modalities:
             out["imagery_metaquery_2560d"] = self.cortex.imagine(h_f32)
             out["native_rgb_64x64"] = self.image_decoder(h_pool)
@@ -1562,6 +1590,40 @@ class UnifiedOmniBrainModel(nn.Module):
         )
         return mel, pcm, pcm_tensor_to_wav_bytes(pcm, sample_rate=self.cfg.audio_sample_rate)
 
+    def inject_voice_identity_token(
+        self,
+        h_pool: torch.Tensor,
+        *,
+        prosody: VoiceProsodyControls | dict[str, Any] | None = None,
+    ) -> torch.Tensor:
+        """Project HELIX's learned signature voice identity back into `(B, 1, d_model)` shared brain space."""
+        return self.voice_identity(h_pool.float(), prosody=prosody)["brain_injection_token"]
+
+    def sync_voice_profile(self, profile: VoiceIdentityProfile) -> None:
+        """Load a `VoiceIdentityProfile` into `self.voice_identity` inside the ONE unified brain."""
+        self.voice_identity.sync_from_profile(profile)
+
+    def export_voice_profile(self, base: VoiceIdentityProfile | None = None) -> VoiceIdentityProfile:
+        """Export HELIX's trained `self.voice_identity` parameters back to a portable `VoiceIdentityProfile`."""
+        return self.voice_identity.export_profile(base=base)
+
+    def adapt_voice_identity(
+        self,
+        h_brain: torch.Tensor,
+        target_fingerprint: dict[str, Any],
+        *,
+        steps: int = 24,
+        lr: float = 3.5e-2,
+        activate_gate: bool = True,
+    ) -> dict[str, Any]:
+        """Gradient-adapt HELIX's in-brain `voice_identity` head to a reference speaker fingerprint."""
+        rep = self.voice_identity.adapt_to_reference(h_brain, target_fingerprint, steps=steps, lr=lr)
+        if activate_gate and abs(float(self.voice_identity_gate.detach().item())) < 1e-6:
+            with torch.no_grad():
+                self.voice_identity_gate.fill_(0.55)
+        rep["voice_identity_gate"] = round(float(torch.tanh(self.voice_identity_gate.detach()).item()), 4)
+        return rep
+
     @torch.no_grad()
     def speak_to_pcm(
         self,
@@ -1570,6 +1632,8 @@ class UnifiedOmniBrainModel(nn.Module):
         speed: float = 1.0,
         temperature: float = 0.0,
         seed: int | None = None,
+        voice_prosody: VoiceProsodyControls | dict[str, Any] | None = None,
+        use_voice_identity: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         h = h_pool.float()
         if float(temperature) > 0.0:
@@ -1583,6 +1647,38 @@ class UnifiedOmniBrainModel(nn.Module):
         if abs(spd - 1.0) > 1e-3:
             target_len = max(256, int(round(pcm.shape[-1] / spd)))
             pcm = F.interpolate(pcm.unsqueeze(1), size=target_len, mode="linear", align_corners=False).squeeze(1)
+
+        # Step-0 exact identity: when `voice_identity_gate == 0.0` and caller did not explicitly request
+        # learned voice identity or prosody overrides, preserve exact legacy audio_decoder output (0.0 drift)!
+        gate_abs = abs(float(torch.tanh(self.voice_identity_gate.detach()).item()))
+        want_vi = bool(
+            self.cfg.enable_voice_identity
+            and (
+                use_voice_identity is True
+                or (use_voice_identity is None and (gate_abs > 1e-6 or voice_prosody is not None))
+            )
+        )
+        if want_vi:
+            if isinstance(voice_prosody, VoiceProsodyControls):
+                p_dict = voice_prosody.to_dict()
+            elif isinstance(voice_prosody, dict):
+                p_dict = dict(voice_prosody)
+            else:
+                p_dict = {}
+            p_dict.setdefault("speed", spd)
+            vi_dur = max(0.35, float(pcm.shape[-1]) / float(self.cfg.audio_sample_rate))
+            vi_pcm, vi_out = self.voice_identity.synthesize_pcm(h, prosody=p_dict, duration_s=vi_dur, seed=seed)
+            if vi_pcm.shape[-1] != pcm.shape[-1]:
+                vi_pcm = F.interpolate(
+                    vi_pcm.unsqueeze(1), size=pcm.shape[-1], mode="linear", align_corners=False
+                ).squeeze(1)
+            blend = 1.0 if use_voice_identity is True else (gate_abs if gate_abs > 1e-6 else 0.70)
+            pcm = (1.0 - blend) * pcm + blend * vi_pcm.to(device=pcm.device, dtype=pcm.dtype)
+            peak = pcm.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+            pcm = (pcm / peak).clamp(-1.0, 1.0) * 0.92
+            vi_mel = vi_out["log_mel"].to(device=mel.device, dtype=mel.dtype)
+            if vi_mel.shape[1:] == mel.shape[1:]:
+                mel = mel + (0.25 * blend) * vi_mel
         return mel, pcm
 
     @torch.no_grad()
@@ -1591,6 +1687,8 @@ class UnifiedOmniBrainModel(nn.Module):
         h_pool: torch.Tensor,
         *,
         controls: OmniGenerationControls | dict[str, Any] | None = None,
+        voice_prosody: VoiceProsodyControls | dict[str, Any] | None = None,
+        use_voice_identity: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bytes]:
         c = self._coerce_controls(controls)
         mel, pcm = self.speak_to_pcm(
@@ -1598,6 +1696,8 @@ class UnifiedOmniBrainModel(nn.Module):
             speed=c.voice_speed,
             temperature=c.voice_temperature,
             seed=c.image_seed,
+            voice_prosody=voice_prosody,
+            use_voice_identity=use_voice_identity,
         )
         return mel, pcm, pcm_tensor_to_wav_bytes(pcm, sample_rate=self.cfg.audio_sample_rate)
 
@@ -1609,6 +1709,8 @@ class UnifiedOmniBrainModel(nn.Module):
         hidden_states: torch.Tensor | None = None,
         modalities: tuple[str, ...] | list[str] = ("picture",),
         controls: OmniGenerationControls | dict[str, Any] | None = None,
+        voice_prosody: VoiceProsodyControls | dict[str, Any] | None = None,
+        use_voice_identity: bool | None = None,
     ) -> dict[str, Any]:
         """Generate Picture (PNG), Video (animated GIF89a), Stereo Music (WAV), Voice (WAV),
         and/or 3D Spatial geometry directly from ONE shared linked brain hidden state!"""
@@ -1617,8 +1719,14 @@ class UnifiedOmniBrainModel(nn.Module):
         if hidden_states is None:
             if input_ids is None:
                 raise ValueError("Provide either input_ids or hidden_states")
-            fused_emb, attn_mask, _lbl, _spans = self.build_unified_inputs(input_ids=input_ids)
-            h_seq, _logits, _ = self._backbone_forward_embeds(fused_emb, attn_mask, None)
+            fused_emb, attn_mask, _lbl, _spans, aux = self._build_unified_inputs_with_aux(input_ids=input_ids)
+            h_seq, _logits, _ = self._backbone_forward_embeds(
+                fused_emb,
+                attn_mask,
+                None,
+                ple_input_ids=aux.get("ple_input_ids"),
+                compute_logits=False,
+            )
             h_f32 = h_seq.float()
         else:
             h_f32 = hidden_states.float()
@@ -1667,13 +1775,28 @@ class UnifiedOmniBrainModel(nn.Module):
                 "data_uri": "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii"),
             }
         if any(m in ("voice", "speech", "tts") for m in req_mods):
-            _mel, pcm, wav_bytes = self.speak_to_wav(h_pool, controls=c)
+            _mel, pcm, wav_bytes = self.speak_to_wav(
+                h_pool,
+                controls=c,
+                voice_prosody=voice_prosody,
+                use_voice_identity=use_voice_identity,
+            )
+            vi_gate_raw = float(torch.tanh(self.voice_identity_gate.detach()).item())
+            vi_active = bool(
+                self.cfg.enable_voice_identity
+                and (
+                    use_voice_identity is True
+                    or (use_voice_identity is None and (abs(vi_gate_raw) > 1e-6 or voice_prosody is not None))
+                )
+            )
             artifacts["voice"] = {
                 "mime_type": "audio/wav",
                 "channels": 1,
                 "sample_rate": int(self.cfg.audio_sample_rate),
                 "duration_s": round(float(pcm.shape[-1]) / float(self.cfg.audio_sample_rate), 3),
                 "speed": float(c.voice_speed),
+                "voice_identity_active": vi_active,
+                "voice_identity_gate": round(vi_gate_raw, 4),
                 "bytes": len(wav_bytes),
                 "data_uri": "data:audio/wav;base64," + base64.b64encode(wav_bytes).decode("ascii"),
             }
@@ -2172,6 +2295,7 @@ class UnifiedOmniBrainModel(nn.Module):
         native_3d_p = sum(p.numel() for p in self.spatial_3d.parameters())
         ctx_4m_p = sum(p.numel() for p in self.context_4m.parameters())
         wild_p = sum(p.numel() for p in self.wild_cortex.parameters()) + self.wild_cortex_gate.numel()
+        voice_id_p = sum(p.numel() for p in self.voice_identity.parameters()) + self.voice_identity_gate.numel()
         fusion_p = (
             sum(p.numel() for p in self.modality_embed.parameters())
             + self.modality_scales.numel()
@@ -2191,9 +2315,10 @@ class UnifiedOmniBrainModel(nn.Module):
             "native_spatial_3d_codec_params": native_3d_p,
             "native_4m_context_bridge_params": ctx_4m_p,
             "wild_cortex_params": wild_p,
+            "voice_identity_params": voice_id_p,
             "fusion_contrastive_params": fusion_p,
             "total_single_model_params": (
-                backbone_p + cortex_p + native_vis_p + native_vid_p + native_aud_p + native_mus_p + native_3d_p + ctx_4m_p + wild_p + fusion_p
+                backbone_p + cortex_p + native_vis_p + native_vid_p + native_aud_p + native_mus_p + native_3d_p + ctx_4m_p + wild_p + voice_id_p + fusion_p
             ),
         }
 
@@ -2367,6 +2492,8 @@ class UnifiedOmniBrainModel(nn.Module):
             rvq_codebooks=int(cfg_raw.get("rvq_codebooks", 4)),
             rvq_vocab=int(cfg_raw.get("rvq_vocab", 256)),
             enable_wild_cortex=bool(cfg_raw.get("enable_wild_cortex", True)),
+            enable_voice_identity=bool(cfg_raw.get("enable_voice_identity", True)),
+            voice_speaker_dim=int(cfg_raw.get("voice_speaker_dim", VOICE_EMBEDDING_DIM)),
             ce_chunk_size=int(cfg_raw.get("ce_chunk_size", 256)),
             use_triton_deltanet=bool(cfg_raw.get("use_triton_deltanet", False)),
         )
@@ -2387,7 +2514,7 @@ class UnifiedOmniBrainModel(nn.Module):
         full_p = src / "unified_omni_model_bf16.safetensors"
         cort_bf16_p = src / "omni_cortical_modules_bf16.safetensors"
         cort_nvfp4_p = src / "omni_cortical_modules_nvfp4.safetensors"
-        # Backward-compat: checkpoints exported prior to video/music/wild_cortex lobes may omit those prefixes
+        # Backward-compat: checkpoints exported prior to video/music/wild_cortex/voice_identity lobes may omit those prefixes
         compat_optional = (
             "video_decoder.",
             "music_decoder.",
@@ -2395,6 +2522,8 @@ class UnifiedOmniBrainModel(nn.Module):
             "music_encoder.",
             "wild_cortex.",
             "wild_cortex_gate",
+            "voice_identity.",
+            "voice_identity_gate",
         )
         if load_full_weights and full_p.is_file():
             sd = load_file(str(full_p), device=str(device))

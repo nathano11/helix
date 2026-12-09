@@ -171,8 +171,8 @@
 ### 2A. Remaining Sprint 3 Milestones `[IN-FLIGHT / LIVE SPARK BENCH PENDING]`
 - **Live DGX Spark GB10 `sm_121a` CUDA Throughput Verification (`qwen_learning/blackwell_triton_kernels.py`):**
   - *Status:* Parity & CPU/Triton AST tests passed Sentinel #54 (`fd8e1d1`); live Spark GB10 CUDA GB/s & end-to-end MoE tok/s measurements for `triton_fwht_e8_gemv`, `φ`-shell SMEM LUT, and `CompressedMoELayer` remain `[PENDING SPARK CUDA RUN]`.
-- **Stacked Shared-Basis + `E8` Streaming Compression (`scripts/stream_compress_hf_model.py`):**
-  - *Goal:* Expose `--cold-codec`, `--warm-codec`, and `--stack-shared-basis` inside the `os.pread` streaming CLI, then run live compression on Spark `/home/nollspark/models/Qwen4-35B-A3B-HF` (`103.4 GiB -> ~10–18 GiB` target, `>= 0.990` layer output cosine, SHA-256 verified).
+- **Stacked Shared-Basis + `E8` Streaming Compression (`scripts/stream_compress_hf_model.py`, commit `a1704a3`):**
+  - *Status:* Committed (`108 passed, 668 subtests` CPU suite, pending Sentinel Review #55 & live Spark `/home/nollspark/models/Qwen4-35B-A3B-HF` run). Implements `--cold-codec {bitnet158,e8_1bit,e8_1p6bit,e8_2bit}`, `--warm-codec`, `--stack-shared-basis` (`StreamingCrossExpertE8Compressor` / `HybridE8CompressedMoELayer`), empirically raising `e8_1bit` cosine (`0.8971 -> 0.9844+`) and planning full Spark 128 GB budgets (`Qwen4-35B` `6.59 GiB`, `DeepSeek-671B` `102.52–103.91 GiB`).
 - **UnifiedOmni Native Voice Lock Phase B (`qwen_learning/unified_omni_model.py`):**
   - *Goal:* Wire `LearnableVoiceIdentityHead` + zero-init `voice_identity_gate` into `UnifiedOmniBrainModel` with `0.000000` step-0 checkpoint drift (cleared by Sentinel #53 `50f3ef1`).
 - **Full `Λ₂₄` Leech-Golay Quantizer Integration (`qwen_learning/e8_lattice_compressor.py`):**

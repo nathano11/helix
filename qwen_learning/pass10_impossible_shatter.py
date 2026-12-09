@@ -469,40 +469,49 @@ class _DEQEquilibriumFn(torch.autograd.Function):
         anderson_m: int,
         stats_box: dict[str, Any] | None,
     ) -> torch.Tensor:
-        with torch.no_grad():
-            inj = x @ w_in.T + bias.unsqueeze(0)
+        compute_dtype = torch.float64 if w_rec.dtype == torch.float64 else torch.float32
+        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_c = x.detach().to(dtype=compute_dtype)
+            w_rec_c = w_rec.detach().to(dtype=compute_dtype)
+            w_in_c = w_in.detach().to(dtype=compute_dtype)
+            bias_c = bias.detach().to(dtype=compute_dtype)
+            inj = x_c @ w_in_c.T + bias_c.unsqueeze(0)
             z0 = torch.zeros_like(inj)
 
             def _f(z: torch.Tensor) -> torch.Tensor:
-                return torch.tanh(z @ w_rec.T + inj)
+                return torch.tanh(z @ w_rec_c.T + inj)
 
-            z_star, fwd_iters, fwd_res = _anderson_fixed_point(
+            z_star_c, fwd_iters, fwd_res = _anderson_fixed_point(
                 _f, z0, max_iters=int(max_iters), tol=float(tol), m=int(anderson_m)
             )
             if stats_box is not None:
                 stats_box["fwd_iters"] = fwd_iters
                 stats_box["fwd_residual"] = fwd_res
 
-        ctx.save_for_backward(z_star, x, w_rec, w_in, bias)
-        ctx.cfg = (int(max_iters), float(tol), int(anderson_m), stats_box)
-        return z_star
+        ctx.save_for_backward(z_star_c, x, w_rec, w_in, bias)
+        ctx.cfg = (int(max_iters), float(tol), int(anderson_m), stats_box, compute_dtype)
+        return z_star_c.to(dtype=x.dtype)
 
     @staticmethod
     def backward(  # type: ignore[override]
         ctx: Any,
         grad_out: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None]:
-        z_star, x, w_rec, w_in, _bias = ctx.saved_tensors
-        max_iters, tol, anderson_m, stats_box = ctx.cfg
+        z_star_c, x, w_rec, w_in, bias = ctx.saved_tensors
+        max_iters, tol, anderson_m, stats_box, compute_dtype = ctx.cfg
 
-        with torch.no_grad():
+        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+            z_c = z_star_c.to(dtype=compute_dtype)
+            x_c = x.detach().to(dtype=compute_dtype)
+            w_rec_c = w_rec.detach().to(dtype=compute_dtype)
+            w_in_c = w_in.detach().to(dtype=compute_dtype)
             # Since z* = tanh(h*), exact tanh'(h*) = 1 - (z*)^2 without recomputing h*!
-            phi_prime = (1.0 - z_star * z_star).clamp_min(0.0)
-            v = grad_out.detach()
+            phi_prime = (1.0 - z_c * z_c).clamp_min(0.0)
+            v = grad_out.detach().to(dtype=compute_dtype)
 
             # Solve linear IFT adjoint fixed point: g* = v + (g* * phi') @ W_rec
             def _adj_step(g: torch.Tensor) -> torch.Tensor:
-                return v + (g * phi_prime) @ w_rec
+                return v + (g * phi_prime) @ w_rec_c
 
             g_star, bwd_iters, bwd_res = _anderson_fixed_point(
                 _adj_step, v.clone(), max_iters=max_iters, tol=tol, m=anderson_m
@@ -512,10 +521,10 @@ class _DEQEquilibriumFn(torch.autograd.Function):
                 stats_box["bwd_residual"] = bwd_res
 
             u_star = g_star * phi_prime
-            grad_x = u_star @ w_in
-            grad_w_rec = u_star.T @ z_star
-            grad_w_in = u_star.T @ x
-            grad_bias = u_star.sum(dim=0)
+            grad_x = (u_star @ w_in_c).to(dtype=x.dtype)
+            grad_w_rec = (u_star.T @ z_c).to(dtype=w_rec.dtype)
+            grad_w_in = (u_star.T @ x_c).to(dtype=w_in.dtype)
+            grad_bias = u_star.sum(dim=0).to(dtype=bias.dtype)
 
         return grad_x, grad_w_rec, grad_w_in, grad_bias, None, None, None, None
 
@@ -556,9 +565,11 @@ class ImplicitEquilibriumCorticalLayer(nn.Module):
 
     def effective_w_rec(self) -> torch.Tensor:
         """Return spectrally normalized W_rec with exact ||W_rec||_2 <= max_spectral_radius."""
-        # Differentiable exact spectral norm via matrix_norm(ord=2)
-        sigma = torch.linalg.matrix_norm(self.w_rec_raw, ord=2).clamp_min(1e-8)
-        scale = torch.clamp(self.max_spectral_radius / sigma, max=1.0)
+        # Differentiable exact spectral norm via matrix_norm(ord=2) (safe under bf16/fp16 autocast!)
+        with torch.amp.autocast(device_type=self.w_rec_raw.device.type, enabled=False):
+            w_f = self.w_rec_raw if self.w_rec_raw.dtype == torch.float64 else self.w_rec_raw.float()
+            sigma = torch.linalg.matrix_norm(w_f, ord=2).clamp_min(1e-8)
+            scale = torch.clamp(self.max_spectral_radius / sigma, max=1.0).to(dtype=self.w_rec_raw.dtype)
         return self.w_rec_raw * scale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

@@ -30,6 +30,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -42,8 +43,13 @@ from urllib.request import urlopen
 from . import adapters as _adapters_mod
 from . import delta_gate as _delta_gate_mod
 from . import foreground as _foreground_mod
+from . import frontier_episodes as _frontier_episodes_mod
+from . import training_job as _training_job_mod
 from .omni_continual_learner import OmniContinualLearner
 from .ultimate_corpus import build_decontamination_index, is_contaminated, verify_ultimate_task
+
+_SEMIPRIME_PROMPT_RE = re.compile(r"\b[Nn]\s*=\s*(\d{4,})\b")
+_MERSENNE_PROMPT_RE = re.compile(r"\bM(\d{2,})\b")
 
 
 def is_llama_live(llama_url: str = "http://127.0.0.1:8091", *, timeout: float = 1.5) -> bool:
@@ -287,6 +293,168 @@ class SleepLedger:
         return {"ok": True, "rolled_back_from": cur_id, "active_adapter_id": prev_id}
 
 
+def canonical_episode_problem(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a canonical per-kind problem dict matching `frontier_episodes.split_for`."""
+    if not isinstance(row, dict):
+        return None
+    prob = row.get("problem")
+    if isinstance(prob, dict) and prob.get("kind"):
+        kind = str(prob.get("kind"))
+        if kind == "semiprime" and prob.get("n") is not None:
+            try:
+                n_int = int(prob["n"])
+                if n_int >= 2:
+                    return {"kind": "semiprime", "n": str(n_int), "bits": n_int.bit_length()}
+            except (TypeError, ValueError):
+                return None
+        if kind == "mersenne_prime" and prob.get("exponent") is not None:
+            try:
+                exp = int(prob["exponent"])
+                if exp >= 2:
+                    out: dict[str, Any] = {"kind": "mersenne_prime", "exponent": exp}
+                    if prob.get("digits") is not None:
+                        out["digits"] = int(prob["digits"])
+                    return out
+            except (TypeError, ValueError):
+                return None
+        if kind == "batch_gcd" and isinstance(prob.get("moduli"), list) and prob["moduli"]:
+            try:
+                mods = [str(int(m)) for m in prob["moduli"]]
+                return {"kind": "batch_gcd", "moduli": mods}
+            except (TypeError, ValueError):
+                return None
+        return dict(prob)
+
+    if row.get("n") is not None:
+        try:
+            n_int = int(row["n"])
+            if n_int >= 2:
+                return {"kind": "semiprime", "n": str(n_int), "bits": n_int.bit_length()}
+        except (TypeError, ValueError):
+            pass
+    if row.get("exponent") is not None:
+        try:
+            exp = int(row["exponent"])
+            if exp >= 2:
+                return {"kind": "mersenne_prime", "exponent": exp}
+        except (TypeError, ValueError):
+            pass
+    if isinstance(row.get("moduli"), list) and row["moduli"]:
+        try:
+            mods = [str(int(m)) for m in row["moduli"]]
+            return {"kind": "batch_gcd", "moduli": mods}
+        except (TypeError, ValueError):
+            pass
+
+    prompt = str(row.get("prompt") or "")
+    if prompt:
+        m = _SEMIPRIME_PROMPT_RE.search(prompt)
+        if m:
+            n_int = int(m.group(1))
+            if n_int >= 2:
+                return {"kind": "semiprime", "n": str(n_int), "bits": n_int.bit_length()}
+    return None
+
+
+def canonical_decontam_keys(row: dict[str, Any]) -> set[str]:
+    """Produce canonical per-kind decontamination keys independent of prompt wording."""
+    keys: set[str] = set()
+    if not isinstance(row, dict):
+        return keys
+    prob = canonical_episode_problem(row)
+    if prob is not None:
+        kind = str(prob.get("kind") or "")
+        if kind == "semiprime" and prob.get("n") is not None:
+            keys.add(f"semiprime:{int(prob['n'])}")
+            keys.add(_frontier_episodes_mod.canonical_problem(prob))
+        elif kind == "mersenne_prime" and prob.get("exponent") is not None:
+            keys.add(f"mersenne_prime:{int(prob['exponent'])}")
+        elif kind == "batch_gcd" and isinstance(prob.get("moduli"), list):
+            sorted_mods = ",".join(sorted(str(int(m)) for m in prob["moduli"]))
+            keys.add(f"batch_gcd:{sorted_mods}")
+        else:
+            keys.add(_frontier_episodes_mod.canonical_problem(prob))
+
+    prompt = str(row.get("prompt") or "")
+    if prompt:
+        for m in _SEMIPRIME_PROMPT_RE.finditer(prompt):
+            n_int = int(m.group(1))
+            if n_int >= 2:
+                keys.add(f"semiprime:{n_int}")
+                keys.add(
+                    _frontier_episodes_mod.canonical_problem(
+                        {"kind": "semiprime", "n": str(n_int), "bits": n_int.bit_length()}
+                    )
+                )
+        for m in _MERSENNE_PROMPT_RE.finditer(prompt):
+            exp = int(m.group(1))
+            if exp >= 2:
+                keys.add(f"mersenne_prime:{exp}")
+    return keys
+
+
+def is_frozen_eval_episode(row: dict[str, Any], *, salt: str = _frontier_episodes_mod.SALT) -> bool:
+    """Fail-closed frozen_eval check via BOTH declared split and recomputed `frontier_episodes.split_for`."""
+    if not isinstance(row, dict):
+        return False
+    if row.get("split") == "frozen_eval":
+        return True
+    raw_prob = row.get("problem")
+    if isinstance(raw_prob, dict) and raw_prob.get("kind"):
+        if _frontier_episodes_mod.split_for(raw_prob, salt=salt) == "frozen_eval":
+            return True
+    canon_prob = canonical_episode_problem(row)
+    if canon_prob is not None:
+        if _frontier_episodes_mod.split_for(canon_prob, salt=salt) == "frozen_eval":
+            return True
+        if canon_prob.get("kind") == "mersenne_prime" and "digits" not in canon_prob and canon_prob.get("exponent"):
+            exp = int(canon_prob["exponent"])
+            with_digits = {"kind": "mersenne_prime", "exponent": exp, "digits": int(exp * math.log10(2)) + 1}
+            if _frontier_episodes_mod.split_for(with_digits, salt=salt) == "frozen_eval":
+                return True
+    return False
+
+
+def build_canonical_decontamination_keys(state_dir: str | Path) -> set[str]:
+    """Index canonical per-kind keys from all frozen_eval and held-out benchmark files."""
+    sd = Path(state_dir)
+    keys: set[str] = set()
+
+    always_frozen = [sd / "split-brain" / "episodes" / "frozen_eval.jsonl"]
+    if (sd / "benchmarks" / "hf").is_dir():
+        always_frozen.extend(sorted((sd / "benchmarks" / "hf").glob("*.jsonl")))
+    for fp in always_frozen:
+        if not fp.is_file():
+            continue
+        for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                keys.update(canonical_decontam_keys(obj))
+
+    mixed_sources = [
+        sd / "split-brain" / "episodes" / "frontier_episodes_multiband.jsonl",
+        sd / "split-brain" / "node-b" / "episodes.jsonl",
+    ]
+    for fp in mixed_sources:
+        if not fp.is_file():
+            continue
+        for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict) and is_frozen_eval_episode(obj):
+                keys.update(canonical_decontam_keys(obj))
+    return keys
+
+
 def harvest_verified_sleep_batch(
     state_dir: str | Path,
     *,
@@ -295,6 +463,7 @@ def harvest_verified_sleep_batch(
     """Harvest verified, deduplicated, 0%-contaminated sleep episodes from all HELIX replay streams."""
     sd = Path(state_dir)
     decontam = build_decontamination_index(sd)
+    canon_decontam_keys = build_canonical_decontamination_keys(sd)
     sources = [
         ("continual_grpo_queue", sd / "split-brain" / "episodes" / "continual_grpo_queue.jsonl"),
         ("surgeon_rlvr", sd / "split-brain" / "episodes" / "surgeon_rlvr.jsonl"),
@@ -305,7 +474,9 @@ def harvest_verified_sleep_batch(
     harvested: list[dict[str, Any]] = []
     skipped_unverified = 0
     skipped_frozen_eval = 0
+    skipped_frozen_eval_recomputed = 0
     skipped_contaminated = 0
+    skipped_canonical_contaminated = 0
     skipped_duplicate = 0
     per_source: dict[str, int] = {}
 
@@ -322,8 +493,10 @@ def harvest_verified_sleep_batch(
                 continue
             if not isinstance(row, dict):
                 continue
-            if row.get("split") == "frozen_eval":
+            if is_frozen_eval_episode(row):
                 skipped_frozen_eval += 1
+                if row.get("split") != "frozen_eval":
+                    skipped_frozen_eval_recomputed += 1
                 continue
             # Queue tasks synthesized by HardExampleMiner have exact deterministic verifiers;
             # replay/rlvr episodes MUST carry verified=True!
@@ -346,6 +519,10 @@ def harvest_verified_sleep_batch(
                 }
             if not prompt:
                 continue
+            if canon_decontam_keys and (canonical_decontam_keys(row) & canon_decontam_keys):
+                skipped_contaminated += 1
+                skipped_canonical_contaminated += 1
+                continue
             if is_contaminated(prompt, decontam):
                 skipped_contaminated += 1
                 continue
@@ -367,8 +544,11 @@ def harvest_verified_sleep_batch(
         "per_source": per_source,
         "skipped_unverified": skipped_unverified,
         "skipped_frozen_eval": skipped_frozen_eval,
+        "skipped_frozen_eval_recomputed": skipped_frozen_eval_recomputed,
         "skipped_contaminated": skipped_contaminated,
+        "skipped_canonical_contaminated": skipped_canonical_contaminated,
         "skipped_duplicate": skipped_duplicate,
+        "canonical_decontam_key_count": len(canon_decontam_keys),
         "episodes": harvested,
     }
 
@@ -418,8 +598,10 @@ def _resolve_adapter_artifact_file(adapter_path: str | Path | None) -> Path | No
         return p
     if p.is_dir():
         for name in (
+            "adapter_dora_bf16.safetensors",
             "adapter_model.safetensors",
             "dora_adapter.safetensors",
+            "adapter_dora_int2.safetensors",
             "dora_adapter_int2.safetensors",
             "adapter.gguf",
         ):
@@ -442,7 +624,7 @@ def _format_sleep_examples(episodes: list[dict[str, Any]]) -> tuple[list[dict[st
     sft: list[dict[str, str]] = []
     grpo: list[dict[str, Any]] = []
     for ep in episodes:
-        if not isinstance(ep, dict) or ep.get("split") == "frozen_eval":
+        if not isinstance(ep, dict) or is_frozen_eval_episode(ep):
             continue
         prompt = str(ep.get("prompt") or "").strip()
         if not prompt:
@@ -898,6 +1080,11 @@ class ModelSleepConsolidator:
         # Stage 4: Bind promoted artifacts into delta_gate + staged adapters lifecycle (NEVER auto-activates!)
         delta_gate_rec: dict[str, Any] | None = None
         registered_adapter: dict[str, Any] | None = None
+        fe_jsonl = self.state_dir / "split-brain" / "episodes" / "frozen_eval.jsonl"
+        sleep_lineage = _training_job_mod.build_split_lineage_proof(
+            frozen_eval_blacklist_path=fe_jsonl if fe_jsonl.is_file() else None,
+            used_problems=harvest["episodes"],
+        )
         artifact_file = (
             Path(gguf_rep["gguf_lora_path"])
             if gguf_rep.get("exported") and gguf_rep.get("gguf_lora_path")
@@ -907,6 +1094,13 @@ class ModelSleepConsolidator:
             art_sha = _sha256_file(artifact_file)
             base_score = float(train_out.get("pass_rate_before", 0.0)) - float(train_out["val_loss_before"])
             cand_score = float(train_out.get("pass_rate_after", 0.0)) - float(train_out["val_loss_after"])
+            save_rep = train_out.get("save_report") if isinstance(train_out.get("save_report"), dict) else {}
+            int2_rep = save_rep.get("int2") if isinstance(save_rep.get("int2"), dict) else None
+            q_parity = (
+                {"format": "int2_group", "mean_cosine": int2_rep["mean_cosine"]}
+                if int2_rep and int2_rep.get("mean_cosine") is not None
+                else None
+            )
             try:
                 delta_gate_rec = _delta_gate_mod.gate_delta(
                     artifact_file,
@@ -914,8 +1108,10 @@ class ModelSleepConsolidator:
                     baseline_metric=round(base_score, 6),
                     candidate_metric=round(cand_score, 6),
                     min_improvement=0.0,
-                    frozen_eval_touched=False,
+                    frozen_eval_touched=bool(sleep_lineage["frozen_eval_touched"]),
                     state_dir=self.state_dir / "split-brain" / "delta-gates",
+                    lineage_proof=sleep_lineage,
+                    quantized_parity=q_parity,
                 )
             except Exception as exc:  # noqa: BLE001
                 delta_gate_rec = {"accepted": False, "reason": f"delta_gate_error: {exc}"}

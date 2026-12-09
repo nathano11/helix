@@ -32,6 +32,28 @@ import torch.nn.functional as F
 from . import adapters, delta_gate, frontier_episodes, split_brain, training_job
 from .sleep_consolidator import _eval_sft_val_loss, export_gguf_lora_if_available
 
+# Foundational non-frozen_eval anchor prompts used to populate OrthogonalNullspaceProjector
+# so continual Node B DoRA updates preserve prior reasoning/formatting capabilities without
+# ever touching frozen_eval.
+DEFAULT_ANCHOR_EXAMPLES: tuple[dict[str, str], ...] = (
+    {
+        "prompt": "Verify arithmetic identity: compute 19 * 23 and explain each step concisely.",
+        "completion": "19 * 23 = 19 * 20 + 19 * 3 = 380 + 57 = 437.",
+    },
+    {
+        "prompt": "State the condition for an exact semiprime factorization certificate.",
+        "completion": "Both factors p and q must be integers >= 2 with p * q == N and verified primality.",
+    },
+    {
+        "prompt": "Summarize safe deployment discipline for staged model adapters.",
+        "completion": "Stage at scale 0.0, verify on held-out validation, never touch frozen_eval, and activate explicitly.",
+    },
+    {
+        "prompt": "Format a compact JSON status object with keys ok and mode.",
+        "completion": "{\"mode\": \"verified\", \"ok\": true}",
+    },
+)
+
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -124,6 +146,8 @@ def verify_and_extract_node_a_source(source_path: str | Path, work_dir: str | Pa
 def export_adapter_nvfp4_delta(
     wrapped: dict[str, Any],
     out_path: str | Path,
+    *,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export trained DoRA/LoRA matrices as a Blackwell NVFP4 microscaled safetensors delta."""
     from safetensors.torch import save_file  # noqa: PLC0415
@@ -149,10 +173,23 @@ def export_adapter_nvfp4_delta(
                 sd[f"{key}::nvfp4_u8"] = pkg["packed_u8"].contiguous()
                 sd[f"{key}::nvfp4_scales"] = pkg["block_scales_f32"].to(torch.float16).contiguous()
                 sd[f"{key}::nvfp4_gscale"] = torch.tensor([pkg["global_scale"]], dtype=torch.float32)
+                if pkg.get("signs") is not None:
+                    sd[f"{key}::nvfp4_signs"] = pkg["signs"].detach().cpu().to(torch.int8).contiguous()
             else:
                 sd[key] = tf.to(torch.bfloat16).contiguous()
 
-    save_file(sd, str(dst))
+    mean_cos = round(float(np.mean(cosines)), 6) if cosines else 1.0
+    st_meta: dict[str, str] = {
+        "quant_format": "nvfp4_hadamard_b16",
+        "mean_cosine": str(mean_cos),
+        "seed": "2026",
+    }
+    if isinstance(metadata, dict):
+        for mk, mv in metadata.items():
+            if mv is not None:
+                st_meta[str(mk)] = str(mv)
+
+    save_file(sd, str(dst), metadata=st_meta)
     out_bytes = dst.stat().st_size
     return {
         "nvfp4_path": str(dst),
@@ -160,8 +197,170 @@ def export_adapter_nvfp4_delta(
         "bytes": out_bytes,
         "bf16_reference_bytes": raw_bytes,
         "compression_vs_bf16": round(raw_bytes / max(1, out_bytes), 3),
-        "mean_cosine": round(float(np.mean(cosines)), 6) if cosines else 1.0,
+        "mean_cosine": mean_cos,
+        "metadata": st_meta,
     }
+
+
+def unpack_adapter_nvfp4_delta(nvfp4_path: str | Path) -> dict[str, torch.Tensor]:
+    """Reload serialized NVFP4 adapter safetensors from disk and unpack every lora_A/lora_B tensor."""
+    from safetensors.torch import load_file  # noqa: PLC0415
+
+    from .blackwell_final_horizons import BlackwellNVFP4Microscaler  # noqa: PLC0415
+
+    raw = load_file(str(nvfp4_path), device="cpu")
+    out: dict[str, torch.Tensor] = {}
+    nvfp4_bases = sorted({k[: -len("::nvfp4_u8")] for k in raw if k.endswith("::nvfp4_u8")})
+    consumed: set[str] = set()
+    for base in nvfp4_bases:
+        u8_k = f"{base}::nvfp4_u8"
+        sc_k = f"{base}::nvfp4_scales"
+        gs_k = f"{base}::nvfp4_gscale"
+        sg_k = f"{base}::nvfp4_signs"
+        consumed.update((u8_k, sc_k, gs_k, sg_k))
+        packed = raw[u8_k]
+        scales = raw[sc_k].float()
+        gscale = float(raw[gs_k].reshape(-1)[0].item())
+        m, n_half = int(packed.shape[0]), int(packed.shape[1])
+        n = n_half * 2
+        can_hadamard = (n & (n - 1)) == 0
+        signs: torch.Tensor | None = None
+        if sg_k in raw:
+            signs = raw[sg_k].float()
+        elif can_hadamard:
+            gen = torch.Generator(device="cpu").manual_seed(2026)
+            signs = torch.randint(0, 2, (n,), generator=gen, dtype=torch.int8).to(torch.float32) * 2.0 - 1.0
+        pkg = {
+            "packed_u8": packed,
+            "block_scales_f32": scales,
+            "global_scale": gscale,
+            "shape": (m, n),
+            "block_size": 16,
+            "use_hadamard": can_hadamard,
+            "signs": signs,
+        }
+        out[base] = BlackwellNVFP4Microscaler.unpack_nvfp4(pkg)
+    for k, t in raw.items():
+        if k not in consumed and "::nvfp4_" not in k:
+            out[k] = t.float()
+    return out
+
+
+def _load_persisted_nullspace_bases(basis_path: Path, wrapped: dict[str, Any], projector: Any) -> int:
+    """Restore previously saved orthonormal anchor bases matching current wrapped layer input dims."""
+    if not basis_path.is_file():
+        return 0
+    try:
+        from safetensors.torch import load_file  # noqa: PLC0415
+
+        saved = load_file(str(basis_path), device="cpu")
+    except Exception:
+        return 0
+    loaded = 0
+    for lname, wmod in wrapped.items():
+        u = saved.get(lname)
+        if u is None or u.ndim != 2:
+            continue
+        d_in = int(wmod.lora_A.shape[1])
+        if int(u.shape[0]) == d_in and int(u.shape[1]) > 0 and int(u.shape[1]) < d_in:
+            projector._merge_orthonormal_basis(lname, u.float())
+            loaded += 1
+    return loaded
+
+
+def _save_persisted_nullspace_bases(basis_path: Path, projector: Any) -> bool:
+    """Atomically persist orthonormal anchor bases as safetensors for continual Node B runs."""
+    tensors = {
+        lname: u.detach().cpu().float().contiguous()
+        for lname, u in getattr(projector, "bases", {}).items()
+        if isinstance(u, torch.Tensor) and u.ndim == 2 and u.shape[1] > 0
+    }
+    if not tensors:
+        return False
+    from safetensors.torch import save_file  # noqa: PLC0415
+
+    basis_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = basis_path.with_suffix(".safetensors.tmp")
+    save_file(tensors, str(tmp))
+    tmp.replace(basis_path)
+    return True
+
+
+def _populate_anchor_nullspace_projector(
+    mdl: Any,
+    tok: Any,
+    wrapped: dict[str, Any],
+    anchor_examples: list[dict[str, str]],
+    *,
+    projector: Any,
+    basis_path: Path,
+    max_length: int = 384,
+) -> dict[str, Any]:
+    """Capture baseline anchor-task activations into OrthogonalNullspaceProjector (NEVER frozen_eval!)."""
+    from .ultimate_adapters import set_dora_enabled  # noqa: PLC0415
+
+    loaded_prior = _load_persisted_nullspace_bases(basis_path, wrapped, projector)
+    captured: dict[str, list[torch.Tensor]] = {}
+    hooks = []
+
+    def _make_hook(layer_name: str):
+        def _hook(_mod, inp, _out):
+            if inp and isinstance(inp[0], torch.Tensor):
+                x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                if x.shape[0] > 0:
+                    captured.setdefault(layer_name, []).append(x[:32].float().cpu())
+        return _hook
+
+    set_dora_enabled(wrapped, False)
+    try:
+        for lname, wmod in wrapped.items():
+            hooks.append(wmod.register_forward_hook(_make_hook(lname)))
+        _eval_sft_val_loss(mdl, tok, anchor_examples, max_length=max_length)
+    finally:
+        for h in hooks:
+            h.remove()
+
+    populated_layers = 0
+    total_basis_dims = 0
+    for lname, chunks in captured.items():
+        cat = torch.cat(chunks, dim=0)[:64]
+        if cat.shape[0] > 0 and cat.shape[1] > 4:
+            # Reserve at most 25% of input dimension so new task learning retains >=75% free capacity
+            cap = min(int(projector.max_basis_rank), max(1, int(cat.shape[1]) // 4))
+            projector.record_task_activations(lname, cat[:cap])
+    for lname, wmod in wrapped.items():
+        u = projector.bases.get(lname)
+        if u is not None and int(u.shape[1]) > 0:
+            projector.project_weight_init_(lname, wmod.lora_A)
+            populated_layers += 1
+            total_basis_dims += int(u.shape[1])
+
+    return {
+        "active": populated_layers > 0,
+        "anchor_examples_count": len(anchor_examples),
+        "prior_bases_loaded": loaded_prior,
+        "protected_layers": populated_layers,
+        "total_protected_dims": total_basis_dims,
+        "basis_path": str(basis_path),
+    }
+
+
+def _measure_nullspace_drift(wrapped: dict[str, Any], projector: Any) -> float:
+    """Measure exact max |lora_B @ (lora_A @ U_anchor) * scaling| across protected layers."""
+    import math as _math  # noqa: PLC0415
+
+    max_drift = 0.0
+    with torch.no_grad():
+        for lname, wmod in wrapped.items():
+            u = getattr(projector, "bases", {}).get(lname)
+            if u is None or u.numel() == 0 or int(u.shape[1]) == 0:
+                continue
+            basis_cols = u.to(device=wmod.lora_A.device, dtype=wmod.lora_A.dtype)
+            proj_delta = (wmod.lora_B @ (wmod.lora_A @ basis_cols)) * wmod.scaling
+            drift = float(proj_delta.abs().max().item()) if proj_delta.numel() else 0.0
+            if _math.isfinite(drift):
+                max_drift = max(max_drift, drift)
+    return round(float(max_drift), 8)
 
 
 def _load_node_b_model(
@@ -245,6 +444,7 @@ def run_node_b_qlora_nvfp4_cycle(
     min_improvement: float = 0.01,
     max_length: int = 384,
     dry_run_plan_only: bool = False,
+    anchor_examples: list[dict[str, str]] | None = None,
     gguf_export_fn: Callable[[Path, str | Path, Path], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute one complete, gated Node A -> Node B QLoRA/NVFP4 training & registration cycle.
@@ -270,20 +470,27 @@ def run_node_b_qlora_nvfp4_cycle(
         available_gib=float(available_gib),
     )
     job_verified = training_job.verify_training_job(job_path, dataset_jsonl)
-    training_job.frozen_eval_guard(dataset_jsonl, chosen_on_frozen_eval=False)
 
-    # Strictly iterate ONLY train and val splits (never frozen_eval!)
+    # Strictly iterate ONLY train and val splits (never frozen_eval!) and mechanically verify split hashes
     train_records = list(training_job.iter_records(dataset_jsonl, "train"))
     val_records = list(training_job.iter_records(dataset_jsonl, "val"))
     if not train_records:
         raise ValueError("Verified Node A dataset contains 0 train records")
+    lineage_proof = training_job.frozen_eval_guard(
+        dataset_jsonl,
+        chosen_on_frozen_eval=False,
+        train_records=train_records,
+        val_records=val_records,
+    )
+    assert lineage_proof is not None
 
     if dry_run_plan_only:
         receipt = {
             "schema": "helix.node_b_qlora_nvfp4_run.v1",
             "run_id": run_id,
             "status": "planned_and_verified",
-            "frozen_eval_touched": False,
+            "frozen_eval_touched": bool(lineage_proof["frozen_eval_touched"]),
+            "lineage_proof": lineage_proof,
             "train_count": len(train_records),
             "val_count": len(val_records),
             "job_path": str(job_path),
@@ -348,12 +555,24 @@ def run_node_b_qlora_nvfp4_cycle(
             wmod.dora_m.requires_grad_(False)
 
     projector = OrthogonalNullspaceProjector(max_basis_rank=16)
+    basis_path = sd / "node-b" / "nullspace_basis.safetensors"
+    anchors = list(anchor_examples) if anchor_examples else list(DEFAULT_ANCHOR_EXAMPLES)
     try:
-        # 3. Baseline val evaluation (adapter disabled)
+        # 3. Populate OrthogonalNullspaceProjector on baseline anchor activations (never frozen_eval!)
+        #    and measure baseline val loss with adapter disabled.
+        nullspace_rep = _populate_anchor_nullspace_projector(
+            mdl,
+            tok,
+            wrapped,
+            anchors,
+            projector=projector,
+            basis_path=basis_path,
+            max_length=max_length,
+        )
         set_dora_enabled(wrapped, False)
         val_loss_before = _eval_sft_val_loss(mdl, tok, val_ex, max_length=max_length)
 
-        # 4. Real QLoRA/DoRA SFT strictly on train_ex
+        # 4. Real QLoRA/DoRA SFT strictly on train_ex inside the protected anchor nullspace
         set_dora_enabled(wrapped, True)
         sft_rep = train_dora_sft(
             mdl,
@@ -368,10 +587,11 @@ def run_node_b_qlora_nvfp4_cycle(
             nullspace_projector=projector if projector.bases else None,
         )
 
-        # 5. Candidate val evaluation (adapter enabled; frozen_eval NEVER touched!)
+        # 5. Candidate pre-quantization val evaluation + exact nullspace drift check
         val_loss_after = _eval_sft_val_loss(mdl, tok, val_ex, max_length=max_length)
+        nullspace_rep["max_nullspace_drift"] = _measure_nullspace_drift(wrapped, projector)
 
-        # 6. Save PEFT-compatible adapter + Blackwell NVFP4 delta
+        # 6. Save PEFT-compatible adapter + Blackwell NVFP4 delta (embedding lineage commitment)
         adapter_dir = run_dir / "adapter"
         save_rep = save_dora_adapter(
             wrapped,
@@ -385,8 +605,10 @@ def run_node_b_qlora_nvfp4_cycle(
                 "run_id": run_id,
                 "quant_mode": quant_mode,
                 "dataset_sha256": job_manifest["dataset"]["sha256"],
+                "lineage_chain_sha256": lineage_proof["lineage_chain_sha256"],
                 "val_loss_before": round(val_loss_before, 6),
                 "val_loss_after": round(val_loss_after, 6),
+                "max_nullspace_drift": nullspace_rep["max_nullspace_drift"],
             },
             also_export_int2=True,
         )
@@ -403,7 +625,38 @@ def run_node_b_qlora_nvfp4_cycle(
         (adapter_dir / "adapter_config.json").write_text(
             json.dumps(peft_cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        nvfp4_rep = export_adapter_nvfp4_delta(wrapped, run_dir / "adapter_nvfp4.safetensors")
+        nvfp4_rep = export_adapter_nvfp4_delta(
+            wrapped,
+            run_dir / "adapter_nvfp4.safetensors",
+            metadata={
+                "run_id": run_id,
+                "dataset_sha256": job_manifest["dataset"]["sha256"],
+                "lineage_chain_sha256": lineage_proof["lineage_chain_sha256"],
+                "frozen_eval_touched": "false",
+            },
+        )
+
+        # 6b. Closed-loop post-quantization evaluation: reload serialized NVFP4 bytes from disk
+        #     into the DoRA wrappers and measure val_loss_after_quantized on the exact shipped artifact!
+        unpacked_nvfp4 = unpack_adapter_nvfp4_delta(nvfp4_rep["nvfp4_path"])
+        saved_weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        with torch.no_grad():
+            for lname, wmod in wrapped.items():
+                saved_weights[lname] = (wmod.lora_A.detach().clone(), wmod.lora_B.detach().clone())
+                qa = unpacked_nvfp4.get(f"{lname}.lora_A")
+                qb = unpacked_nvfp4.get(f"{lname}.lora_B")
+                if qa is not None:
+                    wmod.lora_A.copy_(qa.to(device=wmod.lora_A.device, dtype=wmod.lora_A.dtype))
+                if qb is not None:
+                    wmod.lora_B.copy_(qb.to(device=wmod.lora_B.device, dtype=wmod.lora_B.dtype))
+        try:
+            set_dora_enabled(wrapped, True)
+            val_loss_after_quantized = _eval_sft_val_loss(mdl, tok, val_ex, max_length=max_length)
+        finally:
+            with torch.no_grad():
+                for lname, (orig_a, orig_b) in saved_weights.items():
+                    wrapped[lname].lora_A.copy_(orig_a)
+                    wrapped[lname].lora_B.copy_(orig_b)
     finally:
         strip_dora_wrappers(mdl, merge=False)
         if loaded_here:
@@ -411,18 +664,34 @@ def run_node_b_qlora_nvfp4_cycle(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    # 7. Run strict delta_gate (negative loss = higher-is-better validation metric!)
+    # 7. Run strict delta_gate with mechanical lineage proof + post-quantization NVFP4 validation metric!
     baseline_metric = round(-float(val_loss_before), 6)
     candidate_metric = round(-float(val_loss_after), 6)
+    quantized_metric = round(-float(val_loss_after_quantized), 6)
+    quantized_parity = {
+        "format": "nvfp4_hadamard_b16",
+        "mean_cosine": nvfp4_rep["mean_cosine"],
+        "pre_quant_val_loss": round(float(val_loss_after), 6),
+        "post_quant_val_loss": round(float(val_loss_after_quantized), 6),
+        "post_quant_metric": quantized_metric,
+        "post_quant_evaluated": True,
+    }
     gate_rec = delta_gate.gate_delta(
         nvfp4_rep["nvfp4_path"],
         nvfp4_rep["sha256"],
         baseline_metric=baseline_metric,
         candidate_metric=candidate_metric,
         min_improvement=float(min_improvement),
-        frozen_eval_touched=False,
+        frozen_eval_touched=bool(lineage_proof["frozen_eval_touched"]),
         state_dir=sd / "split-brain" / "delta-gates",
+        lineage_proof=lineage_proof,
+        quantized_eval_metric=quantized_metric,
+        quantized_parity=quantized_parity,
     )
+    if gate_rec.get("accepted"):
+        nullspace_rep["persisted"] = _save_persisted_nullspace_bases(basis_path, projector)
+    else:
+        nullspace_rep["persisted"] = False
 
     # 8. Optional GGUF LoRA conversion + staged adapter registry (deployed=False; NEVER auto-activates!)
     gguf_out = run_dir / f"{run_id}-lora.gguf"
@@ -483,12 +752,16 @@ def run_node_b_qlora_nvfp4_cycle(
         "run_id": run_id,
         "status": "gated_pass_staged" if gate_rec.get("accepted") else "rejected_by_delta_gate",
         "quant_mode": quant_mode,
-        "frozen_eval_touched": False,
+        "frozen_eval_touched": bool(lineage_proof["frozen_eval_touched"]),
+        "lineage_proof": lineage_proof,
+        "nullspace_report": nullspace_rep,
         "train_count": len(train_records),
         "val_count": len(val_records),
         "val_loss_before": round(val_loss_before, 6),
         "val_loss_after": round(val_loss_after, 6),
+        "val_loss_after_quantized": round(val_loss_after_quantized, 6),
         "val_loss_improvement": round(val_loss_before - val_loss_after, 6),
+        "quantized_val_loss_improvement": round(val_loss_before - val_loss_after_quantized, 6),
         "job_path": str(job_path),
         "adapter_dir": str(adapter_dir),
         "nvfp4_delta": nvfp4_rep,

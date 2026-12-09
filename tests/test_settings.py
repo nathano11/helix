@@ -568,6 +568,17 @@ class MutationTests(SettingsCase):
         os.environ.pop("HELIX_OMNI_PLANNER", None)
         self.assertIs(get("omni_planner", self.root), False)
 
+    def test_chat_max_tokens_defaults_uncapped_and_accepts_4m_bound(self):
+        self.assertEqual(get("chat_max_tokens", self.root), 0)
+        set_setting("chat_max_tokens", 1_048_576, self.root)
+        self.assertEqual(get("chat_max_tokens", self.root), 1_048_576)
+        set_setting("chat_max_tokens", 4_194_304, self.root)
+        self.assertEqual(get("chat_max_tokens", self.root), 4_194_304)
+        with self.assertRaises(ValueError):
+            set_setting("chat_max_tokens", 4_194_305, self.root)
+        set_setting("chat_max_tokens", 0, self.root)
+        self.assertEqual(get("chat_max_tokens", self.root), 0)
+
     def test_set_into_a_missing_state_dir_creates_it(self):
         nested = Path(self.root) / "nested" / "state"
         set_setting("company_mode", "off", nested)

@@ -17,7 +17,7 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 
 
 MAX_PROMPT_CHARS = 600_000
-MAX_OUTPUT_TOKENS = 32768
+MAX_OUTPUT_TOKENS = 4_194_304
 CONTEXT_HEADROOM = 32
 MIN_ADAPTER_SCALE = -1.0
 MAX_ADAPTER_SCALE = 1.0
@@ -292,7 +292,7 @@ class LocalClient:
         try:
             settings = ask("/props").get("default_generation_settings", {})
             limit = settings.get("n_ctx")
-            if type(limit) is not int or not 128 <= limit <= 2**21:
+            if type(limit) is not int or not 128 <= limit <= 2**22:
                 raise ValueError("The local model did not advertise its usable context")
             template = ask("/apply-template", {
                 key: payload[key] for key in ("messages", "tools", "tool_choice") if key in payload

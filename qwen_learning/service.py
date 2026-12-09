@@ -1760,7 +1760,7 @@ class ServiceApp:
             plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
                         state_dir=state_dir,
                         rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 12),
-                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 32768) or None,
+                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 4_194_304) or None,
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))

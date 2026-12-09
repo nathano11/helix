@@ -166,3 +166,25 @@ def test_measured_budget_with_stream():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_uncapped_context_budget_uses_full_remaining_room_above_32768():
+    from unittest import mock
+
+    client = LocalClient("http://127.0.0.1:8091")
+
+    def fake_request(path, payload=None, *, cancel=None, timeout=None):
+        if path == "/props":
+            return {"default_generation_settings": {"n_ctx": 1_048_576}}
+        if path == "/apply-template":
+            return {"prompt": "user: hello"}
+        if path == "/tokenize":
+            return {"tokens": [1, 2, 3, 4]}
+        raise AssertionError(f"unexpected path {path}")
+
+    with mock.patch.object(client, "request", side_effect=fake_request):
+        budget = client.context_budget({"messages": [{"role": "user", "content": "hello"}]})
+    assert budget["mode"] == "measured"
+    assert budget["slot_tokens"] == 1_048_576
+    assert budget["max_output_tokens"] == 1_048_576 - 4 - 32
+    assert budget["max_output_tokens"] > 32768

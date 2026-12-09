@@ -64,7 +64,7 @@ separate service-wide rate_limit_per_min limiter.
 |---|---|---|---|
 | chat_tools | on | bool | let the chat model use tools (search, files, memory, math) while it answers |
 | chat_tool_rounds | 6 | int | tool steps the chat model may take before it must answer (1-12) |
-| chat_max_tokens | 0 | int | longest chat reply in tokens, thinking included; 0 = all remaining context (0-32768) |
+| chat_max_tokens | 0 | int | longest chat reply in tokens, thinking included; 0 = all remaining context (0-4194304) |
 | chat_temperature | 0.6 | float | chat sampling temperature when the page sends none; 0 = always the likeliest word (0-2) |
 | chat_priority | on | bool | background model work waits while someone is chatting, and for two minutes after |
 
@@ -129,7 +129,7 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | chat_rate_limit_per_min | HELIX_CHAT_RATE_LIMIT_PER_MIN | int | 30 | feature | yes | per-user (per-IP for the legacy token) chat requests per minute (1-600) |
 | chat_tools | HELIX_CHAT_TOOLS | bool | on | feature | yes | let the chat model use tools (search, files, memory, math) while it answers |
 | chat_tool_rounds | HELIX_CHAT_TOOL_ROUNDS | int | 6 | feature | yes | tool steps the chat model may take before it must answer (1-12) |
-| chat_max_tokens | HELIX_CHAT_MAX_TOKENS | int | 0 | feature | yes | longest chat reply in tokens, thinking included; 0 = all remaining context (0-32768) |
+| chat_max_tokens | HELIX_CHAT_MAX_TOKENS | int | 0 | feature | yes | longest chat reply in tokens, thinking included; 0 = all remaining context (0-4194304) |
 | chat_temperature | HELIX_CHAT_TEMPERATURE | float | 0.6 | feature | yes | chat sampling temperature when the page sends none; 0 = always the likeliest word (0-2) |
 | chat_priority | HELIX_CHAT_PRIORITY | bool | on | feature | yes | background model work waits while someone is chatting, and for two minutes after |
 | magic_link | HELIX_MAGIC_LINK | bool | on | feature | yes | people may sign in, and sign up, with a one-time link sent to their email (needs smtp_host) |
@@ -244,7 +244,7 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | rate_limit_burst | 1 .. 10^6 |
 | chat_rate_limit_per_min | 1 .. 600 |
 | chat_tool_rounds | 1 .. 12 |
-| chat_max_tokens | 0 .. 32768 |
+| chat_max_tokens | 0 .. 4194304 |
 | chat_temperature | 0 .. 2 |
 | memory_embeddings_dimensions | 1 .. 65536 |
 | model_max_context_tokens | 0 .. 10^9 |

@@ -507,9 +507,34 @@ class SystemPromptTests(unittest.TestCase):
 class LimitsTests(unittest.TestCase):
     def test_the_loop_limits_are_the_documented_ones(self):
         self.assertEqual((chat_tools.MAX_ROUNDS, chat_tools.MAX_CALLS_PER_ROUND, chat_tools.MAX_CALLS_PER_TURN),
-                         (6, 4, 16))
+                         (24, 6, 64))
         self.assertEqual(chat_tools.MAX_RESULT_CHARS, 8000)
         self.assertLess(chat_tools.MEMBER_MATH_TIMEOUT_MS, chat_tools.OPERATOR_MATH_TIMEOUT_MS)
+
+
+class InlineToolCallParserTests(unittest.TestCase):
+    def test_parses_qwen4_xml_tool_call_leaked_into_prose(self):
+        text = (
+            "Now forge a semiprime:<tool_call>\n<function=harness_run_custom_tool>\n"
+            "<parameter=args>\n{\"bits\": 96}\n</parameter>\n<parameter=name>\nsemiprime_forge\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        calls = chat_tools.parse_inline_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        fn = calls[0]["function"]
+        self.assertEqual(fn["name"], "harness_run_custom_tool")
+        args = json.loads(fn["arguments"])
+        self.assertEqual(args, {"args": {"bits": 96}, "name": "semiprime_forge"})
+
+    def test_parses_unterminated_and_json_tool_calls(self):
+        unterminated = "<tool_call><function=harness_search><parameter=query>news today</parameter>"
+        calls = chat_tools.parse_inline_tool_calls(unterminated)
+        self.assertEqual(calls[0]["function"]["name"], "harness_search")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"query": "news today"})
+        js = '<tool_call>{"name": "harness_doc", "arguments": {"topic": "x"}}</tool_call>'
+        calls = chat_tools.parse_inline_tool_calls(js)
+        self.assertEqual(calls[0]["function"]["name"], "harness_doc")
+        self.assertEqual(chat_tools.parse_inline_tool_calls("plain prose"), [])
 
 
 if __name__ == "__main__":

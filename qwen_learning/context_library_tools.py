@@ -24,7 +24,8 @@ _WORD_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
 _LIBRARY_LOCK = threading.Lock()
 
 MAX_BOOK_BYTES = 2 * 1024 * 1024  # 2 MiB per model-written book
-MAX_RECALL_CHARS_CAP = 24_000
+MAX_RECALL_CHARS_CAP = 128_000
+DEFAULT_RECALL_CHARS = 20_000
 
 
 def _sanitize_section_name(raw: Any) -> str:
@@ -550,15 +551,18 @@ def library_recall(
     section: str | None = None,
     book_id: str | None = None,
     path: str | None = None,
-    max_chars: int = 6000,
-    max_hits: int = 6,
+    max_chars: int = DEFAULT_RECALL_CHARS,
+    max_hits: int = 8,
+    offset_chars: int = 0,
+    full_book: bool = False,
 ) -> dict[str, Any]:
-    """Recall verbatim excerpts from active books in the user's Context Library when Library is ON."""
+    """Recall full passages or entire books from active items in the user's Context Library when Library is ON."""
     lib_dir = resolve_context_library_dir(state_dir, user=user)
     if lib_dir is None:
         return {"error": "context library requires a writable state directory"}
-    char_budget = max(400, min(int(max_chars or 6000), MAX_RECALL_CHARS_CAP))
-    hit_limit = max(1, min(int(max_hits or 6), 20))
+    char_budget = max(400, min(int(max_chars or DEFAULT_RECALL_CHARS), MAX_RECALL_CHARS_CAP))
+    hit_limit = max(1, min(int(max_hits or 8), 24))
+    start_offset = max(0, int(offset_chars or 0))
 
     with _LIBRARY_LOCK:
         index = _read_index(lib_dir)
@@ -612,17 +616,33 @@ def library_recall(
             "message": "No active included books matched the filter.",
         }
 
-    # Direct single-book read with no search query -> return clean bounded verbatim book text
+    # Always include complete active book title inventory so the model never loses track of filenames!
+    book_catalog = [
+        {
+            "book_id": m["id"],
+            "path": m["path"],
+            "section_name": m["section_name"],
+            "chars": len(t),
+            "estimated_tokens": m["estimated_tokens"],
+        }
+        for m, t in loaded_books
+    ]
+
+    # Direct single-book read (or explicit full_book=True) -> return full paginated verbatim text + next_offset!
     q_text = str(query or "").strip()
-    if (book_id or path) and not q_text and len(loaded_books) == 1:
+    if ((book_id or path) and (not q_text or full_book) and len(loaded_books) == 1) or (full_book and len(loaded_books) == 1):
         meta, full_text = loaded_books[0]
-        truncated = len(full_text) > char_budget
-        excerpt = full_text[:char_budget]
+        end_offset = min(len(full_text), start_offset + char_budget)
+        excerpt = full_text[start_offset:end_offset]
+        truncated = end_offset < len(full_text)
         return {
             "ok": True,
             "library_enabled": True,
             "active_selection": active_sel,
             "matched_books": 1,
+            "books": book_catalog,
+            "offset_chars": start_offset,
+            "next_offset_chars": end_offset if truncated else None,
             "truncated": truncated,
             "total_chars": len(full_text),
             "hits": [{
@@ -637,24 +657,38 @@ def library_recall(
             }],
         }
 
+    # Build per-book chunk lists so every matched hit expands with neighbor chunks (full surrounding context!)
+    per_book_chunks: dict[str, list[str]] = {}
     all_chunks: list[tuple[dict[str, Any], int, str]] = []
     for meta, text in loaded_books:
-        for ci, chunk in enumerate(_split_book_chunks(text, chunk_chars=1200)):
+        c_list = _split_book_chunks(text, chunk_chars=1600)
+        per_book_chunks[meta["id"]] = c_list
+        for ci, chunk in enumerate(c_list):
             all_chunks.append((meta, ci, chunk))
 
     ranked = _rank_chunks_12plus1(all_chunks, _tokenize_for_recall(q_text), max_hits=hit_limit * 2)
     bounded_hits: list[dict[str, Any]] = []
     used_chars = 0
+    seen_spans: set[tuple[str, int]] = set()
     for item in ranked:
         if len(bounded_hits) >= hit_limit:
             break
         remaining = char_budget - used_chars
-        if remaining < 120:
+        if remaining < 200:
             break
-        exc = item["excerpt"]
+        bid = item["book_id"]
+        ci = int(item["chunk_index"])
+        if (bid, ci) in seen_spans:
+            continue
+        c_list = per_book_chunks.get(bid) or [item["excerpt"]]
+        lo = max(0, ci - 1)
+        hi = min(len(c_list), ci + 2)
+        for s_idx in range(lo, hi):
+            seen_spans.add((bid, s_idx))
+        exc = "\n\n".join(c_list[lo:hi])
         if len(exc) > remaining:
-            exc = exc[: max(100, remaining - 3)] + "..."
-        item_copy = dict(item, excerpt=exc)
+            exc = exc[: max(160, remaining - 3)] + "..."
+        item_copy = dict(item, excerpt=exc, context_chunks=f"{lo}-{hi - 1}/{len(c_list)}")
         bounded_hits.append(item_copy)
         used_chars += len(exc)
 
@@ -664,6 +698,7 @@ def library_recall(
         "active_selection": active_sel,
         "query": q_text,
         "matched_books": len(loaded_books),
+        "books": book_catalog,
         "returned_hits": len(bounded_hits),
         "hits": bounded_hits,
     }

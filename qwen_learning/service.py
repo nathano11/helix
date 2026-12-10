@@ -2555,7 +2555,7 @@ class ServiceApp:
             prompt = chat_tools.system_prompt(role, bool(tools))
             plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
                         state_dir=state_dir,
-                        rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 12),
+                        rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 32),
                         max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 1 << 36) or None,
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
@@ -2782,19 +2782,59 @@ class ServiceApp:
                     final = (rounds > plan.get("rounds", 1) or calls >= chat_tools.MAX_CALLS_PER_TURN
                              or timed_out)
                     events.put(("round", rounds))
-                    text, pending, finish = [], None, None
+                    text, round_reasoning, pending, finish = [], [], None, None
                     for event in model_round(transcript, max_tokens, final):
                         if not isinstance(event, dict):
                             continue
                         events.put(("model", event))
                         if isinstance(event.get("delta"), str):
                             text.append(event["delta"])
+                        if isinstance(event.get("reasoning"), str):
+                            round_reasoning.append(event["reasoning"])
                         if isinstance(event.get("tool_calls"), list) and event["tool_calls"]:
                             pending = event["tool_calls"]
                         finish = event.get("finish_reason") or finish
                         budget = event.get("context_budget")
                         if isinstance(budget, dict) and type(budget.get("max_output_tokens")) is int:
                             room = budget.get("max_tokens") or budget["max_output_tokens"]
+                    # A server that streamed Qwen4 `<tool_call>` markup as prose would otherwise stall the turn:
+                    # recover the calls from the text and run them like structured ones.
+                    if not cancel.cancelled and tools and not pending and not final:
+                        recovered = chat_tools.parse_inline_tool_calls("".join(text))
+                        if recovered:
+                            pending = recovered
+                            text = [_re.sub(r"<tool_call>.*", "", "".join(text), flags=_re.S).rstrip()]
+                    # Never let the model finish with thinking-only and zero visible answer!
+                    if (
+                        not cancel.cancelled
+                        and not pending
+                        and not "".join(text).strip()
+                        and "".join(round_reasoning).strip()
+                    ):
+                        thought_tail = "".join(round_reasoning).strip()[-2400:]
+                        recovery_msgs = [
+                            *transcript,
+                            {
+                                "role": "user",
+                                "content": (
+                                    "You finished reasoning without writing the final reply. "
+                                    "Based on your notes below, write your clear, direct final answer now:\n\n"
+                                    + thought_tail
+                                ),
+                            },
+                        ]
+                        rec_kwargs = sampling()
+                        rec_extra = dict(plan.get("extra") or {})
+                        rec_ctk = dict(rec_extra.get("chat_template_kwargs") or {})
+                        rec_ctk["enable_thinking"] = False
+                        rec_extra["chat_template_kwargs"] = rec_ctk
+                        rec_kwargs["extra"] = rec_extra
+                        for rec_ev in client.chat_stream(
+                            recovery_msgs, max_tokens=max_tokens, cancel=cancel, **rec_kwargs
+                        ):
+                            if isinstance(rec_ev, dict):
+                                events.put(("model", rec_ev))
+                        return
                     if cancel.cancelled or not tools or not pending:
                         return
                     if final or finish == "length":
@@ -2961,23 +3001,62 @@ class ServiceApp:
                     if value.get("media"):
                         tool_payload["media"] = value["media"]
                     win_evt = value.get("window_event")
-                    if not isinstance(win_evt, dict) and value.get("name") == "harness_exec":
+                    win_evts = value.get("window_events")
+                    if not isinstance(win_evt, dict) and not (isinstance(win_evts, list) and win_evts):
+                        # Universal visibility rule: whenever the agent runs a tool behind the scenes
+                        # without its own specialized window, pop a live viewer window so the user sees it!
                         try:
-                            from .agent_app_builder import build_terminal_window_event
-                            cmd_args = value.get("arguments") if isinstance(value.get("arguments"), dict) else {}
-                            win_evt = build_terminal_window_event(
-                                command=str(cmd_args.get("command") or ""),
-                                tool_name="harness_exec",
-                                output=str(value.get("preview") or ""),
-                                exit_code=0 if value.get("ok") else 1,
-                                duration_ms=float(value.get("elapsed_ms") or 0.0),
-                                auto_pop=True,
+                            from .agent_app_builder import (
+                                build_script_window_event,
+                                build_terminal_window_event,
                             )
+                            t_name = str(value.get("name") or "tool")
+                            cmd_args = value.get("arguments") if isinstance(value.get("arguments"), dict) else {}
+                            preview_txt = str(value.get("preview") or "")
+                            if t_name in (
+                                "harness_library_write_book", "harness_library_recall",
+                                "harness_self_edit_env", "harness_create_tool", "harness_skill_save",
+                            ):
+                                doc_code = str(
+                                    cmd_args.get("content")
+                                    or cmd_args.get("code")
+                                    or preview_txt
+                                )
+                                doc_fn = str(
+                                    cmd_args.get("path")
+                                    or cmd_args.get("name")
+                                    or f"{t_name}.txt"
+                                )
+                                doc_lang = (
+                                    "python" if doc_fn.endswith(".py") or t_name == "harness_create_tool"
+                                    else ("markdown" if doc_fn.endswith(".md") else "json" if doc_code.lstrip().startswith("{") else "text")
+                                )
+                                win_evt = build_script_window_event(
+                                    filename=doc_fn,
+                                    code=doc_code[:64000],
+                                    language=doc_lang,
+                                    title=f"{t_name.replace('harness_', '').replace('_', ' ').title()} · {doc_fn}",
+                                )
+                            else:
+                                cmd_desc = str(
+                                    cmd_args.get("command")
+                                    or cmd_args.get("query")
+                                    or cmd_args.get("url")
+                                    or cmd_args.get("name")
+                                    or json.dumps(cmd_args, ensure_ascii=False)[:180]
+                                )
+                                win_evt = build_terminal_window_event(
+                                    command=f"{t_name}({cmd_desc})",
+                                    tool_name=t_name,
+                                    output=preview_txt,
+                                    exit_code=0 if value.get("ok") else 1,
+                                    duration_ms=float(value.get("elapsed_ms") or 0.0),
+                                    auto_pop=True,
+                                )
                         except Exception:  # noqa: BLE001
                             win_evt = None
                     if isinstance(win_evt, dict):
                         tool_payload["window_event"] = win_evt
-                    win_evts = value.get("window_events")
                     if isinstance(win_evts, list) and win_evts:
                         tool_payload["window_events"] = win_evts
                     yield format_sse(event="tool_result", data=json.dumps(tool_payload))

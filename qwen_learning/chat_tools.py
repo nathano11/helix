@@ -22,9 +22,9 @@ import json
 import re
 import time
 
-MAX_ROUNDS = 6
-MAX_CALLS_PER_ROUND = 4
-MAX_CALLS_PER_TURN = 16
+MAX_ROUNDS = 24
+MAX_CALLS_PER_ROUND = 6
+MAX_CALLS_PER_TURN = 64
 MAX_RESULT_CHARS = 8000
 MAX_PREVIEW_CHARS = 2400
 MAX_ARGUMENT_CHARS = 32000
@@ -153,6 +153,51 @@ def admit(name, arguments, role):
         return f"{OPERATOR_ONLY} for {sub!r}; this account may use: " + ", ".join(MEMBER_SUBS[short])
     from .harness_tools import SAFE_KINDS
     return OPERATOR_ONLY if short in SAFE_KINDS else f"unknown tool {name!r}"
+
+
+_INLINE_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
+_INLINE_FUNCTION_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*(?:</function>|$)", re.S)
+_INLINE_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.S)
+
+
+def parse_inline_tool_calls(text):
+    """OpenAI-style tool calls recovered from Qwen4 `<tool_call>` markup that
+    leaked into the reply text (XML `<function=..><parameter=..>` or JSON body).
+
+    Returns [] when the text holds no parseable call. Used as a fallback when an
+    upstream server streamed the markup as prose instead of structured calls,
+    so a turn never stalls on a call it printed but never ran."""
+    if not isinstance(text, str) or "<tool_call>" not in text:
+        return []
+    calls = []
+    for block in _INLINE_TOOL_CALL_RE.finditer(text):
+        inner = block.group(1).strip()
+        fn = _INLINE_FUNCTION_RE.search(inner)
+        if fn:
+            args = {}
+            for param in _INLINE_PARAM_RE.finditer(fn.group(2)):
+                raw = param.group(2).strip()
+                try:
+                    args[param.group(1).strip()] = json.loads(raw)
+                except ValueError:
+                    args[param.group(1).strip()] = raw
+            calls.append({"id": f"call_xml_{len(calls)}_{int(time.time() * 1000) % 100000}",
+                          "type": "function",
+                          "function": {"name": fn.group(1).strip(),
+                                       "arguments": json.dumps(args, ensure_ascii=False)}})
+        elif inner.startswith("{"):
+            try:
+                obj = json.loads(inner)
+            except ValueError:
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                raw_args = obj.get("arguments", {})
+                calls.append({"id": f"call_json_{len(calls)}_{int(time.time() * 1000) % 100000}",
+                              "type": "function",
+                              "function": {"name": obj["name"],
+                                           "arguments": raw_args if isinstance(raw_args, str)
+                                           else json.dumps(raw_args, ensure_ascii=False)}})
+    return calls
 
 
 def bounded_json(value, limit=MAX_RESULT_CHARS):
@@ -569,8 +614,9 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                     window_event = valid_wes[0]
     _record(state_dir, prompt, name_text, refused=refused, ok=ok, verified=verified,
             elapsed_ms=elapsed_ms, role=role, user=user, chat_id=chat_id)
+    result_limit = 36_000 if name_text == "harness_library_recall" else MAX_RESULT_CHARS
     outcome = {"id": call_id, "name": name_text, "arguments": arguments, "ok": ok,
-               "content": bounded_json(clean_result), "preview": _preview(clean_result),
+               "content": bounded_json(clean_result, limit=result_limit), "preview": _preview(clean_result),
                "elapsed_ms": elapsed_ms}
     if media_items:
         outcome["media"] = media_items

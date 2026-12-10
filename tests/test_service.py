@@ -1199,6 +1199,48 @@ class ContextLibraryAndLiveContextTests(unittest.TestCase):
         self.assertIn("PLAIN_TXT_SENTINEL_001", last_user["content"][0]["text"])
         self.assertIn("HLX_SENTINEL_006", last_user["content"][0]["text"])
 
+    def test_context_window_user_override_sticks_and_updates_only_on_model_change(self):
+        # Upstream initially reports Qwen4-35B with 10B native context
+        probe_state = {"ctx": 10_000_000_000, "model_id": "qwen4-35b-a3b"}
+        self.app._probe_upstream_health = lambda: (
+            probe_state["ctx"],
+            {"status": "ok", "model_id": probe_state["model_id"], "max_context_tokens": probe_state["ctx"]},
+        )
+
+        # Default tracks model native context (10B)
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        st0 = json.loads(raw)
+        self.assertEqual(st0["max_context_tokens"], 10_000_000_000)
+        self.assertFalse(st0["context_override_active"])
+
+        # User manually chooses 1B context window (up to 10B allowed)
+        code, _, raw = self.app.handle("POST", "/api/settings", self.headers, json.dumps({
+            "op": "set", "name": "model_max_context_tokens", "value": 1_000_000_000,
+        }).encode())
+        self.assertEqual(code, 200)
+        set_res = json.loads(raw)
+        self.assertEqual(set_res["context_window"]["max_context_tokens"], 1_000_000_000)
+        self.assertTrue(set_res["context_window"]["context_override_active"])
+
+        # Same model -> user override persists across status/health calls
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        st1 = json.loads(raw)
+        self.assertEqual(st1["max_context_tokens"], 1_000_000_000)
+        self.assertEqual(st1["native_max_context_tokens"], 10_000_000_000)
+        self.assertTrue(st1["context_override_active"])
+
+        # Underlying model changes AND has a different native context (2M) -> auto-updates!
+        probe_state["model_id"] = "kimi-k3-1t"
+        probe_state["ctx"] = 2_000_000
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        st2 = json.loads(raw)
+        self.assertEqual(st2["max_context_tokens"], 2_000_000)
+        self.assertEqual(st2["native_max_context_tokens"], 2_000_000)
+        self.assertFalse(st2["context_override_active"])
+
 
 if __name__ == "__main__":
     unittest.main()

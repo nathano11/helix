@@ -606,9 +606,9 @@ def test_mobile_native_login_modal_and_mobile_ui_overhaul() -> None:
     assert "#workspace{height:var(--vvh,100dvh)}" in html_part
     assert "#modalNativeBody{padding:16px max(16px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}" in html_part
     assert "input,select,textarea,#input,#chatSearch{font-size:16px}" in html_part
-    assert "#mainWinBar select{min-height:36px;height:36px;line-height:34px;font-size:16px}" in html_part
+    assert "#projectSelect{height:32px;min-height:32px;line-height:30px;font-size:16px;max-width:126px}" in html_part
     assert "#send,#stop{position:sticky;" not in html_part, "#send/#stop must not use position:sticky and occlude .actions buttons on 390px"
-    assert "#status{display:none!important}" in html_part
+    assert "#paletteBtn,#status,#topWinStrip{display:none!important}" in html_part
     assert "#thinkBtn,#toolsBtn,#webBtn{display:none!important}" in html_part
     assert 'id="mobileModesBtn"' in html_part and 'id="mobileModesBadge"' in html_part
     assert 'id="mobileModesMenu"' in html_part
@@ -752,8 +752,128 @@ assert.ok(Number.isNaN(evalMathExpr('window.alert(1)', 0)));
     assert "#sideTab{position:absolute;left:286px;top:50%;z-index:20;" in html_part
     assert "left:clamp(6px,342px,calc(100% - 396px))" in html_part
     assert "env(safe-area-inset-top)" in html_part
-    assert ".os-3d-bar select,.os-audio-bar select,.os-plot-bar select{min-height:36px;height:36px;line-height:34px;font-size:16px}" in html_part
+    assert ".os-3d-bar select,.os-audio-bar select,.os-plot-bar select{font-size:16px}" in html_part
     assert ".os-files-body>*{min-width:0;max-width:100%}" in html_part
     assert ".os-files-area{min-width:0;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}" in html_part
     assert "if (!state.identity || state.stale) {\n      renderTree();" in js_part
     assert "if (narrow.matches || mainWin.mode === 'max') panel.style.zIndex = '';\n  else panel.style.zIndex = '210';" in js_part
+
+
+def test_swiss_grid_mobile_touch_and_user_editable_context_window() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    assert "new Function" not in txt and "eval(" not in txt
+    assert "<script src" not in txt and "<link " not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Unified Swiss-grid heights & zero-wrap single-row toolbars on Desktop + Mobile (360px/390px/430px/1440px)
+    assert "#bar{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;flex:none;height:52px;" in html_part
+    assert "#status{display:flex;align-items:center;gap:7px;min-width:0;max-width:340px;height:34px;" in html_part
+    assert "#topWinStrip button{min-height:34px;height:34px;" in html_part
+    assert ".actions{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;padding:6px 8px;min-width:0}" in html_part
+    assert ".actions .bar-toggle{display:inline-flex;align-items:center;gap:5px;min-height:32px;height:32px;" in html_part
+    assert ".turn-foot .acts{display:flex;flex-wrap:nowrap;align-items:center;gap:4px;margin-left:auto;max-width:100%;overflow-x:auto;scrollbar-width:none;opacity:1}" in html_part
+    assert ".code-head{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-height:36px;" in html_part
+    assert "#telemetry{display:flex;flex-wrap:nowrap;align-items:center;gap:16px;min-height:22px;margin-top:6px;padding:0 2px;white-space:nowrap;overflow:hidden;" in html_part
+    assert "#contextLibraryPanel .lib-head-top{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;min-width:0;overflow:hidden}" in html_part
+    assert "#contextLibraryPanel .lib-acts{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none;min-width:0}" in html_part
+    assert "#libSectionsBar{display:flex;flex-wrap:nowrap;align-items:center;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;min-width:0}" in html_part
+
+    # 2. @media(pointer:coarse) uses invisible ::after touch hit-area expansion instead of exploding compact toolbar boxes
+    coarse_css = html_part.split("@media(pointer:coarse){", 1)[1].split("</style>", 1)[0]
+    assert "min-width:44px!important" not in coarse_css, "pointer:coarse must not inflate compact icons to 44px boxes"
+    assert ".panel-body:not(.os-sheet) input" in coarse_css
+    assert ".wm-edit-btn::after" in coarse_css and "#attachments .chip button::after" in coarse_css
+    assert 'content:"";position:absolute;inset:-6px' in coarse_css
+
+    # 3. Mobile <= 760px single-row attachments, composer, OS toolbars, and desktop/mobile polish (#110)
+    assert "#attachments{flex-wrap:nowrap;align-items:center;gap:6px;padding:8px 8px 2px;max-height:none;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}" in html_part
+    assert "#libBtn{flex:1 1 0;min-width:0;max-width:none;height:36px;min-height:36px;" in html_part
+    assert "#paletteFoot{display:none}" in html_part
+    assert ".os-files-item{display:flex;align-items:center;justify-content:flex-start;" in html_part
+    assert ".os-files-body.empty-tree{grid-template-rows:auto minmax(0,1fr)}" in html_part
+    assert "body.classList.toggle('empty-tree',!files.size);" in js_part
+    assert "anchor:'br'" in js_part and "opts.anchor === 'br'" in js_part
+    assert "Idle · waiting for live tok/s" in js_part
+    assert "window.innerWidth <= 480 ? '/command or prompt…'" in js_part
+    assert "let wasNarrow = narrow.matches;" in js_part
+
+    # 4. User-Editable Context Window in Settings -> Model & Omni + Clickable #ctxCell + Real Compact Mobile Telemetry
+    for dom_id in (
+        "omniTextCtxGroup", "ctxWindowCard", "ctxWindowModeBadge", "ctxWindowPresets",
+        "ctxWindowInput", "ctxWindowApplyBtn", "ctxWindowMeta",
+    ):
+        assert f'id="{dom_id}"' in html_part, f"Missing Context Window control #{dom_id}"
+    for preset in ("0", "1000000", "100000000", "1000000000", "10000000000"):
+        assert f'data-ctx-preset="{preset}"' in html_part, f"Missing Context Window preset {preset}"
+    assert 'id="ctxCell" role="button" tabindex="0"' in html_part
+    assert "name:'model_max_context_tokens'" in js_part
+    assert "function compactCtx(" in js_part
+    assert "function applyContextWindowInfo(" in js_part
+    assert "compactCtxMq.addEventListener('change'" in js_part
+
+    # 5. Node runtime proof: desktop exact vs mobile real-number compact formatting + model-change-only override rule
+    node = shutil.which("node")
+    if node:
+        exact_fn = re.search(r"function exactInt\(value\) \{.*?\n\}", js_part, re.S)
+        compact_fn = re.search(r"function compactCtx\(value\) \{.*?\n\}", js_part, re.S)
+        ctx_fn = re.search(r"function setContext\(used, max, estimate\) \{.*?\n\}", js_part, re.S)
+        apply_fn = re.search(r"function applyContextWindowInfo\(info, force\) \{.*?\n\}", js_part, re.S)
+        assert all((exact_fn, compact_fn, ctx_fn, apply_fn))
+        harness = "\n".join([
+            "const assert = require('node:assert/strict');",
+            "let isMobile = false;",
+            "global.window = { matchMedia: () => ({ matches: isMobile }), _syncContextWindowUI: null };",
+            "const els = { ctxText: { textContent: '' }, ctxFill: { style: { width: '' } }, ctxCell: { dataset: {}, title: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } } };",
+            "const $ = id => els[id];",
+            "const state = { context: { used: 0, max: 10000000000, nativeMax: 10000000000, modelId: 'model-a', overrideActive: false, estimate: false } };",
+            exact_fn.group(0),
+            compact_fn.group(0),
+            ctx_fn.group(0),
+            apply_fn.group(0),
+            """
+// Desktop exact full integers
+isMobile = false;
+setContext(12450, 10000000000, false);
+assert.equal(els.ctxText.textContent, '12,450 / 10,000,000,000');
+assert.equal(els.ctxCell.title, 'Context: 12,450 / 10,000,000,000 tokens');
+
+// Mobile compact derived strictly from REAL selected numbers (never hardcoded 1M!)
+isMobile = true;
+setContext(0, 10000000000, false);
+assert.equal(els.ctxText.textContent, '0 / 10B');
+assert.equal(els.ctxCell.title, 'Context: 0 / 10,000,000,000 tokens');
+
+setContext(12450, 1000000000, false);
+assert.equal(els.ctxText.textContent, '12.5K / 1B');
+assert.equal(els.ctxCell.title, 'Context: 12,450 / 1,000,000,000 tokens');
+
+setContext(4200, 1000000, true);
+assert.equal(els.ctxText.textContent, '~4.2K / 1M');
+assert.equal(els.ctxCell.title, 'Context: 4,200 / 1,000,000 tokens');
+
+setContext(512, 128000, false);
+assert.equal(els.ctxText.textContent, '512 / 128K');
+assert.equal(els.ctxCell.title, 'Context: 512 / 128,000 tokens');
+
+// User sets manual override (250M): partial payload without override flag must NOT clobber it for same model!
+applyContextWindowInfo({ max_context_tokens: 250000000, native_max_context_tokens: 10000000000, model_id: 'model-a', context_override_active: true }, true);
+assert.equal(state.context.max, 250000000);
+assert.equal(state.context.overrideActive, true);
+assert.equal(els.ctxText.textContent, '512 / 250M');
+
+applyContextWindowInfo({ max_context_tokens: 10000000000, model_id: 'model-a' }, false);
+assert.equal(state.context.max, 250000000, 'Partial same-model update must not clobber user override');
+
+// Model changes with different native context (authoritative backend reset): updates cleanly!
+applyContextWindowInfo({ max_context_tokens: 262144, native_max_context_tokens: 262144, model_id: 'model-b', context_override_active: false }, false);
+assert.equal(state.context.max, 262144);
+assert.equal(state.context.overrideActive, false);
+assert.equal(els.ctxText.textContent, '512 / 262K');
+""",
+        ])
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+

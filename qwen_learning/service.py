@@ -714,13 +714,17 @@ class ServiceApp:
             count, chars = _chat_limits()
             model = getattr(self._inference_client, "model", "")
             feats = self._chat_features()
-            max_ctx = self._resolve_max_context_tokens()
+            ctx_info = self._resolve_context_window_info()
+            max_ctx = ctx_info["max_context_tokens"]
             limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_LIBRARY_BODY_BYTES,
                       "default_model": model if isinstance(model, str) else "",
+                      "model_id": ctx_info["model_id"],
                       "model_routing": self._router is not None,
                       "omni_chat": bool(feats.get("omni_chat")),
                       "context_tokens": max_ctx,
                       "max_context_tokens": max_ctx,
+                      "native_max_context_tokens": ctx_info["native_max_context_tokens"],
+                      "context_override_active": ctx_info["context_override_active"],
                       "supported_extensions": sorted(SUPPORTED_UPLOAD_EXTS),
                       "features": feats}
             page = UI_PATH.read_text(encoding="utf-8").replace("__CHAT_LIMITS__", _script_json(limits))
@@ -961,13 +965,17 @@ class ServiceApp:
                 return self._json(503, {"error": "Tool policy unavailable."})
         if method == "GET" and clean_route == "/api/health":
             live_ctx, upstream_info = self._probe_upstream_health()
-            max_ctx = live_ctx if live_ctx > 0 else self._resolve_max_context_tokens()
+            ctx_info = self._resolve_context_window_info(live_ctx=live_ctx, upstream_info=upstream_info)
+            max_ctx = ctx_info["max_context_tokens"]
             client = self._inference_client or getattr(self.workflow, "client", None)
             base_url = getattr(client, "base_url", "")
             return self._json(200, {
                 "status": "ok",
                 "max_context_tokens": max_ctx,
                 "context_tokens": max_ctx,
+                "native_max_context_tokens": ctx_info["native_max_context_tokens"],
+                "model_id": ctx_info["model_id"],
+                "context_override_active": ctx_info["context_override_active"],
                 "upstream": base_url if isinstance(base_url, str) else "",
                 "upstream_status": "ok" if upstream_info else "unreachable",
                 "upstream_health": upstream_info,
@@ -996,15 +1004,19 @@ class ServiceApp:
             try:
                 from .arms import registered_kinds
                 memory = vars(self.workflow).get("_memory") or vars(self.workflow).get("memory")
-                max_ctx = self._resolve_max_context_tokens()
+                ctx_info = self._resolve_context_window_info()
+                max_ctx = ctx_info["max_context_tokens"]
                 lib_summary = self._context_library_summary(self._identity(headers))
                 return self._json(200, {"learning": self.workflow.learner.snapshot(),
                                        "memory": memory.stats() if memory is not None else None,
                                        "model": self.workflow.client.model,
+                                       "model_id": ctx_info["model_id"],
                                        "upstream": self.workflow.client.base_url,
                                        "upstream_status": "not_checked",
                                        "max_context_tokens": max_ctx,
                                        "context_tokens": max_ctx,
+                                       "native_max_context_tokens": ctx_info["native_max_context_tokens"],
+                                       "context_override_active": ctx_info["context_override_active"],
                                        "context_library": lib_summary,
                                        "capabilities": list(registered_kinds()),
                                        "service": {"streaming": True, "vision": True,
@@ -1013,6 +1025,8 @@ class ServiceApp:
                                                    "omni_gateway_configured": bool(self._omni_gateway_url(self._state_path())),
                                                    "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
                                                    "max_context_tokens": max_ctx,
+                                                   "native_max_context_tokens": ctx_info["native_max_context_tokens"],
+                                                   "context_override_active": ctx_info["context_override_active"],
                                                    "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
                                         "activity": self._activity_snapshot(),
                                        "native_weights_changed": False})
@@ -2822,7 +2836,9 @@ class ServiceApp:
         thinking_seconds = generation_seconds = 0.0
         timings = None
         slot_tokens = None
-        resolved_max_ctx = self._resolve_max_context_tokens()
+        ctx_window_info = self._resolve_context_window_info()
+        resolved_max_ctx = ctx_window_info["max_context_tokens"]
+        resolved_ctx_override = bool(ctx_window_info["context_override_active"])
         budget_sent = False
         spoke = False
         complete = stopped = False
@@ -2961,7 +2977,11 @@ class ServiceApp:
                             slot_tokens = budget["slot_tokens"]
                         if not budget_sent:
                             budget_sent = True
-                            effective_ctx = slot_tokens or resolved_max_ctx or None
+                            effective_ctx = (
+            resolved_max_ctx
+            if (resolved_ctx_override and resolved_max_ctx)
+            else (slot_tokens or resolved_max_ctx or None)
+        )
                             yield format_sse(event="budget", data=json.dumps(
                                 dict(budget, context_tokens=effective_ctx, max_context_tokens=effective_ctx)))
                     reasoning = event.get("reasoning")
@@ -3085,7 +3105,11 @@ class ServiceApp:
         elif first_token is not None and tokens > 1:
             decode_elapsed = max(time.perf_counter() - first_token, 1e-6)
             rate = (tokens - 1) / decode_elapsed
-        effective_ctx = slot_tokens or resolved_max_ctx or None
+        effective_ctx = (
+            resolved_max_ctx
+            if (resolved_ctx_override and resolved_max_ctx)
+            else (slot_tokens or resolved_max_ctx or None)
+        )
         stats = {
             "tokens": tokens, "chars": total_chars,
             "elapsed_seconds": round(elapsed, 3),
@@ -3980,24 +4004,116 @@ class ServiceApp:
             self._upstream_ctx_cache[clean_base] = (now, tokens, summary)
         return tokens, summary
 
-    def _resolve_max_context_tokens(self):
-        """Return the live authoritative context window (upstream /health -> env -> settings -> 0)."""
-        live_tokens, _ = self._probe_upstream_health()
-        if live_tokens > 0:
-            return live_tokens
-        env_tokens = _env_context_tokens()
-        if env_tokens > 0:
-            return env_tokens
+    @staticmethod
+    def _read_context_window_pref(state_dir):
+        if state_dir is None:
+            return {}
+        pref_path = Path(state_dir) / "context_window_pref.json"
+        if not pref_path.is_file():
+            return {}
+        try:
+            raw = json.loads(pref_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    @staticmethod
+    def _write_context_window_pref(state_dir, payload):
+        if state_dir is None:
+            return
+        root = Path(state_dir)
+        if not root.is_dir():
+            return
+        target = root / "context_window_pref.json"
+        tmp = root / f".context_window_pref.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _resolve_context_window_info(self, *, live_ctx=None, upstream_info=None):
+        """Resolve effective context window.
+
+        Honors the user's explicit context window choice (`model_max_context_tokens > 0`
+        pinned in `context_window_pref.json`) unless the underlying model has changed
+        AND reports a different native max context, in which case it automatically
+        updates to the new model's native context window.
+        """
+        if live_ctx is None:
+            live_ctx, upstream_info = self._probe_upstream_health()
+        native_ctx = int(live_ctx) if isinstance(live_ctx, int) and live_ctx > 0 else 0
+        client = self._inference_client or getattr(self.workflow, "client", None)
+        model_id = ""
+        if isinstance(upstream_info, dict) and isinstance(upstream_info.get("model_id"), str):
+            model_id = upstream_info["model_id"].strip()
+        if not model_id and client is not None and isinstance(getattr(client, "model", None), str):
+            model_id = client.model.strip()
+
         state_dir = self._state_path()
-        if state_dir is not None and state_dir.is_dir():
+        pref = self._read_context_window_pref(state_dir)
+        user_ctx = pref.get("user_max_context_tokens")
+        if type(user_ctx) is int and user_ctx > 0:
+            pref_model = str(pref.get("model_id") or "").strip()
+            pref_native = pref.get("native_max_context_tokens")
+            pref_native = int(pref_native) if type(pref_native) is int and pref_native > 0 else 0
+            model_changed = bool(model_id and pref_model and model_id != pref_model)
+            native_changed = bool(native_ctx > 0 and pref_native > 0 and native_ctx != pref_native)
+            # Only auto-update if the underlying model has changed AND has a different native context
+            if model_changed and native_changed:
+                updated_pref = {
+                    "user_max_context_tokens": 0,
+                    "model_id": model_id,
+                    "native_max_context_tokens": native_ctx,
+                }
+                self._write_context_window_pref(state_dir, updated_pref)
+                return {
+                    "max_context_tokens": native_ctx,
+                    "native_max_context_tokens": native_ctx,
+                    "model_id": model_id,
+                    "context_override_active": False,
+                }
+            # Backfill model/native baseline once without overriding the user's choice
+            if state_dir is not None and ((model_id and not pref_model) or (native_ctx > 0 and pref_native == 0)):
+                self._write_context_window_pref(
+                    state_dir,
+                    {
+                        "user_max_context_tokens": user_ctx,
+                        "model_id": model_id or pref_model,
+                        "native_max_context_tokens": native_ctx or pref_native,
+                    },
+                )
+            return {
+                "max_context_tokens": user_ctx,
+                "native_max_context_tokens": native_ctx,
+                "model_id": model_id,
+                "context_override_active": True,
+            }
+
+        effective = native_ctx
+        if effective <= 0:
+            effective = _env_context_tokens()
+        if effective <= 0 and state_dir is not None and state_dir.is_dir():
             try:
                 from .settings import get as setting_get
                 val = setting_get("model_max_context_tokens", state_dir)
                 if type(val) is int and val > 0:
-                    return val
+                    effective = val
             except Exception:  # noqa: BLE001
                 pass
-        return 0
+        return {
+            "max_context_tokens": effective,
+            "native_max_context_tokens": native_ctx,
+            "model_id": model_id,
+            "context_override_active": False,
+        }
+
+    def _resolve_max_context_tokens(self):
+        """Return the active context window (honoring user override unless model changed)."""
+        return self._resolve_context_window_info()["max_context_tokens"]
 
     def _context_library_dir(self, identity):
         base = self._chat_state_dir(identity)
@@ -4919,12 +5035,55 @@ class ServiceApp:
         if not isinstance(name, str) or not name:
             raise ValueError("name is required")
         if op == "set":
-            return {"setting": set_setting(name, payload.get("value"), state_dir,
-                                           actor=identity["name"])}
+            res = set_setting(name, payload.get("value"), state_dir,
+                              actor=identity["name"])
+            out = {"setting": res}
+            if name == "model_max_context_tokens":
+                live_ctx, upstream_info = self._probe_upstream_health()
+                client = self._inference_client or getattr(self.workflow, "client", None)
+                live_model = ""
+                if isinstance(upstream_info, dict) and isinstance(upstream_info.get("model_id"), str):
+                    live_model = upstream_info["model_id"].strip()
+                if not live_model and client is not None and isinstance(getattr(client, "model", None), str):
+                    live_model = client.model.strip()
+                new_val = int(res.get("value") or 0) if isinstance(res, dict) else 0
+                self._write_context_window_pref(
+                    state_dir,
+                    {
+                        "user_max_context_tokens": new_val,
+                        "model_id": live_model,
+                        "native_max_context_tokens": int(live_ctx or 0),
+                    },
+                )
+                out["context_window"] = self._resolve_context_window_info(
+                    live_ctx=live_ctx, upstream_info=upstream_info
+                )
+            return out
         if op == "toggle":
             return {"setting": toggle(name, state_dir, actor=identity["name"])}
         if op == "reset":
-            return {"setting": reset(name, state_dir, actor=identity["name"])}
+            res = reset(name, state_dir, actor=identity["name"])
+            out = {"setting": res}
+            if name == "model_max_context_tokens":
+                live_ctx, upstream_info = self._probe_upstream_health()
+                client = self._inference_client or getattr(self.workflow, "client", None)
+                live_model = ""
+                if isinstance(upstream_info, dict) and isinstance(upstream_info.get("model_id"), str):
+                    live_model = upstream_info["model_id"].strip()
+                if not live_model and client is not None and isinstance(getattr(client, "model", None), str):
+                    live_model = client.model.strip()
+                self._write_context_window_pref(
+                    state_dir,
+                    {
+                        "user_max_context_tokens": 0,
+                        "model_id": live_model,
+                        "native_max_context_tokens": int(live_ctx or 0),
+                    },
+                )
+                out["context_window"] = self._resolve_context_window_info(
+                    live_ctx=live_ctx, upstream_info=upstream_info
+                )
+            return out
         raise ValueError("op must be list, set, toggle or reset")
 
     def _company_action(self, headers, payload):

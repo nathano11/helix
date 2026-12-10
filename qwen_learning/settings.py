@@ -72,7 +72,7 @@ _BOUNDS = {
     "chat_max_tokens": (0, 4_194_304),
     "chat_temperature": (0, 2),
     "memory_embeddings_dimensions": (1, 1 << 16),
-    "model_max_context_tokens": (0, 10 ** 9),
+    "model_max_context_tokens": (0, 10 ** 10),
     "wallet_max_satoshis": (1, 21_000_000 * 100_000_000),
     "company_worker_rounds": (1, 12),
     "company_worker_sleep": (5, 3600),

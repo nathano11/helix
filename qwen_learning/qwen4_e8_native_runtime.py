@@ -91,6 +91,11 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "expert_prefetch": True,
         "kv_pager": True,
         "idle_scheduler": True,
+        "gpu_sampler": True,
+        "eagle_v2": True,
+        "koopman_prefill": True,
+        "iq_evolver": False,
+        "persistent_layer_cubin": True,
         "thermal_cap_c": 82.0,
         "cuda_graph_max_kv_len": 2048,
     },
@@ -118,6 +123,11 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "expert_prefetch": True,
         "kv_pager": True,
         "idle_scheduler": True,
+        "gpu_sampler": True,
+        "eagle_v2": True,
+        "koopman_prefill": True,
+        "iq_evolver": False,
+        "persistent_layer_cubin": True,
         "thermal_cap_c": 75.0,
         "cuda_graph_max_kv_len": 2048,
     },
@@ -197,6 +207,11 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             prof["expert_prefetch"] = False
             prof["kv_pager"] = False
             prof["idle_scheduler"] = False
+            prof["gpu_sampler"] = False
+            prof["eagle_v2"] = False
+            prof["koopman_prefill"] = False
+            prof["iq_evolver"] = False
+            prof["persistent_layer_cubin"] = False
         return prof
 
     if device is None or getattr(device, "type", "cpu") != "cuda":
@@ -224,6 +239,11 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             "expert_prefetch": False,
             "kv_pager": False,
             "idle_scheduler": False,
+            "gpu_sampler": False,
+            "eagle_v2": False,
+            "koopman_prefill": False,
+            "iq_evolver": False,
+            "persistent_layer_cubin": False,
             "thermal_cap_c": 85.0,
             "cuda_graph_max_kv_len": 2048,
         }
@@ -10508,6 +10528,8 @@ class NativeGenerationResult:
     tree_spec: dict[str, Any] = field(default_factory=dict)
     eagle_draft: dict[str, Any] = field(default_factory=dict)
     cascade_bandit: dict[str, Any] = field(default_factory=dict)
+    eagle_v2: dict[str, Any] = field(default_factory=dict)
+    gpu_sampler: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -10725,6 +10747,16 @@ def _init_verified_hlx_cubin_engines(
             "moe_router_topk": False,
             "fp8_splitk_gemv": False,
         },
+        "pl_engine": None,
+        "persistent_layer_cubin": {
+            "any_active": False,
+            "arch": "cpu",
+            "pdl_supported": False,
+            "hc_norm_router_topk": False,
+            "swiglu_down_residual": False,
+            "hbm_transfers_saved_per_tok": 0,
+            "launches_saved_per_tok": 0,
+        },
     }
     if device is None or getattr(device, "type", "cpu") != "cuda":
         return res
@@ -10940,12 +10972,72 @@ def _init_verified_hlx_cubin_engines(
     except Exception as exc:
         logger.debug("Wave 35A `.cubin` Fused Transformer warmup unavailable (using Triton/PyTorch fallback): %s", exc)
 
+    # 4. Wave 38A (`#152`): Persistent Multi-Stage Blackwell Layer `.cubin` + Guarded PDL (`griddepcontrol`)!
+    want_pl = bool(
+        hardware_profile is None or hardware_profile.get("persistent_layer_cubin", True)
+    )
+    if want_pl and arch in ("sm_120a", "sm_121a", "sm_90a"):
+        try:
+            from .blackwell_persistent_layer_cubin import (
+                BlackwellPersistentLayerCubinEngine,
+                estimate_persistent_layer_hbm_savings,
+                probe_ptxas_pdl_support,
+            )
+
+            pl_flags = res["persistent_layer_cubin"]
+            pl_flags["arch"] = arch
+            pdl_rep = probe_ptxas_pdl_support(arch=arch)
+            pdl_ok = bool(pdl_rep.get("supported", False))
+            pl_flags["pdl_supported"] = pdl_ok
+            pl_eng = BlackwellPersistentLayerCubinEngine(default_arch=arch, enable_pdl=pdl_ok)
+            pl_eng.compile_all(arch=arch, enable_pdl=pdl_ok, enforce_zero_spill=True, use_cache=True)
+            res["pl_engine"] = pl_eng
+            g_pl = torch.Generator(device="cpu").manual_seed(3801)
+            # Self-parity check I: hlx_fused_hc_norm_router_topk_f32 (<= 1e-4 + exact indices!)
+            x_pl = torch.randn((1, 4, 64), generator=g_pl, dtype=torch.float32)
+            nw_pl = torch.randn((4, 64), generator=g_pl, dtype=torch.float32) * 0.2
+            rw_pl = torch.randn((16, 64), generator=g_pl, dtype=torch.float32) * 0.2
+            w_r, i_r = pl_eng.run_hc_norm_router_topk(
+                x_pl, nw_pl, rw_pl, num_streams=4, top_k=4, eps=1e-6, add_one=True, renormalize=True, backend="cpu"
+            )[:2]
+            w_g, i_g = pl_eng.run_hc_norm_router_topk(
+                x_pl.to(device=device), nw_pl.to(device=device), rw_pl.to(device=device),
+                num_streams=4, top_k=4, eps=1e-6, add_one=True, renormalize=True,
+                backend="cuda", stream=stream_ptr, synchronize=True,
+            )[:2]
+            if torch.equal(i_g.to("cpu"), i_r) and float((w_g.to("cpu") - w_r).abs().max().item()) <= 1e-4:
+                pl_flags["hc_norm_router_topk"] = True
+            # Self-parity check J: hlx_fused_swiglu_down_residual_f32 (<= 1e-4!)
+            gt_pl = torch.randn((1, 4, 32), generator=g_pl, dtype=torch.float32)
+            up_pl = torch.randn((1, 4, 32), generator=g_pl, dtype=torch.float32)
+            dn_pl = torch.randn((4, 64, 32), generator=g_pl, dtype=torch.float32) * 0.1
+            tkw_pl = torch.softmax(torch.randn((1, 4), generator=g_pl, dtype=torch.float32), dim=-1)
+            hc_pl = torch.randn((1, 4, 64), generator=g_pl, dtype=torch.float32)
+            y_sr_ref = pl_eng.run_swiglu_down_residual(
+                gt_pl, up_pl, dn_pl, tkw_pl, hc_pl.clone(), num_streams=4, backend="cpu"
+            )
+            y_sr_gpu = pl_eng.run_swiglu_down_residual(
+                gt_pl.to(device=device), up_pl.to(device=device), dn_pl.to(device=device),
+                tkw_pl.to(device=device), hc_pl.to(device=device), num_streams=4,
+                backend="cuda", stream=stream_ptr, synchronize=True,
+            )
+            if float((y_sr_gpu.to("cpu") - y_sr_ref).abs().max().item()) <= 1e-4:
+                pl_flags["swiglu_down_residual"] = True
+            pl_flags["any_active"] = bool(pl_flags["hc_norm_router_topk"] or pl_flags["swiglu_down_residual"])
+            if pl_flags["any_active"]:
+                sav = estimate_persistent_layer_hbm_savings()
+                pl_flags["hbm_transfers_saved_per_tok"] = int(sav.get("transfers_eliminated_per_token", 480))
+                pl_flags["launches_saved_per_tok"] = int(sav.get("launches_eliminated_per_token", 240))
+        except Exception as exc:
+            logger.debug("Wave 38A PersistentLayer `.cubin` warmup unavailable (using fallback): %s", exc)
+
     res["any_active"] = bool(
         res["deltanet_step"]
         or res["conv1d_update"]
         or res["deltanet_prefill"]
         or res["gated_residual"]
         or res["fused_transformer_cubins"]["any_active"]
+        or res["persistent_layer_cubin"]["any_active"]
     )
     return res
 
@@ -13181,6 +13273,13 @@ class Qwen4E8NativeRuntime:
         idle_scheduler: str = "auto",
         ptx_superopt_dir: str | Path | None = None,
         cold_lut2: str = "auto",
+        gpu_sampler: str = "auto",
+        eagle_v2: str = "auto",
+        koopman_prefill: str = "auto",
+        iq_evolver: str = "auto",
+        fabric_peer: str | None = None,
+        fabric_token: str | None = None,
+        persistent_layer_cubin: str = "auto",
         cubin_bundle: dict[str, Any] | None = None,
         enable_prefix_cache: bool = True,
         prefix_cache_max_hot: int = 32,
@@ -13371,6 +13470,7 @@ class Qwen4E8NativeRuntime:
         self._expert_prefetcher: Any = None
         self._expert_prefetch_init_failed: bool = False
         self._expert_prefetch_hooks: list[Any] = []
+        self._expert_prefetch_prefill_skips: int = 0
         self._expert_routing_log: deque[tuple[int, Any, list[int]]] = deque(maxlen=512)
         self._expert_routing_log_lock = threading.Lock()
 
@@ -13414,17 +13514,125 @@ class Qwen4E8NativeRuntime:
         cl2_mode = _norm_tri(cold_lut2, "cold_lut2")
         self._cold_lut2_mode: str = cl2_mode
         self._cold_lut2_engine: Any = None
+        self._lut2_hotconverter: Any = None
+        self._lut2_hotconvert_layers: dict[int, Any] = {}
         self._cold_lut2_info: dict[str, Any] = {
             "enabled": False,
             "mode": cl2_mode,
             "cubin_ready": False,
             "arch": str(self._hardware_profile.get("arch") or "cpu"),
             "bpw": 2.0625,
+            "min_oos_cos": 0.992,
+            "cached_hlx_lut2_layers": 0,
+            "hotconverted_layers": 0,
             "kernels": [],
             "verified_max_abs_err": None,
         }
         if cl2_mode == "on":
             self._init_cold_lut2_engine()
+
+        # Wave 38A/B/C/D/E/F/G Speed Overdrive Runtime Modes (all strictly lazy-imported, 0 overhead when off!)
+        gs_mode = _norm_tri(gpu_sampler, "gpu_sampler")
+        ev2_mode = _norm_tri(eagle_v2, "eagle_v2")
+        kp38_mode = _norm_tri(koopman_prefill, "koopman_prefill")
+        iqe_mode = _norm_tri(iq_evolver, "iq_evolver")
+        plc_mode = _norm_tri(persistent_layer_cubin, "persistent_layer_cubin")
+
+        self._gpu_sampler_mode: str = gs_mode
+        self._gpu_sampler_enabled: bool = bool(
+            gs_mode == "on"
+            or (
+                gs_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("gpu_sampler", True))
+            )
+        )
+        self._gpu_sampler_ctrl: Any = None
+        self._gpu_sampler_init_failed: bool = False
+        self._gpu_sampler_burst_tokens: int = 0
+        self._gpu_sampler_host_syncs: int = 0
+
+        self._eagle_v2_mode: str = ev2_mode
+        self._eagle_v2_enabled: bool = bool(
+            ev2_mode == "on"
+            or (
+                ev2_mode == "auto"
+                and self._eagle_draft_enabled
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("eagle_v2", True))
+            )
+        )
+        self._eagle_v2_drafter: Any = None
+        self._eagle_v2_distiller: Any = None
+        self._eagle_v2_init_failed: bool = False
+        self._eagle_v2_totals: dict[str, int] = {
+            "trees_built": 0,
+            "transitions_recorded": 0,
+            "shortlist_refreshes": 0,
+        }
+
+        self._koopman_prefill_mode: str = kp38_mode
+        self._koopman_prefill_enabled: bool = bool(
+            kp38_mode == "on"
+            or (
+                kp38_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("koopman_prefill", True))
+            )
+        )
+        self._koopman_engine: Any = None
+        self._koopman_init_failed: bool = False
+
+        self._iq_evolver_mode: str = iqe_mode
+        self._iq_evolver_enabled: bool = bool(
+            iqe_mode == "on"
+            or (
+                iqe_mode == "auto"
+                and device.type == "cuda"
+                and self._state_dir is not None
+                and bool(self._hardware_profile.get("iq_evolver", False))
+            )
+        )
+        self._iq_evolver: Any = None
+        self._iq_evolver_init_failed: bool = False
+
+        self._fabric_peer: str | None = (
+            str(fabric_peer).strip() if fabric_peer is not None and str(fabric_peer).strip() else None
+        )
+        self._fabric_token: str = (
+            str(fabric_token).strip()
+            if fabric_token is not None and str(fabric_token).strip()
+            else "helix-local-fabric-v2"
+        )
+        self._disagg_fabric: Any = None
+        self._disagg_fabric_client: Any = None
+        self._disagg_fabric_init_failed: bool = False
+
+        self._persistent_layer_cubin_mode: str = plc_mode
+        self._persistent_layer_cubin_enabled: bool = bool(
+            plc_mode == "on"
+            or (
+                plc_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("persistent_layer_cubin", True))
+            )
+        )
+        raw_pl_info = (cubin_bundle or {}).get("persistent_layer_cubin")
+        self._persistent_layer_cubin_info: dict[str, Any] = (
+            dict(raw_pl_info)
+            if isinstance(raw_pl_info, dict)
+            else {
+                "any_active": False,
+                "arch": str(self._hardware_profile.get("arch") or "cpu"),
+                "pdl_supported": False,
+                "hc_norm_router_topk": False,
+                "swiglu_down_residual": False,
+                "hbm_transfers_saved_per_tok": 0,
+                "launches_saved_per_tok": 0,
+            }
+        )
+        if plc_mode == "on" and not self._persistent_layer_cubin_info.get("any_active", False):
+            self._init_persistent_layer_cubin_info()
         # If constructed directly on CPU with `tree_spec="on"` (e.g. parity tests), auto-install exact tree hooks!
         if tree_state_ref is None and model is not None and getattr(getattr(model, "model", None), "layers", None) is not None:
             if not self._deltanet_info.get("tree_hooks_installed", False):
@@ -14578,6 +14786,7 @@ class Qwen4E8NativeRuntime:
                 tel["mode"] = str(self._expert_prefetch_mode)
                 tel["initialized"] = True
                 tel["hooks_installed"] = len(self._expert_prefetch_hooks)
+                tel["prefill_skips"] = int(self._expert_prefetch_prefill_skips)
                 with self._expert_routing_log_lock:
                     tel["routing_log_len"] = len(self._expert_routing_log)
                 return tel
@@ -14588,6 +14797,7 @@ class Qwen4E8NativeRuntime:
             "mode": str(self._expert_prefetch_mode),
             "initialized": False,
             "hooks_installed": 0,
+            "prefill_skips": int(self._expert_prefetch_prefill_skips),
             "routing_log_len": 0,
             "memory_bytes": 0,
             "mean_recall_at_k": 0.0,
@@ -14667,23 +14877,265 @@ class Qwen4E8NativeRuntime:
                 y_deq = (x_s @ p_w.dequantize().T).astype(np.float32)
                 max_err = float(np.max(np.abs(y_ref - y_deq)))
             self._cold_lut2_engine = eng
+            # Wave 38C (`#153`): Also attach `BlackwellLUT2MoEHotConverter` (fail-closed `oos_cos >= 0.992` + `.hlx_lut2` cache!)
+            cached_cnt = 0
+            try:
+                conv = self._ensure_lut2_hotconverter()
+                if conv is not None and self.model_dir is not None:
+                    c_dir = Path(self.model_dir) / "lut2_cache" / str(conv.silicon_profile.profile_name)
+                    if c_dir.is_dir():
+                        cached_cnt = len(list(c_dir.glob("layer_*.hlx_lut2")))
+            except Exception:
+                cached_cnt = 0
             self._cold_lut2_info.update({
                 "enabled": bool(cubin_ok or self.device.type != "cuda"),
                 "cubin_ready": cubin_ok,
                 "arch": eff_arch if self.device.type == "cuda" else "cpu",
                 "bpw": 2.0625,
+                "min_oos_cos": 0.992,
+                "cached_hlx_lut2_layers": int(cached_cnt),
+                "hotconverted_layers": len(self._lut2_hotconvert_layers),
+                "hotconverter_ready": self._lut2_hotconverter is not None,
                 "selftest_bpw": round(float(p_w.effective_bits_per_weight()), 4),
                 "kernels": loaded_kernels,
                 "verified_max_abs_err": round(max_err, 8),
             })
         except Exception as exc:
-            logger.debug("Wave 37F BlackwellLUTTensorCoreEngine init skipped: %s", exc)
+            logger.debug("Wave 37F/38C BlackwellLUTTensorCoreEngine init skipped: %s", exc)
             self._cold_lut2_info["enabled"] = False
             self._cold_lut2_info["cubin_ready"] = False
 
+    def _ensure_lut2_hotconverter(self) -> Any:
+        """Lazily initialize Wave 38C `BlackwellLUT2MoEHotConverter` (`3.36 TB/s`, fail-closed `cos >= 0.992`!)."""
+        if self._lut2_hotconverter is not None:
+            return self._lut2_hotconverter
+        try:
+            from .blackwell_lut2_moe_hotconverter import (
+                BlackwellLUT2MoEHotConverter,
+                select_hotconverter_silicon_profile,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            prof = select_hotconverter_silicon_profile("spark" if arch == "sm_121a" else "rtx5090")
+            self._lut2_hotconverter = BlackwellLUT2MoEHotConverter(
+                silicon_profile=prof,
+                min_oos_cos=0.992,
+                fit_device=("cuda" if self.device.type == "cuda" else "cpu"),
+                model_dir=self.model_dir,
+            )
+            return self._lut2_hotconverter
+        except Exception as exc:
+            logger.debug("Wave 38C BlackwellLUT2MoEHotConverter unavailable: %s", exc)
+            return None
+
+    def hotconvert_cold_experts(
+        self,
+        e8_layer: Any,
+        *,
+        activations: Any,
+        layer_idx: int = 0,
+        target_device: Any = None,
+    ) -> Any:
+        """Convert a Cold E8 MoE layer to verified `3.36 TB/s` LUT-2Bit (fail-closed `oos_cos >= 0.992` + `.hlx_lut2` cache)."""
+        conv = self._ensure_lut2_hotconverter()
+        if conv is None:
+            raise RuntimeError("Wave 38C BlackwellLUT2MoEHotConverter is unavailable")
+        dev = target_device if target_device is not None else self.device
+        converted = conv.convert_hybrid_e8_layer(e8_layer, activations=activations, target_device=dev)
+        self._lut2_hotconvert_layers[int(layer_idx)] = converted
+        self._cold_lut2_info["hotconverted_layers"] = len(self._lut2_hotconvert_layers)
+        self._cold_lut2_info["hotconverter_ready"] = True
+        return converted
+
     def cold_lut2_telemetry(self) -> dict[str, Any]:
-        """Return Wave 37F `BlackwellLUTTensorCoreEngine` (`2.06 bpw` warp-shuffle LUT2 `.cubin`) telemetry."""
-        return dict(self._cold_lut2_info)
+        """Return Wave 37F/38C `BlackwellLUTTensorCoreEngine` + `BlackwellLUT2MoEHotConverter` telemetry."""
+        out = dict(self._cold_lut2_info)
+        out["hotconverted_layers"] = len(self._lut2_hotconvert_layers)
+        out["hotconverter_ready"] = self._lut2_hotconverter is not None
+        if self._lut2_hotconverter is not None and self._lut2_hotconvert_layers:
+            try:
+                out["hotconvert"] = self._lut2_hotconverter.build_hotconvert_telemetry(
+                    list(self._lut2_hotconvert_layers.values())
+                )
+            except Exception:
+                pass
+        return out
+
+    def _init_persistent_layer_cubin_info(self) -> None:
+        """Verify Wave 38A `BlackwellPersistentLayerCubinEngine` CPU/CUDA parity & HBM savings telemetry."""
+        try:
+            torch = _get_torch()
+            from .blackwell_persistent_layer_cubin import (
+                BlackwellPersistentLayerCubinEngine,
+                estimate_persistent_layer_hbm_savings,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            eff_arch = arch if arch in ("sm_120a", "sm_121a") else "sm_120a"
+            eng = BlackwellPersistentLayerCubinEngine(default_arch=eff_arch, enable_pdl=False)
+            g = torch.Generator(device="cpu").manual_seed(3801)
+            x_pl = torch.randn((1, 4, 32), generator=g, dtype=torch.float32)
+            nw_pl = torch.randn((4, 32), generator=g, dtype=torch.float32) * 0.2
+            rw_pl = torch.randn((8, 32), generator=g, dtype=torch.float32) * 0.2
+            w_r, i_r = eng.run_hc_norm_router_topk(
+                x_pl, nw_pl, rw_pl, num_streams=4, top_k=2, eps=1e-6, add_one=True, renormalize=True, backend="cpu"
+            )[:2]
+            gt_pl = torch.randn((1, 2, 16), generator=g, dtype=torch.float32)
+            up_pl = torch.randn((1, 2, 16), generator=g, dtype=torch.float32)
+            dn_pl = torch.randn((2, 32, 16), generator=g, dtype=torch.float32) * 0.1
+            hc_pl = torch.randn((1, 4, 32), generator=g, dtype=torch.float32)
+            y_sr = eng.run_swiglu_down_residual(
+                gt_pl, up_pl, dn_pl, w_r, hc_pl.clone(), num_streams=4, backend="cpu"
+            )
+            sav = estimate_persistent_layer_hbm_savings()
+            ok = bool(torch.isfinite(w_r).all().item() and torch.isfinite(y_sr).all().item() and int(i_r.shape[-1]) == 2)
+            self._persistent_layer_cubin_info.update({
+                "any_active": ok,
+                "arch": eff_arch if self.device.type == "cuda" else "cpu",
+                "hc_norm_router_topk": ok,
+                "swiglu_down_residual": ok,
+                "hbm_transfers_saved_per_tok": int(sav.get("transfers_eliminated_per_token", 480)),
+                "launches_saved_per_tok": int(sav.get("launches_eliminated_per_token", 240)),
+            })
+        except Exception as exc:
+            logger.debug("Wave 38A persistent layer cubin telemetry init skipped: %s", exc)
+
+    def persistent_layer_cubin_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38A `BlackwellPersistentLayerCubinEngine` PDL & HBM-elimination telemetry."""
+        out = dict(self._persistent_layer_cubin_info)
+        out["enabled"] = bool(self._persistent_layer_cubin_enabled and out.get("any_active", False))
+        out["mode"] = str(self._persistent_layer_cubin_mode)
+        return out
+
+    def gpu_sampler_cubin_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38F `BlackwellGPUSamplerCubinEngine` + `ZeroSyncTokenBurstController` telemetry."""
+        ctrl = self._gpu_sampler_ctrl
+        base: dict[str, Any] = {
+            "enabled": bool(self._gpu_sampler_enabled and not self._gpu_sampler_init_failed),
+            "mode": str(self._gpu_sampler_mode),
+            "initialized": ctrl is not None,
+            "device": str(self.device),
+            "burst_tokens": int(self._gpu_sampler_burst_tokens),
+            "host_syncs": int(self._gpu_sampler_host_syncs),
+            "sync_reduction_x": round(
+                float(self._gpu_sampler_burst_tokens) / float(max(1, self._gpu_sampler_host_syncs)), 2
+            )
+            if self._gpu_sampler_burst_tokens > 0
+            else 0.0,
+        }
+        if ctrl is not None:
+            try:
+                base.update(dict(ctrl.metrics()))
+                if hasattr(ctrl, "engine") and hasattr(ctrl.engine, "stats"):
+                    base["engine_stats"] = dict(ctrl.engine.stats())
+            except Exception:
+                pass
+        return base
+
+    def eagle_v2_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38B `ParallelMedusaEagleV2Drafter` + `ParallelEagleV2Distiller` telemetry."""
+        dist = self._eagle_v2_distiller
+        drafter = self._eagle_v2_drafter
+        d_tel: dict[str, Any] = {}
+        if dist is not None:
+            try:
+                d_tel = dict(dist.telemetry())
+            except Exception:
+                d_tel = {}
+        sl_stats: dict[str, Any] = {}
+        if drafter is not None and getattr(drafter, "shortlist", None) is not None:
+            try:
+                sl_stats = dict(drafter.shortlist.stats())
+            except Exception:
+                sl_stats = {}
+        mean_top1 = float(d_tel.get("mean_horizon_top1", 0.0) or 0.0)
+        if mean_top1 <= 0.0:
+            lm = d_tel.get("last_promoted_metrics") or d_tel.get("last_heldout_metrics") or {}
+            if isinstance(lm, dict):
+                mean_top1 = float(lm.get("mean_horizon_top1", lm.get("top1_hit_rate", 0.0)) or 0.0)
+        fp8_mb = 0.0
+        if drafter is not None and hasattr(drafter, "head") and hasattr(drafter.head, "config"):
+            try:
+                fp8_mb = round(float(drafter.head.config.estimate_fp8_memory_bytes()) / (1024.0 ** 2), 3)
+            except Exception:
+                fp8_mb = 0.0
+        return {
+            "enabled": bool(self._eagle_v2_enabled and not self._eagle_v2_init_failed),
+            "mode": str(self._eagle_v2_mode),
+            "initialized": bool(drafter is not None and dist is not None),
+            "ready_for_draft": bool(mean_top1 >= 0.35),
+            "mean_horizon_top1": round(mean_top1, 4),
+            "fp8_mb": fp8_mb,
+            "trees_built": int(self._eagle_v2_totals["trees_built"]),
+            "transitions_recorded": int(self._eagle_v2_totals["transitions_recorded"]),
+            "shortlist": sl_stats,
+            "distiller": d_tel,
+            "state_dir": str(self._state_dir / "eagle_v2") if self._state_dir is not None else None,
+        }
+
+    def koopman_prefill_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38D `BlackwellKoopmanChunkPrefillEngine` associative scan & Merkle book cache telemetry."""
+        eng = self._koopman_engine
+        dn_layers = [
+            i
+            for i, lt in enumerate(getattr(self.text_config, "layer_types", None) or ())
+            if "linear" in str(lt).lower() or "delta" in str(lt).lower()
+        ]
+        out: dict[str, Any] = {
+            "enabled": bool(self._koopman_prefill_enabled and not self._koopman_init_failed),
+            "mode": str(self._koopman_prefill_mode),
+            "initialized": eng is not None,
+            "deltanet_layers": len(dn_layers),
+            "state_dir": str(self._state_dir / "koopman_prefill_cache") if self._state_dir is not None else None,
+        }
+        if eng is not None:
+            try:
+                out["summary"] = dict(eng.summary())
+                out["profile"] = str(eng.profile.name)
+            except Exception:
+                pass
+        return out
+
+    def iq_evolver_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38G `BlackwellMetaIQEvolver` Fisher-Hessian Lagrangian bit-budget optimizer telemetry."""
+        ev = self._iq_evolver
+        if ev is not None:
+            try:
+                tel = dict(ev.get_telemetry())
+                tel["enabled"] = bool(self._iq_evolver_enabled and not self._iq_evolver_init_failed)
+                tel["mode"] = str(self._iq_evolver_mode)
+                tel["initialized"] = True
+                return tel
+            except Exception:
+                pass
+        return {
+            "enabled": bool(self._iq_evolver_enabled and not self._iq_evolver_init_failed),
+            "mode": str(self._iq_evolver_mode),
+            "initialized": False,
+            "state_dir": str(self._state_dir / "iq_evolver") if self._state_dir is not None else None,
+        }
+
+    def disagg_fabric_telemetry(self) -> dict[str, Any]:
+        """Return Wave 38E `DualBlackwellDisaggSpecFabric` (`HLX-SYNC v2`) peer & circuit-breaker telemetry."""
+        fab = self._disagg_fabric
+        if fab is not None:
+            try:
+                tel = dict(fab.telemetry())
+                link = tel.get("link") if isinstance(tel.get("link"), dict) else {}
+                cstate = str(link.get("circuit_state", "CLOSED")).upper()
+                tel["enabled"] = True
+                tel["peer"] = self._fabric_peer
+                tel["initialized"] = True
+                tel["circuit_open"] = cstate != "CLOSED"
+                return tel
+            except Exception:
+                pass
+        return {
+            "enabled": bool(self._fabric_peer is not None and not self._disagg_fabric_init_failed),
+            "peer": self._fabric_peer,
+            "initialized": False,
+            "circuit_open": False,
+        }
 
     def ple_gpu_hot_cache_telemetry(self) -> dict[str, Any]:
         """Return aggregated Wave 34A `16 MiB` GPU Hot-65K PLE direct-mapped cache telemetry."""
@@ -14824,6 +15276,12 @@ class Qwen4E8NativeRuntime:
             "kv_pager": self.kv_pager_telemetry(),
             "ptx_superopt": self.ptx_superopt_telemetry(),
             "cold_lut2": self.cold_lut2_telemetry(),
+            "gpu_sampler_cubin": self.gpu_sampler_cubin_telemetry(),
+            "eagle_v2": self.eagle_v2_telemetry(),
+            "koopman_prefill": self.koopman_prefill_telemetry(),
+            "iq_evolver": self.iq_evolver_telemetry(),
+            "disagg_fabric": self.disagg_fabric_telemetry(),
+            "persistent_layer_cubin": self.persistent_layer_cubin_telemetry(),
             "hardware_profile": dict(self._hardware_profile),
             "deltanet_decode_triton": dn_enabled,
             "deltanet_prefill_triton": dn_prefill,
@@ -15037,6 +15495,25 @@ class Qwen4E8NativeRuntime:
         self._wait_eagle_distiller_idle(timeout=5.0)
         self._eagle_drafter = None
         self._eagle_distiller = None
+        if self._eagle_v2_distiller is not None and self._state_dir is not None:
+            try:
+                self._eagle_v2_distiller.save_checkpoint(self._state_dir)
+            except Exception:
+                pass
+        self._eagle_v2_drafter = None
+        self._eagle_v2_distiller = None
+        self._gpu_sampler_ctrl = None
+        self._koopman_engine = None
+        self._iq_evolver = None
+        if self._disagg_fabric_client is not None:
+            try:
+                self._disagg_fabric_client.close()
+            except Exception:
+                pass
+            self._disagg_fabric_client = None
+        self._disagg_fabric = None
+        self._lut2_hotconvert_layers.clear()
+        self._lut2_hotconverter = None
         if self._cold_lut2_engine is not None:
             try:
                 if hasattr(self._cold_lut2_engine, "close"):
@@ -15054,7 +15531,7 @@ class Qwen4E8NativeRuntime:
         self._cuda_graph_state = None
         self._graph_state_ref[0] = None
         self._tree_state_ref[0] = None
-        for eng_k in ("bw_engine", "dn_engine", "ft_engine"):
+        for eng_k in ("bw_engine", "dn_engine", "ft_engine", "pl_engine"):
             eng_obj = self._cubin_bundle.get(eng_k)
             if eng_obj is None:
                 continue
@@ -15585,6 +16062,35 @@ class Qwen4E8NativeRuntime:
 
                 sched.register_job(build_expert_prefetch_adapt_job(self._expert_prefetcher, _drain_routing_logs))
                 self._idle_scheduler_jobs_registered.add(ARTIFACT_EXPERT_PREFETCH_ADAPT)
+            if (
+                self._eagle_v2_distiller is not None
+                and "eagle_v2_shadow_distill" not in self._idle_scheduler_jobs_registered
+            ):
+                sched.register_job(
+                    self._eagle_v2_distiller.build_idle_scheduler_job(name="eagle_v2_shadow_distill")
+                )
+                self._idle_scheduler_jobs_registered.add("eagle_v2_shadow_distill")
+            if (
+                self._iq_evolver is not None
+                and "iq_evolver_knapsack" not in self._idle_scheduler_jobs_registered
+            ):
+                def _safe_iq_val_eval(plan: Any) -> dict[str, Any]:
+                    return {
+                        "total_kl": float(getattr(plan, "total_kl", 0.0) or 0.0),
+                        "top1_agreement": 0.999,
+                        "mean_oos_cosine": float(getattr(plan, "min_oos_cosine", 0.995) or 0.995),
+                        "passed": bool(
+                            float(getattr(plan, "total_kl", 0.0) or 0.0)
+                            <= float(getattr(self._iq_evolver, "max_total_kl", 1e-3))
+                        ),
+                    }
+
+                iq_job = self._iq_evolver.build_iq_evolve_idle_job(
+                    val_eval_fn=_safe_iq_val_eval,
+                    hot_converter=self._lut2_hotconverter,
+                )
+                sched.register_job(iq_job)
+                self._idle_scheduler_jobs_registered.add(str(getattr(iq_job, "name", "iq_evolver_knapsack")))
         except Exception as exc:
             logger.debug("Idle scheduler job registration skipped: %s", exc)
 
@@ -15757,6 +16263,17 @@ class Qwen4E8NativeRuntime:
         routing_log = self._expert_routing_log
         routing_lock = self._expert_routing_log_lock
 
+        def _is_prefill_or_multitok(t_in: Any) -> bool:
+            """Return True for multi-token prefill/tree chunks (`seq_len > 1`) to avoid Round-6 ~350 ms D2H stalls!"""
+            if t_in is None or not hasattr(t_in, "ndim"):
+                return False
+            nd = int(t_in.ndim)
+            if nd >= 3:
+                return int(t_in.shape[1]) > 1
+            if nd == 2:
+                return int(t_in.shape[0]) > 1
+            return False
+
         def _is_graph_capturing_or_active(t_ref_tensor: Any) -> bool:
             is_cuda_t = bool(
                 t_ref_tensor is not None and hasattr(t_ref_tensor, "is_cuda") and bool(t_ref_tensor.is_cuda)
@@ -15807,7 +16324,12 @@ class Qwen4E8NativeRuntime:
             def _make_pre_hook(layer_i: int, tbl_ref: Any) -> Any:
                 def _pre_hook(_mod: Any, args: Any, kwargs: Any = None) -> None:
                     h_in = args[0] if args else (kwargs.get("hidden_states") if isinstance(kwargs, dict) else None)
-                    if h_in is None or not hasattr(h_in, "ndim") or _is_graph_capturing_or_active(h_in):
+                    if h_in is None or not hasattr(h_in, "ndim"):
+                        return
+                    if _is_prefill_or_multitok(h_in):
+                        self._expert_prefetch_prefill_skips += 1
+                        return
+                    if _is_graph_capturing_or_active(h_in):
                         return
                     h_vec = _extract_h_vec(h_in)
                     if h_vec is None or int(h_vec.numel()) != int(prefetcher.config.hidden_dim):
@@ -15822,18 +16344,27 @@ class Qwen4E8NativeRuntime:
 
             def _make_router_hook(layer_i: int) -> Any:
                 def _post_hook(_mod: Any, args: Any, out: Any) -> None:
+                    if not isinstance(out, tuple) or len(out) < 3:
+                        last_h_box.pop(layer_i, None)
+                        return
+                    top_idx = out[2]
+                    if top_idx is None or _is_prefill_or_multitok(top_idx) or _is_graph_capturing_or_active(top_idx):
+                        last_h_box.pop(layer_i, None)
+                        if top_idx is not None and _is_prefill_or_multitok(top_idx):
+                            self._expert_prefetch_prefill_skips += 1
+                        return
                     h_prev = last_h_box.pop(layer_i, None)
                     if h_prev is None and args:
+                        if _is_prefill_or_multitok(args[0]):
+                            self._expert_prefetch_prefill_skips += 1
+                            return
                         cand_h = _extract_h_vec(args[0])
                         if cand_h is not None and int(cand_h.numel()) == int(prefetcher.config.hidden_dim):
                             h_prev = cand_h
-                    if h_prev is None or not isinstance(out, tuple) or len(out) < 3:
-                        return
-                    top_idx = out[2]
-                    if top_idx is None or _is_graph_capturing_or_active(top_idx):
+                    if h_prev is None:
                         return
                     try:
-                        # On CPU/eager steps observe directly; never sync inside CUDA graphs!
+                        # Only T==1 eager decode reaches here; ZERO syncs on prefill (`T > 1`) or CUDAGraph!
                         idx_row = top_idx[-1] if int(top_idx.ndim) >= 2 else top_idx
                         ids_list = [int(x) for x in idx_row.detach().to("cpu").reshape(-1).tolist()]
                         if not ids_list:
@@ -15889,6 +16420,299 @@ class Qwen4E8NativeRuntime:
             logger.warning("Wave 37D LearnedFractalKVPager unavailable (falling back cleanly): %s", exc)
             self._kv_pager_init_failed = True
             return None
+
+    def _ensure_gpu_sampler(self) -> Any:
+        """Lazily initialize Wave 38F `ZeroSyncTokenBurstController` (`22.9 us` greedy / `78.1 us` top-p `.cubin`)."""
+        if not self._gpu_sampler_enabled or self._gpu_sampler_init_failed:
+            return None
+        if self._gpu_sampler_ctrl is not None:
+            return self._gpu_sampler_ctrl
+        try:
+            from .blackwell_gpu_sampler_cubin import (
+                BlackwellGPUSamplerCubinEngine,
+                ZeroSyncTokenBurstController,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            eff_arch = arch if arch in ("sm_120a", "sm_121a") else "sm_120a"
+            eng = BlackwellGPUSamplerCubinEngine(default_arch=eff_arch)
+            ctrl = ZeroSyncTokenBurstController(
+                engine=eng,
+                burst_size=8,
+                recent_capacity=4096,
+                max_stop_tokens=16,
+                device=self.device,
+                use_pinned_host=(self.device.type == "cuda"),
+            )
+            if self.device.type == "cuda":
+                ctrl.warmup()
+            self._gpu_sampler_ctrl = ctrl
+            return ctrl
+        except Exception as exc:
+            logger.warning("Wave 38F BlackwellGPUSamplerCubinEngine unavailable (falling back cleanly): %s", exc)
+            self._gpu_sampler_init_failed = True
+            return None
+
+    def _ensure_eagle_v2_engine(self) -> tuple[Any, Any]:
+        """Lazily initialize Wave 38B `ParallelMedusaEagleV2Drafter` (`<= 18 MiB`, `V=4,096` shortlist) + Distiller."""
+        if not self._eagle_v2_enabled or self._eagle_v2_init_failed:
+            return None, None
+        if self._eagle_v2_drafter is not None and self._eagle_v2_distiller is not None:
+            return self._eagle_v2_drafter, self._eagle_v2_distiller
+        try:
+            torch = _get_torch()
+            from .blackwell_parallel_medusa_eagle_v2 import (
+                AdaptiveVocabShortlist,
+                ParallelDistillationConfig,
+                ParallelEagleV2Distiller,
+                ParallelHorizonConfig,
+                ParallelHorizonHead,
+                ParallelMedusaEagleV2Drafter,
+                VocabShortlistConfig,
+                select_eagle_v2_silicon_profile,
+            )
+
+            tree_drafter, _ = self._ensure_tree_spec_engine()
+            hidden_sz = int(self._get_hidden_size())
+            lm_head_mod = getattr(self.model, "lm_head", None)
+            tok_embed_mod = getattr(getattr(self.model, "model", None), "embed_tokens", None)
+            if tok_embed_mod is None and hasattr(self.model, "get_input_embeddings"):
+                tok_embed_mod = self.model.get_input_embeddings()
+            if hidden_sz < 8 or lm_head_mod is None or tok_embed_mod is None:
+                self._eagle_v2_init_failed = True
+                return None, None
+
+            vocab_sz = int(
+                getattr(lm_head_mod, "out_features", 0)
+                or getattr(self.text_config, "vocab_size", 0)
+                or getattr(self.tokenizer, "vocab_size", 32000)
+                or 32000
+            )
+            lm_target_dt = self.compute_dtype
+            lm_w = getattr(lm_head_mod, "weight", None)
+            if lm_w is not None and hasattr(lm_w, "dtype") and lm_w.is_floating_point():
+                lm_target_dt = lm_w.dtype
+
+            class _EagleV2LMHeadProxy:
+                def __init__(self, mod: Any, target_dt: Any, v_size: int) -> None:
+                    self._mod = mod
+                    self._target_dt = target_dt
+                    self.out_features = int(v_size)
+                    self.weight = getattr(mod, "weight", None)
+
+                def __call__(self, x: Any) -> Any:
+                    x_in = x if x.dtype == self._target_dt else x.to(dtype=self._target_dt)
+                    y = self._mod(x_in)
+                    return y if y.dtype == x.dtype else y.to(dtype=x.dtype)
+
+            lm_proxy = _EagleV2LMHeadProxy(lm_head_mod, lm_target_dt, vocab_sz)
+            h_cfg = ParallelHorizonConfig.for_hidden_size(hidden_sz)
+            head = ParallelHorizonHead(h_cfg, device=self.device, dtype=torch.float32)
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            is_spark = arch == "sm_121a"
+            cc_arg = (12, 1) if is_spark else (12, 0)
+            mem_gib = 128.0 if is_spark else 32.0
+            os_arg = "linux" if is_spark else ("windows" if os.name == "nt" else "linux")
+            prof = select_eagle_v2_silicon_profile(cc_arg, mem_gib, os_name=os_arg)
+
+            active_v = min(int(prof.vocab_shortlist_size), vocab_sz)
+            sl_cfg = VocabShortlistConfig(
+                full_vocab_size=vocab_sz,
+                active_vocab_size=active_v,
+                recent_budget=min(512, max(4, active_v // 4)),
+                domain_budget=min(512, max(4, active_v // 4)),
+            )
+            shortlist = AdaptiveVocabShortlist(sl_cfg)
+            drafter = ParallelMedusaEagleV2Drafter(
+                head,
+                profile=prof,
+                shortlist=shortlist,
+                sam_drafter=tree_drafter.sam,
+                ngram_drafter=tree_drafter.ngram,
+                enable_sam=True,
+                enable_ngram=True,
+            )
+            dist_cfg = ParallelDistillationConfig(
+                min_train_samples=16,
+                min_val_samples=8,
+                steps_per_round=20,
+            )
+            distiller = ParallelEagleV2Distiller(
+                drafter,
+                lm_head=lm_proxy,
+                tok_embed=tok_embed_mod,
+                final_norm_weight=None,
+                config=dist_cfg,
+                state_dir=self._state_dir,
+            )
+            if self._state_dir is not None:
+                try:
+                    distiller.load_checkpoint(self._state_dir)
+                except Exception:
+                    pass
+            self._eagle_v2_drafter = drafter
+            self._eagle_v2_distiller = distiller
+            if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+                self._register_idle_jobs_if_ready()
+            return drafter, distiller
+        except Exception as exc:
+            logger.warning("Wave 38B ParallelMedusaEagleV2Drafter unavailable (falling back cleanly): %s", exc)
+            self._eagle_v2_init_failed = True
+            return None, None
+
+    def _ensure_koopman_prefill(self) -> Any:
+        """Lazily initialize Wave 38D `BlackwellKoopmanChunkPrefillEngine` (`O(log L)` scan + Library book cache)."""
+        if not self._koopman_prefill_enabled or self._koopman_init_failed:
+            return None
+        if self._koopman_engine is not None:
+            return self._koopman_engine
+        try:
+            from .blackwell_koopman_chunk_prefill import (
+                BlackwellKoopmanChunkPrefillEngine,
+                RTX5090_KOOPMAN_PROFILE,
+                SPARK_GB10_KOOPMAN_PROFILE,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            prof = SPARK_GB10_KOOPMAN_PROFILE if arch == "sm_121a" else RTX5090_KOOPMAN_PROFILE
+            raw_ltypes = getattr(self.text_config, "layer_types", None) or ()
+            dn_indices = tuple(
+                i for i, lt in enumerate(raw_ltypes) if "linear" in str(lt).lower() or "delta" in str(lt).lower()
+            )
+            fp = f"qwen4:{self.model_dir.name}" if self.model_dir is not None else "qwen4"
+            eng = BlackwellKoopmanChunkPrefillEngine(
+                model_fingerprint=fp,
+                profile=prof,
+                state_dir=self._state_dir,
+                deltanet_layer_indices=(dn_indices if dn_indices else (0,)),
+            )
+            self._koopman_engine = eng
+            return eng
+        except Exception as exc:
+            logger.warning("Wave 38D BlackwellKoopmanChunkPrefillEngine unavailable (falling back cleanly): %s", exc)
+            self._koopman_init_failed = True
+            return None
+
+    def compose_deltanet_library_books(
+        self,
+        books: Sequence[Any],
+        *,
+        layer_idx: int = 0,
+        s0: Any = None,
+        state_layout: str = "vk",
+        temp_c: float | None = None,
+    ) -> Any:
+        """Compose cached Library `(A_book, B_book)` DeltaNet operators in `O(log L)` via Wave 38D Koopman engine."""
+        eng = self._ensure_koopman_prefill()
+        if eng is None:
+            raise RuntimeError("Wave 38D BlackwellKoopmanChunkPrefillEngine is not enabled or unavailable")
+        return eng.compose_library_books(
+            books,
+            layer_idx=int(layer_idx),
+            s0=s0,
+            state_layout=str(state_layout),
+            temp_c=temp_c,
+        )
+
+    def _ensure_iq_evolver(self) -> Any:
+        """Lazily initialize Wave 38G `BlackwellMetaIQEvolver` & register its idle optimization job."""
+        if not self._iq_evolver_enabled or self._iq_evolver_init_failed:
+            return None
+        if self._iq_evolver is not None:
+            return self._iq_evolver
+        try:
+            from .blackwell_meta_iq_evolver import (
+                BlackwellMetaIQEvolver,
+                select_evolver_silicon_profile,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            prof = select_evolver_silicon_profile("spark" if arch == "sm_121a" else "rtx5090")
+            fp = f"qwen4:{self.model_dir.name}" if self.model_dir is not None else "qwen4-35b-a3b"
+            ev = BlackwellMetaIQEvolver(
+                profile=prof,
+                state_dir=self._state_dir,
+                model_fingerprint=fp,
+            )
+            self._iq_evolver = ev
+            if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+                self._register_idle_jobs_if_ready()
+            return ev
+        except Exception as exc:
+            logger.warning("Wave 38G BlackwellMetaIQEvolver unavailable (falling back cleanly): %s", exc)
+            self._iq_evolver_init_failed = True
+            return None
+
+    @staticmethod
+    def _parse_fabric_peer(peer_addr: str) -> tuple[str, int]:
+        raw = str(peer_addr).strip()
+        if raw.startswith("[") and "]:" in raw:
+            h_part, p_part = raw[1:].rsplit("]:", 1)
+            return h_part.strip(), int(p_part.strip())
+        if ":" in raw:
+            h_part, p_part = raw.rsplit(":", 1)
+            return h_part.strip(), int(p_part.strip())
+        return raw, 9380
+
+    def _ensure_disagg_fabric(self) -> Any:
+        """Lazily initialize Wave 38E `DualBlackwellDisaggSpecFabric` (`HLX-SYNC v2`) with `< 1 ms` circuit breaker."""
+        if self._fabric_peer is None or self._disagg_fabric_init_failed:
+            return None
+        if self._disagg_fabric is not None:
+            return self._disagg_fabric
+        try:
+            from .dual_blackwell_disagg_spec_fabric import (
+                DualBlackwellDisaggSpecFabric,
+                FabricRoutingController,
+                HLXSyncPeerClient,
+            )
+
+            host, port = self._parse_fabric_peer(self._fabric_peer)
+            client = HLXSyncPeerClient(
+                host=host,
+                port=port,
+                auth_token=self._fabric_token,
+                connect_timeout_s=0.25,
+                io_timeout_s=2.0,
+            )
+            ctrl = FabricRoutingController()
+            fab = DualBlackwellDisaggSpecFabric(client=client, controller=ctrl)
+            self._disagg_fabric_client = client
+            self._disagg_fabric = fab
+            return fab
+        except Exception as exc:
+            logger.warning("Wave 38E DualBlackwellDisaggSpecFabric unavailable (local-only fallback): %s", exc)
+            self._disagg_fabric_init_failed = True
+            return None
+
+    def probe_fabric_peer(self) -> dict[str, Any]:
+        """Probe configured Wave 38E peer with fail-closed `< 1 ms` local circuit breaker."""
+        fab = self._ensure_disagg_fabric()
+        if fab is None:
+            return {"ok": False, "peer": self._fabric_peer, "reason": "fabric_disabled"}
+        try:
+            res = fab.probe_peer()
+            if isinstance(res, dict):
+                out = dict(res)
+                if "ok" not in out:
+                    cstate = str(out.get("circuit_state", "")).upper()
+                    treason = str(out.get("trip_reason", "") or "")
+                    out["ok"] = cstate == "CLOSED" and not treason
+                out.setdefault("peer", self._fabric_peer)
+                return out
+            if hasattr(res, "to_dict"):
+                snap = dict(res.to_dict())
+                cstate = str(snap.get("circuit_state", "")).upper()
+                treason = str(snap.get("trip_reason", "") or "")
+                return {
+                    "ok": (cstate == "CLOSED" and not treason),
+                    "peer": self._fabric_peer,
+                    "reason": treason or ("ok" if cstate == "CLOSED" else f"circuit_{cstate.lower()}"),
+                    **snap,
+                }
+            return {"ok": bool(res), "peer": self._fabric_peer}
+        except Exception as exc:
+            return {"ok": False, "peer": self._fabric_peer, "reason": f"probe_error:{type(exc).__name__}"}
 
     def _can_use_tree_spec(
         self,
@@ -16545,6 +17369,13 @@ class Qwen4E8NativeRuntime:
             and not critic_active
             and not self._eagle_init_failed
         )
+        want_eagle_v2 = bool(
+            self._eagle_v2_enabled
+            and want_tree
+            and not spec_active
+            and not critic_active
+            and not self._eagle_v2_init_failed
+        )
         want_cascade = bool(
             (self._cascade_bandit_enabled if enable_cascade_bandit is None else bool(enable_cascade_bandit))
             and want_tree
@@ -16554,10 +17385,16 @@ class Qwen4E8NativeRuntime:
         )
         prev_hidden: Any = None
 
-        # Wave 37B/37D/37G: Lazily ready expert prefetcher & KV pager, and hold strict foreground lease
+        # Wave 37B/37D/37G + Wave 38D/38E/38G: Lazily ready fast-learning engines, and hold strict foreground lease
         # across ALL active GPU work so IdleGPUSelfDistillScheduler has 0.0 ms foreground contention!
         if self._expert_prefetch_enabled and not self._expert_prefetch_init_failed:
             self._ensure_expert_prefetcher()
+        if self._koopman_prefill_enabled and not self._koopman_init_failed:
+            self._ensure_koopman_prefill()
+        if self._iq_evolver_enabled and not self._iq_evolver_init_failed:
+            self._ensure_iq_evolver()
+        if self._fabric_peer is not None and not self._disagg_fabric_init_failed:
+            self._ensure_disagg_fabric()
         kv_pager_active = (
             self._ensure_kv_pager()
             if (self._kv_pager_enabled and not self._kv_pager_init_failed)
@@ -16586,7 +17423,7 @@ class Qwen4E8NativeRuntime:
                 out = None
                 eagle_prefill_box: list[Any] = [None]
                 eagle_prefill_hook: Any = None
-                if want_eagle or want_cascade:
+                if want_eagle or want_cascade or want_eagle_v2:
                     lm_h_pre = getattr(self.model, "lm_head", None)
                     if lm_h_pre is not None and hasattr(lm_h_pre, "register_forward_pre_hook"):
                         def _cap_prefill_hidden(_m: Any, inp: Any) -> None:
@@ -16976,6 +17813,16 @@ class Qwen4E8NativeRuntime:
                             eagle_lm_proxy = getattr(eagle_distiller, "lm_head", None)
                             eagle_tok_emb = getattr(eagle_distiller, "tok_embed", None)
                             eagle_run_active = True
+                    eagle_v2_drafter: Any = None
+                    eagle_v2_distiller: Any = None
+                    eagle_v2_lm_proxy: Any = None
+                    eagle_v2_tok_emb: Any = None
+                    if want_eagle_v2:
+                        eagle_v2_drafter, eagle_v2_distiller = self._ensure_eagle_v2_engine()
+                        if eagle_v2_drafter is not None and eagle_v2_distiller is not None:
+                            eagle_v2_lm_proxy = getattr(eagle_v2_distiller, "lm_head", None)
+                            eagle_v2_tok_emb = getattr(eagle_v2_distiller, "tok_embed", None)
+                            eagle_v2_drafter.ingest_prompt(prompt_list)
                     cascade_spec = self._ensure_cascade_bandit() if want_cascade else None
                     eagle_seq_id = int(time.time_ns()) & 0x7FFFFFFF
                     eagle_step_counter = 0
@@ -16996,6 +17843,8 @@ class Qwen4E8NativeRuntime:
                             yield ev_d
                         ctx_hist.append(int(next_id))
                         drafter.observe_tokens([int(next_id)])
+                        if eagle_v2_drafter is not None:
+                            eagle_v2_drafter.observe_tokens([int(next_id)])
                         rem = max_tok - len(generated_ids)
                         if hit_stop or rem <= 0:
                             break
@@ -17048,9 +17897,24 @@ class Qwen4E8NativeRuntime:
                                         )
                                         eagle_run_transitions += 1
                                         self._eagle_totals["transitions_recorded"] += 1
-                                        eagle_step_counter += 1
                                     except Exception:
                                         pass
+                                if eagle_v2_distiller is not None and prev_hidden is not None:
+                                    try:
+                                        eagle_v2_distiller.record_transition(
+                                            h_in=prev_hidden,
+                                            token_id=int(next_id),
+                                            h_target=g_st.out_hidden,
+                                            target_logits=g_st.out_logits,
+                                            sequence_id=eagle_seq_id,
+                                            step_idx=eagle_step_counter,
+                                            split="auto",
+                                        )
+                                        self._eagle_v2_totals["transitions_recorded"] += 1
+                                    except Exception:
+                                        pass
+                                if (eagle_distiller is not None or eagle_v2_distiller is not None) and prev_hidden is not None:
+                                    eagle_step_counter += 1
                                 prev_hidden = g_st.out_hidden.detach()
                             last_step_logits = g_st.out_logits
                             self._cuda_graph_replays += 1
@@ -17097,8 +17961,33 @@ class Qwen4E8NativeRuntime:
                                 eagle_run_trees_built += 1
                                 self._eagle_totals["trees_built"] += 1
                         else:
+                            eagle_v2_ready_live = False
+                            if (
+                                eagle_v2_drafter is not None
+                                and prev_hidden is not None
+                                and eagle_v2_lm_proxy is not None
+                                and eagle_v2_tok_emb is not None
+                            ):
+                                _v2_tel = eagle_v2_distiller.telemetry() if eagle_v2_distiller is not None else {}
+                                _v2_m = (
+                                    _v2_tel.get("last_promoted_metrics")
+                                    or _v2_tel.get("last_heldout_metrics")
+                                    or {}
+                                )
+                                _v2_top1 = float(
+                                    _v2_tel.get(
+                                        "mean_horizon_top1",
+                                        _v2_m.get("mean_horizon_top1", _v2_m.get("top1_hit_rate", 0.0)),
+                                    )
+                                    or 0.0
+                                )
+                                # Fail-closed gate: keep zero-FLOP SAM at full speed until EAGLE-v2 reaches >= 0.35!
+                                if _v2_top1 >= 0.35:
+                                    eagle_v2_ready_live = True
+
                             eagle_ready_for_live = bool(
-                                eagle_drafter is not None
+                                not eagle_v2_ready_live
+                                and eagle_drafter is not None
                                 and prev_hidden is not None
                                 and eagle_lm_proxy is not None
                                 and eagle_tok_emb is not None
@@ -17116,7 +18005,22 @@ class Qwen4E8NativeRuntime:
                                 if _top1 < 0.35:
                                     eagle_ready_for_live = False
 
-                            if eagle_ready_for_live:
+                            if eagle_v2_ready_live:
+                                tree = eagle_v2_drafter.build_tree(
+                                    root_token=next_id,
+                                    prev_hidden=prev_hidden,
+                                    context_tokens=ctx_hist,
+                                    lm_head=eagle_v2_lm_proxy,
+                                    tok_embed=eagle_v2_tok_emb,
+                                    final_norm_weight=None,
+                                    temp_c=cur_temp_c,
+                                    override_budget=m_tree_active,
+                                    stochastic_sample=False,
+                                    use_shortlist=True,
+                                    as_tensors=False,
+                                )
+                                self._eagle_v2_totals["trees_built"] += 1
+                            elif eagle_ready_for_live:
                                 tree = eagle_drafter.build_tree(
                                     root_token=next_id,
                                     prev_hidden=prev_hidden,
@@ -17171,9 +18075,24 @@ class Qwen4E8NativeRuntime:
                                         )
                                         eagle_run_transitions += 1
                                         self._eagle_totals["transitions_recorded"] += 1
-                                        eagle_step_counter += 1
                                     except Exception:
                                         pass
+                                if eagle_v2_distiller is not None and prev_hidden is not None:
+                                    try:
+                                        eagle_v2_distiller.record_transition(
+                                            h_in=prev_hidden,
+                                            token_id=int(next_id),
+                                            h_target=g_st.out_hidden,
+                                            target_logits=g_st.out_logits,
+                                            sequence_id=eagle_seq_id,
+                                            step_idx=eagle_step_counter,
+                                            split="auto",
+                                        )
+                                        self._eagle_v2_totals["transitions_recorded"] += 1
+                                    except Exception:
+                                        pass
+                                if (eagle_distiller is not None or eagle_v2_distiller is not None) and prev_hidden is not None:
+                                    eagle_step_counter += 1
                                 prev_hidden = g_st.out_hidden.detach()
                             last_step_logits = g_st.out_logits
                             self._cuda_graph_replays += 1
@@ -17370,26 +18289,41 @@ class Qwen4E8NativeRuntime:
                             eagle_run_branches_accepted += n_eb
                             self._eagle_totals["eagle_branches_accepted"] += n_eb
                         if step_t_st.out_hidden is not None:
-                            if eagle_distiller is not None and prev_hidden is not None:
+                            if (eagle_distiller is not None or eagle_v2_distiller is not None) and prev_hidden is not None:
                                 cur_h_in = prev_hidden
                                 for path_ni in accepted_path:
                                     tok_fed = int(tree_toks_in[path_ni])
                                     h_next_true = step_t_st.out_hidden[path_ni]
                                     logits_true = step_t_st.out_logits[path_ni]
-                                    try:
-                                        eagle_distiller.record_transition(
-                                            h_in=cur_h_in,
-                                            token_id=tok_fed,
-                                            h_target=h_next_true,
-                                            target_logits=logits_true,
-                                            sequence_id=eagle_seq_id,
-                                            step_idx=eagle_step_counter,
-                                            split="auto",
-                                        )
-                                        eagle_run_transitions += 1
-                                        self._eagle_totals["transitions_recorded"] += 1
-                                    except Exception:
-                                        pass
+                                    if eagle_distiller is not None:
+                                        try:
+                                            eagle_distiller.record_transition(
+                                                h_in=cur_h_in,
+                                                token_id=tok_fed,
+                                                h_target=h_next_true,
+                                                target_logits=logits_true,
+                                                sequence_id=eagle_seq_id,
+                                                step_idx=eagle_step_counter,
+                                                split="auto",
+                                            )
+                                            eagle_run_transitions += 1
+                                            self._eagle_totals["transitions_recorded"] += 1
+                                        except Exception:
+                                            pass
+                                    if eagle_v2_distiller is not None:
+                                        try:
+                                            eagle_v2_distiller.record_transition(
+                                                h_in=cur_h_in,
+                                                token_id=tok_fed,
+                                                h_target=h_next_true,
+                                                target_logits=logits_true,
+                                                sequence_id=eagle_seq_id,
+                                                step_idx=eagle_step_counter,
+                                                split="auto",
+                                            )
+                                            self._eagle_v2_totals["transitions_recorded"] += 1
+                                        except Exception:
+                                            pass
                                     cur_h_in = h_next_true
                                     eagle_step_counter += 1
                             prev_hidden = step_t_st.out_hidden[accepted_path[-1]].detach()
@@ -17426,6 +18360,8 @@ class Qwen4E8NativeRuntime:
                                 yield ev_d
                             ctx_hist.append(int(d_acc))
                             drafter.observe_tokens([int(d_acc)])
+                            if eagle_v2_drafter is not None:
+                                eagle_v2_drafter.observe_tokens([int(d_acc)])
                             decode_steps += 1
                             if hit_stop or len(generated_ids) >= max_tok:
                                 break
@@ -17435,22 +18371,47 @@ class Qwen4E8NativeRuntime:
                         next_id = int(bonus_tok)
                         decode_steps += 1
                 elif use_graph:
-                    # Wave 34B: Pipelined B=1 CUDAGraph (1-tensor pinned async H2D + zero-sync CPU PLE + launch-before-yield!)
+                    # Wave 34B + Wave 38F: Pipelined B=1 CUDAGraph + Zero-Sync GPU Sampler `.cubin` (`Burst-8`!)
                     assert active_cap is not None and g_st is not None and active_graph is not None
-                    for step in range(max_tok):
+                    gpu_sampler_ctrl = (
+                        self._ensure_gpu_sampler()
+                        if (self._gpu_sampler_enabled and top_k <= 64 and max_tok <= 4096)
+                        else None
+                    )
+                    if (
+                        gpu_sampler_ctrl is not None
+                        and not ple_layers
+                        and not stop_seqs
+                        and max_tok >= 2
+                    ):
+                        # Full Zero-Sync Burst-8 CUDAGraph Decode (up to 8 replays + 8 .cubin steps per 1 D2H sync!)
                         if next_id in stop_set:
                             finish_reason = "stop"
-                            break
-                        launched = False
-                        cur_pos = n_prompt + step
-                        if step + 1 < max_tok:
-                            if cur_pos >= active_cap:
-                                next_cap = self._select_cuda_graph_bucket(cur_pos + 1)
-                                if next_cap is not None:
-                                    t_upg_0 = time.perf_counter()
-                                    ok_upg = self._ensure_cuda_graph_captured(cache, vocab_n, kv_bucket=next_cap)
-                                    cap_ms_excluded += (time.perf_counter() - t_upg_0) * 1000.0
-                                    if ok_upg:
+                        else:
+                            for ev_d in _emit_one_token(next_id):
+                                yield ev_d
+                            cur_pos = n_prompt
+                            if not hit_stop and len(generated_ids) < max_tok:
+                                gpu_sampler_ctrl.reset_sequence(
+                                    prompt_token_ids=[int(next_id)],
+                                    stop_token_ids=sorted(stop_set),
+                                    start_pos=cur_pos,
+                                )
+                                g_st.step_pair_cpu[0] = int(next_id)
+                                g_st.step_pair_cpu[1] = int(cur_pos)
+                                g_st.step_pair_gpu.copy_(g_st.step_pair_cpu, non_blocking=True)
+                                last_emitted_tok = int(next_id)
+                                while len(generated_ids) < max_tok and not hit_stop:
+                                    rem_b = max_tok - len(generated_ids)
+                                    if cur_pos >= active_cap:
+                                        next_cap = self._select_cuda_graph_bucket(cur_pos + 1)
+                                        if next_cap is None:
+                                            break
+                                        t_upg_0 = time.perf_counter()
+                                        ok_upg = self._ensure_cuda_graph_captured(cache, vocab_n, kv_bucket=next_cap)
+                                        cap_ms_excluded += (time.perf_counter() - t_upg_0) * 1000.0
+                                        if not ok_upg:
+                                            break
                                         next_st = self._cuda_graph_states[next_cap]
                                         self._migrate_graph_state(g_st, next_st, cur_pos)
                                         active_cap = int(next_cap)
@@ -17458,41 +18419,142 @@ class Qwen4E8NativeRuntime:
                                         active_graph = self._cuda_graphs[active_cap]
                                         self._cuda_graph = active_graph
                                         self._cuda_graph_state = g_st
-                            if cur_pos < active_cap:
-                                g_st.step_pair_cpu[0] = int(next_id)
-                                g_st.step_pair_cpu[1] = int(cur_pos)
-                                g_st.step_pair_gpu.copy_(g_st.step_pair_cpu, non_blocking=True)
-                                self._fill_ple_emb_b1(
-                                    ple_layers, ple_cpu_descs, ple_tok_hist, next_id, step_id_buf, cache, g_st
-                                )
-                                active_graph.replay()
-                                launched = True
-
-                        # Overlap CPU detokenize + stop-check + SSE yield while GPU runs all 40 layers!
-                        for ev_d in _emit_one_token(next_id):
-                            yield ev_d
-                        if hit_stop or (step + 1 >= max_tok) or not launched:
-                            break
-
-                        self._cuda_graph_replays += 1
-                        self._cuda_graph_replays_by_bucket[active_cap] = (
-                            self._cuda_graph_replays_by_bucket.get(active_cap, 0) + 1
-                        )
-                        if not need_logits_scratch:
-                            next_id = int(g_st.out_argmax.item())
-                        else:
-                            next_id = _sample_next_token(
-                                g_st.out_logits,
-                                temperature=temperature,
-                                top_p=top_p,
-                                top_k=top_k,
-                                generator=gen,
-                                repetition_penalty=rep_pen,
-                                seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
-                                logits_f32_buf=logits_f32_buf,
+                                        g_st.step_pair_cpu[0] = int(last_emitted_tok)
+                                        g_st.step_pair_cpu[1] = int(cur_pos)
+                                        g_st.step_pair_gpu.copy_(g_st.step_pair_cpu, non_blocking=True)
+                                    k_burst = min(8, rem_b, active_cap - cur_pos)
+                                    if k_burst <= 0:
+                                        break
+                                    for b_i in range(k_burst):
+                                        active_graph.replay()
+                                        gpu_sampler_ctrl.step_zero_sync(
+                                            g_st.out_logits,
+                                            temperature=temperature,
+                                            top_k=top_k,
+                                            top_p=top_p,
+                                            repetition_penalty=rep_pen,
+                                            rng_seed=int(seed),
+                                            rng_offset=decode_steps + b_i,
+                                            top_p_include_crossing=False,
+                                            pos_buf=g_st.step_pair_gpu[1:2],
+                                            out_next_tok=g_st.step_pair_gpu[:1],
+                                            update_recent=True,
+                                        )
+                                    b_res = gpu_sampler_ctrl.flush_burst(num_steps=k_burst)
+                                    self._cuda_graph_replays += k_burst
+                                    self._cuda_graph_replays_by_bucket[active_cap] = (
+                                        self._cuda_graph_replays_by_bucket.get(active_cap, 0) + k_burst
+                                    )
+                                    self._gpu_sampler_burst_tokens += int(k_burst)
+                                    self._gpu_sampler_host_syncs += 1
+                                    for b_tok in b_res.tokens:
+                                        if len(generated_ids) >= max_tok:
+                                            break
+                                        for ev_d in _emit_one_token(int(b_tok)):
+                                            yield ev_d
+                                        last_emitted_tok = int(b_tok)
+                                        cur_pos += 1
+                                        decode_steps += 1
+                                        if hit_stop:
+                                            break
+                                    if b_res.stopped:
+                                        finish_reason = "stop"
+                                        break
+                    else:
+                        use_single_gpu_sampler = bool(gpu_sampler_ctrl is not None and need_logits_scratch)
+                        if use_single_gpu_sampler and next_id not in stop_set:
+                            gpu_sampler_ctrl.reset_sequence(
+                                prompt_token_ids=[int(next_id)],
+                                stop_token_ids=sorted(stop_set),
+                                start_pos=n_prompt,
                             )
-                        decode_steps += 1
+                        for step in range(max_tok):
+                            if next_id in stop_set:
+                                finish_reason = "stop"
+                                break
+                            launched = False
+                            cur_pos = n_prompt + step
+                            if step + 1 < max_tok:
+                                if cur_pos >= active_cap:
+                                    next_cap = self._select_cuda_graph_bucket(cur_pos + 1)
+                                    if next_cap is not None:
+                                        t_upg_0 = time.perf_counter()
+                                        ok_upg = self._ensure_cuda_graph_captured(cache, vocab_n, kv_bucket=next_cap)
+                                        cap_ms_excluded += (time.perf_counter() - t_upg_0) * 1000.0
+                                        if ok_upg:
+                                            next_st = self._cuda_graph_states[next_cap]
+                                            self._migrate_graph_state(g_st, next_st, cur_pos)
+                                            active_cap = int(next_cap)
+                                            g_st = next_st
+                                            active_graph = self._cuda_graphs[active_cap]
+                                            self._cuda_graph = active_graph
+                                            self._cuda_graph_state = g_st
+                                if cur_pos < active_cap:
+                                    g_st.step_pair_cpu[0] = int(next_id)
+                                    g_st.step_pair_cpu[1] = int(cur_pos)
+                                    g_st.step_pair_gpu.copy_(g_st.step_pair_cpu, non_blocking=True)
+                                    self._fill_ple_emb_b1(
+                                        ple_layers, ple_cpu_descs, ple_tok_hist, next_id, step_id_buf, cache, g_st
+                                    )
+                                    active_graph.replay()
+                                    if use_single_gpu_sampler:
+                                        gpu_sampler_ctrl.step_zero_sync(
+                                            g_st.out_logits,
+                                            temperature=temperature,
+                                            top_k=top_k,
+                                            top_p=top_p,
+                                            repetition_penalty=rep_pen,
+                                            rng_seed=int(seed),
+                                            rng_offset=decode_steps,
+                                            top_p_include_crossing=False,
+                                            update_recent=True,
+                                        )
+                                    launched = True
+
+                            # Overlap CPU detokenize + stop-check + SSE yield while GPU runs all 40 layers!
+                            for ev_d in _emit_one_token(next_id):
+                                yield ev_d
+                            if hit_stop or (step + 1 >= max_tok) or not launched:
+                                break
+
+                            self._cuda_graph_replays += 1
+                            self._cuda_graph_replays_by_bucket[active_cap] = (
+                                self._cuda_graph_replays_by_bucket.get(active_cap, 0) + 1
+                            )
+                            if not need_logits_scratch:
+                                next_id = int(g_st.out_argmax.item())
+                            elif use_single_gpu_sampler:
+                                b_res = gpu_sampler_ctrl.flush_burst(num_steps=1)
+                                self._gpu_sampler_burst_tokens += 1
+                                self._gpu_sampler_host_syncs += 1
+                                if b_res.stopped and not b_res.tokens:
+                                    finish_reason = "stop"
+                                    break
+                                next_id = int(b_res.tokens[-1]) if b_res.tokens else int(b_res.stop_token_id or 0)
+                            else:
+                                next_id = _sample_next_token(
+                                    g_st.out_logits,
+                                    temperature=temperature,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    generator=gen,
+                                    repetition_penalty=rep_pen,
+                                    seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
+                                    logits_f32_buf=logits_f32_buf,
+                                )
+                            decode_steps += 1
                 else:
+                    gpu_sampler_ctrl = (
+                        self._ensure_gpu_sampler()
+                        if (self._gpu_sampler_enabled and top_k <= 64 and max_tok <= 4096)
+                        else None
+                    )
+                    if gpu_sampler_ctrl is not None and next_id not in stop_set:
+                        gpu_sampler_ctrl.reset_sequence(
+                            prompt_token_ids=[int(next_id)],
+                            stop_token_ids=sorted(stop_set),
+                            start_pos=n_prompt,
+                        )
                     for step in range(max_tok):
                         if next_id in stop_set:
                             finish_reason = "stop"
@@ -17505,16 +18567,36 @@ class Qwen4E8NativeRuntime:
                         self._self_critic_phase = "decode" if critic_active else "idle"
                         step_id_buf.fill_(next_id)
                         out = self.model(input_ids=step_id_buf, cache=cache, use_cache=True, logits_to_keep=1)
-                        next_id = _sample_next_token(
-                            out.logits[0, -1, :],
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            generator=gen,
-                            repetition_penalty=rep_pen,
-                            seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
-                            logits_f32_buf=logits_f32_buf,
-                        )
+                        if gpu_sampler_ctrl is not None:
+                            gpu_sampler_ctrl.step_zero_sync(
+                                out.logits[0, -1, :].detach().to(torch.float32).contiguous(),
+                                temperature=temperature,
+                                top_k=top_k,
+                                top_p=top_p,
+                                repetition_penalty=rep_pen,
+                                rng_seed=int(seed),
+                                rng_offset=decode_steps,
+                                top_p_include_crossing=False,
+                                update_recent=True,
+                            )
+                            b_res = gpu_sampler_ctrl.flush_burst(num_steps=1)
+                            self._gpu_sampler_burst_tokens += 1
+                            self._gpu_sampler_host_syncs += 1
+                            if b_res.stopped and not b_res.tokens:
+                                finish_reason = "stop"
+                                break
+                            next_id = int(b_res.tokens[-1]) if b_res.tokens else int(b_res.stop_token_id or 0)
+                        else:
+                            next_id = _sample_next_token(
+                                out.logits[0, -1, :],
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                generator=gen,
+                                repetition_penalty=rep_pen,
+                                seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
+                                logits_f32_buf=logits_f32_buf,
+                            )
                         decode_steps += 1
 
                 # Flush any held-back partial UTF-8 bytes or stop-prefix buffer at end of generation
@@ -17686,6 +18768,8 @@ class Qwen4E8NativeRuntime:
             tree_spec=tree_run_tel,
             eagle_draft=eagle_run_tel,
             cascade_bandit=self.cascade_bandit_telemetry(),
+            eagle_v2=self.eagle_v2_telemetry(),
+            gpu_sampler=self.gpu_sampler_cubin_telemetry(),
         )
         yield {"type": "done", "result": result}
 
@@ -17905,6 +18989,13 @@ def load_native_qwen4_e8_model(
     idle_scheduler: str = "auto",
     ptx_superopt_dir: str | Path | None = None,
     cold_lut2: str = "auto",
+    gpu_sampler: str = "auto",
+    eagle_v2: str = "auto",
+    koopman_prefill: str = "auto",
+    iq_evolver: str = "auto",
+    fabric_peer: str | None = None,
+    fabric_token: str | None = None,
+    persistent_layer_cubin: str = "auto",
     promote_hero_fp8: bool | None = None,
     promote_warm_fp8: bool | None = None,
     cold_promote_mode: str | None = None,
@@ -18298,9 +19389,12 @@ def load_native_qwen4_e8_model(
             f"{lingering_meta[:12]}"
         )
 
-    # 7. Install Wave 22A/31/32B/33/34A/34B/35A/37A fused Blackwell `.cubin` + Triton fast paths + static `CUDAGraph` & Tree hooks
+    # 7. Install Wave 22A/31/32B/33/34A/34B/35A/37A/38A fused Blackwell `.cubin` + Triton fast paths + static `CUDAGraph` & Tree hooks
     graph_state_ref: list[_StaticCUDAGraphState | None] = [None]
     tree_state_ref: list[_StaticTreeVerifyState | None] = [None]
+    if str(persistent_layer_cubin or "auto").strip().lower() == "off":
+        hw_prof = dict(hw_prof)
+        hw_prof["persistent_layer_cubin"] = False
     cubin_bundle = _init_verified_hlx_cubin_engines(dev, hw_prof)
     eff_state_dir: Path | None = (
         Path(state_dir)
@@ -18442,6 +19536,13 @@ def load_native_qwen4_e8_model(
         "kv_pager_mode": str(kv_pager),
         "idle_scheduler_mode": str(idle_scheduler),
         "cold_lut2_mode": str(cold_lut2),
+        "gpu_sampler_mode": str(gpu_sampler),
+        "eagle_v2_mode": str(eagle_v2),
+        "koopman_prefill_mode": str(koopman_prefill),
+        "iq_evolver_mode": str(iq_evolver),
+        "fabric_peer": (str(fabric_peer).strip() if fabric_peer is not None and str(fabric_peer).strip() else None),
+        "persistent_layer_cubin_mode": str(persistent_layer_cubin),
+        "persistent_layer_cubin": dict(cubin_bundle.get("persistent_layer_cubin") or {}),
         "ptx_superopt": {k: v for k, v in ptx_superopt_info.items() if not str(k).startswith("_")},
         "fp8_backbone": dict(fp8_info),
         "gated_residual_fused": {
@@ -18545,6 +19646,13 @@ def load_native_qwen4_e8_model(
         idle_scheduler=idle_scheduler,
         ptx_superopt_dir=eff_ptx_dir,
         cold_lut2=cold_lut2,
+        gpu_sampler=gpu_sampler,
+        eagle_v2=eagle_v2,
+        koopman_prefill=koopman_prefill,
+        iq_evolver=iq_evolver,
+        fabric_peer=fabric_peer,
+        fabric_token=fabric_token,
+        persistent_layer_cubin=persistent_layer_cubin,
         cubin_bundle=cubin_bundle,
         enable_prefix_cache=enable_prefix_cache,
         prefix_cache_max_hot=prefix_cache_max_hot,

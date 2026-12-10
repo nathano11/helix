@@ -3687,11 +3687,13 @@ def test_wave37_cascade_bandit_and_expert_prefetch_exact_parity_real_qwen4(tmp_p
                 if "eagle" in str(arm_name).lower():
                     assert int(pulls) == 0, f"Cold EAGLE arm {arm_name!r} should have 0 pulls before warm-up!"
 
-        # E. Verify Wave 37B Expert Prefetcher observed routing within <= 2 MiB budget & 0.0 MoE drift!
+        # E. Verify Wave 37B Expert Prefetcher skips multi-token prefill/tree (Round-6 fix!) & observes T==1 decode!
+        rt_w37.generate_ids(prompt, max_new_tokens=4, temperature=0.0, enable_tree_spec=False, eos_token_ids=(), seed=2026)
         ep_tel = rt_w37.expert_prefetcher_telemetry()
         assert ep_tel["enabled"] is True
         assert ep_tel["initialized"] is True
         assert ep_tel["hooks_installed"] >= 2
+        assert ep_tel["prefill_skips"] >= 2
         assert ep_tel["routing_log_len"] >= 1
         assert int(ep_tel.get("memory_bytes", 0)) <= 2 * 1024 * 1024
 
@@ -3753,5 +3755,248 @@ def test_wave37_cascade_bandit_and_expert_prefetch_exact_parity_real_qwen4(tmp_p
     finally:
         rt_off.unload()
         rt_w37.unload()
+
+
+def test_wave38_prefill_skip_gpu_sampler_parity_and_all_wave38_engines_real_qwen4(tmp_path: Path) -> None:
+    """Verify Round-6 prefill-hook skip + Wave 38A/B/C/D/E/F/G wiring & 100.0% bit-exact parity on real Qwen4!"""
+    import json
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(202638)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="off",
+        eagle_v2="off",
+        koopman_prefill="off",
+        iq_evolver="off",
+        persistent_layer_cubin="off",
+        enable_prefix_cache=False,
+    )
+    rt_gs = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="on",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="on",
+        eagle_v2="off",
+        koopman_prefill="off",
+        iq_evolver="off",
+        persistent_layer_cubin="off",
+        enable_prefix_cache=False,
+    )
+    rt_w38 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="on",
+        idle_scheduler="on",
+        cold_lut2="on",
+        gpu_sampler="on",
+        eagle_v2="on",
+        koopman_prefill="on",
+        iq_evolver="on",
+        fabric_peer="127.0.0.1:1",
+        persistent_layer_cubin="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        prompt = [5, 11, 17, 23, 5, 11, 17, 23, 29, 31, 37, 41]
+
+        # 1. Wave 38F GPU Sampler bit-exact parity (`T=0`, `rep_pen=1.18`, EOS stop) + Round-6 prefill-hook skip!
+        res_off_g = rt_off.generate_ids(prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        res_gs_g = rt_gs.generate_ids(prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        assert res_gs_g.token_ids == res_off_g.token_ids, (
+            f"Wave 38F greedy parity mismatch!\noff={res_off_g.token_ids}\ngs ={res_gs_g.token_ids}"
+        )
+
+        res_off_rp = rt_off.generate_ids(prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.18, eos_token_ids=(), seed=2026)
+        res_gs_rp = rt_gs.generate_ids(prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.18, eos_token_ids=(), seed=2026)
+        assert res_gs_rp.token_ids == res_off_rp.token_ids, (
+            f"Wave 38F rep_pen parity mismatch!\noff={res_off_rp.token_ids}\ngs ={res_gs_rp.token_ids}"
+        )
+
+        # Exact EOS stop truncation parity (using the 5th generated token as synthetic stop token)
+        stop_tok = int(res_off_g.token_ids[4])
+        res_off_stop = rt_off.generate_ids(prompt, max_new_tokens=16, temperature=0.0, eos_token_ids=(stop_tok,), seed=2026)
+        res_gs_stop = rt_gs.generate_ids(prompt, max_new_tokens=16, temperature=0.0, eos_token_ids=(stop_tok,), seed=2026)
+        assert res_gs_stop.token_ids == res_off_stop.token_ids
+        assert res_gs_stop.finish_reason == "stop"
+
+        # Stochastic top-p Philox path runs cleanly and populates gpu_sampler telemetry
+        res_gs_st = rt_gs.generate_ids(
+            prompt, max_new_tokens=8, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, eos_token_ids=(), seed=777
+        )
+        assert len(res_gs_st.token_ids) == 8
+        assert res_gs_st.gpu_sampler["enabled"] is True
+        assert res_gs_st.gpu_sampler["initialized"] is True
+        assert int(res_gs_st.gpu_sampler["burst_tokens"]) >= 20
+
+        # Round-6 prefill-hook skip verified: multi-token prefill skipped (`prefill_skips >= 2`) & T==1 decode observed!
+        ep_tel = rt_gs.expert_prefetcher_telemetry()
+        assert ep_tel["prefill_skips"] >= 2
+        assert ep_tel["routing_log_len"] >= 1
+
+        # 2. Wave 38A/B/C/D/E/G full stack: 100.0% bit-exact parity + idle job registration + fail-closed fabric!
+        res_w38 = rt_w38.generate_ids(prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        assert res_w38.token_ids == res_off_g.token_ids
+
+        # Wave 38B EAGLE-v2: <= 18 MiB FP8, harvested transitions, gated cold, registered on idle scheduler!
+        ev2_tel = res_w38.eagle_v2
+        assert ev2_tel["enabled"] is True
+        assert ev2_tel["initialized"] is True
+        assert ev2_tel["ready_for_draft"] is False
+        assert 0.0 < float(ev2_tel["fp8_mb"]) <= 18.0
+        assert int(ev2_tel["transitions_recorded"]) >= 12
+        assert "eagle_v2_shadow_distill" in set(rt_w38.idle_scheduler_telemetry().get("jobs_registered") or [])
+
+        # Wave 38A Persistent Layer `.cubin` telemetry (480 HBM transfers & 240 launches eliminated!)
+        pl_tel = rt_w38.persistent_layer_cubin_telemetry()
+        assert pl_tel["enabled"] is True
+        assert pl_tel["hc_norm_router_topk"] is True
+        assert pl_tel["swiglu_down_residual"] is True
+        assert int(pl_tel["hbm_transfers_saved_per_tok"]) == 480
+        assert int(pl_tel["launches_saved_per_tok"]) == 240
+
+        # Wave 38C Cold LUT2 HotConverter attached with strict fail-closed min_oos_cos >= 0.992
+        cl2_tel = rt_w38.cold_lut2_telemetry()
+        assert cl2_tel["enabled"] is True
+        assert cl2_tel["hotconverter_ready"] is True
+        assert cl2_tel["min_oos_cos"] == pytest.approx(0.992)
+
+        # Wave 38D Koopman Prefill initialized on real DeltaNet layer
+        kp_tel = rt_w38.koopman_prefill_telemetry()
+        assert kp_tel["enabled"] is True
+        assert kp_tel["initialized"] is True
+        assert int(kp_tel["deltanet_layers"]) == 1
+
+        # Wave 38G Meta IQ Evolver initialized & registered on idle scheduler
+        iq_tel = rt_w38.iq_evolver_telemetry()
+        assert iq_tel["enabled"] is True
+        assert iq_tel["initialized"] is True
+        assert any("iq" in j.lower() or "evolv" in j.lower() for j in (rt_w38.idle_scheduler_telemetry().get("jobs_registered") or []))
+
+        # Wave 38E HLX-SYNC v2 Disagg Fabric fails closed cleanly against closed port `127.0.0.1:1` (< 1s, no hang!)
+        probe = rt_w38.probe_fabric_peer()
+        assert probe["ok"] is False
+        fab_tel = rt_w38.disagg_fabric_telemetry()
+        assert fab_tel["enabled"] is True
+        assert fab_tel["peer"] == "127.0.0.1:1"
+
+        # All Wave 38 telemetry sections in `kernel_telemetry()` are cleanly JSON-serializable
+        ktel = rt_w38.kernel_telemetry()
+        for k_w38 in (
+            "gpu_sampler_cubin",
+            "eagle_v2",
+            "koopman_prefill",
+            "iq_evolver",
+            "disagg_fabric",
+            "persistent_layer_cubin",
+        ):
+            assert k_w38 in ktel, f"Missing Wave 38 key {k_w38!r} in kernel_telemetry()"
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt_off.unload()
+        rt_gs.unload()
+        rt_w38.unload()
+
 
 

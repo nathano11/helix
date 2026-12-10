@@ -2313,3 +2313,193 @@ def test_20_wave37_cli_flags_foreground_lease_kv_pager_and_health_telemetry(tmp_
         th.join(timeout=5)
 
 
+def test_21_wave38_cli_flags_health_and_sse_telemetry() -> None:
+    """Verify Wave 38A-G CLI flags (`--gpu-sampler`, `--eagle-v2`, `--koopman-prefill`, `--iq-evolver`, `--fabric-peer`, `--persistent-layer-cubin`), `/health`, & SSE telemetry."""
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.gpu_sampler == "auto"
+    assert a_def.eagle_v2 == "auto"
+    assert a_def.koopman_prefill == "auto"
+    assert a_def.iq_evolver == "auto"
+    assert a_def.fabric_peer is None
+    assert a_def.fabric_token is None
+    assert a_def.persistent_layer_cubin == "auto"
+
+    a_on = parser.parse_args([
+        "--gpu-sampler", "on",
+        "--eagle-v2", "on",
+        "--koopman-prefill", "on",
+        "--iq-evolver", "on",
+        "--fabric-peer", "192.168.68.82:9380",
+        "--fabric-token", "test-secret",
+        "--persistent-layer-cubin", "on",
+    ])
+    assert a_on.gpu_sampler == "on"
+    assert a_on.eagle_v2 == "on"
+    assert a_on.koopman_prefill == "on"
+    assert a_on.iq_evolver == "on"
+    assert a_on.fabric_peer == "192.168.68.82:9380"
+    assert a_on.fabric_token == "test-secret"
+    assert a_on.persistent_layer_cubin == "on"
+
+    a_off = parser.parse_args([
+        "--gpu-sampler", "off",
+        "--eagle-v2", "off",
+        "--koopman-prefill", "off",
+        "--iq-evolver", "off",
+        "--persistent-layer-cubin", "off",
+    ])
+    assert a_off.gpu_sampler == "off"
+    assert a_off.eagle_v2 == "off"
+    assert a_off.koopman_prefill == "off"
+    assert a_off.iq_evolver == "off"
+    assert a_off.persistent_layer_cubin == "off"
+
+    class _MockWave38Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def gpu_sampler_cubin_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "burst_tokens": 64,
+                "host_syncs": 8,
+                "sync_reduction_x": 8.0,
+            }
+
+        def eagle_v2_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "ready_for_draft": True,
+                "mean_horizon_top1": 0.72,
+                "fp8_mb": 16.13,
+                "trees_built": 10,
+                "transitions_recorded": 88,
+            }
+
+        def koopman_prefill_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "deltanet_layers": 30,
+                "profile": "rtx5090-sm120a-koopman-prefill",
+            }
+
+        def iq_evolver_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "max_total_kl": 0.001,
+            }
+
+        def disagg_fabric_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "peer": "192.168.68.82:9380",
+                "initialized": True,
+                "circuit_open": False,
+            }
+
+        def persistent_layer_cubin_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "any_active": True,
+                "arch": "sm_120a",
+                "pdl_supported": True,
+                "hc_norm_router_topk": True,
+                "swiglu_down_residual": True,
+                "hbm_transfers_saved_per_tok": 480,
+                "launches_saved_per_tok": 240,
+            }
+
+        def cold_lut2_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "cubin_ready": True,
+                "arch": "sm_120a",
+                "bpw": 2.0625,
+                "min_oos_cos": 0.992,
+                "cached_hlx_lut2_layers": 40,
+                "hotconverted_layers": 40,
+                "hotconverter_ready": True,
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "gpu_sampler_cubin": self.gpu_sampler_cubin_telemetry(),
+                "eagle_v2": self.eagle_v2_telemetry(),
+                "koopman_prefill": self.koopman_prefill_telemetry(),
+                "iq_evolver": self.iq_evolver_telemetry(),
+                "disagg_fabric": self.disagg_fabric_telemetry(),
+                "persistent_layer_cubin": self.persistent_layer_cubin_telemetry(),
+                "cold_lut2": self.cold_lut2_telemetry(),
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            yield {"type": "delta", "text": "Wave ", "token_id": 81}
+            yield {"type": "delta", "text": "38!", "token_id": 82}
+            res = _MockNativeResult("Wave 38!", [81, 82], prompt_tokens=32)
+            res.eagle_v2 = self.eagle_v2_telemetry()
+            res.gpu_sampler = self.gpu_sampler_cubin_telemetry()
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave38Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["gpu_sampler_cubin"]["enabled"] is True
+        assert health["gpu_sampler_cubin"]["sync_reduction_x"] == pytest.approx(8.0)
+        assert health["eagle_v2"]["enabled"] is True
+        assert health["eagle_v2"]["fp8_mb"] == pytest.approx(16.13)
+        assert health["koopman_prefill"]["enabled"] is True
+        assert health["koopman_prefill"]["deltanet_layers"] == 30
+        assert health["iq_evolver"]["enabled"] is True
+        assert health["disagg_fabric"]["enabled"] is True
+        assert health["disagg_fabric"]["peer"] == "192.168.68.82:9380"
+        assert health["persistent_layer_cubin"]["enabled"] is True
+        assert health["persistent_layer_cubin"]["hbm_transfers_saved_per_tok"] == 480
+        assert health["cold_lut2"]["cached_hlx_lut2_layers"] == 40
+        assert health["cold_lut2"]["min_oos_cos"] == pytest.approx(0.992)
+
+        req_chat = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Overdrive Wave 38"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req_chat)
+        assert st_c == 200
+        assert resp["helix_telemetry"]["eagle_v2"]["enabled"] is True
+        assert resp["helix_telemetry"]["eagle_v2"]["mean_horizon_top1"] == pytest.approx(0.72)
+        assert resp["helix_telemetry"]["gpu_sampler"]["sync_reduction_x"] == pytest.approx(8.0)
+
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(req_chat, stream=True),
+        )
+        assert saw_done is True and sse_c == "Wave 38!"
+        assert sse_tel is not None
+        assert sse_tel["eagle_v2"]["enabled"] is True
+        assert sse_tel["gpu_sampler"]["enabled"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+

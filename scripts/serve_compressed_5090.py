@@ -1263,6 +1263,8 @@ class GenerationResult:
     tree_spec: dict[str, Any] = dataclasses.field(default_factory=dict)
     eagle_draft: dict[str, Any] = dataclasses.field(default_factory=dict)
     cascade_bandit: dict[str, Any] = dataclasses.field(default_factory=dict)
+    eagle_v2: dict[str, Any] = dataclasses.field(default_factory=dict)
+    gpu_sampler: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
@@ -1370,6 +1372,13 @@ class CompressedModelRuntime:
         idle_scheduler: str = "auto",
         ptx_superopt_dir: str | Path | None = None,
         cold_lut2: str = "auto",
+        gpu_sampler: str = "auto",
+        eagle_v2: str = "auto",
+        koopman_prefill: str = "auto",
+        iq_evolver: str = "auto",
+        fabric_peer: str | None = None,
+        fabric_token: str | None = None,
+        persistent_layer_cubin: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1421,6 +1430,17 @@ class CompressedModelRuntime:
             else None
         )
         self.cold_lut2: str = str(cold_lut2 or "auto").strip().lower()
+        self.gpu_sampler: str = str(gpu_sampler or "auto").strip().lower()
+        self.eagle_v2: str = str(eagle_v2 or "auto").strip().lower()
+        self.koopman_prefill: str = str(koopman_prefill or "auto").strip().lower()
+        self.iq_evolver: str = str(iq_evolver or "auto").strip().lower()
+        self.fabric_peer: str | None = (
+            str(fabric_peer).strip() if fabric_peer is not None and str(fabric_peer).strip() else None
+        )
+        self.fabric_token: str | None = (
+            str(fabric_token).strip() if fabric_token is not None and str(fabric_token).strip() else None
+        )
+        self.persistent_layer_cubin: str = str(persistent_layer_cubin or "auto").strip().lower()
         self._last_kv_pager_telemetry: dict[str, Any] = {}
         self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
@@ -1518,6 +1538,13 @@ class CompressedModelRuntime:
                 idle_scheduler=self.idle_scheduler,
                 ptx_superopt_dir=self.ptx_superopt_dir,
                 cold_lut2=self.cold_lut2,
+                gpu_sampler=self.gpu_sampler,
+                eagle_v2=self.eagle_v2,
+                koopman_prefill=self.koopman_prefill,
+                iq_evolver=self.iq_evolver,
+                fabric_peer=self.fabric_peer,
+                fabric_token=self.fabric_token,
+                persistent_layer_cubin=self.persistent_layer_cubin,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2184,6 +2211,8 @@ class CompressedModelRuntime:
             tree_spec=dict(getattr(nres, "tree_spec", None) or {}),
             eagle_draft=dict(getattr(nres, "eagle_draft", None) or {}),
             cascade_bandit=dict(getattr(nres, "cascade_bandit", None) or {}),
+            eagle_v2=dict(getattr(nres, "eagle_v2", None) or {}),
+            gpu_sampler=dict(getattr(nres, "gpu_sampler", None) or {}),
         )
 
     def _estimate_chat_prompt_tokens(
@@ -3339,8 +3368,82 @@ class CompressedModelRuntime:
                 "cubin_ready": False,
                 "arch": "cpu",
                 "bpw": 2.0625,
+                "min_oos_cos": 0.992,
+                "cached_hlx_lut2_layers": 0,
+                "hotconverted_layers": 0,
                 "kernels": [],
                 "verified_max_abs_err": None,
+            },
+        )
+        # Wave 38A/B/D/E/F/G unified live health telemetry across all 3 runtime paths
+        payload["gpu_sampler_cubin"] = _w37_pick(
+            "gpu_sampler_cubin",
+            "gpu_sampler_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "gpu_sampler", "auto")),
+                "initialized": False,
+                "burst_tokens": 0,
+                "host_syncs": 0,
+                "sync_reduction_x": 0.0,
+            },
+        )
+        payload["eagle_v2"] = _w37_pick(
+            "eagle_v2",
+            "eagle_v2_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "eagle_v2", "auto")),
+                "initialized": False,
+                "ready_for_draft": False,
+                "mean_horizon_top1": 0.0,
+                "fp8_mb": 0.0,
+                "trees_built": 0,
+                "transitions_recorded": 0,
+            },
+        )
+        payload["koopman_prefill"] = _w37_pick(
+            "koopman_prefill",
+            "koopman_prefill_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "koopman_prefill", "auto")),
+                "initialized": False,
+                "deltanet_layers": 0,
+            },
+        )
+        payload["iq_evolver"] = _w37_pick(
+            "iq_evolver",
+            "iq_evolver_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "iq_evolver", "auto")),
+                "initialized": False,
+            },
+        )
+        payload["disagg_fabric"] = _w37_pick(
+            "disagg_fabric",
+            "disagg_fabric_telemetry",
+            {
+                "enabled": False,
+                "peer": getattr(self, "fabric_peer", None),
+                "initialized": False,
+                "circuit_open": False,
+            },
+        )
+        payload["persistent_layer_cubin"] = _w37_pick(
+            "persistent_layer_cubin",
+            "persistent_layer_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "persistent_layer_cubin", "auto")),
+                "any_active": False,
+                "arch": "cpu",
+                "pdl_supported": False,
+                "hc_norm_router_topk": False,
+                "swiglu_down_residual": False,
+                "hbm_transfers_saved_per_tok": 0,
+                "launches_saved_per_tok": 0,
             },
         )
         return payload
@@ -3709,6 +3812,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tree_spec": dict(res.tree_spec),
                     "eagle_draft": dict(res.eagle_draft),
                     "cascade_bandit": dict(res.cascade_bandit),
+                    "eagle_v2": dict(res.eagle_v2),
+                    "gpu_sampler": dict(res.gpu_sampler),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3796,6 +3901,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tree_spec": dict(final_res.tree_spec),
                     "eagle_draft": dict(final_res.eagle_draft),
                     "cascade_bandit": dict(final_res.cascade_bandit),
+                    "eagle_v2": dict(final_res.eagle_v2),
+                    "gpu_sampler": dict(final_res.gpu_sampler),
                     "repetition_loop_detected": bool(final_res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(final_res.repetition_loop_recovered),
                     "kv_mode": final_res.kv_mode,
@@ -3881,6 +3988,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tree_spec": dict(res.tree_spec),
                     "eagle_draft": dict(res.eagle_draft),
                     "cascade_bandit": dict(res.cascade_bandit),
+                    "eagle_v2": dict(res.eagle_v2),
+                    "gpu_sampler": dict(res.gpu_sampler),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -4358,7 +4467,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cold-lut2",
         choices=("auto", "on", "off"),
         default="auto",
-        help="Wave 37F Blackwell 2.0625-bpw LUT2 Warp-Shuffle TensorCore Engine: auto (default), on, or off.",
+        help="Wave 37F/38C Blackwell 2.0625-bpw LUT2 Warp-Shuffle TensorCore + HotConverter (cos >= 0.992): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--gpu-sampler",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 38F Zero-CPU-Sync GPU-Resident Decode Sampler `.cubin` (`Burst-8`, 0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--eagle-v2",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 38B Parallel 4-Horizon EAGLE-v2 + Medusa Drafter (`<= 18 MiB`, `V=4,096` shortlist): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--koopman-prefill",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 38D O(log L) Associative Parallel-Scan GatedDeltaNet Prefill + Library Merkle Operator Cache: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--iq-evolver",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 38G Fisher-Hessian Lagrangian Knapsack IQ-Preserving Bit-Budget Optimizer: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fabric-peer",
+        type=str,
+        default=None,
+        help="Optional Wave 38E HLX-SYNC v2 peer `<host:port>` linking RTX 5090 <-> DGX Spark (< 1 ms local circuit breaker).",
+    )
+    p.add_argument(
+        "--fabric-token",
+        type=str,
+        default=None,
+        help="Optional shared HMAC auth token for Wave 38E `--fabric-peer` HLX-SYNC v2 links.",
+    )
+    p.add_argument(
+        "--persistent-layer-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 38A Persistent Multi-Stage Blackwell Layer `.cubin` with guarded PDL (`griddepcontrol`): auto (default), on, or off.",
     )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
@@ -4458,6 +4609,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         idle_scheduler=str(args.idle_scheduler),
         ptx_superopt_dir=args.ptx_superopt_dir,
         cold_lut2=str(args.cold_lut2),
+        gpu_sampler=str(args.gpu_sampler),
+        eagle_v2=str(args.eagle_v2),
+        koopman_prefill=str(args.koopman_prefill),
+        iq_evolver=str(args.iq_evolver),
+        fabric_peer=args.fabric_peer,
+        fabric_token=args.fabric_token,
+        persistent_layer_cubin=str(args.persistent_layer_cubin),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

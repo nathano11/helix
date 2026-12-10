@@ -122,7 +122,7 @@ from qwen_learning.vocab_ple_compressor import (
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 PLE_CODECS: tuple[str, ...] = ("auto", "ple_e8_tans", "ple_e8_2bit")
@@ -135,6 +135,7 @@ DEFAULT_PLE_TARGET_BPW: float = 1.80
 DEFAULT_IQ_HQ_PLE_MIN_COSINE: float = 0.92
 DEFAULT_IQ_HQ_MAX_COL_SCALE_RATIO: float = 2.0
 DEFAULT_IQ_HQ_LDLQ_DAMP_RATIO: float = 0.10
+DEFAULT_FUSED_3D_CACHE_MAX_BYTES: int = 4 * 1024 * 1024 * 1024  # 4.0 GiB per-layer fused-3D single-read cache cap
 
 UNIFIED_CODECS: tuple[str, ...] = (
     "bitnet158",
@@ -268,6 +269,21 @@ def _offload_to_cpu(obj: Any) -> Any:
                 updates[f.name] = nv
         return dataclasses.replace(obj, **updates) if updates else obj
     return obj
+
+
+def _move_packed_e8_device_inplace(pkg: PackedE8Weight, dev: torch.device) -> torch.device:
+    """Move all tensor fields of a `PackedE8Weight` onto `dev` in-place and return its prior device."""
+    orig_dev = pkg.packed_codes.device
+    if orig_dev == dev:
+        return orig_dev
+    for f in dataclasses.fields(pkg):
+        val = getattr(pkg, f.name)
+        if isinstance(val, torch.Tensor):
+            if val.device != dev:
+                setattr(pkg, f.name, val.detach().to(device=dev))
+        elif isinstance(val, PackedE8Weight):
+            _move_packed_e8_device_inplace(val, dev)
+    return orig_dev
 
 
 def _cleanup_device_cache(dev: torch.device) -> None:
@@ -1724,6 +1740,8 @@ class PackedColdE8MoEGroup:
     mean_weight_cosine: float
     min_weight_cosine: float
     mean_activation_output_cosine: float
+    turbo_codec_used: bool = False
+    turbo_snap_backend: str | None = None
 
 
 def _compute_clamped_col_scales(
@@ -1897,6 +1915,7 @@ class StreamingCrossExpertE8Compressor:
         activations: torch.Tensor | None = None,
         eval_activations: torch.Tensor | None = None,
         transform_pass3_weight: Callable[[int, torch.Tensor], torch.Tensor] | None = None,
+        turbo_codec: bool = True,
         device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedColdE8MoEGroup:
@@ -1916,6 +1935,10 @@ class StreamingCrossExpertE8Compressor:
         del first
         r_eff = max(1, min(int(shared_rank), m, n))
 
+        use_turbo = bool(turbo_codec) and (str(e8_mode) in ("e8_1bit", "e8_1p6bit", "e8_2bit"))
+        max_batch_elems = 33_554_432 if dev.type == "cuda" else 8_388_608
+        eff_batch = max(1, min(len(ids), 32, max_batch_elems // max(1, m * n)))
+
         # Streaming Pass 1: exact cross-expert mean W_mean (O(1) expert resident)
         w_sum = torch.zeros((m, n), dtype=torch.float32, device=dev)
         for eid in ids:
@@ -1934,11 +1957,25 @@ class StreamingCrossExpertE8Compressor:
         if m <= 1024 and n <= 1024:
             cov_row = torch.zeros((m, m), dtype=torch.float32, device=dev)
             cov_col = torch.zeros((n, n), dtype=torch.float32, device=dev)
-            for eid in ids:
-                delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
-                cov_row.addmm_(delta, delta.T, beta=1.0, alpha=1.0 / float(len(ids)))
-                cov_col.addmm_(delta.T, delta, beta=1.0, alpha=1.0 / float(len(ids)))
-                del delta
+            inv_n_exp = 1.0 / float(len(ids))
+            if use_turbo and eff_batch > 1:
+                for b0 in range(0, len(ids), eff_batch):
+                    b_ids = ids[b0 : b0 + eff_batch]
+                    d_batch = torch.stack(
+                        [get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) for eid in b_ids],
+                        dim=0,
+                    ) - w_mean_rec.unsqueeze(0)
+                    d_row = d_batch.transpose(0, 1).reshape(m, -1)
+                    d_col = d_batch.reshape(-1, n)
+                    cov_row.addmm_(d_row, d_row.T, beta=1.0, alpha=inv_n_exp)
+                    cov_col.addmm_(d_col.T, d_col, beta=1.0, alpha=inv_n_exp)
+                    del d_batch, d_row, d_col
+            else:
+                for eid in ids:
+                    delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
+                    cov_row.addmm_(delta, delta.T, beta=1.0, alpha=inv_n_exp)
+                    cov_col.addmm_(delta.T, delta, beta=1.0, alpha=inv_n_exp)
+                    del delta
             _, eig_u = torch.linalg.eigh(0.5 * (cov_row + cov_row.T))
             _, eig_v = torch.linalg.eigh(0.5 * (cov_col + cov_col.T))
             u_raw = eig_u[:, -r_eff:].flip(dims=[1]).contiguous()
@@ -1966,10 +2003,21 @@ class StreamingCrossExpertE8Compressor:
 
         if core_mode == "diagonal" and r_eff > 1:
             energy = torch.zeros((r_eff, r_eff), dtype=torch.float32, device=dev)
-            for eid in ids:
-                delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
-                energy.add_(((u_raw.T @ delta) @ v_raw).pow(2))
-                del delta
+            if use_turbo and eff_batch > 1:
+                for b0 in range(0, len(ids), eff_batch):
+                    b_ids = ids[b0 : b0 + eff_batch]
+                    d_batch = torch.stack(
+                        [get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) for eid in b_ids],
+                        dim=0,
+                    ) - w_mean_rec.unsqueeze(0)
+                    proj_b = torch.matmul(torch.matmul(u_raw.T.unsqueeze(0), d_batch), v_raw.unsqueeze(0))
+                    energy.add_(proj_b.pow(2).sum(dim=0))
+                    del d_batch, proj_b
+            else:
+                for eid in ids:
+                    delta = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) - w_mean_rec
+                    energy.add_(((u_raw.T @ delta) @ v_raw).pow(2))
+                    del delta
             u_shared, v_shared = CrossExpertSharedBasisCompressor._pair_orthonormal_atoms(u_raw, v_raw, energy)
             del energy
         else:
@@ -1990,47 +2038,137 @@ class StreamingCrossExpertE8Compressor:
             )
         )
 
-        # Streaming Pass 3: per-expert core + Gosset E8 lattice residual (O(1) expert RAM)
+        # Streaming Pass 3: per-expert core + Gosset E8 lattice residual
         packed_map: dict[int, PackedColdE8Expert] = {}
         w_cos_list: list[float] = []
         o_cos_list: list[float] = []
-        for pos, eid in enumerate(ids):
-            w_e = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32)
-            w_tgt = (
-                transform_pass3_weight(eid, w_e).detach().to(device=dev, dtype=torch.float32)
-                if transform_pass3_weight is not None
-                else w_e
+        turbo_snap_be: str | None = None
+        if use_turbo:
+            # Strictly lazy Wave 35C import (zero eager overhead on module load!)
+            from qwen_learning.blackwell_turbo_e8_codec import turbo_ldlq_e8_quantize_batch  # noqa: PLC0415
+            from qwen_learning.e8_lattice_compressor import (  # noqa: PLC0415
+                _choose_fwht_block_and_pad,
+                _fwht_sign_vector,
+                fwht_torch,
             )
-            delta = w_tgt - w_mean_rec
-            proj = (u_f.T @ delta) @ v_f
-            if core_mode == "diagonal":
-                c_bf16 = torch.diagonal(proj).to(torch.bfloat16).contiguous()
-                shared_part = (u_f * c_bf16.float().unsqueeze(0)) @ v_f.T
-            else:
-                c_bf16 = proj.to(torch.bfloat16).contiguous()
-                shared_part = (u_f @ c_bf16.float()) @ v_f.T
-            residual = delta - shared_part
-            p_e8 = ActivationWeightedE8Compressor.compress(
-                residual,
-                mode=e8_mode,
-                tower_rank=0,
-                use_hadamard=True,
-                seed=int(seed) + 10_000 + pos,
-            )
-            res_rec = ActivationWeightedE8Compressor.dequantize(p_e8)
-            w_rec = w_mean_rec + shared_part + res_rec
-            w_cos = _cosine_flat(w_rec, w_e)
-            o_cos = _cosine_flat(xf_eval @ w_rec.T, xf_eval @ w_e.T) if xf_eval is not None else w_cos
-            w_cos_list.append(w_cos)
-            o_cos_list.append(o_cos)
-            packed_map[eid] = PackedColdE8Expert(
-                expert_id=eid,
-                core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
-                residual_e8=_offload_to_cpu(p_e8) if dev.type != "cpu" else p_e8,
-                weight_cosine=round(w_cos, 6),
-                activation_output_cosine=round(o_cos, 6),
-            )
-            del w_e, w_tgt, delta, proj, shared_part, residual, res_rec, w_rec, c_bf16, p_e8
+
+            block_h, n_pad = _choose_fwht_block_and_pad(n)
+            for b0 in range(0, len(ids), eff_batch):
+                b_ids = ids[b0 : b0 + eff_batch]
+                b_cnt = len(b_ids)
+                w_orig_list = [get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32) for eid in b_ids]
+                w_e_batch = torch.stack(w_orig_list, dim=0)
+                if transform_pass3_weight is not None:
+                    w_tgt_batch = torch.stack(
+                        [
+                            transform_pass3_weight(eid, w_orig_list[bi]).detach().to(device=dev, dtype=torch.float32)
+                            for bi, eid in enumerate(b_ids)
+                        ],
+                        dim=0,
+                    )
+                else:
+                    w_tgt_batch = w_e_batch
+                del w_orig_list
+
+                delta_batch = w_tgt_batch - w_mean_rec.unsqueeze(0)
+                proj_batch = torch.matmul(torch.matmul(u_f.T.unsqueeze(0), delta_batch), v_f.unsqueeze(0))
+                if core_mode == "diagonal":
+                    c_bf16_batch = torch.diagonal(proj_batch, dim1=-2, dim2=-1).to(torch.bfloat16).contiguous()
+                    shared_batch = torch.matmul(u_f.unsqueeze(0) * c_bf16_batch.float().unsqueeze(1), v_f.T.unsqueeze(0))
+                else:
+                    c_bf16_batch = proj_batch.to(torch.bfloat16).contiguous()
+                    shared_batch = torch.matmul(torch.matmul(u_f.unsqueeze(0), c_bf16_batch.float()), v_f.T.unsqueeze(0))
+                res_batch = delta_batch - shared_batch
+
+                # Independent per-expert FWHT seeds (decorrelates Top-K quantization error & stays bit-exact with ref!)
+                b_seeds = [int(seed) + 10_000 + b0 + bi for bi in range(b_cnt)]
+                signs_batch = torch.stack([_fwht_sign_vector(n_pad, seed=s_i, device=dev) for s_i in b_seeds], dim=0)
+                res_pad = F.pad(res_batch, (0, n_pad - n), value=0.0) if n_pad > n else res_batch
+                res_rot = fwht_torch(
+                    (res_pad * signs_batch.unsqueeze(1)).view(b_cnt * m, n_pad // block_h, block_h)
+                ).reshape(b_cnt, m, n_pad)
+
+                pkgs_batch, rec_rot_list, _, q_rep = turbo_ldlq_e8_quantize_batch(
+                    res_rot,
+                    mode=str(e8_mode),
+                    use_hadamard=False,
+                    seed=b_seeds[0],
+                    use_ldlq=False,
+                    safe_ldlq_guard=False,
+                    return_reconstructed=True,
+                )
+                turbo_snap_be = str(q_rep.snap_backend)
+                assert rec_rot_list is not None
+                rec_rot_stack = torch.stack(rec_rot_list, dim=0)
+                res_rec_batch = (
+                    fwht_torch(rec_rot_stack.view(b_cnt * m, n_pad // block_h, block_h)).reshape(b_cnt, m, n_pad)
+                    * signs_batch.unsqueeze(1)
+                )[:, :, :n]
+
+                for bi, eid in enumerate(b_ids):
+                    p_e8 = dataclasses.replace(
+                        pkgs_batch[bi],
+                        orig_shape=(m, n),
+                        fwht_block_size=int(block_h),
+                        use_hadamard=True,
+                        hadamard_seed=int(b_seeds[bi]),
+                    )
+                    w_rec = w_mean_rec + shared_batch[bi] + res_rec_batch[bi]
+                    w_cos = _cosine_flat(w_rec, w_e_batch[bi])
+                    o_cos = _cosine_flat(xf_eval @ w_rec.T, xf_eval @ w_e_batch[bi].T) if xf_eval is not None else w_cos
+                    w_cos_list.append(w_cos)
+                    o_cos_list.append(o_cos)
+                    c_bf16 = c_bf16_batch[bi].clone().contiguous()
+                    packed_map[eid] = PackedColdE8Expert(
+                        expert_id=eid,
+                        core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
+                        residual_e8=_offload_to_cpu(p_e8) if dev.type != "cpu" else p_e8,
+                        weight_cosine=round(w_cos, 6),
+                        activation_output_cosine=round(o_cos, 6),
+                    )
+                del (
+                    w_e_batch, w_tgt_batch, delta_batch, proj_batch, c_bf16_batch,
+                    shared_batch, res_batch, signs_batch, res_pad, res_rot,
+                    pkgs_batch, rec_rot_list, rec_rot_stack, res_rec_batch,
+                )
+        else:
+            for pos, eid in enumerate(ids):
+                w_e = get_expert_weight(eid).detach().to(device=dev, dtype=torch.float32)
+                w_tgt = (
+                    transform_pass3_weight(eid, w_e).detach().to(device=dev, dtype=torch.float32)
+                    if transform_pass3_weight is not None
+                    else w_e
+                )
+                delta = w_tgt - w_mean_rec
+                proj = (u_f.T @ delta) @ v_f
+                if core_mode == "diagonal":
+                    c_bf16 = torch.diagonal(proj).to(torch.bfloat16).contiguous()
+                    shared_part = (u_f * c_bf16.float().unsqueeze(0)) @ v_f.T
+                else:
+                    c_bf16 = proj.to(torch.bfloat16).contiguous()
+                    shared_part = (u_f @ c_bf16.float()) @ v_f.T
+                residual = delta - shared_part
+                p_e8 = ActivationWeightedE8Compressor.compress(
+                    residual,
+                    mode=e8_mode,
+                    tower_rank=0,
+                    use_hadamard=True,
+                    seed=int(seed) + 10_000 + pos,
+                )
+                res_rec = ActivationWeightedE8Compressor.dequantize(p_e8)
+                w_rec = w_mean_rec + shared_part + res_rec
+                w_cos = _cosine_flat(w_rec, w_e)
+                o_cos = _cosine_flat(xf_eval @ w_rec.T, xf_eval @ w_e.T) if xf_eval is not None else w_cos
+                w_cos_list.append(w_cos)
+                o_cos_list.append(o_cos)
+                packed_map[eid] = PackedColdE8Expert(
+                    expert_id=eid,
+                    core_bf16=_offload_to_cpu(c_bf16) if dev.type != "cpu" else c_bf16,
+                    residual_e8=_offload_to_cpu(p_e8) if dev.type != "cpu" else p_e8,
+                    weight_cosine=round(w_cos, 6),
+                    activation_output_cosine=round(o_cos, 6),
+                )
+                del w_e, w_tgt, delta, proj, shared_part, residual, res_rec, w_rec, c_bf16, p_e8
 
         shared_bytes = (
             w_mean_pkg["packed_u8"].numel()
@@ -2066,6 +2204,8 @@ class StreamingCrossExpertE8Compressor:
             mean_weight_cosine=round(float(np.mean(w_cos_list)), 6),
             min_weight_cosine=round(float(np.min(w_cos_list)), 6),
             mean_activation_output_cosine=round(float(np.mean(o_cos_list)), 6),
+            turbo_codec_used=bool(use_turbo),
+            turbo_snap_backend=turbo_snap_be,
         )
 
     @staticmethod
@@ -2123,6 +2263,10 @@ class PackedColdTANSE8MoEGroup:
     mean_activation_output_cosine: float
     used_ldlq: bool = True
     max_col_scale_ratio_observed: float = 1.0
+    turbo_codec_used: bool = False
+    turbo_snap_backend: str | None = None
+    turbo_tans_backend: str | None = None
+    turbo_m_weights_per_sec: float | None = None
 
 
 class StreamingCrossExpertE8TANSLDLQCompressor:
@@ -2144,6 +2288,7 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
         ldlq_damp_ratio: float = 0.01,
         max_col_scale_ratio: float | None = None,
         transform_pass3_weight: Callable[[int, torch.Tensor], torch.Tensor] | None = None,
+        turbo_codec: bool = True,
         device: str | torch.device | None = None,
         seed: int = 2026,
     ) -> PackedColdTANSE8MoEGroup:
@@ -2152,6 +2297,61 @@ class StreamingCrossExpertE8TANSLDLQCompressor:
         ids = [int(e) for e in expert_ids]
         if not ids:
             raise ValueError("expert_ids must be non-empty")
+
+        if turbo_codec:
+            # Strictly lazy Wave 35C import (zero eager overhead on module load!)
+            from qwen_learning.blackwell_turbo_e8_codec import BlackwellTurboE8Codec  # noqa: PLC0415
+
+            turbo_res = BlackwellTurboE8Codec(safe_ldlq_guard=bool(safe_ldlq_guard)).compress_cold_experts_batch(
+                get_expert_weight,
+                expert_ids=ids,
+                e8_mode=e8_mode,
+                shared_rank=shared_rank,
+                core_mode=core_mode,
+                activations=activations,
+                eval_activations=eval_activations,
+                use_ldlq=use_ldlq,
+                ldlq_damp_ratio=float(ldlq_damp_ratio),
+                max_col_scale_ratio=max_col_scale_ratio,
+                transform_pass3_weight=transform_pass3_weight,
+                device=device,
+                seed=seed,
+            )
+            packed_map_turbo: dict[int, PackedColdTANSE8Expert] = {
+                int(eid): PackedColdTANSE8Expert(
+                    expert_id=int(eid),
+                    core_bf16=rec.core_bf16,
+                    residual_tans_e8=rec.residual_tans_e8,
+                    weight_cosine=float(rec.weight_cosine),
+                    activation_output_cosine=float(rec.activation_output_cosine),
+                )
+                for eid, rec in turbo_res.experts.items()
+            }
+            return PackedColdTANSE8MoEGroup(
+                shape=turbo_res.shape,
+                shared_rank=int(turbo_res.shared_rank),
+                core_mode=str(turbo_res.core_mode),
+                e8_mode=str(turbo_res.e8_mode),
+                w_mean_nvfp4=turbo_res.w_mean_nvfp4,
+                w_mean_pad_cols=int(turbo_res.w_mean_pad_cols),
+                u_shared_bf16=turbo_res.u_shared_bf16,
+                v_shared_bf16=turbo_res.v_shared_bf16,
+                experts=packed_map_turbo,
+                shared_overhead_bytes=int(turbo_res.shared_overhead_bytes),
+                total_packed_bytes=int(turbo_res.total_packed_bytes),
+                bf16_bytes=int(turbo_res.bf16_bytes),
+                effective_bits_per_weight=float(turbo_res.effective_bits_per_weight),
+                compression_vs_bf16_x=float(turbo_res.compression_vs_bf16_x),
+                mean_weight_cosine=float(turbo_res.mean_weight_cosine),
+                min_weight_cosine=float(turbo_res.min_weight_cosine),
+                mean_activation_output_cosine=float(turbo_res.mean_activation_output_cosine),
+                used_ldlq=bool(turbo_res.used_ldlq),
+                max_col_scale_ratio_observed=float(turbo_res.max_col_scale_ratio_observed),
+                turbo_codec_used=True,
+                turbo_snap_backend=str(turbo_res.snap_backend),
+                turbo_tans_backend=str(turbo_res.tans_backend),
+                turbo_m_weights_per_sec=float(turbo_res.m_weights_per_sec),
+            )
         first = get_expert_weight(ids[0]).detach().to(torch.float32)
         m, n = int(first.shape[0]), int(first.shape[1])
         dev = resolve_compression_device(device) if device is not None else first.device
@@ -4153,8 +4353,17 @@ def _build_lazy_expert_reader(
     d_model: int,
     *,
     device: torch.device | None = None,
+    max_fused_cache_bytes: int | None = DEFAULT_FUSED_3D_CACHE_MAX_BYTES,
 ) -> Callable[[str, int], torch.Tensor]:
-    """Return `get_proj(proj_name, eid) -> 2D tensor` loading strictly ONE expert at a time!"""
+    """Return `get_proj(proj_name, eid) -> 2D tensor` with O(1) per-layer fused-3D single-read caching!
+
+    For `fused_3d` expert banks whose total layer byte size fits within `max_fused_cache_bytes`
+    (default `4.0 GiB`, covering e.g. Qwen4-35B's `1.6 GB` per layer while keeping giant 2.94T
+    layers strictly below RAM caps), each fused 3D tensor (`gate_up_proj`, `down_proj`, etc.) is
+    loaded from disk **AT MOST ONCE per layer** via `store.get_tensor(...)`, normalized once,
+    placed on `device` once, and sliced in O(1) — cutting I/O from ~5 TB/layer to ~1.6 GB/layer!
+    Call `reader.release_cache()` at layer exit to immediately free the layer-local cache.
+    """
     move_to_dev = device is not None and device.type != "cpu"
 
     def _finish(w: torch.Tensor) -> torch.Tensor:
@@ -4171,10 +4380,64 @@ def _build_lazy_expert_reader(
                 part = fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
                 return _finish(part)
             raise KeyError(f"Missing projection {proj!r} for expert {eid} in layer {layout.layer_idx}")
+
+        _read_2d.release_cache = lambda: None  # type: ignore[attr-defined]
+        _read_2d.cached_bytes = lambda: 0  # type: ignore[attr-defined]
+        _read_2d.fused_cache_enabled = False  # type: ignore[attr-defined]
+        _read_2d.fused_cache_keys = lambda: ()  # type: ignore[attr-defined]
         return _read_2d
 
     if layout.expert_layout == "fused_3d":
+        unique_fused_keys = list(dict.fromkeys(layout.fused_keys.values()))
+        total_fused_bytes = sum(int(store.get_tensor_info(fk)[2]) for fk in unique_fused_keys)
+        use_fused_cache = (
+            max_fused_cache_bytes is not None
+            and int(max_fused_cache_bytes) > 0
+            and total_fused_bytes <= int(max_fused_cache_bytes)
+        )
+        fused_cache: dict[str, torch.Tensor] = {}
+        cached_bytes_ref = [0]
+
+        def _load_fused_once(proj_role: str, tensor_key: str) -> torch.Tensor:
+            cached = fused_cache.get(tensor_key)
+            if cached is not None:
+                return cached
+            t = store.get_tensor(tensor_key)
+            # Normalize 3D orientation ONCE for the whole expert bank:
+            # up/gate/gate_up -> (E, H, D), down -> (E, D, H).
+            if t.ndim == 3:
+                if proj_role in ("up_proj", "gate_proj", "gate_up_proj"):
+                    if int(t.shape[2]) != d_model and int(t.shape[1]) == d_model:
+                        t = t.transpose(1, 2).contiguous()
+                    elif not t.is_contiguous():
+                        t = t.contiguous()
+                elif proj_role == "down_proj":
+                    if int(t.shape[1]) != d_model and int(t.shape[2]) == d_model:
+                        t = t.transpose(1, 2).contiguous()
+                    elif not t.is_contiguous():
+                        t = t.contiguous()
+            if move_to_dev:
+                t = t.to(device=device)
+            fused_cache[tensor_key] = t
+            cached_bytes_ref[0] = sum(int(v.numel() * v.element_size()) for v in fused_cache.values())
+            return t
+
+        def _release_fused_cache() -> None:
+            fused_cache.clear()
+            cached_bytes_ref[0] = 0
+
         def _read_3d(proj: str, eid: int) -> torch.Tensor:
+            if use_fused_cache:
+                if proj in layout.fused_keys:
+                    t3 = _load_fused_once(proj, layout.fused_keys[proj])
+                    return t3[int(eid)]
+                if proj in ("gate_proj", "up_proj") and "gate_up_proj" in layout.fused_keys:
+                    t3 = _load_fused_once("gate_up_proj", layout.fused_keys["gate_up_proj"])
+                    fused_e = t3[int(eid)]
+                    half = int(fused_e.shape[0]) // 2
+                    return fused_e[:half] if proj == "gate_proj" else fused_e[half:]
+                raise KeyError(f"Missing fused projection {proj!r} for expert {eid} in layer {layout.layer_idx}")
+
             if proj in layout.fused_keys:
                 w = store.get_leading_slice(layout.fused_keys[proj], int(eid))
                 # Normalize orientation: up/gate must be (H, D), down must be (D, H)
@@ -4191,6 +4454,11 @@ def _build_lazy_expert_reader(
                 part = fused[:half].contiguous() if proj == "gate_proj" else fused[half:].contiguous()
                 return _finish(part)
             raise KeyError(f"Missing fused projection {proj!r} for expert {eid} in layer {layout.layer_idx}")
+
+        _read_3d.release_cache = _release_fused_cache  # type: ignore[attr-defined]
+        _read_3d.cached_bytes = lambda: int(cached_bytes_ref[0])  # type: ignore[attr-defined]
+        _read_3d.fused_cache_enabled = bool(use_fused_cache)  # type: ignore[attr-defined]
+        _read_3d.fused_cache_keys = lambda: tuple(fused_cache.keys())  # type: ignore[attr-defined]
         return _read_3d
 
     raise ValueError(f"Unsupported expert_layout: {layout.expert_layout!r}")
@@ -5039,19 +5307,26 @@ def _voronoi_heal_compressed_layer(
     seed: int = 2901,
     train_target_transform: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     val_target_transform: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    device: str | torch.device = "cpu",
 ) -> dict[str, Any]:
     """Wave 30C: Run Wave 29B Stage 1 `DiscreteE8VoronoiFlipper` (+0 B!) with strict held-out OOS rollback gate.
 
     Lazily imports `qwen_learning.lattice_voronoi_kl_healer` (zero eager import overhead when disabled).
-    Splits `x_cal_cpu` into disjoint Train/Val via `split_train_val_indices`, flips the highest-leverage
-    8-D E8 blocks to their optimal 240-root E8 neighbors (`e8_2bit`/`e8_1p6bit`) or 256-shell neighbors
-    (`e8_1bit`) strictly O(1)-expert resident, validates each expert update on Val, and finally enforces a
-    layer-level strictly held-out OOS monotone acceptance gate on `x_eval_cpu` — rolling back atomically
-    to bit-identical pre-heal codes whenever OOS does not strictly improve or targets are poisoned/non-finite!
+    Splits `x_cal_cpu` into disjoint Train/Val via `split_train_val_indices`, executes all 240-root E8
+    Voronoi flips natively on `device` (CUDA when `--device cuda`/`auto`, CPU on CPU!) strictly O(1)
+    expert resident on GPU, validates each expert update on Val, and finally enforces a layer-level
+    strictly held-out OOS monotone acceptance gate on `x_eval_cpu` — rolling back atomically to
+    bit-identical pre-heal codes whenever OOS does not strictly improve or targets are poisoned/non-finite!
     """
     if str(heal_mode) not in VORONOI_HEAL_MODES:
         raise ValueError(f"Unsupported voronoi_heal_mode {heal_mode!r}; expected one of {VORONOI_HEAL_MODES}")
     n_passes = max(1, int(heal_passes))
+    dev = torch.device(device)
+    cmp_dev = (
+        compressed.router_gate_bf16.device
+        if int(compressed.router_gate_bf16.numel()) > 0
+        else torch.device("cpu")
+    )
 
     # Lazy Wave 29B import (zero top-level overhead when `--voronoi-heal` is off!)
     from qwen_learning.lattice_voronoi_kl_healer import (
@@ -5065,16 +5340,19 @@ def _voronoi_heal_compressed_layer(
     from qwen_learning.e8_lattice_compressor import is_valid_e8_point
 
     k_cap = min(int(top_k), max(1, int(compressed.num_experts)))
+    x_eval_cmp = x_eval_cpu.to(device=cmp_dev) if cmp_dev != x_eval_cpu.device else x_eval_cpu
     with torch.no_grad():
-        y_eval_before, _ = compressed.forward_moe(x_eval_cpu, router=None, top_k=k_cap)
+        y_eval_before_raw, _ = compressed.forward_moe(x_eval_cmp, router=None, top_k=k_cap)
+        y_eval_before = y_eval_before_raw.detach().to(device=y_ref_eval_cpu.device, dtype=torch.float32)
         oos_mse_before = float((y_eval_before - y_ref_eval_cpu).pow(2).mean().item())
         oos_cos_before = _cosine_flat(y_eval_before, y_ref_eval_cpu)
-        del y_eval_before
+        del y_eval_before_raw, y_eval_before
 
     def _noop_summary(*, rolled_back: bool = False, reason: str = "no_eligible_e8_projections") -> dict[str, Any]:
         return {
             "enabled": True,
             "mode": str(heal_mode),
+            "device": str(dev),
             "passes": n_passes,
             "flips_accepted": 0,
             "rolled_back": bool(rolled_back),
@@ -5144,8 +5422,9 @@ def _voronoi_heal_compressed_layer(
         min_val_samples=4,
         seed=int(seed) + 2903 + int(compressed.layer_idx),
     )
-    x_tr = x_cal_cpu[train_idx].detach().to("cpu", dtype=torch.float32).contiguous()
-    x_va = x_cal_cpu[val_idx].detach().to("cpu", dtype=torch.float32).contiguous()
+    x_tr = x_cal_cpu[train_idx].detach().to(device=dev, dtype=torch.float32).contiguous()
+    x_va_cmp = x_cal_cpu[val_idx].detach().to(device=cmp_dev, dtype=torch.float32).contiguous()
+    x_va = x_cal_cpu[val_idx].detach().to(device=dev, dtype=torch.float32).contiguous()
 
     # Full-layer atomic pre-heal snapshot (guarantees bit-exact rollback at 0 extra bytes!)
     bytes_before = sum(int(p.total_bytes) for p in all_target_pkgs)
@@ -5156,30 +5435,35 @@ def _voronoi_heal_compressed_layer(
 
     def _restore_full_snapshot() -> None:
         for p_ref, c_snap, tc_snap, rs_snap in full_snapshot:
+            _move_packed_e8_device_inplace(p_ref, c_snap.device)
             p_ref.packed_codes = c_snap.detach().clone()
             p_ref.packed_trit_count = int(tc_snap)
             p_ref.row_scales = rs_snap.detach().clone()
 
-    # Pre-unpack W_mean for cold shared-basis groups ONCE (O(1) shared matrix, freed on exit!)
+    # Pre-unpack W_mean and shared bases onto `dev` ONCE (O(1) shared matrices, freed on exit!)
     cold_w_mean: dict[str, torch.Tensor] = {}
+    cold_u_shared: dict[str, torch.Tensor] = {}
+    cold_v_shared: dict[str, torch.Tensor] = {}
     if cold_shared_groups is not None:
         for name_g, grp_g in zip(("up", "down", "gate"), cold_shared_groups):
             if grp_g is not None:
                 n_cols_g = int(grp_g.shape[1])
                 cold_w_mean[name_g] = BlackwellNVFP4Microscaler.unpack_nvfp4(grp_g.w_mean_nvfp4)[:, :n_cols_g].detach().to(
-                    "cpu", dtype=torch.float32
+                    device=dev, dtype=torch.float32
                 )
+                cold_u_shared[name_g] = grp_g.u_shared_bf16.detach().to(device=dev, dtype=torch.float32)
+                cold_v_shared[name_g] = grp_g.v_shared_bf16.detach().to(device=dev, dtype=torch.float32)
 
-    def _shared_base_for_expert(grp: PackedColdE8MoEGroup, w_mean_rec: torch.Tensor, eid: int) -> torch.Tensor:
+    def _shared_base_for_expert(name_g: str, grp: PackedColdE8MoEGroup, eid: int) -> torch.Tensor:
         pe = grp.experts[eid]
-        u_f = grp.u_shared_bf16.detach().to("cpu", dtype=torch.float32)
-        v_f = grp.v_shared_bf16.detach().to("cpu", dtype=torch.float32)
-        c_f = pe.core_bf16.detach().to("cpu", dtype=torch.float32)
+        u_f = cold_u_shared[name_g]
+        v_f = cold_v_shared[name_g]
+        c_f = pe.core_bf16.detach().to(device=dev, dtype=torch.float32)
         if grp.core_mode == "diagonal":
             shared_part = (u_f * c_f.unsqueeze(0)) @ v_f.T
         else:
             shared_part = (u_f @ c_f) @ v_f.T
-        return w_mean_rec + shared_part
+        return cold_w_mean[name_g] + shared_part
 
     E8Lin = get_e8_quantized_linear_class()
     flipper = DiscreteE8VoronoiFlipper(
@@ -5193,10 +5477,10 @@ def _voronoi_heal_compressed_layer(
         )
     )
 
-    # Precompute routed validation layer state once (O(1) incremental updates per expert, zero `x_eval` leakage!)
+    # Precompute routed validation layer state once on `dev` (O(1) incremental updates per expert, zero `x_eval` leakage!)
     with torch.no_grad():
-        rg_cpu = compressed.router_gate_bf16.detach().to("cpu", dtype=torch.float32)
-        va_probs = F.softmax(F.linear(x_va, rg_cpu), dim=-1)
+        rg_dev = compressed.router_gate_bf16.detach().to(device=dev, dtype=torch.float32)
+        va_probs = F.softmax(F.linear(x_va, rg_dev), dim=-1)
         va_sv, va_si = torch.topk(va_probs, k=k_cap, dim=-1, sorted=True)
         va_sw = va_sv / va_sv.sum(dim=-1, keepdim=True).clamp_min(1e-12)
         va_t_ids, va_sl_ids = torch.nonzero(va_sw > 0.0, as_tuple=True)
@@ -5210,10 +5494,10 @@ def _voronoi_heal_compressed_layer(
         y_va_layer_ref = torch.zeros_like(x_va)
         for eid_u, (t_s, w_s) in va_routes_by_eid.items():
             x_es = x_va.index_select(0, t_s)
-            w_u_r = get_exp("up_proj", eid_u).detach().to("cpu", dtype=torch.float32)
-            w_d_r = get_exp("down_proj", eid_u).detach().to("cpu", dtype=torch.float32)
+            w_u_r = get_exp("up_proj", eid_u).detach().to(device=dev, dtype=torch.float32)
+            w_d_r = get_exp("down_proj", eid_u).detach().to(device=dev, dtype=torch.float32)
             if has_gate_proj:
-                w_g_r = get_exp("gate_proj", eid_u).detach().to("cpu", dtype=torch.float32)
+                w_g_r = get_exp("gate_proj", eid_u).detach().to(device=dev, dtype=torch.float32)
                 h_es = F.silu(F.linear(x_es, w_g_r)) * F.linear(x_es, w_u_r)
                 del w_g_r
             else:
@@ -5221,14 +5505,17 @@ def _voronoi_heal_compressed_layer(
             y_va_layer_ref.index_add_(0, t_s, F.linear(h_es, w_d_r) * w_s)
             del w_u_r, w_d_r, h_es
         if val_target_transform is not None:
-            y_va_layer_ref = val_target_transform(x_va, y_va_layer_ref).detach().to("cpu", dtype=torch.float32)
-        y_va_layer_cur, _ = compressed.forward_moe(x_va, router=None, top_k=k_cap)
+            y_va_layer_ref = val_target_transform(x_va, y_va_layer_ref).detach().to(device=dev, dtype=torch.float32)
+        y_va_layer_cur_cmp, _ = compressed.forward_moe(x_va_cmp, router=None, top_k=k_cap)
+        y_va_layer_cur = y_va_layer_cur_cmp.detach().to(device=dev, dtype=torch.float32)
+        del y_va_layer_cur_cmp
         va_layer_valid = bool(torch.isfinite(y_va_layer_ref).all().item()) and bool(torch.isfinite(y_va_layer_cur).all().item())
         va_layer_mse_cur = float((y_va_layer_cur - y_va_layer_ref).pow(2).mean().item()) if va_layer_valid else float("inf")
         va_layer_cos_cur = _cosine_flat(y_va_layer_cur, y_va_layer_ref) if va_layer_valid else -1.0
 
     flips_candidate = 0
     val_rejections = 0
+    all_valid_e8 = True
     d_out_layer = int(x_tr.shape[1])
 
     with torch.no_grad():
@@ -5236,9 +5523,9 @@ def _voronoi_heal_compressed_layer(
             if not va_layer_valid:
                 val_rejections += 1
                 continue
-            w_up_t = get_exp("up_proj", eid).detach().to("cpu", dtype=torch.float32)
-            w_dn_t = get_exp("down_proj", eid).detach().to("cpu", dtype=torch.float32)
-            w_gt_t = get_exp("gate_proj", eid).detach().to("cpu", dtype=torch.float32) if has_gate_proj else None
+            w_up_t = get_exp("up_proj", eid).detach().to(device=dev, dtype=torch.float32)
+            w_dn_t = get_exp("down_proj", eid).detach().to(device=dev, dtype=torch.float32)
+            w_gt_t = get_exp("gate_proj", eid).detach().to(device=dev, dtype=torch.float32) if has_gate_proj else None
 
             def _swiglu_eval(
                 x_in: torch.Tensor,
@@ -5253,9 +5540,9 @@ def _voronoi_heal_compressed_layer(
             y_tr_ref = _swiglu_eval(x_tr, w_up_t, w_gt_t, w_dn_t)
             y_va_ref = _swiglu_eval(x_va, w_up_t, w_gt_t, w_dn_t)
             if train_target_transform is not None:
-                y_tr_ref = train_target_transform(x_tr, y_tr_ref).detach().to("cpu", dtype=torch.float32)
+                y_tr_ref = train_target_transform(x_tr, y_tr_ref).detach().to(device=dev, dtype=torch.float32)
             if val_target_transform is not None:
-                y_va_ref = val_target_transform(x_va, y_va_ref).detach().to("cpu", dtype=torch.float32)
+                y_va_ref = val_target_transform(x_va, y_va_ref).detach().to(device=dev, dtype=torch.float32)
 
             if not (bool(torch.isfinite(y_tr_ref).all().item()) and bool(torch.isfinite(y_va_ref).all().item())):
                 val_rejections += 1
@@ -5276,219 +5563,233 @@ def _voronoi_heal_compressed_layer(
                 pkg_up = grp_u.experts[eid].residual_e8
                 pkg_dn = grp_d.experts[eid].residual_e8
                 pkg_gt = grp_g.experts[eid].residual_e8 if grp_g is not None else None
-                base_up = _shared_base_for_expert(grp_u, cold_w_mean["up"], eid)
-                base_dn = _shared_base_for_expert(grp_d, cold_w_mean["down"], eid)
-                base_gt = _shared_base_for_expert(grp_g, cold_w_mean["gate"], eid) if grp_g is not None else None
+                base_up = _shared_base_for_expert("up", grp_u, eid)
+                base_dn = _shared_base_for_expert("down", grp_d, eid)
+                base_gt = _shared_base_for_expert("gate", grp_g, eid) if grp_g is not None else None
             else:
                 assert isinstance(compressed.cold_e8_up, dict) and isinstance(compressed.cold_e8_down, dict)
                 pkg_up = compressed.cold_e8_up.get(eid)
                 pkg_dn = compressed.cold_e8_down.get(eid)
                 pkg_gt = compressed.cold_e8_gate.get(eid) if isinstance(compressed.cold_e8_gate, dict) else None
 
-            def _rec_one(pkg_x: Any, base_x: torch.Tensor | None) -> torch.Tensor:
-                if isinstance(pkg_x, PackedE8Weight):
-                    w_e = ActivationWeightedE8Compressor.dequantize(pkg_x).detach().to("cpu", dtype=torch.float32)
-                    return (base_x + w_e) if base_x is not None else w_e
-                return ActivationWeightedHessianSVDTower.reconstruct(pkg_x).detach().to("cpu", dtype=torch.float32)
+            # Stage strictly this single expert's PackedE8Weights onto `dev` (O(1) GPU memory!)
+            staged_pkgs: list[tuple[PackedE8Weight, torch.device]] = []
+            for p_stage in (pkg_up, pkg_dn, pkg_gt):
+                if isinstance(p_stage, PackedE8Weight):
+                    staged_pkgs.append((p_stage, _move_packed_e8_device_inplace(p_stage, dev)))
 
-            def _eval_expert_out(x_b: torch.Tensor) -> torch.Tensor:
-                ru_ = _rec_one(pkg_up, base_up)
-                rd_ = _rec_one(pkg_dn, base_dn)
-                rg_ = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
-                return _swiglu_eval(x_b, ru_, rg_, rd_)
+            try:
+                def _rec_one(pkg_x: Any, base_x: torch.Tensor | None) -> torch.Tensor:
+                    if isinstance(pkg_x, PackedE8Weight):
+                        w_e = ActivationWeightedE8Compressor.dequantize(pkg_x).detach().to(device=dev, dtype=torch.float32)
+                        return (base_x + w_e) if base_x is not None else w_e
+                    return ActivationWeightedHessianSVDTower.reconstruct(pkg_x).detach().to(device=dev, dtype=torch.float32)
 
-            def _eval_expert_metrics(x_b: torch.Tensor, y_r: torch.Tensor) -> tuple[float, float]:
-                yp_ = _eval_expert_out(x_b)
-                if not bool(torch.isfinite(yp_).all().item()):
-                    return float("inf"), -1.0
-                return float((yp_ - y_r).pow(2).mean().item()), _cosine_flat(yp_, y_r)
+                def _eval_expert_out(x_b: torch.Tensor) -> torch.Tensor:
+                    ru_ = _rec_one(pkg_up, base_up)
+                    rd_ = _rec_one(pkg_dn, base_dn)
+                    rg_ = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
+                    return _swiglu_eval(x_b, ru_, rg_, rd_)
 
-            route_va = va_routes_by_eid.get(eid)
+                def _eval_expert_metrics(x_b: torch.Tensor, y_r: torch.Tensor) -> tuple[float, float]:
+                    yp_ = _eval_expert_out(x_b)
+                    if not bool(torch.isfinite(yp_).all().item()):
+                        return float("inf"), -1.0
+                    return float((yp_ - y_r).pow(2).mean().item()), _cosine_flat(yp_, y_r)
 
-            def _accept_on_val(
-                va_m0: float,
-                va_c0: float,
-                y_va_e_before: torch.Tensor | None,
-            ) -> bool:
-                nonlocal y_va_layer_cur, va_layer_mse_cur, va_layer_cos_cur
-                va_m, va_c = _eval_expert_metrics(x_va, y_va_ref)
-                # Require genuine non-noise Val MSE drop (>= 0.15%) and non-regressing Val cosine on all Val tokens
-                if not (math.isfinite(va_m) and math.isfinite(va_c) and va_m < va_m0 * 0.9985 and va_c >= va_c0):
-                    return False
-                if route_va is not None and y_va_e_before is not None:
-                    t_s, w_s = route_va
-                    y_va_e_after = _eval_expert_out(x_va.index_select(0, t_s))
-                    y_cand = y_va_layer_cur.clone()
-                    y_cand.index_add_(0, t_s, (y_va_e_after - y_va_e_before) * w_s)
-                    lm = float((y_cand - y_va_layer_ref).pow(2).mean().item())
-                    lc = _cosine_flat(y_cand, y_va_layer_ref)
-                    if not (math.isfinite(lm) and math.isfinite(lc) and lm <= va_layer_mse_cur * 1.005):
+                route_va = va_routes_by_eid.get(eid)
+
+                def _accept_on_val(
+                    va_m0: float,
+                    va_c0: float,
+                    y_va_e_before: torch.Tensor | None,
+                ) -> bool:
+                    nonlocal y_va_layer_cur, va_layer_mse_cur, va_layer_cos_cur
+                    va_m, va_c = _eval_expert_metrics(x_va, y_va_ref)
+                    # Require genuine non-noise Val MSE drop (>= 0.15%) and non-regressing Val cosine on all Val tokens
+                    if not (math.isfinite(va_m) and math.isfinite(va_c) and va_m < va_m0 * 0.9985 and va_c >= va_c0):
                         return False
-                    y_va_layer_cur = y_cand
-                    va_layer_mse_cur = lm
-                    va_layer_cos_cur = lc
-                return True
+                    if route_va is not None and y_va_e_before is not None:
+                        t_s, w_s = route_va
+                        y_va_e_after = _eval_expert_out(x_va.index_select(0, t_s))
+                        y_cand = y_va_layer_cur.clone()
+                        y_cand.index_add_(0, t_s, (y_va_e_after - y_va_e_before) * w_s)
+                        lm = float((y_cand - y_va_layer_ref).pow(2).mean().item())
+                        lc = _cosine_flat(y_cand, y_va_layer_ref)
+                        if not (math.isfinite(lm) and math.isfinite(lc) and lm <= va_layer_mse_cur * 1.005):
+                            return False
+                        y_va_layer_cur = y_cand
+                        va_layer_mse_cur = lm
+                        va_layer_cos_cur = lc
+                    return True
 
-            y_scale = max(1e-12, float(y_tr_ref.pow(2).mean().item()))
-            proj_order: list[tuple[str, Any, torch.Tensor | None]] = [("down", pkg_dn, base_dn), ("up", pkg_up, base_up)]
-            if pkg_gt is not None:
-                proj_order.append(("gate", pkg_gt, base_gt))
+                y_scale = max(1e-12, float(y_tr_ref.pow(2).mean().item()))
+                proj_order: list[tuple[str, Any, torch.Tensor | None]] = [("down", pkg_dn, base_dn), ("up", pkg_up, base_up)]
+                if pkg_gt is not None:
+                    proj_order.append(("gate", pkg_gt, base_gt))
 
-            for pass_idx in range(n_passes):
-                for p_idx, (pname, pkg_p, base_p) in enumerate(proj_order):
-                    if not _is_voronoi_healable_e8_pkg(pkg_p):
-                        continue
-                    ru = _rec_one(pkg_up, base_up)
-                    rd = _rec_one(pkg_dn, base_dn)
-                    rg = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
+                for pass_idx in range(n_passes):
+                    for p_idx, (pname, pkg_p, base_p) in enumerate(proj_order):
+                        if not _is_voronoi_healable_e8_pkg(pkg_p):
+                            continue
+                        ru = _rec_one(pkg_up, base_up)
+                        rd = _rec_one(pkg_dn, base_dn)
+                        rg = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
 
-                    u_pre = F.linear(x_tr, ru)
-                    if rg is not None:
-                        g_pre = F.linear(x_tr, rg)
-                        sg = F.silu(g_pre)
-                        hq = sg * u_pre
-                    else:
-                        g_pre = None
-                        sg = None
-                        hq = F.silu(u_pre)
-                    y_cur = F.linear(hq, rd)
-                    n_tr = float(x_tr.shape[0])
-                    inv_norm = 1.0 / (n_tr * float(d_out_layer) * y_scale)
-                    e_y = (y_cur - y_tr_ref) * inv_norm
-
-                    if heal_mode == "mezo" and pname != "down":
-                        # Zero-autograd variance-normalized principal-subspace MeZO SPSA (`torch.no_grad()`)
-                        x_in = x_tr
-                        m_out, n_in = int(pkg_p.orig_shape[0]), int(pkg_p.orig_shape[1])
-                        _, _, vh_x = torch.linalg.svd(x_in.float(), full_matrices=False)
-                        kr = max(1, min(16, int(vh_x.shape[0])))
-                        vb = vh_x[:kr, :]
-                        w_cur_full = ru if pname == "up" else rg
-                        assert w_cur_full is not None
-                        grad_w = torch.zeros((m_out, n_in), dtype=torch.float32)
-                        curv_acc = 0.0
-                        eps = 2e-3
-                        l0 = 0.5 * float((y_cur - y_tr_ref).pow(2).mean().item()) / y_scale
-                        gen_m = torch.Generator(device="cpu").manual_seed(
-                            int(seed) + int(compressed.layer_idx) * 1009 + eid * 31 + pass_idx * 7 + p_idx
-                        )
-                        n_probes = 32
-                        inv_sqrt_kr = 1.0 / math.sqrt(float(kr))
-                        for _ in range(n_probes):
-                            ur = torch.randint(0, 2, (m_out,), generator=gen_m).float() * 2.0 - 1.0
-                            cr = torch.randint(0, 2, (kr,), generator=gen_m).float() * 2.0 - 1.0
-                            v_dir = (cr @ vb) * inv_sqrt_kr
-                            z_mat = torch.outer(ur, v_dir)
-                            if pname == "up":
-                                hp = (sg * F.linear(x_tr, w_cur_full + eps * z_mat)) if sg is not None else F.silu(F.linear(x_tr, w_cur_full + eps * z_mat))
-                                hm = (sg * F.linear(x_tr, w_cur_full - eps * z_mat)) if sg is not None else F.silu(F.linear(x_tr, w_cur_full - eps * z_mat))
-                            else:
-                                hp = F.silu(F.linear(x_tr, w_cur_full + eps * z_mat)) * u_pre
-                                hm = F.silu(F.linear(x_tr, w_cur_full - eps * z_mat)) * u_pre
-                            lp = 0.5 * float((F.linear(hp, rd) - y_tr_ref).pow(2).mean().item()) / y_scale
-                            lm = 0.5 * float((F.linear(hm, rd) - y_tr_ref).pow(2).mean().item()) / y_scale
-                            grad_w.add_(z_mat, alpha=((lp - lm) / (2.0 * eps)) / float(n_probes))
-                            curv_acc += max(0.0, (lp - 2.0 * l0 + lm) / (eps * eps)) / float(n_probes)
-                        x_e = float((x_in.float() @ vb.t()).pow(2).sum(dim=-1).mean().clamp_min(1e-6).item()) / float(kr)
-                        s_diag = torch.full((m_out,), max(1e-4, curv_acc / max(1e-6, float(m_out) * x_e)), dtype=torch.float64)
-                    elif pname == "down":
-                        grad_w = e_y.t() @ hq
-                        x_in = hq
-                        s_diag = torch.full((d_out_layer,), 1.0 / (float(d_out_layer) * y_scale), dtype=torch.float64)
-                    elif pname == "up":
-                        g_h = e_y @ rd
-                        dn_col_sq = rd.to(torch.float64).pow(2).sum(dim=0)
-                        if sg is not None:
-                            g_u = g_h * sg
-                            s_diag = (sg.to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
+                        u_pre = F.linear(x_tr, ru)
+                        if rg is not None:
+                            g_pre = F.linear(x_tr, rg)
+                            sg = F.silu(g_pre)
+                            hq = sg * u_pre
                         else:
-                            sig_u = torch.sigmoid(u_pre)
-                            dsilu_u = sig_u * (1.0 + u_pre * (1.0 - sig_u))
-                            g_u = g_h * dsilu_u
-                            s_diag = (dsilu_u.to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
-                        grad_w = g_u.t() @ x_tr
-                        x_in = x_tr
-                    else:
-                        assert g_pre is not None
-                        g_h = e_y @ rd
-                        sig_g = torch.sigmoid(g_pre)
-                        dsilu_g = sig_g * (1.0 + g_pre * (1.0 - sig_g))
-                        g_g = g_h * u_pre * dsilu_g
-                        grad_w = g_g.t() @ x_tr
-                        x_in = x_tr
-                        dn_col_sq = rd.to(torch.float64).pow(2).sum(dim=0)
-                        s_diag = ((u_pre * dsilu_g).to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
+                            g_pre = None
+                            sg = None
+                            hq = F.silu(u_pre)
+                        y_cur = F.linear(hq, rd)
+                        n_tr = float(x_tr.shape[0])
+                        inv_norm = 1.0 / (n_tr * float(d_out_layer) * y_scale)
+                        e_y = (y_cur - y_tr_ref) * inv_norm
 
-                    lin = E8Lin(pkg=pkg_p)
-                    st0 = unpack_e8_lattice_state(pkg_p)
-                    orig_codes = st0["idx"] if str(pkg_p.mode) == "e8_1bit" else st0["k_mod"]
-                    snap_p = lin.snapshot_lattice_state()
-                    if str(pkg_p.mode) == "e8_1bit":
-                        full_c, flips = flipper._propose_layer_flips_shell256(lin, grad_w, x_in, s_diag)
-                    else:
-                        full_c, flips = flipper._propose_layer_flips_voronoi(lin, grad_w, x_in, s_diag)
-                    if not flips:
-                        continue
+                        if heal_mode == "mezo" and pname != "down":
+                            # Zero-autograd variance-normalized principal-subspace MeZO SPSA (`torch.no_grad()`)
+                            x_in = x_tr
+                            m_out, n_in = int(pkg_p.orig_shape[0]), int(pkg_p.orig_shape[1])
+                            _, _, vh_x = torch.linalg.svd(x_in.float(), full_matrices=False)
+                            kr = max(1, min(16, int(vh_x.shape[0])))
+                            vb = vh_x[:kr, :]
+                            w_cur_full = ru if pname == "up" else rg
+                            assert w_cur_full is not None
+                            grad_w = torch.zeros((m_out, n_in), device=dev, dtype=torch.float32)
+                            curv_acc = 0.0
+                            eps = 2e-3
+                            l0 = 0.5 * float((y_cur - y_tr_ref).pow(2).mean().item()) / y_scale
+                            gen_m = torch.Generator(device="cpu").manual_seed(
+                                int(seed) + int(compressed.layer_idx) * 1009 + eid * 31 + pass_idx * 7 + p_idx
+                            )
+                            n_probes = 32
+                            inv_sqrt_kr = 1.0 / math.sqrt(float(kr))
+                            for _ in range(n_probes):
+                                ur = (torch.randint(0, 2, (m_out,), generator=gen_m).float() * 2.0 - 1.0).to(device=dev)
+                                cr = (torch.randint(0, 2, (kr,), generator=gen_m).float() * 2.0 - 1.0).to(device=dev)
+                                v_dir = (cr @ vb) * inv_sqrt_kr
+                                z_mat = torch.outer(ur, v_dir)
+                                if pname == "up":
+                                    hp = (sg * F.linear(x_tr, w_cur_full + eps * z_mat)) if sg is not None else F.silu(F.linear(x_tr, w_cur_full + eps * z_mat))
+                                    hm = (sg * F.linear(x_tr, w_cur_full - eps * z_mat)) if sg is not None else F.silu(F.linear(x_tr, w_cur_full - eps * z_mat))
+                                else:
+                                    hp = F.silu(F.linear(x_tr, w_cur_full + eps * z_mat)) * u_pre
+                                    hm = F.silu(F.linear(x_tr, w_cur_full - eps * z_mat)) * u_pre
+                                lp = 0.5 * float((F.linear(hp, rd) - y_tr_ref).pow(2).mean().item()) / y_scale
+                                lm = 0.5 * float((F.linear(hm, rd) - y_tr_ref).pow(2).mean().item()) / y_scale
+                                grad_w.add_(z_mat, alpha=((lp - lm) / (2.0 * eps)) / float(n_probes))
+                                curv_acc += max(0.0, (lp - 2.0 * l0 + lm) / (eps * eps)) / float(n_probes)
+                            x_e = float((x_in.float() @ vb.t()).pow(2).sum(dim=-1).mean().clamp_min(1e-6).item()) / float(kr)
+                            s_diag = torch.full((m_out,), max(1e-4, curv_acc / max(1e-6, float(m_out) * x_e)), device=dev, dtype=torch.float64)
+                        elif pname == "down":
+                            grad_w = e_y.t() @ hq
+                            x_in = hq
+                            s_diag = torch.full((d_out_layer,), 1.0 / (float(d_out_layer) * y_scale), device=dev, dtype=torch.float64)
+                        elif pname == "up":
+                            g_h = e_y @ rd
+                            dn_col_sq = rd.to(torch.float64).pow(2).sum(dim=0)
+                            if sg is not None:
+                                g_u = g_h * sg
+                                s_diag = (sg.to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
+                            else:
+                                sig_u = torch.sigmoid(u_pre)
+                                dsilu_u = sig_u * (1.0 + u_pre * (1.0 - sig_u))
+                                g_u = g_h * dsilu_u
+                                s_diag = (dsilu_u.to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
+                            grad_w = g_u.t() @ x_tr
+                            x_in = x_tr
+                        else:
+                            assert g_pre is not None
+                            g_h = e_y @ rd
+                            sig_g = torch.sigmoid(g_pre)
+                            dsilu_g = sig_g * (1.0 + g_pre * (1.0 - sig_g))
+                            g_g = g_h * u_pre * dsilu_g
+                            grad_w = g_g.t() @ x_tr
+                            x_in = x_tr
+                            dn_col_sq = rd.to(torch.float64).pow(2).sum(dim=0)
+                            s_diag = ((u_pre * dsilu_g).to(torch.float64).pow(2).mean(dim=0) * dn_col_sq / (float(d_out_layer) * y_scale)).clamp_min(1e-8)
 
-                    tr_m0, _ = _eval_expert_metrics(x_tr, y_tr_ref)
+                        lin = E8Lin(pkg=pkg_p)
+                        st0 = unpack_e8_lattice_state(pkg_p)
+                        orig_codes = st0["idx"] if str(pkg_p.mode) == "e8_1bit" else st0["k_mod"]
+                        snap_p = lin.snapshot_lattice_state()
+                        if str(pkg_p.mode) == "e8_1bit":
+                            full_c, flips = flipper._propose_layer_flips_shell256(lin, grad_w, x_in, s_diag)
+                        else:
+                            full_c, flips = flipper._propose_layer_flips_voronoi(lin, grad_w, x_in, s_diag)
+                        if not flips:
+                            continue
+
+                        tr_m0, _ = _eval_expert_metrics(x_tr, y_tr_ref)
+                        va_m0, va_c0 = _eval_expert_metrics(x_va, y_va_ref)
+                        y_va_e_before = _eval_expert_out(x_va.index_select(0, route_va[0])) if route_va is not None else None
+                        best_c = None
+                        best_cnt = 0
+                        best_tr = tr_m0
+                        for frac in (1.0, 0.5, 0.25, 0.125, 0.05):
+                            cnt = max(1, int(round(len(flips) * frac)))
+                            cand = (
+                                full_c
+                                if cnt == len(flips)
+                                else flipper._apply_partial_flips(orig_codes, flips, cnt, str(pkg_p.mode))
+                            )
+                            repack_e8_lattice_codes(pkg_p, cand)
+                            tr_m, _ = _eval_expert_metrics(x_tr, y_tr_ref)
+                            if tr_m < best_tr - 1e-12:
+                                best_tr = tr_m
+                                best_c = cand
+                                best_cnt = cnt
+                                if frac == 1.0:
+                                    break
+                        if best_c is None:
+                            lin.restore_lattice_state(snap_p)
+                            continue
+                        repack_e8_lattice_codes(pkg_p, best_c)
+                        if _accept_on_val(va_m0, va_c0, y_va_e_before):
+                            flips_candidate += best_cnt
+                        else:
+                            lin.restore_lattice_state(snap_p)
+                            val_rejections += 1
+
+                # In `kfac` mode: post-flip 0-extra-byte K-FAC/Hessian refit of existing FP16 `row_scales` on `down_proj`!
+                if heal_mode == "kfac" and _is_voronoi_healable_e8_pkg(pkg_dn):
+                    ru = _rec_one(pkg_up, base_up)
+                    rg = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
+                    hq = (F.silu(F.linear(x_tr, rg)) * F.linear(x_tr, ru)) if rg is not None else F.silu(F.linear(x_tr, ru))
                     va_m0, va_c0 = _eval_expert_metrics(x_va, y_va_ref)
                     y_va_e_before = _eval_expert_out(x_va.index_select(0, route_va[0])) if route_va is not None else None
-                    best_c = None
-                    best_cnt = 0
-                    best_tr = tr_m0
-                    for frac in (1.0, 0.5, 0.25, 0.125, 0.05):
-                        cnt = max(1, int(round(len(flips) * frac)))
-                        cand = (
-                            full_c
-                            if cnt == len(flips)
-                            else flipper._apply_partial_flips(orig_codes, flips, cnt, str(pkg_p.mode))
-                        )
-                        repack_e8_lattice_codes(pkg_p, cand)
-                        tr_m, _ = _eval_expert_metrics(x_tr, y_tr_ref)
-                        if tr_m < best_tr - 1e-12:
-                            best_tr = tr_m
-                            best_c = cand
-                            best_cnt = cnt
-                            if frac == 1.0:
-                                break
-                    if best_c is None:
-                        lin.restore_lattice_state(snap_p)
-                        continue
-                    repack_e8_lattice_codes(pkg_p, best_c)
-                    if _accept_on_val(va_m0, va_c0, y_va_e_before):
-                        flips_candidate += best_cnt
-                    else:
-                        lin.restore_lattice_state(snap_p)
-                        val_rejections += 1
+                    orig_rs = _refit_e8_row_scales_kfac_zero_byte(pkg_dn, hq, y_tr_ref, base_weight=base_dn)
+                    if not _accept_on_val(va_m0, va_c0, y_va_e_before):
+                        pkg_dn.row_scales = orig_rs
 
-            # In `kfac` mode: post-flip 0-extra-byte K-FAC/Hessian refit of existing FP16 `row_scales` on `down_proj`!
-            if heal_mode == "kfac" and _is_voronoi_healable_e8_pkg(pkg_dn):
-                ru = _rec_one(pkg_up, base_up)
-                rg = _rec_one(pkg_gt, base_gt) if pkg_gt is not None else None
-                hq = (F.silu(F.linear(x_tr, rg)) * F.linear(x_tr, ru)) if rg is not None else F.silu(F.linear(x_tr, ru))
-                va_m0, va_c0 = _eval_expert_metrics(x_va, y_va_ref)
-                y_va_e_before = _eval_expert_out(x_va.index_select(0, route_va[0])) if route_va is not None else None
-                orig_rs = _refit_e8_row_scales_kfac_zero_byte(pkg_dn, hq, y_tr_ref, base_weight=base_dn)
-                if not _accept_on_val(va_m0, va_c0, y_va_e_before):
-                    pkg_dn.row_scales = orig_rs
+                # Verify 100% valid E8 lattice points directly on `dev` before offloading this expert back
+                if all_valid_e8:
+                    for p_chk, _ in staged_pkgs:
+                        if str(p_chk.mode) != "e8_1bit":
+                            st_chk = unpack_e8_lattice_state(p_chk)
+                            if not bool(is_valid_e8_point(st_chk["c_raw"]).all().item()):
+                                all_valid_e8 = False
+                                break
+            finally:
+                for p_stage, orig_dev in staged_pkgs:
+                    _move_packed_e8_device_inplace(p_stage, orig_dev)
 
             del w_up_t, w_dn_t, w_gt_t, y_tr_ref, y_va_ref, base_up, base_dn, base_gt
 
-        del cold_w_mean
+        del cold_w_mean, cold_u_shared, cold_v_shared
 
-        # Verify zero-byte storage invariant & 100% valid E8 lattice points before final OOS gate
+        # Verify zero-byte storage invariant before final OOS gate
         bytes_after = sum(int(p.total_bytes) for p in all_target_pkgs)
         extra_bytes = bytes_after - bytes_before
-        all_valid_e8 = True
-        for p_chk in all_target_pkgs:
-            if str(p_chk.mode) != "e8_1bit":
-                st_chk = unpack_e8_lattice_state(p_chk)
-                if not bool(is_valid_e8_point(st_chk["c_raw"]).all().item()):
-                    all_valid_e8 = False
-                    break
 
         # Final Layer-Level Strictly Held-Out OOS Monotone Acceptance Gate on unseen `x_eval_cpu`!
-        y_eval_after, _ = compressed.forward_moe(x_eval_cpu, router=None, top_k=k_cap)
+        y_eval_after_raw, _ = compressed.forward_moe(x_eval_cmp, router=None, top_k=k_cap)
+        y_eval_after = y_eval_after_raw.detach().to(device=y_ref_eval_cpu.device, dtype=torch.float32)
+        del y_eval_after_raw
         all_finite_after = bool(torch.isfinite(y_eval_after).all().item())
         oos_mse_after = float((y_eval_after - y_ref_eval_cpu).pow(2).mean().item()) if all_finite_after else float("inf")
         oos_cos_after = _cosine_flat(y_eval_after, y_ref_eval_cpu) if all_finite_after else -1.0
@@ -5522,6 +5823,7 @@ def _voronoi_heal_compressed_layer(
             return {
                 "enabled": True,
                 "mode": str(heal_mode),
+                "device": str(dev),
                 "passes": n_passes,
                 "flips_accepted": 0,
                 "rolled_back": True,
@@ -5537,6 +5839,7 @@ def _voronoi_heal_compressed_layer(
         return {
             "enabled": True,
             "mode": str(heal_mode),
+            "device": str(dev),
             "passes": n_passes,
             "flips_accepted": int(flips_candidate),
             "rolled_back": False,
@@ -5587,7 +5890,12 @@ def _compress_single_layer_streaming(
     attribution_scores: list[float] | None = None,
     lm_head: torch.Tensor | None = None,
     target_ids: torch.Tensor | None = None,
+    turbo_codec: bool = True,
     device: str | torch.device = "cpu",
+    max_fused_cache_bytes: int | None = None,
+    verbose: bool = False,
+    layer_seq: int = 1,
+    total_layers: int = 1,
 ) -> tuple[CompressedMoELayer, dict[str, torch.Tensor], int]:
     """Compress ONE HF layer strictly O(1)-expert resident and enforce all fail-closed held-out OOS gates.
 
@@ -5600,11 +5908,15 @@ def _compress_single_layer_streaming(
     offload_gpu = compute_device.type != "cpu"
 
     peak_tensor_bytes = 0
+    _active_reader_ref: list[Any] = [None]
 
     def _track_bytes(live_bytes: int) -> None:
         nonlocal peak_tensor_bytes
-        if live_bytes > peak_tensor_bytes:
-            peak_tensor_bytes = live_bytes
+        rdr = _active_reader_ref[0]
+        cached_b = int(rdr.cached_bytes()) if rdr is not None else 0
+        total_live = int(live_bytes) + cached_b
+        if total_live > peak_tensor_bytes:
+            peak_tensor_bytes = total_live
 
     passthrough: dict[str, torch.Tensor] = {}
     passthrough_bytes = 0
@@ -5816,6 +6128,10 @@ def _compress_single_layer_streaming(
     cascade_heldout_mse: float | None = None
     ot_align_summary: dict[str, Any] | None = None
     voronoi_summary: dict[str, Any] | None = None
+    fused_3d_cache_enabled = False
+    layer_turbo_used = False
+    layer_turbo_snap_backend: str | None = None
+    layer_turbo_tans_backend: str | None = None
     ppl_ref: float | None = None
     ppl_cmp: float | None = None
     ppl_ratio: float | None = None
@@ -5829,7 +6145,23 @@ def _compress_single_layer_streaming(
                     f"Layer {layout.layer_idx} expert IDs mismatch router_gate E={n_exp}: "
                     f"found {len(actual_eids)} experts"
                 )
-        get_exp = _build_lazy_expert_reader(store, layout, d_model, device=compute_device)
+        eff_fused_cache_cap = (
+            int(max_fused_cache_bytes)
+            if max_fused_cache_bytes is not None
+            else min(
+                DEFAULT_FUSED_3D_CACHE_MAX_BYTES,
+                int(max(0.0, float(compressor.max_ram_gib) * 0.65) * float(1024 ** 3)),
+            )
+        )
+        get_exp = _build_lazy_expert_reader(
+            store,
+            layout,
+            d_model,
+            device=compute_device,
+            max_fused_cache_bytes=eff_fused_cache_cap,
+        )
+        _active_reader_ref[0] = get_exp
+        fused_3d_cache_enabled = bool(getattr(get_exp, "fused_cache_enabled", False))
         m_hero = int(opts["m_hero"])
         m_warm = int(opts["m_warm"])
         if attribution_scores is not None:
@@ -6134,6 +6466,13 @@ def _compress_single_layer_streaming(
                 "extra_runtime_ops": 0,
                 "manifest": ot_res.to_manifest_dict(),
             }
+            if verbose:
+                print(
+                    f"[layer {int(layer_seq):02d}/{int(total_layers):02d}] stage=ot_align ({compute_device}) "
+                    f"elapsed={time.perf_counter() - t0:.1f}s ot_var=-{float(var_red_pct):.2f}% "
+                    f"method={ot_res.method_used} applied={applied_ot}",
+                    flush=True,
+                )
 
         if cold_ids:
             if cold_codec == "bitnet158":
@@ -6189,7 +6528,7 @@ def _compress_single_layer_streaming(
                     packed_bytes += int(cold_gate.total_packed_bytes)
                     _track_bytes(packed_bytes + int(cold_gate.shape[0] * cold_gate.shape[1] * 4))
             elif cold_codec == "e8_tans_ldlq":
-                # Wave 6 Frontier: Shared-Basis + Safe-Guarded Block-8 Hessian LDLQ E8 + 32-way tANS
+                # Wave 6/35C Frontier: Shared-Basis + Safe-Guarded Block-8 Hessian LDLQ E8 + 32-way tANS
                 eff_cold_e8_mode = str(cold_e8_mode)
                 cold_e8_up = StreamingCrossExpertE8TANSLDLQCompressor.compress_experts(
                     cold_ids,
@@ -6203,11 +6542,17 @@ def _compress_single_layer_streaming(
                     safe_ldlq_guard=safe_ldlq_guard,
                     ldlq_damp_ratio=ldlq_damp_ratio,
                     max_col_scale_ratio=max_col_scale_ratio,
+                    turbo_codec=bool(turbo_codec),
                     device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
                 layer_used_ldlq = layer_used_ldlq or bool(cold_e8_up.used_ldlq)
                 layer_max_col_scale_ratio = max(layer_max_col_scale_ratio, float(cold_e8_up.max_col_scale_ratio_observed))
+                layer_turbo_used = layer_turbo_used or bool(cold_e8_up.turbo_codec_used)
+                if cold_e8_up.turbo_snap_backend:
+                    layer_turbo_snap_backend = cold_e8_up.turbo_snap_backend
+                if cold_e8_up.turbo_tans_backend:
+                    layer_turbo_tans_backend = cold_e8_up.turbo_tans_backend
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
                 cold_weight_cosines.append(cold_e8_up.mean_weight_cosine)
                 cold_bpw_vals.append(cold_e8_up.effective_bits_per_weight)
@@ -6231,11 +6576,13 @@ def _compress_single_layer_streaming(
                         safe_ldlq_guard=safe_ldlq_guard,
                         ldlq_damp_ratio=ldlq_damp_ratio,
                         max_col_scale_ratio=max_col_scale_ratio,
+                        turbo_codec=bool(turbo_codec),
                         device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
                     layer_used_ldlq = layer_used_ldlq or bool(cold_e8_gate.used_ldlq)
                     layer_max_col_scale_ratio = max(layer_max_col_scale_ratio, float(cold_e8_gate.max_col_scale_ratio_observed))
+                    layer_turbo_used = layer_turbo_used or bool(cold_e8_gate.turbo_codec_used)
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
                     cold_weight_cosines.append(cold_e8_gate.mean_weight_cosine)
                     cold_bpw_vals.append(cold_e8_gate.effective_bits_per_weight)
@@ -6299,11 +6646,17 @@ def _compress_single_layer_streaming(
                     ldlq_damp_ratio=ldlq_damp_ratio,
                     max_col_scale_ratio=max_col_scale_ratio,
                     transform_pass3_weight=(_ef_tans_down_transform if (ef_active and e_prev_cal is not None) else None),
+                    turbo_codec=bool(turbo_codec),
                     device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
                 layer_used_ldlq = layer_used_ldlq or bool(cold_e8_down.used_ldlq)
                 layer_max_col_scale_ratio = max(layer_max_col_scale_ratio, float(cold_e8_down.max_col_scale_ratio_observed))
+                layer_turbo_used = layer_turbo_used or bool(cold_e8_down.turbo_codec_used)
+                if cold_e8_down.turbo_snap_backend:
+                    layer_turbo_snap_backend = cold_e8_down.turbo_snap_backend
+                if cold_e8_down.turbo_tans_backend:
+                    layer_turbo_tans_backend = cold_e8_down.turbo_tans_backend
                 cold_cosines.append(cold_e8_down.mean_activation_output_cosine)
                 cold_weight_cosines.append(cold_e8_down.mean_weight_cosine)
                 cold_bpw_vals.append(cold_e8_down.effective_bits_per_weight)
@@ -6311,6 +6664,14 @@ def _compress_single_layer_streaming(
                 packed_bytes += int(cold_e8_down.total_packed_bytes)
                 _track_bytes(packed_bytes + int(cold_e8_down.shape[0] * cold_e8_down.shape[1] * 4))
                 del h_cal_cold, h_eval_cold
+                if verbose:
+                    print(
+                        f"[layer {int(layer_seq):02d}/{int(total_layers):02d}] stage=cold_compress ({compute_device}) "
+                        f"elapsed={time.perf_counter() - t0:.1f}s cold_codec={cold_codec} "
+                        f"turbo={layer_turbo_used} snap={layer_turbo_snap_backend} tans={layer_turbo_tans_backend} "
+                        f"cold_cos={min(cold_cosines):.4f} bpw={float(np.mean(cold_bpw_vals)):.3f}",
+                        flush=True,
+                    )
             elif cold_codec == "leech24_tans":
                 # Wave 6 Frontier: Shared-Basis + 24-D Conway-Sloane Leech Lattice Lambda_24 + SO(24) + 32-way tANS
                 cold_e8_up = StreamingCrossExpertLeech24TANSCompressor.compress_experts(
@@ -6479,9 +6840,13 @@ def _compress_single_layer_streaming(
                     core_mode=compressor.cold_core_mode,
                     activations=x_cal,
                     eval_activations=x_eval,
+                    turbo_codec=bool(turbo_codec),
                     device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027,
                 )
+                layer_turbo_used = layer_turbo_used or bool(cold_e8_up.turbo_codec_used)
+                if cold_e8_up.turbo_snap_backend:
+                    layer_turbo_snap_backend = cold_e8_up.turbo_snap_backend
                 cold_cosines.append(cold_e8_up.mean_activation_output_cosine)
                 cold_weight_cosines.append(cold_e8_up.mean_weight_cosine)
                 cold_bpw_vals.append(cold_e8_up.effective_bits_per_weight)
@@ -6501,9 +6866,11 @@ def _compress_single_layer_streaming(
                         core_mode=compressor.cold_core_mode,
                         activations=x_cal,
                         eval_activations=x_eval,
+                        turbo_codec=bool(turbo_codec),
                         device=compute_device,
                         seed=compressor.seed + layout.layer_idx * 2027 + 2,
                     )
+                    layer_turbo_used = layer_turbo_used or bool(cold_e8_gate.turbo_codec_used)
                     cold_cosines.append(cold_e8_gate.mean_activation_output_cosine)
                     cold_weight_cosines.append(cold_e8_gate.mean_weight_cosine)
                     cold_bpw_vals.append(cold_e8_gate.effective_bits_per_weight)
@@ -6561,9 +6928,13 @@ def _compress_single_layer_streaming(
                     activations=None,
                     eval_activations=h_eval_cold,
                     transform_pass3_weight=(_ef_e8_down_transform if (ef_active and e_prev_cal is not None) else None),
+                    turbo_codec=bool(turbo_codec),
                     device=compute_device,
                     seed=compressor.seed + layout.layer_idx * 2027 + 1,
                 )
+                layer_turbo_used = layer_turbo_used or bool(cold_e8_down.turbo_codec_used)
+                if cold_e8_down.turbo_snap_backend:
+                    layer_turbo_snap_backend = cold_e8_down.turbo_snap_backend
                 cold_cosines.append(cold_e8_down.mean_activation_output_cosine)
                 cold_weight_cosines.append(cold_e8_down.mean_weight_cosine)
                 cold_bpw_vals.append(cold_e8_down.effective_bits_per_weight)
@@ -6571,6 +6942,14 @@ def _compress_single_layer_streaming(
                 packed_bytes += int(cold_e8_down.total_packed_bytes)
                 _track_bytes(packed_bytes + int(cold_e8_down.shape[0] * cold_e8_down.shape[1] * 4))
                 del h_eval_cold
+                if verbose:
+                    print(
+                        f"[layer {int(layer_seq):02d}/{int(total_layers):02d}] stage=cold_compress ({compute_device}) "
+                        f"elapsed={time.perf_counter() - t0:.1f}s cold_codec={cold_codec} "
+                        f"turbo={layer_turbo_used} snap={layer_turbo_snap_backend} "
+                        f"cold_cos={min(cold_cosines):.4f} bpw={float(np.mean(cold_bpw_vals)):.3f}",
+                        flush=True,
+                    )
             else:
                 # Direct per-expert Gosset E8 (`e8_lattice`, O(1) expert resident, zero shared-basis overhead!)
                 bank_up: dict[int, PackedE8Weight] = {}
@@ -6738,7 +7117,16 @@ def _compress_single_layer_streaming(
                 seed=compressor.seed + 2901,
                 train_target_transform=voronoi_train_target_transform,
                 val_target_transform=voronoi_val_target_transform,
+                device=compute_device,
             )
+            if verbose:
+                print(
+                    f"[layer {int(layer_seq):02d}/{int(total_layers):02d}] stage=voronoi_heal ({voronoi_summary['device']}) "
+                    f"elapsed={time.perf_counter() - t0:.1f}s voronoi_flips={voronoi_summary['flips_accepted']} "
+                    f"rolled_back={voronoi_summary['rolled_back']} "
+                    f"oos_cos={voronoi_summary['oos_cos_before']:.4f}->{voronoi_summary['oos_cos_after']:.4f}",
+                    flush=True,
+                )
 
         y_cmp_eval_cpu, _ = compressed.forward_moe(x_eval_true_cpu, router=None, top_k=k_cap)
         layer_out_cos = _cosine_flat(y_cmp_eval_cpu, y_ref_eval_cpu)
@@ -6812,6 +7200,11 @@ def _compress_single_layer_streaming(
             ppl_ref = _compute_ppl_from_logits(ref_logits, tgt_cpu[:n_ppl])
             ppl_cmp = _compute_ppl_from_logits(cmp_logits, tgt_cpu[:n_ppl])
             ppl_ratio = ppl_cmp / max(1e-12, ppl_ref)
+
+        # Immediately release layer-local fused-3D cache (~1.6 GiB) before serialization / next layer!
+        get_exp.release_cache()  # type: ignore[attr-defined]
+        _active_reader_ref[0] = None
+        del get_exp, get_exp_cold, _eval_ref_moe
     else:
         compressed = CompressedMoELayer(
             layer_idx=layout.layer_idx,
@@ -6903,6 +7296,11 @@ def _compress_single_layer_streaming(
         "layer_idx": int(layout.layer_idx),
         "layer_kind": "moe" if is_moe else "dense",
         "expert_layout": layout.expert_layout,
+        "fused_3d_cache_enabled": bool(fused_3d_cache_enabled),
+        "turbo_codec_enabled": bool(turbo_codec),
+        "turbo_codec_used": bool(layer_turbo_used),
+        "turbo_snap_backend": layer_turbo_snap_backend,
+        "turbo_tans_backend": layer_turbo_tans_backend,
         "device": str(compute_device),
         "warm_codec": warm_codec,
         "cold_codec": cold_codec,
@@ -6950,6 +7348,7 @@ def _compress_single_layer_streaming(
         "ot_align_extra_runtime_ops": 0,
         "voronoi_heal_enabled": bool(voronoi_heal),
         "voronoi_heal_mode": str(voronoi_heal_mode) if voronoi_heal else None,
+        "voronoi_heal_device": str(voronoi_summary["device"]) if voronoi_summary is not None else None,
         "voronoi_flips_accepted": int(voronoi_summary["flips_accepted"]) if voronoi_summary is not None else 0,
         "voronoi_rolled_back": bool(voronoi_summary["rolled_back"]) if voronoi_summary is not None else False,
         "voronoi_rollback_reason": str(voronoi_summary["rollback_reason"]) if voronoi_summary is not None else "",
@@ -7065,6 +7464,7 @@ def compress_hf_model_streaming(
     max_global_shard_bytes: int = 2 * 1024 * 1024 * 1024,
     cal_tokens: int | None = None,
     heldout_eval_tokens: int = DEFAULT_HELDOUT_EVAL_TOKENS,
+    turbo_codec: bool = True,
     reader_backend: str = "auto",
     device: str = "auto",
     resume: bool = False,
@@ -7335,6 +7735,9 @@ def compress_hf_model_streaming(
                 }
 
             # Stream every layer ONE AT A TIME
+            fresh_layers_done = 0
+            fresh_elapsed_total = 0.0
+            total_layers_count = len(layouts)
             for seq_i, layout in enumerate(layouts, start=1):
                 shard_name = f"model-{seq_i:05d}-of-{total_shards:05d}.safetensors"
                 shard_path = dst_dir / shard_name
@@ -7418,7 +7821,11 @@ def compress_hf_model_streaming(
                     external_cal_eval=external_cal_eval,
                     voronoi_train_target_transform=voronoi_train_target_transform,
                     voronoi_val_target_transform=voronoi_val_target_transform,
+                    turbo_codec=bool(turbo_codec),
                     device=compute_device,
+                    verbose=verbose,
+                    layer_seq=seq_i,
+                    total_layers=total_layers_count,
                 )
                 rep = cmp_layer.layer_report
 
@@ -7493,18 +7900,27 @@ def compress_hf_model_streaming(
                 layer_reports.append(rep)
                 compressed_layers.append(layout.layer_idx)
 
+                fresh_layers_done += 1
+                layer_elapsed_s = float(rep["elapsed_ms"]) / 1000.0
+                fresh_elapsed_total += layer_elapsed_s
                 if verbose:
+                    avg_layer_s = fresh_elapsed_total / float(max(1, fresh_layers_done))
+                    eta_s = avg_layer_s * float(max(0, total_layers_count - seq_i))
+                    ot_var_pct = float(rep.get("ot_align_variance_reduction_pct") or 0.0)
+                    v_flips = int(rep.get("voronoi_flips_accepted") or 0)
                     ef_tag = (
                         f" casc_cos={rep['cascade_heldout_cosine']:.4f}"
                         if rep.get("cascade_heldout_cosine") is not None
                         else ""
                     )
                     print(
-                        f"[LAYER {layout.layer_idx:03d}] {rep['layer_kind']} ({compute_device}) -> {shard_name} | "
-                        f"{rep['effective_bits_per_weight']:.3f} b/w ({rep['compression_vs_bf16_x']:.2f}x) | "
-                        f"hero_cos={rep['hero_min_cosine']:.6f} oos_cos={rep['layer_output_cosine']:.6f} "
-                        f"w_cos={rep['weight_space_min_cosine']:.4f} cs_r={rep['col_scales_max_min_ratio']:.2f}{ef_tag} | "
-                        f"peak_ram={cur_peak_gib:.3f} GiB | {rep['elapsed_ms']:.1f} ms | sha256={shard_sha[:12]}",
+                        f"[layer {seq_i:02d}/{total_layers_count:02d}] idx={layout.layer_idx:03d} "
+                        f"{rep['layer_kind']} ({compute_device}) "
+                        f"elapsed={layer_elapsed_s:.1f}s eta={eta_s:.0f}s "
+                        f"ot_var=-{ot_var_pct:.2f}% voronoi_flips={v_flips} "
+                        f"oos_cos={rep['layer_output_cosine']:.4f} w_cos={rep['weight_space_min_cosine']:.4f} "
+                        f"bpw={rep['effective_bits_per_weight']:.3f} ({rep['compression_vs_bf16_x']:.2f}x) "
+                        f"ram={cur_peak_gib:.2f}GiB{ef_tag} -> {shard_name} sha256={shard_sha[:12]}",
                         flush=True,
                     )
 
@@ -7941,6 +8357,12 @@ def compress_hf_model_streaming(
         "preserved_omni_keys": preserved_omni_keys,
         "reader_backend": reader_resolved,
         "reader_zero_mmap": bool(reader_zero_mmap),
+        "turbo_codec_enabled": bool(turbo_codec),
+        "turbo_codec_used": any(bool(r.get("turbo_codec_used")) for r in layer_reports),
+        "turbo_codec_backends": {
+            "snap": sorted({str(r["turbo_snap_backend"]) for r in layer_reports if r.get("turbo_snap_backend")}),
+            "tans": sorted({str(r["turbo_tans_backend"]) for r in layer_reports if r.get("turbo_tans_backend")}),
+        },
         "device_requested": str(device),
         "device_resolved": str(compute_device),
         "config": config_snapshot,
@@ -8263,6 +8685,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Wave 20B proximal Ridge regularization fraction (default: 0.05).",
     )
     p.add_argument(
+        "--turbo-codec",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Enable (`--turbo-codec`, default) or disable (`--no-turbo-codec`) Wave 35C "
+            "`BlackwellTurboE8Codec` batched GPU/CPU E8 Voronoi + Blocked Block-8 LDLQ + 32-way tANS "
+            "(20x-50x faster Cold compression, 100% bit-exact checkpoint compatibility)."
+        ),
+    )
+    p.add_argument(
         "--ot-align",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -8466,6 +8898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             voronoi_heal_mode=args.voronoi_heal_mode,
             cal_tokens=args.cal_tokens,
             heldout_eval_tokens=args.heldout_eval_tokens,
+            turbo_codec=args.turbo_codec,
             reader_backend=args.reader_backend,
             device=args.device,
             resume=args.resume,

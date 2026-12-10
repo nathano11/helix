@@ -1142,3 +1142,321 @@ def test_8_wave31a_ot_align_plus_iq_hq_voronoi_heal_end_to_end(
             top_m_hero=0, top_m_warm=0, cold_shared_rank=4, cal_tokens=256, heldout_eval_tokens=64,
             resume=True, verbose=False,
         )
+
+
+def _make_fused_3d_permuted_moe_checkpoint(
+    model_dir: Path,
+    *,
+    e_cnt: int = 10,
+    d_model: int = 128,
+    h_inter: int = 64,
+    seed: int = 3191,
+) -> dict[str, Any]:
+    """Build a Qwen4-style fused-3D MoE checkpoint (`gate_up_proj` + transposed `down_proj`) with permuted neurons."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator().manual_seed(seed)
+
+    cfg = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForCausalLM"],
+        "num_hidden_layers": 1,
+        "hidden_size": d_model,
+        "moe_intermediate_size": h_inter,
+        "num_experts": e_cnt,
+        "num_experts_per_tok": 4,
+        "vocab_size": 128,
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    prefix = "model.layers.0"
+    router_gate = (torch.randn((e_cnt, d_model), generator=g) * 0.25).to(torch.bfloat16)
+    base_gt = torch.randn((h_inter, d_model), generator=g) * 0.12
+    base_up = torch.randn((h_inter, d_model), generator=g) * 0.12
+    base_dn = torch.randn((d_model, h_inter), generator=g) * 0.12
+    u_e, _ = torch.linalg.qr(torch.randn((h_inter, 4), generator=g))
+    v_e, _ = torch.linalg.qr(torch.randn((d_model, 4), generator=g))
+
+    gate_up_list: list[torch.Tensor] = []
+    down_t_list: list[torch.Tensor] = []
+    for _ in range(e_cnt):
+        perm = torch.randperm(h_inter, generator=g)
+        wg = (base_gt + (u_e * (torch.randn((4,), generator=g) * 0.08).unsqueeze(0)) @ v_e.T + torch.randn((h_inter, d_model), generator=g) * 0.015).to(torch.bfloat16)
+        wu = (base_up + (u_e * (torch.randn((4,), generator=g) * 0.08).unsqueeze(0)) @ v_e.T + torch.randn((h_inter, d_model), generator=g) * 0.015).to(torch.bfloat16)
+        wd = (base_dn + (v_e * (torch.randn((4,), generator=g) * 0.08).unsqueeze(0)) @ u_e.T + torch.randn((d_model, h_inter), generator=g) * 0.015).to(torch.bfloat16)
+        wg = wg.index_select(0, perm).contiguous()
+        wu = wu.index_select(0, perm).contiguous()
+        wd = wd.index_select(1, perm).contiguous()
+        gate_up_list.append(torch.cat((wg, wu), dim=0))
+        down_t_list.append(wd.T.contiguous())  # (H, D) transposed 3D orientation
+
+    gate_up_key = f"{prefix}.mlp.experts.gate_up_proj"
+    down_key = f"{prefix}.mlp.experts.down_proj"
+    tensors = {
+        "model.embed_tokens.weight": torch.randn((128, d_model), generator=g).to(torch.bfloat16) * 0.05,
+        f"{prefix}.mlp.gate.weight": router_gate,
+        gate_up_key: torch.stack(gate_up_list),
+        down_key: torch.stack(down_t_list),
+        f"{prefix}.input_layernorm.weight": torch.ones((d_model,), dtype=torch.bfloat16),
+    }
+    save_file(tensors, str(model_dir / "model.safetensors"))
+    return {"gate_up_key": gate_up_key, "down_key": down_key, "prefix": prefix}
+
+
+def test_9_fused_3d_single_read_cache_zero_io_amplification_and_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression test: fused-3D tensors MUST be read EXACTLY ONCE per layer (eliminating 5 TB I/O amplification!)."""
+    src = tmp_path / "src_fused_3d_io"
+    dst = tmp_path / "dst_fused_3d_io"
+    built = _make_fused_3d_permuted_moe_checkpoint(src, e_cnt=10, d_model=128, h_inter=64, seed=3191)
+    gu_key = built["gate_up_key"]
+    dn_key = built["down_key"]
+
+    get_tensor_counts: dict[str, int] = {}
+    get_slice_counts: dict[str, int] = {}
+    orig_get_tensor = scm.StreamingCheckpointStore.get_tensor
+    orig_get_slice = scm.StreamingCheckpointStore.get_leading_slice
+
+    def _spy_get_tensor(self: Any, key: str) -> torch.Tensor:
+        get_tensor_counts[key] = get_tensor_counts.get(key, 0) + 1
+        return orig_get_tensor(self, key)
+
+    def _spy_get_slice(self: Any, key: str, idx: int) -> torch.Tensor:
+        get_slice_counts[key] = get_slice_counts.get(key, 0) + 1
+        return orig_get_slice(self, key, idx)
+
+    monkeypatch.setattr(scm.StreamingCheckpointStore, "get_tensor", _spy_get_tensor)
+    monkeypatch.setattr(scm.StreamingCheckpointStore, "get_leading_slice", _spy_get_slice)
+
+    # Full `--iq-hq --ot-align --voronoi-heal` run with live progress output enabled!
+    manifest = scm.compress_hf_model_streaming(
+        src,
+        dst,
+        iq_hq=True,
+        ot_align=True,
+        voronoi_heal=True,
+        voronoi_heal_passes=2,
+        voronoi_heal_mode="zero_byte",
+        top_m_hero=1,
+        top_m_warm=2,
+        cold_shared_rank=4,
+        cal_tokens=128,
+        heldout_eval_tokens=48,
+        min_cold_cosine=0.80,
+        min_layer_output_cosine=0.80,
+        device="cpu",
+        verbose=True,
+    )
+    out_txt = capsys.readouterr().out
+
+    # 1. CRITICAL: Each fused-3D expert bank MUST be read EXACTLY ONCE per layer (0 leading-slice re-reads!)
+    assert get_tensor_counts.get(gu_key, 0) == 1, f"Expected 1 read of {gu_key}, got {get_tensor_counts.get(gu_key, 0)}"
+    assert get_tensor_counts.get(dn_key, 0) == 1, f"Expected 1 read of {dn_key}, got {get_tensor_counts.get(dn_key, 0)}"
+    assert get_slice_counts == {}, f"Expected 0 get_leading_slice calls under fused-3D cache, got {get_slice_counts}"
+
+    # 2. Verify full stack integrity, telemetry, and live flushed per-layer progress formatting!
+    lyr0 = manifest["layers"][0]
+    assert lyr0["expert_layout"] == "fused_3d"
+    assert lyr0["fused_3d_cache_enabled"] is True
+    assert lyr0["voronoi_heal_device"] == "cpu"
+    assert manifest["ot_align_layers_aligned"] == 1
+    assert manifest["ot_align_mean_variance_reduction_pct"] >= 40.0
+    assert manifest["voronoi_heal_enabled"] is True
+    assert manifest["voronoi_extra_bytes"] == 0
+    assert scm.verify_compressed_checkpoint(dst)["ok"] is True
+
+    assert "[layer 01/01]" in out_txt, out_txt
+    assert "stage=ot_align" in out_txt, out_txt
+    assert "stage=voronoi_heal" in out_txt, out_txt
+    assert "elapsed=" in out_txt and "eta=" in out_txt, out_txt
+    assert "ot_var=-" in out_txt and "voronoi_flips=" in out_txt and "oos_cos=" in out_txt, out_txt
+
+    # 3. Direct reader lifecycle & giant-layer fallback (`max_fused_cache_bytes=0`) bit-exact parity check!
+    with scm.StreamingCheckpointStore(src) as store:
+        layouts, _ = scm._discover_checkpoint_layers(store)
+        layout0 = layouts[0]
+
+        get_tensor_counts.clear()
+        get_slice_counts.clear()
+        rdr_cached = scm._build_lazy_expert_reader(store, layout0, 128, device=torch.device("cpu"))
+        rdr_uncached = scm._build_lazy_expert_reader(
+            store, layout0, 128, device=torch.device("cpu"), max_fused_cache_bytes=0,
+        )
+        assert rdr_cached.fused_cache_enabled is True
+        assert rdr_uncached.fused_cache_enabled is False
+
+        # Read every expert x every projection 3 times through cached reader -> STILL strictly 1 load per tensor!
+        for _ in range(3):
+            for eid in range(10):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    t_c = rdr_cached(proj, eid)
+                    assert t_c.ndim == 2
+        assert get_tensor_counts.get(gu_key, 0) == 1
+        assert get_tensor_counts.get(dn_key, 0) == 1
+        assert get_slice_counts == {}
+        assert rdr_cached.cached_bytes() > 0
+
+        # Compare bit-exact parity against uncached `get_leading_slice` fallback!
+        for eid in (0, 5, 9):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                assert torch.equal(rdr_cached(proj, eid), rdr_uncached(proj, eid))
+        assert get_slice_counts.get(gu_key, 0) == 6
+        assert get_slice_counts.get(dn_key, 0) == 3
+
+        # Releasing the cache MUST immediately drop cached bytes & references to 0!
+        rdr_cached.release_cache()
+        assert rdr_cached.cached_bytes() == 0
+        assert rdr_cached.fused_cache_keys() == ()
+
+
+def test_10_wave35c_turbo_codec_lazy_import_parity_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 35C regression test: lazy BlackwellTurboE8Codec wiring (`--turbo-codec`, default ON) across e8_tans_ldlq & --iq-hq."""
+    import subprocess
+    import sys
+
+    # A. Fresh subprocess verifies strictly lazy import of Wave 35C/31A/29B modules + CLI default ON!
+    repo_root = Path(__file__).resolve().parents[1]
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from scripts import stream_compress_hf_model as scm; "
+                "assert 'qwen_learning.blackwell_turbo_e8_codec' not in sys.modules; "
+                "assert 'qwen_learning.optimal_transport_expert_aligner' not in sys.modules; "
+                "assert 'qwen_learning.lattice_voronoi_kl_healer' not in sys.modules; "
+                "p = scm._build_arg_parser(); "
+                "assert p.parse_args([]).turbo_codec is True; "
+                "assert p.parse_args(['--no-turbo-codec']).turbo_codec is False"
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+    src = tmp_path / "src_turbo"
+    _make_fused_3d_permuted_moe_checkpoint(src, e_cnt=8, d_model=128, h_inter=64, seed=3501)
+
+    # B. Cold `e8_tans_ldlq` + `--ot-align` via CLI: default `--turbo-codec` (ON) vs `--no-turbo-codec` (reference)
+    dst_tans_turbo = tmp_path / "dst_tans_turbo"
+    rc_tt = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_tans_turbo),
+        "--codec", "e8_tans_ldlq",
+        "--cold-e8-mode", "e8_1p6bit",
+        "--ot-align",
+        "--top-m-hero", "1",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "128",
+        "--heldout-eval-tokens", "48",
+        "--min-cold-cosine", "0.85",
+        "--min-layer-output-cosine", "0.90",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_tt == 0
+    m_tt = json.loads(capsys.readouterr().out)
+
+    dst_tans_ref = tmp_path / "dst_tans_ref"
+    rc_tr = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_tans_ref),
+        "--codec", "e8_tans_ldlq",
+        "--cold-e8-mode", "e8_1p6bit",
+        "--ot-align",
+        "--no-turbo-codec",
+        "--top-m-hero", "1",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "128",
+        "--heldout-eval-tokens", "48",
+        "--min-cold-cosine", "0.85",
+        "--min-layer-output-cosine", "0.90",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_tr == 0
+    m_tr = json.loads(capsys.readouterr().out)
+
+    assert m_tt["turbo_codec_enabled"] is True
+    assert m_tt["turbo_codec_used"] is True
+    assert len(m_tt["turbo_codec_backends"]["snap"]) >= 1
+    assert len(m_tt["turbo_codec_backends"]["tans"]) >= 1
+    assert m_tr["turbo_codec_enabled"] is False
+    assert m_tr["turbo_codec_used"] is False
+    # Exact `--resume` compatibility: toggling `--turbo-codec` never invalidates completed layer checkpoints!
+    assert m_tt["config_fingerprint"] == m_tr["config_fingerprint"]
+    assert abs(m_tt["min_layer_output_cosine"] - m_tr["min_layer_output_cosine"]) <= 0.005
+    assert abs(m_tt["blended_bits_per_weight"] - m_tr["blended_bits_per_weight"]) <= 0.05
+    assert scm.verify_compressed_checkpoint(dst_tans_turbo)["ok"] is True
+
+    # Round-trip reload & execute turbo-encoded `e8_tans_ldlq` shard through canonical decoder
+    rel_tt, _, _ = scm.load_compressed_layer_from_shard(dst_tans_turbo / "model-00001-of-00002.safetensors")
+    rel_tr, _, _ = scm.load_compressed_layer_from_shard(dst_tans_ref / "model-00001-of-00002.safetensors")
+    g_p = torch.Generator(device="cpu").manual_seed(3509)
+    x_probe = torch.randn((16, 128), generator=g_p)
+    y_tt, _ = rel_tt.forward_moe(x_probe, router=None, top_k=4)
+    y_tr, _ = rel_tr.forward_moe(x_probe, router=None, top_k=4)
+    assert torch.isfinite(y_tt).all()
+    assert _cosine_flat(y_tt, y_tr) >= 0.995
+
+    # C. `--iq-hq` (`e8_2bit` shared basis + `--ot-align` + `--voronoi-heal`) with `--turbo-codec` ON vs OFF + progress!
+    dst_iq_turbo = tmp_path / "dst_iq_turbo"
+    m_iq_t = scm.compress_hf_model_streaming(
+        src,
+        dst_iq_turbo,
+        iq_hq=True,
+        ot_align=True,
+        voronoi_heal=True,
+        voronoi_heal_passes=1,
+        turbo_codec=True,
+        top_m_hero=1,
+        top_m_warm=1,
+        cold_shared_rank=4,
+        cal_tokens=128,
+        heldout_eval_tokens=48,
+        min_cold_cosine=0.80,
+        min_layer_output_cosine=0.80,
+        device="cpu",
+        verbose=True,
+    )
+    iq_out_txt = capsys.readouterr().out
+
+    dst_iq_ref = tmp_path / "dst_iq_ref"
+    m_iq_r = scm.compress_hf_model_streaming(
+        src,
+        dst_iq_ref,
+        iq_hq=True,
+        ot_align=True,
+        voronoi_heal=True,
+        voronoi_heal_passes=1,
+        turbo_codec=False,
+        top_m_hero=1,
+        top_m_warm=1,
+        cold_shared_rank=4,
+        cal_tokens=128,
+        heldout_eval_tokens=48,
+        min_cold_cosine=0.80,
+        min_layer_output_cosine=0.80,
+        device="cpu",
+        verbose=False,
+    )
+
+    assert m_iq_t["turbo_codec_enabled"] is True
+    assert m_iq_t["turbo_codec_used"] is True
+    assert len(m_iq_t["turbo_codec_backends"]["snap"]) >= 1
+    assert m_iq_r["turbo_codec_enabled"] is False
+    assert m_iq_r["turbo_codec_used"] is False
+    assert m_iq_t["packed_bytes"] == m_iq_r["packed_bytes"]
+    assert abs(m_iq_t["min_layer_output_cosine"] - m_iq_r["min_layer_output_cosine"]) <= 0.005
+    assert scm.verify_compressed_checkpoint(dst_iq_turbo)["ok"] is True
+    assert "stage=cold_compress" in iq_out_txt and "turbo=True" in iq_out_txt, iq_out_txt

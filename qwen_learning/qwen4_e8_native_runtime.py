@@ -62,6 +62,37 @@ logger = logging.getLogger(__name__)
 
 VERSION: str = "wave21b-qwen4-e8-native-v2"
 VALID_KV_TIERS: tuple[str, ...] = ("10b", "1b", "100m", "dynamic")
+VALID_HARDWARE_PROFILES: tuple[str, ...] = ("auto", "rtx5090-max-speed", "spark-gb10-max-speed")
+HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
+    "rtx5090-max-speed": {
+        "name": "rtx5090-max-speed",
+        "arch": "sm_120a",
+        "cuda_graph": True,
+        "fp8_backbone": "auto",
+        "promote_warm_fp8": True,
+        "promote_vram_budget_gib": 26.0,
+        "moe_multi_stream": True,
+        "qsa_short_context_bypass": True,
+        "deltanet_chunk_size": 64,
+        "unified_zero_copy_ple": False,
+        "thermal_cap_c": 82.0,
+        "cuda_graph_max_kv_len": 2048,
+    },
+    "spark-gb10-max-speed": {
+        "name": "spark-gb10-max-speed",
+        "arch": "sm_121a",
+        "cuda_graph": True,
+        "fp8_backbone": "auto",
+        "promote_warm_fp8": True,
+        "promote_vram_budget_gib": 48.0,
+        "moe_multi_stream": True,
+        "qsa_short_context_bypass": True,
+        "deltanet_chunk_size": 32,
+        "unified_zero_copy_ple": True,
+        "thermal_cap_c": 75.0,
+        "cuda_graph_max_kv_len": 2048,
+    },
+}
 KV_TIER_INFO: dict[str, tuple[str, int]] = {
     "10b": ("HelixTenBillionMemoryEngine+DynamicCache", 10_000_000_000),
     "1b": ("BillionTokenKVPyramid+DynamicCache", 1_000_000_000),
@@ -110,6 +141,130 @@ _BASE3_LUT_CACHE: dict[str, Any] = {}
 _E8_256_CB_CACHE: dict[str, Any] = {}
 _SHARED_PREFILL_SCRATCH: dict[tuple[str, str, int], Any] = {}
 _SHARED_DEQUANT_SCRATCH: dict[tuple[str, int, int], Any] = {}
+_CONFORMAL_CALIBRATION_CACHE: dict[tuple[tuple[int, ...], int], tuple[Any, ...]] = {}
+_MOE_SIDE_STREAMS: dict[int, tuple[Any, Any, Any, Any, Any]] = {}
+
+
+def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dict[str, Any]:
+    """Resolve bit-optimal silicon profile (`rtx5090-max-speed` sm_120a vs `spark-gb10-max-speed` sm_121a vs CPU)."""
+    raw = str(requested or "auto").strip().lower()
+    if raw not in VALID_HARDWARE_PROFILES:
+        raise ValueError(
+            f"Unsupported hardware_profile {requested!r}; expected one of {VALID_HARDWARE_PROFILES}"
+        )
+    if raw != "auto":
+        prof = dict(HARDWARE_PROFILES[raw])
+        if device is not None and getattr(device, "type", "cpu") != "cuda":
+            prof["cuda_graph"] = False
+            prof["promote_warm_fp8"] = False
+            prof["moe_multi_stream"] = False
+        return prof
+
+    if device is None or getattr(device, "type", "cpu") != "cuda":
+        return {
+            "name": "cpu-reference",
+            "arch": "cpu",
+            "cuda_graph": False,
+            "fp8_backbone": "off",
+            "promote_warm_fp8": False,
+            "promote_vram_budget_gib": 0.0,
+            "moe_multi_stream": False,
+            "qsa_short_context_bypass": True,
+            "deltanet_chunk_size": 32,
+            "unified_zero_copy_ple": False,
+            "thermal_cap_c": 85.0,
+            "cuda_graph_max_kv_len": 2048,
+        }
+
+    torch = _get_torch()
+    if not torch.cuda.is_available():
+        return resolve_hardware_profile("auto", device=None)
+    idx = device.index if device.index is not None else 0
+    cap = torch.cuda.get_device_capability(idx)
+    total_gib = float(torch.cuda.get_device_properties(idx).total_memory) / (1024.0 ** 3)
+    if cap == (12, 1) or (total_gib >= 60.0 and os.name != "nt"):
+        prof = dict(HARDWARE_PROFILES["spark-gb10-max-speed"])
+        prof["promote_vram_budget_gib"] = round(min(48.0, total_gib * 0.65), 2)
+        return prof
+    prof = dict(HARDWARE_PROFILES["rtx5090-max-speed"])
+    prof["promote_vram_budget_gib"] = round(min(26.0, max(12.0, total_gib * 0.80)), 2)
+    return prof
+
+
+def _conformal_candidate_ks_for_topk(top_k: int) -> tuple[int, ...]:
+    """Return strictly increasing Wave 29C candidate rungs ending in `top_k`."""
+    k = int(top_k)
+    if k >= 8:
+        return (2, 4, 6, k)
+    if k in (5, 6, 7):
+        return (2, 4, k)
+    if k == 4:
+        return (1, 2, 4)
+    if k == 3:
+        return (1, 2, 3)
+    if k == 2:
+        return (1, 2)
+    return (max(1, k),)
+
+
+def _build_conformal_dynamic_topk_router(top_k: int, alpha: float) -> Any:
+    """Lazily construct & split-conformal calibrate a Wave 29C `ConformalDynamicTopKRouter`."""
+    from .conformal_adaptive_compute_router import (
+        ConformalDynamicTopKRouter,
+        DynamicTopKConfig,
+        TopKCalibrationSample,
+    )
+
+    a_val = float(alpha)
+    if not math.isfinite(a_val) or not (0.0 < a_val < 1.0):
+        raise ValueError(f"conformal_top_k_alpha must be in (0, 1), got {alpha!r}")
+    ks = _conformal_candidate_ks_for_topk(top_k)
+    k_max = ks[-1]
+    if len(ks) < 2:
+        return None
+
+    n_cal = max(400, min(2000, int(math.ceil(4.0 / a_val))))
+    cache_key = (ks, n_cal)
+    cal_samples = _CONFORMAL_CALIBRATION_CACHE.get(cache_key)
+    if cal_samples is None:
+        # Deterministic prior spanning ultra-peaked (easy) through moderate to flat (hard) distributions.
+        # A pruned rung k < k_max is marked error=True whenever dropped relative mass (1 - M_rel(k)) > 0.12.
+        samples_list: list[Any] = []
+        for idx in range(n_cal):
+            u = float(idx) / float(max(1, n_cal - 1))
+            # Exponential decay concentration lambda in [0.02 (flat/hard), 3.6 (peaked/easy)]
+            decay = 0.02 + 3.58 * (u ** 1.35)
+            logits = [-decay * float(r) for r in range(k_max)]
+            max_l = logits[0]
+            exps = [math.exp(v - max_l) for v in logits]
+            s_tot = sum(exps)
+            probs = [v / s_tot for v in exps]
+            errs: dict[int, bool] = {}
+            running = 0.0
+            for r_i, p_i in enumerate(probs, start=1):
+                running += p_i
+                if r_i in ks:
+                    errs[r_i] = False if r_i == k_max else ((1.0 - running) > 0.12)
+            samples_list.append(
+                TopKCalibrationSample(
+                    router_logits=logits,
+                    errors_by_k=errs,
+                    layer_norm=float(idx % 40) / 39.0,
+                )
+            )
+        cal_samples = tuple(samples_list)
+        _CONFORMAL_CALIBRATION_CACHE[cache_key] = cal_samples
+
+    aci_gamma = min(0.025, max(1e-4, 0.25 * a_val))
+    cfg = DynamicTopKConfig(
+        candidate_ks=ks,
+        alpha=a_val,
+        aci_gamma=aci_gamma,
+        enable_aci=True,
+    )
+    router = ConformalDynamicTopKRouter(cfg)
+    router.calibrate(cal_samples, alpha=a_val)
+    return router
 
 
 def _get_shared_prefill_scratch(name: str, rows: int, cols: int, dev: Any) -> Any:
@@ -165,7 +320,7 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
     try:
         import triton  # type: ignore[import-not-found]
         import triton.language as tl  # type: ignore[import-not-found]
-        from .blackwell_triton_kernels import _triton_e8_voronoi_snap_inline
+        from .blackwell_triton_kernels import _decode_fp4_e2m1_bits, _triton_e8_voronoi_snap_inline
     except Exception:
         return _FAST_TRITON_KERNELS
 
@@ -445,6 +600,8 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         pid_blk = tl.program_id(1).to(tl.int64)
         n64 = N.to(tl.int64)
         cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
+        if cidx < 0:
+            return
         offs = tl.arange(0, BLOCK_H)
         col_offs = pid_blk * BLOCK_H + offs.to(tl.int64)
 
@@ -493,13 +650,15 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         pid_k = tl.program_id(1).to(tl.int64)
         cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
         slot = tl.load(slot_ptr + pid_k).to(tl.int64)
-        code_base = slot * slot_stride.to(tl.int64)
         m64 = M.to(tl.int64)
-        npad64 = N_pad.to(tl.int64)
-        r64 = R.to(tl.int64)
-
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         mask_m = offs_m < M
+        if cidx < 0:
+            tl.store(y_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
+        code_base = slot * slot_stride.to(tl.int64)
+        npad64 = N_pad.to(tl.int64)
+        r64 = R.to(tl.int64)
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -593,6 +752,9 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         npad64 = N_pad.to(tl.int64)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         mask_m = offs_m < M
+        if cidx < 0:
+            tl.store(y_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -693,15 +855,17 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         pid_k = tl.program_id(1).to(tl.int64)
         cidx_g = tl.load(cidx_g_ptr + pid_k).to(tl.int64)
         cidx_u = tl.load(cidx_u_ptr + pid_k).to(tl.int64)
+        m64 = M.to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < M
+        if cidx_g < 0:
+            tl.store(h_out_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
         slot_g = tl.load(slot_g_ptr + pid_k).to(tl.int64)
         slot_u = tl.load(slot_u_ptr + pid_k).to(tl.int64)
         code_base_g = slot_g * slot_stride_g.to(tl.int64)
         code_base_u = slot_u * slot_stride_u.to(tl.int64)
-
-        m64 = M.to(tl.int64)
         npad64 = N_pad.to(tl.int64)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-        mask_m = offs_m < M
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -842,6 +1006,9 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         npad64 = N_pad.to(tl.int64)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         mask_m = offs_m < M
+        if cidx_g < 0:
+            tl.store(h_out_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -959,13 +1126,15 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         pid_k = tl.program_id(1).to(tl.int64)
         cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
         slot = tl.load(slot_ptr + pid_k).to(tl.int64)
-        code_base = slot * slot_stride.to(tl.int64)
         m64 = M.to(tl.int64)
-        bpr64 = b_per_row.to(tl.int64)
-        npad64 = N_pad.to(tl.int64)
-
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
         mask_m = offs_m < M
+        if cidx < 0:
+            tl.store(y_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
+        code_base = slot * slot_stride.to(tl.int64)
+        bpr64 = b_per_row.to(tl.int64)
+        npad64 = N_pad.to(tl.int64)
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -1064,16 +1233,18 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
         pid_k = tl.program_id(1).to(tl.int64)
         cidx_g = tl.load(cidx_g_ptr + pid_k).to(tl.int64)
         cidx_u = tl.load(cidx_u_ptr + pid_k).to(tl.int64)
+        m64 = M.to(tl.int64)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < M
+        if cidx_g < 0:
+            tl.store(h_out_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
         slot_g = tl.load(slot_g_ptr + pid_k).to(tl.int64)
         slot_u = tl.load(slot_u_ptr + pid_k).to(tl.int64)
         code_base_g = slot_g * slot_stride_g.to(tl.int64)
         code_base_u = slot_u * slot_stride_u.to(tl.int64)
-
-        m64 = M.to(tl.int64)
         bpr64 = b_per_row.to(tl.int64)
         npad64 = N_pad.to(tl.int64)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
-        mask_m = offs_m < M
         offs_v = tl.arange(0, BLOCK_V).to(tl.int64)
         offs_8 = tl.arange(0, 8)
         o8 = offs_8[None, :]
@@ -1488,6 +1659,393 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
             mask=mask_m[:, None] & mask_n[None, :],
         )
 
+    @triton.jit
+    def _triton_fp8_e4m3_gemv_kernel(
+        x_ptr,          # (M, K) bf16/fp16/fp32
+        w_fp8_ptr,      # (N, K) float8_e4m3fn contiguous
+        w_scale_ptr,    # (N,) float32 per-row scale
+        bias_ptr,       # (N,) bf16/fp32 (dummy if not HAS_BIAS)
+        y_ptr,          # (M, N) output dtype matching x
+        M,
+        N,
+        K,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Single-launch Blackwell FP8 E4M3 per-row GEMV (`M <= 8`, 1 B/weight = 2x less HBM, `tl.int64` safe!)."""
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_m = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        n64 = N + z64
+        k64 = K + z64
+
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask_n = offs_n < n64
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+
+        x_base = pid_m * k64
+        for k0 in range(0, K, BLOCK_K):
+            k_idx = (k0 + z64) + offs_k
+            mask_k = k_idx < k64
+            x_tile = tl.load(x_ptr + x_base + k_idx, mask=mask_k, other=0.0).to(tl.float32)
+            w_tile = tl.load(
+                w_fp8_ptr + offs_n[:, None] * k64 + k_idx[None, :],
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(w_tile * x_tile[None, :], axis=1)
+
+        r_sc = tl.load(w_scale_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc * r_sc
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_m * n64 + offs_n, acc, mask=mask_n)
+
+    @triton.jit
+    def _triton_batched_signed_fwht_hero_kernel(
+        x_ptr,          # (1, N) if X_SHARED else (K, N) float32
+        signs_tbl_ptr,  # (N_HERO, N) float32
+        cidx_ptr,       # (K,) int32 (< 0 = inactive slot -> skip!)
+        out_ptr,        # (K, N) float32
+        X_SHARED: tl.constexpr,
+        N: tl.constexpr,
+        LOG2_N: tl.constexpr,
+        INV_SQRT_N: tl.constexpr,
+    ):
+        """Batched K-expert Hero power-of-2 signed Pease FWHT with `< 0` zero-sync mask early-exit."""
+        pid_k = tl.program_id(0).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        n64 = N + z64
+        cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
+        if cidx < 0:
+            return
+        offs = tl.arange(0, N).to(tl.int64)
+        x_row = tl.full((), 0, dtype=tl.int64) if X_SHARED else pid_k
+        v = tl.load(x_ptr + x_row * n64 + offs).to(tl.float32)
+        s = tl.load(signs_tbl_ptr + cidx * n64 + offs).to(tl.float32)
+        v = v * s
+        for _ in tl.static_range(0, LOG2_N):
+            v2 = tl.reshape(v, (N // 2, 2))
+            a, b = tl.split(v2)
+            v = tl.reshape(tl.trans(tl.join(a + b, a - b)), (N,))
+        v = v * INV_SQRT_N
+        tl.store(out_ptr + pid_k * n64 + offs, v)
+
+    @triton.jit
+    def _triton_batched_hero_nvfp4_lorc_gemv_kernel(
+        packed_tbl_ptr,  # (N_HERO, M, N // 16) int64
+        scales_tbl_ptr,  # (N_HERO, M, N // 16) float8_e4m3fn
+        gscales_ptr,     # (N_HERO,) float32
+        lrb_tbl_ptr,     # (N_HERO, M, R) bf16/fp32
+        z_ptr,           # (K, R) float32
+        x_rot_ptr,       # (K, N) float32
+        cidx_ptr,        # (K,) int32 (< 0 = inactive slot -> store 0 & return!)
+        y_ptr,           # (K, M) float32
+        M,
+        N,
+        R,
+        BLOCK_M: tl.constexpr,
+        BLOCK_G16: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+    ):
+        """Single-launch batched K-expert Hero NVFP4 E2M1 + FP8 scale + LoRC GEMV (`tl.int64` safe, `< 0` mask!)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        m64 = M + z64
+        n64 = N + z64
+        r64 = R + z64
+        n_g16_64 = n64 // 16
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < m64
+        cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
+        if cidx < 0:
+            tl.store(y_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
+
+        p_base = cidx * (m64 * n_g16_64)
+        g_scale = tl.load(gscales_ptr + cidx).to(tl.float32)
+        offs_g = tl.arange(0, BLOCK_G16).to(tl.int64)
+        offs_16 = tl.arange(0, 16).to(tl.int64)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for g_start in range(0, N // 16, BLOCK_G16):
+            g_offs = (g_start + z64) + offs_g
+            mask_g = g_offs < n_g16_64
+            mask_2d = mask_m[:, None] & mask_g[None, :]
+
+            w64 = tl.load(
+                packed_tbl_ptr + p_base + offs_m[:, None] * n_g16_64 + g_offs[None, :],
+                mask=mask_2d,
+                other=0,
+            )
+            sc = tl.load(
+                scales_tbl_ptr + p_base + offs_m[:, None] * n_g16_64 + g_offs[None, :],
+                mask=mask_2d,
+                other=0.0,
+            ).to(tl.float32)
+
+            lo32 = (w64 & 0xFFFFFFFF).to(tl.uint32)
+            hi32 = ((w64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
+
+            x_tile = tl.load(
+                x_rot_ptr + pid_k * n64 + g_offs[:, None] * 16 + offs_16[None, :],
+                mask=mask_g[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            xe, xo = tl.split(tl.reshape(x_tile, (BLOCK_G16, 8, 2)))
+            x0246_8ace, x26ae_tmp = tl.split(tl.reshape(xe, (BLOCK_G16, 4, 2)))
+            x1357_9bdf, x37bf_tmp = tl.split(tl.reshape(xo, (BLOCK_G16, 4, 2)))
+            x08, x4c = tl.split(tl.reshape(x0246_8ace, (BLOCK_G16, 2, 2)))
+            x2a, x6e = tl.split(tl.reshape(x26ae_tmp, (BLOCK_G16, 2, 2)))
+            x19, x5d = tl.split(tl.reshape(x1357_9bdf, (BLOCK_G16, 2, 2)))
+            x3b, x7f = tl.split(tl.reshape(x37bf_tmp, (BLOCK_G16, 2, 2)))
+            x0, x8 = tl.split(x08)
+            x4, x12 = tl.split(x4c)
+            x2, x10 = tl.split(x2a)
+            x6, x14 = tl.split(x6e)
+            x1, x9 = tl.split(x19)
+            x5, x13 = tl.split(x5d)
+            x3, x11 = tl.split(x3b)
+            x7, x15 = tl.split(x7f)
+
+            grp_dot = _decode_fp4_e2m1_bits(lo32 & 0xF) * x0[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 4) & 0xF) * x1[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 8) & 0xF) * x2[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 12) & 0xF) * x3[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 16) & 0xF) * x4[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 20) & 0xF) * x5[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 24) & 0xF) * x6[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((lo32 >> 28) & 0xF) * x7[None, :]
+            grp_dot += _decode_fp4_e2m1_bits(hi32 & 0xF) * x8[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 4) & 0xF) * x9[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 8) & 0xF) * x10[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 12) & 0xF) * x11[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 16) & 0xF) * x12[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 20) & 0xF) * x13[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 24) & 0xF) * x14[None, :]
+            grp_dot += _decode_fp4_e2m1_bits((hi32 >> 28) & 0xF) * x15[None, :]
+
+            acc += tl.sum(grp_dot * sc, axis=1)
+
+        acc = acc * g_scale
+        offs_r = tl.arange(0, BLOCK_R).to(tl.int64)
+        mask_r = offs_r < r64
+        z_vec = tl.load(z_ptr + pid_k * r64 + offs_r, mask=mask_r, other=0.0).to(tl.float32)
+        lrb_base = cidx * (m64 * r64)
+        b_tile = tl.load(
+            lrb_tbl_ptr + lrb_base + offs_m[:, None] * r64 + offs_r[None, :],
+            mask=mask_m[:, None] & mask_r[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += tl.sum(b_tile * z_vec[None, :], axis=1)
+        tl.store(y_ptr + pid_k * m64 + offs_m, acc, mask=mask_m)
+
+    @triton.jit
+    def _triton_grouped_rmsnorm_kernel(
+        x_ptr,          # (N_TOK, HC, H)
+        w_ptr,          # (HC, H)
+        out_ptr,        # (N_TOK, HC, H)
+        N_TOK,
+        HC,
+        H,
+        eps,
+        ADD_ONE: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Fused grouped RMSNorm across `(N_TOK, HC)` groups for `Qwen4MoeTextGatedResidual.hc_norm`."""
+        pid = tl.program_id(0).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        hc64 = HC + z64
+        h64 = H + z64
+        g_idx = pid % hc64
+        row_base = pid * h64
+        w_base = g_idx * h64
+        offs_h = tl.arange(0, BLOCK_H).to(tl.int64)
+        mask_h = offs_h < h64
+        x_val = tl.load(x_ptr + row_base + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        w_val = tl.load(w_ptr + w_base + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        if ADD_ONE:
+            w_val = w_val + 1.0
+        var = tl.sum(x_val * x_val, axis=0) / (h64.to(tl.float32))
+        rstd = tl.rsqrt(var + eps)
+        tl.store(out_ptr + row_base + offs_h, (x_val * rstd) * w_val, mask=mask_h)
+
+    @triton.jit
+    def _triton_gated_mix_mean_kernel(
+        mix_logits_ptr,   # (N_TOK, HC, H)
+        normed_ptr,       # (N_TOK, HC, H)
+        out_ptr,          # (N_TOK, H)
+        N_TOK,
+        HC: tl.constexpr,
+        H,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Fused `mean_g(sigmoid(mix_logits[:, g, :]) * normed[:, g, :])` for `Qwen4MoeTextGatedResidual`."""
+        pid_h = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        h64 = H + z64
+        offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H).to(tl.int64)
+        mask_h = offs_h < h64
+        tok_base = pid_t * (HC * h64)
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for g in tl.static_range(0, HC):
+            off_g = tok_base + (g + z64) * h64 + offs_h
+            ml = tl.load(mix_logits_ptr + off_g, mask=mask_h, other=0.0).to(tl.float32)
+            nv = tl.load(normed_ptr + off_g, mask=mask_h, other=0.0).to(tl.float32)
+            acc += tl.sigmoid(ml) * nv
+        inv_hc = 1.0 / float(HC)
+        tl.store(out_ptr + pid_t * h64 + offs_h, acc * inv_hc, mask=mask_h)
+
+    @triton.jit
+    def _triton_fused_batched_fp8_gate_up_silu_kernel(
+        gate_fp8_ptr,    # (N_EXP, M, K) float8_e4m3fn contiguous
+        up_fp8_ptr,      # (N_EXP, M, K) float8_e4m3fn contiguous
+        rscales_g_ptr,   # (N_EXP, M) float32
+        rscales_u_ptr,   # (N_EXP, M) float32
+        x_ptr,           # (1, K) if X_SHARED else (K_EXP, K) bf16/fp32
+        cidx_g_ptr,      # (K_EXP,) int32 (< 0 = inactive slot -> store 0 & return!)
+        cidx_u_ptr,      # (K_EXP,) int32
+        h_out_ptr,       # (K_EXP, M) float32
+        M,
+        K,
+        X_SHARED: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Single-launch fused Blackwell FP8 E4M3 batched `SiLU(gate@x) * (up@x)` (0 FWHT, 0 Voronoi, `< 0` mask!)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        m64 = M + z64
+        k64 = K + z64
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < m64
+        cidx_g = tl.load(cidx_g_ptr + pid_k).to(tl.int64)
+        cidx_u = tl.load(cidx_u_ptr + pid_k).to(tl.int64)
+        if cidx_g < 0:
+            tl.store(h_out_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
+
+        mk64 = m64 * k64
+        base_g = cidx_g * mk64
+        base_u = cidx_u * mk64
+        x_row = tl.full((), 0, dtype=tl.int64) if X_SHARED else pid_k
+        x_base = x_row * k64
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        acc_g = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            k_idx = (k0 + z64) + offs_k
+            mask_k = k_idx < k64
+            mk_mask = mask_m[:, None] & mask_k[None, :]
+            x_tile = tl.load(x_ptr + x_base + k_idx, mask=mask_k, other=0.0).to(tl.float32)
+            row_col = offs_m[:, None] * k64 + k_idx[None, :]
+            wg = tl.load(gate_fp8_ptr + base_g + row_col, mask=mk_mask, other=0.0).to(tl.float32)
+            wu = tl.load(up_fp8_ptr + base_u + row_col, mask=mk_mask, other=0.0).to(tl.float32)
+            acc_g += tl.sum(wg * x_tile[None, :], axis=1)
+            acc_u += tl.sum(wu * x_tile[None, :], axis=1)
+
+        rs_g = tl.load(rscales_g_ptr + cidx_g * m64 + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        rs_u = tl.load(rscales_u_ptr + cidx_u * m64 + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        acc_g = acc_g * rs_g
+        acc_u = acc_u * rs_u
+        h_act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        tl.store(h_out_ptr + pid_k * m64 + offs_m, h_act, mask=mask_m)
+
+    @triton.jit
+    def _triton_batched_fp8_gemv_kernel(
+        w_fp8_ptr,       # (N_EXP, M, K) float8_e4m3fn contiguous
+        rscales_ptr,     # (N_EXP, M) float32
+        x_ptr,           # (1, K) if X_SHARED else (K_EXP, K) bf16/fp32
+        cidx_ptr,        # (K_EXP,) int32 (< 0 = inactive slot -> store 0 & return!)
+        y_ptr,           # (K_EXP, M) float32
+        M,
+        K,
+        X_SHARED: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Single-launch batched K-expert FP8 E4M3 GEMV (`down_proj`, `< 0` zero-sync sentinel, `tl.int64` safe!)."""
+        pid_m = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        m64 = M + z64
+        k64 = K + z64
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
+        mask_m = offs_m < m64
+        cidx = tl.load(cidx_ptr + pid_k).to(tl.int64)
+        if cidx < 0:
+            tl.store(y_ptr + pid_k * m64 + offs_m, tl.zeros((BLOCK_M,), dtype=tl.float32), mask=mask_m)
+            return
+
+        w_base = cidx * (m64 * k64)
+        x_row = tl.full((), 0, dtype=tl.int64) if X_SHARED else pid_k
+        x_base = x_row * k64
+        offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
+        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            k_idx = (k0 + z64) + offs_k
+            mask_k = k_idx < k64
+            x_tile = tl.load(x_ptr + x_base + k_idx, mask=mask_k, other=0.0).to(tl.float32)
+            w_tile = tl.load(
+                w_fp8_ptr + w_base + offs_m[:, None] * k64 + k_idx[None, :],
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(w_tile * x_tile[None, :], axis=1)
+
+        r_sc = tl.load(rscales_ptr + cidx * m64 + offs_m, mask=mask_m, other=0.0).to(tl.float32)
+        tl.store(y_ptr + pid_k * m64 + offs_m, acc * r_sc, mask=mask_m)
+
+    @triton.jit
+    def _triton_causal_conv1d_dilated_step_kernel(
+        x_ptr,      # (1, C) contiguous
+        state_ptr,  # (1, C, STATE_LEN) contiguous, updated in-place!
+        w_ptr,      # (C, K_SZ) contiguous
+        out_ptr,    # (1, C) contiguous
+        C,
+        K_SZ: tl.constexpr,
+        DILATION: tl.constexpr,
+        STATE_LEN: tl.constexpr,
+        APPLY_SILU: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused single-token dilated causal depthwise conv1d + SiLU + in-place state shift (`tl.int64` safe!)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        z64 = tl.zeros((), dtype=tl.int64)
+        c64 = C + z64
+        offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        mask_c = offs_c < c64
+
+        x_cur = tl.load(x_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
+        w_base = offs_c * K_SZ
+        s_base = offs_c * STATE_LEN
+
+        w_last = tl.load(w_ptr + w_base + (K_SZ - 1), mask=mask_c, other=0.0).to(tl.float32)
+        acc = x_cur * w_last
+        for j in tl.static_range(0, K_SZ - 1):
+            st_j = tl.load(state_ptr + s_base + j * DILATION, mask=mask_c, other=0.0).to(tl.float32)
+            w_j = tl.load(w_ptr + w_base + j, mask=mask_c, other=0.0).to(tl.float32)
+            acc += st_j * w_j
+
+        if APPLY_SILU:
+            acc = acc * tl.sigmoid(acc)
+        tl.store(out_ptr + offs_c, acc, mask=mask_c)
+
+        for s_i in tl.static_range(0, STATE_LEN - 1):
+            nxt_v = tl.load(state_ptr + s_base + (s_i + 1), mask=mask_c, other=0.0)
+            tl.store(state_ptr + s_base + s_i, nxt_v, mask=mask_c)
+        tl.store(state_ptr + s_base + (STATE_LEN - 1), x_cur, mask=mask_c)
+
     _FAST_TRITON_KERNELS["e8_1p6bit_vec_gemv"] = _triton_fast_vec_e8_1p6bit_gemv_kernel
     _FAST_TRITON_KERNELS["e8_2bit_vec_gemv"] = _triton_fast_vec_e8_2bit_gemv_kernel
     _FAST_TRITON_KERNELS["batched_blocked_fwht"] = _triton_batched_blocked_fwht_kernel
@@ -1510,6 +2068,14 @@ def _build_fast_triton_kernels() -> dict[str, Any]:
     _FAST_TRITON_KERNELS["batched_tans_decode_to_pool"] = _triton_batched_tans_decode_to_pool_kernel
     _FAST_TRITON_KERNELS["dequant_e8_1p6bit"] = _triton_dequant_e8_1p6bit_kernel
     _FAST_TRITON_KERNELS["dequant_e8_2bit"] = _triton_dequant_e8_2bit_kernel
+    _FAST_TRITON_KERNELS["fp8_e4m3_gemv"] = _triton_fp8_e4m3_gemv_kernel
+    _FAST_TRITON_KERNELS["batched_signed_fwht_hero"] = _triton_batched_signed_fwht_hero_kernel
+    _FAST_TRITON_KERNELS["batched_hero_nvfp4_gemv"] = _triton_batched_hero_nvfp4_lorc_gemv_kernel
+    _FAST_TRITON_KERNELS["grouped_rmsnorm"] = _triton_grouped_rmsnorm_kernel
+    _FAST_TRITON_KERNELS["gated_mix_mean"] = _triton_gated_mix_mean_kernel
+    _FAST_TRITON_KERNELS["fused_batched_fp8_gate_up_silu"] = _triton_fused_batched_fp8_gate_up_silu_kernel
+    _FAST_TRITON_KERNELS["batched_fp8_gemv"] = _triton_batched_fp8_gemv_kernel
+    _FAST_TRITON_KERNELS["causal_conv1d_dilated_step"] = _triton_causal_conv1d_dilated_step_kernel
     return _FAST_TRITON_KERNELS
 
 
@@ -2229,9 +2795,10 @@ class _ColdBatchedPool:
     tans_num_chunks: int = 0
     tans_max_steps: int = 0
     batched_tans_ready: bool = False
+    predecoded_static: bool = False
 
     def clear(self) -> None:
-        if not self.tans_streams:
+        if self.predecoded_static or not self.tans_streams:
             return
         self.lru_slots.clear()
         self.pool_u8 = None
@@ -2319,6 +2886,28 @@ class _Qwen4PrefixCacheExtras:
 
 
 @dataclass
+class _HeroBatchedTable:
+    """Stacked zero-copy GPU tables enabling 1-launch batched multi-expert Hero NVFP4+SVD GEMV."""
+
+    eid_to_cidx: dict[int, int]
+    packed_tbl: Any         # (N_hero, M, N // 16) int64
+    scales_tbl: Any         # (N_hero, M, N // 16) float8_e4m3fn
+    signs_tbl: Any          # (N_hero, N) float32
+    lra_tbl: Any            # (N_hero, R, N) bf16/fp32
+    lrb_tbl: Any            # (N_hero, M, R) bf16/fp32
+    gscales_tbl: Any        # (N_hero,) float32
+    m: int
+    n: int
+    r_rank: int
+    block_m: int
+    block_g16: int
+    block_r: int
+    log2_n: int
+    inv_sqrt_n: float
+    grid_m: int
+
+
+@dataclass
 class _WarmBatchedTable:
     """Stacked zero-copy GPU tables enabling 1-launch batched multi-expert Warm E8-2bit GEMV."""
 
@@ -2342,6 +2931,41 @@ class _WarmBatchedTable:
     block_r: int
     grid_m: int
     shifts_cpu: tuple[float, ...] = ()
+
+
+@dataclass
+class _WarmFP8BatchedTable:
+    """Hardware-native Blackwell FP8 E4M3 promoted Warm expert table (0 FWHT, 0 Voronoi ALU, cos > 0.9995!)."""
+
+    eid_to_cidx: dict[int, int]
+    w_fp8_tbl: Any          # (N_warm, M, K) float8_e4m3fn contiguous
+    rscales_tbl: Any        # (N_warm, M) float32 contiguous
+    m: int
+    k: int
+    block_m: int
+    grid_m: int
+
+
+@dataclass
+class _StaticCUDAGraphState:
+    """Fixed-address GPU state shared by DeltaNet, Full-Attn static KV, and PLE inside `torch.cuda.CUDAGraph`."""
+
+    max_kv_len: int
+    input_ids: Any          # (1, 1) int64
+    pos_ids: Any            # (3, 1, 1) int64
+    pos_idx: Any            # (1,) int64
+    kv_arange: Any          # (max_kv_len,) int64
+    attn_mask_buf: Any      # (1, 1, 1, max_kv_len) bool updated inside graph!
+    k_bufs: dict[int, Any]  # layer_idx -> (1, H_kv, max_kv_len, D) compute_dtype
+    v_bufs: dict[int, Any]  # layer_idx -> (1, H_kv, max_kv_len, D) compute_dtype
+    dn_conv_bufs: dict[int, Any]  # layer_idx -> (1, C, 4) compute_dtype
+    dn_rec_bufs: dict[int, Any]   # layer_idx -> (1, H_v, D_v, D_k) float32 (Wave 22A layout!)
+    ple_emb_bufs: dict[int, Any]  # layer_idx -> (1, 1, ple_embed_dim) compute_dtype
+    ple_conv_bufs: dict[int, Any] # layer_idx -> (1, C_ple, 4) compute_dtype
+    ple_conv_orig_lens: dict[int, int]
+    out_logits: Any         # (vocab_size,) float32
+    active: bool = False
+    first_attn_layer: int = -1
 
 
 @dataclass
@@ -2517,6 +3141,10 @@ def _build_nn_classes() -> dict[str, type]:
             cold_decode_cache_slots: int = 192,
             use_fused_gate_up_silu: bool = True,
             use_zero_sync_dispatch: bool = True,
+            conformal_top_k_alpha: float | None = None,
+            num_layers: int = 40,
+            promote_warm_fp8: bool = False,
+            use_moe_multi_stream: bool = True,
         ) -> None:
             super().__init__()
             dev = _resolve_device(device) if device is not None else torch.device("cpu")
@@ -2530,6 +3158,8 @@ def _build_nn_classes() -> dict[str, type]:
             self.force_torch = bool(dev.type != "cuda") if force_torch is None else bool(force_torch)
             self.use_fused_gate_up_silu: bool = bool(use_fused_gate_up_silu)
             self.use_zero_sync_dispatch: bool = bool(use_zero_sync_dispatch)
+            self.promote_warm_fp8: bool = bool(promote_warm_fp8)
+            self.use_moe_multi_stream: bool = bool(use_moe_multi_stream and dev.type == "cuda")
             self._use_triton_tans = bool(dev.type == "cuda" and not self.force_torch and _get_triton_available())
             self._use_fast_native_triton = bool(
                 self._use_triton_tans and get_triton_backend_mode() == "native"
@@ -2619,10 +3249,28 @@ def _build_nn_classes() -> dict[str, type]:
             self._btk_signed_fwht: Any = None
             self._btk_nvfp4_gemv: Any = None
             self._hero_fast: dict[tuple[str, int], tuple[Any, ...]] = {}
+            self._hero_batched: dict[str, _HeroBatchedTable] = {}
             self._warm_fast: dict[tuple[str, int], tuple[Any, ...]] = {}
             self._warm_batched: dict[str, _WarmBatchedTable] = {}
+            self._warm_fp8_batched: dict[str, _WarmFP8BatchedTable] = {}
             self._scratch_bufs: dict[tuple[str, int], Any] = {}
             self._batch_scratch_bufs: dict[tuple[str, int, int], Any] = {}
+
+            # Zero-Sync Mixed-Tier GPU LUT (`int32[num_experts]`, `#38/#39`: 0 D2H `.tolist()` syncs on Hero+Warm+Cold!)
+            self._mixed_tier_zero_sync_ready: bool = False
+            self._mixed_tier_lut: Any = None
+            self._mixed_hero_cidx_up: Any = None
+            self._mixed_hero_cidx_gt: Any = None
+            self._mixed_hero_cidx_dn: Any = None
+            self._mixed_warm_cidx_up: Any = None
+            self._mixed_warm_cidx_gt: Any = None
+            self._mixed_warm_cidx_dn: Any = None
+            self._mixed_cold_cidx_up: Any = None
+            self._mixed_cold_cidx_gt: Any = None
+            self._mixed_cold_cidx_dn: Any = None
+            self._mixed_has_hero: bool = False
+            self._mixed_has_warm: bool = False
+            self._mixed_has_cold: bool = False
 
             # Wave 24B: Wave 23A Fused Gate+Up+SiLU & Zero-Sync MoE Router Dispatch state
             self._zero_sync_dispatcher: Any = None
@@ -2646,6 +3294,7 @@ def _build_nn_classes() -> dict[str, type]:
             self.dispatch_stats: dict[str, int] = {
                 "hero_nvfp4_svd": 0,
                 "warm_e8": 0,
+                "warm_fp8": 0,
                 "warm_nvfp4_svd": 0,
                 "cold_tans_e8_gpu_decode": 0,
                 "cold_tans_batched_launches": 0,
@@ -2658,6 +3307,7 @@ def _build_nn_classes() -> dict[str, type]:
                 "fused_gate_up_silu_calls": 0,
                 "fused_gate_up_silu_experts": 0,
                 "zero_sync_dispatch_calls": 0,
+                "mixed_tier_zero_sync_calls": 0,
                 "gate_up_fwht_calls": 0,
                 "fwht_calls": 0,
                 "fwht_calls_saved": 0,
@@ -2667,10 +3317,141 @@ def _build_nn_classes() -> dict[str, type]:
                 "prefill_triton_batched_warm_pairs": 0,
                 "prefill_triton_batched_cold_pairs": 0,
                 "prefill_triton_dequant_gemm": 0,
+                "conformal_tokens_routed": 0,
+                "conformal_active_k_sum": 0,
+                "conformal_max_k_sum": 0,
+                "conformal_experts_pruned": 0,
             }
+
+            # Wave 29C: Optional Live Conformal Dynamic Top-K MoE Routing (lazy; 0 overhead when None)
+            self._conformal_num_layers: int = max(1, int(num_layers))
+            self._conformal_layer_norm: float = float(self.layer_idx) / float(max(1, self._conformal_num_layers - 1))
+            self.conformal_top_k_alpha: float | None = None
+            self._conformal_routers: dict[int, Any] = {}
+            self._conformal_totals: dict[str, int] = {
+                "tokens_routed": 0,
+                "active_k_sum": 0,
+                "max_k_sum": 0,
+                "experts_pruned": 0,
+            }
+            if conformal_top_k_alpha is not None:
+                self.set_conformal_top_k_alpha(conformal_top_k_alpha)
 
             if self.use_fused_gate_up_silu or self.use_zero_sync_dispatch:
                 self._init_wave23a_fast_paths(dev)
+
+        def set_conformal_top_k_alpha(self, alpha: float | None) -> None:
+            """Enable or disable Wave 29C Conformal Dynamic Top-K MoE pruning on this expert layer."""
+            if alpha is None:
+                self.conformal_top_k_alpha = None
+                self._conformal_routers.clear()
+                return
+            a_val = float(alpha)
+            if not math.isfinite(a_val) or not (0.0 < a_val < 1.0):
+                raise ValueError(f"conformal_top_k_alpha must be in (0, 1), got {alpha!r}")
+            self.conformal_top_k_alpha = a_val
+            self._conformal_routers.clear()
+            # Pre-calibrate the standard top_k=8 router lazily only when enabled.
+            default_k = min(8, max(2, int(self.num_experts))) if self.num_experts >= 2 else 2
+            r8 = _build_conformal_dynamic_topk_router(default_k, a_val)
+            if r8 is not None:
+                self._conformal_routers[default_k] = r8
+
+        def _get_conformal_router(self, top_k: int) -> Any:
+            if self.conformal_top_k_alpha is None or int(top_k) < 2:
+                return None
+            k_i = int(top_k)
+            router = self._conformal_routers.get(k_i)
+            if router is None:
+                router = _build_conformal_dynamic_topk_router(k_i, self.conformal_top_k_alpha)
+                if router is not None:
+                    self._conformal_routers[k_i] = router
+            return router
+
+        def _route_conformal_single(
+            self,
+            eids_row: Sequence[int],
+            ws_row: Sequence[float],
+        ) -> tuple[list[int], list[float]]:
+            """Apply Wave 29C Conformal Dynamic Top-K pruning + exact weight renormalization to one token."""
+            top_k = len(eids_row)
+            router = self._get_conformal_router(top_k)
+            if router is None:
+                return [int(e) for e in eids_row], [float(w) for w in ws_row]
+
+            pseudo_logits = [math.log(max(float(w), 1e-9)) for w in ws_row]
+            dec = router.route(pseudo_logits, layer_norm=self._conformal_layer_norm)
+            k_sel = int(dec.selected_k)
+            # Online ACI feedback: treat excessive tail perturbation as a potential disagreement signal.
+            err_signal = bool(k_sel < top_k and float(dec.weight_l1_bound) > 0.30)
+            router.observe_feedback(dec, full_reference_disagreed=err_signal, update_predictor=False)
+
+            pruned = top_k - k_sel
+            self.dispatch_stats["conformal_tokens_routed"] += 1
+            self.dispatch_stats["conformal_active_k_sum"] += k_sel
+            self.dispatch_stats["conformal_max_k_sum"] += top_k
+            self.dispatch_stats["conformal_experts_pruned"] += pruned
+            self._conformal_totals["tokens_routed"] += 1
+            self._conformal_totals["active_k_sum"] += k_sel
+            self._conformal_totals["max_k_sum"] += top_k
+            self._conformal_totals["experts_pruned"] += pruned
+
+            out_eids: list[int] = [-1] * top_k
+            out_ws: list[float] = [0.0] * top_k
+            for out_pos, (loc_i, renorm_w) in enumerate(zip(dec.expert_indices, dec.renormalized_weights)):
+                out_eids[out_pos] = int(eids_row[int(loc_i)])
+                out_ws[out_pos] = float(renorm_w)
+            return out_eids, out_ws
+
+        def _apply_conformal_topk_batch(self, idx_2d: Any, w_2d: Any) -> tuple[Any, Any]:
+            """Apply Wave 29C Conformal Dynamic Top-K pruning to a multi-token `(N, top_k)` batch."""
+            n_tok = int(idx_2d.shape[0])
+            top_k = int(idx_2d.shape[1])
+            if self.conformal_top_k_alpha is None or top_k < 2 or n_tok <= 0:
+                return idx_2d, w_2d
+            eids_rows = idx_2d.detach().to("cpu").tolist()
+            ws_rows = w_2d.detach().to("cpu", dtype=torch.float32).tolist()
+            new_eids: list[list[int]] = []
+            new_ws: list[list[float]] = []
+            for r_i in range(n_tok):
+                pe, pw = self._route_conformal_single(eids_rows[r_i], ws_rows[r_i])
+                new_eids.append(pe)
+                new_ws.append(pw)
+            return (
+                torch.tensor(new_eids, dtype=idx_2d.dtype, device=idx_2d.device),
+                torch.tensor(new_ws, dtype=torch.float32, device=w_2d.device),
+            )
+
+        def conformal_routing_telemetry(self) -> dict[str, Any]:
+            """Return Wave 29C Conformal Dynamic Top-K MoE telemetry for this expert layer."""
+            enabled = self.conformal_top_k_alpha is not None
+            toks = int(self._conformal_totals["tokens_routed"])
+            act_k = int(self._conformal_totals["active_k_sum"])
+            max_k = int(self._conformal_totals["max_k_sum"])
+            pruned = int(self._conformal_totals["experts_pruned"])
+            mean_k = round(float(act_k) / float(toks), 4) if toks > 0 else 0.0
+            saved_pct = round(100.0 * float(pruned) / float(max_k), 2) if max_k > 0 else 0.0
+            aci_steps = 0
+            aci_alpha_vals: list[float] = []
+            for rtr in self._conformal_routers.values():
+                if rtr is not None and hasattr(rtr, "aci"):
+                    aci_steps += int(rtr.aci.steps)
+                    aci_alpha_vals.append(float(rtr.aci.alpha_current))
+            aci_alpha_live = (
+                round(sum(aci_alpha_vals) / float(len(aci_alpha_vals)), 6)
+                if aci_alpha_vals
+                else (float(self.conformal_top_k_alpha) if enabled else 0.0)
+            )
+            return {
+                "enabled": enabled,
+                "alpha": float(self.conformal_top_k_alpha) if enabled else None,
+                "tokens_routed": toks,
+                "mean_active_k": mean_k,
+                "expert_calls_saved_pct": saved_pct,
+                "experts_pruned": pruned,
+                "aci_steps": aci_steps,
+                "aci_alpha_live": aci_alpha_live,
+            }
 
         def _init_fast_triton_tables(self, dev: Any) -> None:
             """Precompute fused `eff_signs = signs / col_scales`, FP32 cores, and int64 NVFP4 views ONCE."""
@@ -2723,7 +3504,7 @@ def _build_nn_classes() -> dict[str, type]:
                     lrb_c = lr_b.contiguous()
                     r_rank = int(lra_c.shape[0])
                     block_r = 1 << max(4, (r_rank - 1).bit_length())
-                    block_m = 4 if m <= 12288 else 8
+                    block_m = 16 if m <= 4096 else 32
                     n_g16 = n // 16
                     block_g16 = 16 if n_g16 <= 32 else (32 if n_g16 <= 128 else 64)
                     log2_n = int(round(math.log2(n)))
@@ -2775,7 +3556,7 @@ def _build_nn_classes() -> dict[str, type]:
                     n_blks = n_pad // blk
                     log2_b = int(round(math.log2(blk)))
                     inv_sqrt_b = 1.0 / math.sqrt(float(blk))
-                    block_m = 4
+                    block_m = 16 if m <= 4096 else 32
                     self._warm_fast[(tag, eid)] = (
                         codes_c, rscales_c, eff_signs, u_t, v_t, has_tower,
                         m, n_pad, b_per_row, r_rank, float(pkg.shift_val),
@@ -2837,7 +3618,7 @@ def _build_nn_classes() -> dict[str, type]:
                     n_blks = n_pad // blk
                     log2_b = int(round(math.log2(blk)))
                     inv_sqrt_b = 1.0 / math.sqrt(float(blk))
-                    block_m = 4
+                    block_m = 16 if m <= 4096 else 32
                     cold_modes_seen.add(mode_s)
                     grp.fast_meta[eid] = (
                         src_payload, rscales_c, eff_signs, core_f32, u_c,
@@ -2921,6 +3702,7 @@ def _build_nn_classes() -> dict[str, type]:
                                 pool_u8=static_slab,
                                 lru_slots=lru_pre,
                                 next_free_slot=len(eids_sorted),
+                                predecoded_static=True,
                             )
                         else:
                             tstreams = {e: grp.fast_meta[e][0] for e in eids_sorted}
@@ -2995,42 +3777,117 @@ def _build_nn_classes() -> dict[str, type]:
                                         st_e.lane_sym_counts_i32 = t_all_cnts[i]
                                         st_e.chunk_out_offs_i64 = t_all_coffs[i]
                                     t_batched_ok = True
-                            grp.batched_pool = _ColdBatchedPool(
-                                eid_to_cidx=eid_to_ci,
-                                tans_streams=tstreams,
-                                eff_signs_tbl=eff_tbl,
-                                rscales_tbl=rsc_tbl,
-                                cores_tbl=cor_tbl,
-                                shifts_tbl=shf_tbl,
-                                u_shared=u_c,
-                                m=m0[5],
-                                n_pad=m0[6],
-                                b_per_row=m0[7],
-                                r_rank=m0[8],
-                                blk=m0[10],
-                                n_blks=m0[11],
-                                log2_b=m0[12],
-                                inv_sqrt_b=m0[13],
-                                block_m=m0[14],
-                                block_r=m0[15],
-                                grid_m=m0[16],
-                                num_bytes=slot_elems0,
-                                max_slots=cap_per_proj,
-                                device=dev,
-                                e8_mode=pool_mode,
-                                shifts_cpu=shf_cpu,
-                                tans_all_tables=t_all_tbl,
-                                tans_all_bitstreams=t_all_bs,
-                                tans_bs_word_offs=t_bs_offs,
-                                tans_all_init_states=t_all_init,
-                                tans_all_lane_bit_offs=t_all_boffs,
-                                tans_all_lane_sym_counts=t_all_cnts,
-                                tans_all_chunk_out_offs=t_all_coffs,
-                                tans_table_size=t_tbl_sz,
-                                tans_num_chunks=t_n_chunks,
-                                tans_max_steps=t_max_st,
-                                batched_tans_ready=t_batched_ok,
-                            )
+
+                            # Full-residency load-time pre-decode (`#38/#39`): decode ALL Cold experts ONCE into a
+                            # fixed contiguous `(N_cold, slot_elems0)` GPU slab (identity `slot == cidx`) and IMMEDIATELY
+                            # drop `tans_all_*` + `tans_streams` -> reclaims ~5.04 GiB VRAM, 0 doubling reallocs, 0 runtime tANS!
+                            if cap_per_proj >= len(eids_sorted) and len(eids_sorted) >= 1:
+                                n_c = len(eids_sorted)
+                                slab_dt = torch.uint16 if pool_mode == "e8_2bit" else torch.uint8
+                                static_slab = torch.empty((n_c, slot_elems0), dtype=slab_dt, device=dev)
+                                if t_batched_ok and self._use_triton_tans:
+                                    id_i32 = torch.arange(n_c, dtype=torch.int32, device=dev)
+                                    slab_bytes = static_slab.view(torch.uint8) if slab_dt != torch.uint8 else static_slab
+                                    self._fast_kernels["batched_tans_decode_to_pool"][(n_c * t_n_chunks,)](
+                                        t_all_tbl,
+                                        t_all_bs,
+                                        t_bs_offs,
+                                        t_all_init,
+                                        t_all_boffs,
+                                        t_all_cnts,
+                                        t_all_coffs,
+                                        id_i32,
+                                        id_i32,
+                                        slab_bytes,
+                                        int(slab_bytes.shape[1]),
+                                        t_n_chunks,
+                                        t_max_st,
+                                        TABLE_SIZE=t_tbl_sz,
+                                        NUM_LANES=32,
+                                        num_warps=1,
+                                    )
+                                else:
+                                    dec_bk = "triton" if self._use_triton_tans else "auto"
+                                    for i, e in enumerate(eids_sorted):
+                                        dec_c = tans_decode_e8_codes(tstreams[e], backend=dec_bk)
+                                        if pool_mode == "e8_2bit" and dec_c.dtype == torch.uint8:
+                                            dec_c = dec_c.contiguous().view(torch.uint16)
+                                        static_slab[i].copy_(dec_c.reshape(-1).to(dtype=slab_dt))
+                                # Release ALL duplicate GPU tANS bitstreams & tables immediately (-5.04 GiB VRAM)!
+                                for i, e in enumerate(eids_sorted):
+                                    pe_e = grp.experts[e]
+                                    pe_e.residual_tans_e8 = dataclasses.replace(pe_e.residual_tans_e8, tans_stream=None)
+                                    old_fm = grp.fast_meta[e]
+                                    grp.fast_meta[e] = (None, *old_fm[1:])
+                                tstreams.clear()
+                                del t_all_tbl, t_all_bs, t_bs_offs, t_all_init, t_all_boffs, t_all_cnts, t_all_coffs
+                                lru_pre = OrderedDict((e, i) for i, e in enumerate(eids_sorted))
+                                grp.batched_pool = _ColdBatchedPool(
+                                    eid_to_cidx=eid_to_ci,
+                                    tans_streams={},
+                                    eff_signs_tbl=eff_tbl,
+                                    rscales_tbl=rsc_tbl,
+                                    cores_tbl=cor_tbl,
+                                    shifts_tbl=shf_tbl,
+                                    u_shared=u_c,
+                                    m=m0[5],
+                                    n_pad=m0[6],
+                                    b_per_row=m0[7],
+                                    r_rank=m0[8],
+                                    blk=m0[10],
+                                    n_blks=m0[11],
+                                    log2_b=m0[12],
+                                    inv_sqrt_b=m0[13],
+                                    block_m=m0[14],
+                                    block_r=m0[15],
+                                    grid_m=m0[16],
+                                    num_bytes=slot_elems0,
+                                    max_slots=n_c,
+                                    device=dev,
+                                    e8_mode=pool_mode,
+                                    shifts_cpu=shf_cpu,
+                                    pool_u8=static_slab,
+                                    lru_slots=lru_pre,
+                                    next_free_slot=n_c,
+                                    predecoded_static=True,
+                                )
+                            else:
+                                grp.batched_pool = _ColdBatchedPool(
+                                    eid_to_cidx=eid_to_ci,
+                                    tans_streams=tstreams,
+                                    eff_signs_tbl=eff_tbl,
+                                    rscales_tbl=rsc_tbl,
+                                    cores_tbl=cor_tbl,
+                                    shifts_tbl=shf_tbl,
+                                    u_shared=u_c,
+                                    m=m0[5],
+                                    n_pad=m0[6],
+                                    b_per_row=m0[7],
+                                    r_rank=m0[8],
+                                    blk=m0[10],
+                                    n_blks=m0[11],
+                                    log2_b=m0[12],
+                                    inv_sqrt_b=m0[13],
+                                    block_m=m0[14],
+                                    block_r=m0[15],
+                                    grid_m=m0[16],
+                                    num_bytes=slot_elems0,
+                                    max_slots=cap_per_proj,
+                                    device=dev,
+                                    e8_mode=pool_mode,
+                                    shifts_cpu=shf_cpu,
+                                    tans_all_tables=t_all_tbl,
+                                    tans_all_bitstreams=t_all_bs,
+                                    tans_bs_word_offs=t_bs_offs,
+                                    tans_all_init_states=t_all_init,
+                                    tans_all_lane_bit_offs=t_all_boffs,
+                                    tans_all_lane_sym_counts=t_all_cnts,
+                                    tans_all_chunk_out_offs=t_all_coffs,
+                                    tans_table_size=t_tbl_sz,
+                                    tans_num_chunks=t_n_chunks,
+                                    tans_max_steps=t_max_st,
+                                    batched_tans_ready=t_batched_ok,
+                                )
                         # Point fast_meta entries to zero-copy views so we never hold duplicate GPU tensors!
                         for i, e in enumerate(eids_sorted):
                             old = grp.fast_meta[e]
@@ -3118,9 +3975,112 @@ def _build_nn_classes() -> dict[str, type]:
                         shifts_cpu=shf_cpu_w,
                     )
 
-            wb_up = self._warm_batched.get("up")
-            wb_gt = self._warm_batched.get("gate")
-            wb_dn = self._warm_batched.get("down")
+            # Build 1-launch zero-copy batched multi-expert Hero NVFP4+SVD tables (pads mixed SVD ranks R -> max_r!)
+            if (
+                "batched_signed_fwht_hero" in self._fast_kernels
+                and "batched_hero_nvfp4_gemv" in self._fast_kernels
+            ):
+                for tag, bank in (("up", self.hero_up), ("gate", self.hero_gate), ("down", self.hero_down)):
+                    h_eids = sorted(e for e in bank.keys() if (tag, e) in self._hero_fast)
+                    if len(h_eids) < 1:
+                        continue
+                    h0 = self._hero_fast[(tag, h_eids[0])]
+                    # Check shape/kernel geometry ONLY on (m, n, block_m, block_g16, log2_n) — allow mixed SVD ranks!
+                    geom_h = (h0[6], h0[7], h0[9], h0[10], h0[13])
+                    if not all(
+                        (
+                            self._hero_fast[(tag, e)][6],
+                            self._hero_fast[(tag, e)][7],
+                            self._hero_fast[(tag, e)][9],
+                            self._hero_fast[(tag, e)][10],
+                            self._hero_fast[(tag, e)][13],
+                        )
+                        == geom_h
+                        for e in h_eids
+                    ):
+                        continue
+                    m_h = int(h0[6])
+                    n_h = int(h0[7])
+                    max_r = max(int(self._hero_fast[(tag, e)][8]) for e in h_eids)
+                    max_block_r = 1 << max(4, (max_r - 1).bit_length()) if max_r > 0 else 16
+                    packed_tbl = torch.stack([self._hero_fast[(tag, e)][0] for e in h_eids], dim=0).contiguous()
+                    scales_tbl = torch.stack([self._hero_fast[(tag, e)][1] for e in h_eids], dim=0).contiguous()
+                    signs_tbl = torch.stack([self._hero_fast[(tag, e)][2] for e in h_eids], dim=0).contiguous()
+                    lra_list: list[Any] = []
+                    lrb_list: list[Any] = []
+                    for e in h_eids:
+                        lra_e = self._hero_fast[(tag, e)][3]
+                        lrb_e = self._hero_fast[(tag, e)][4]
+                        r_e = int(self._hero_fast[(tag, e)][8])
+                        if r_e < max_r:
+                            lra_pad = torch.zeros((max_r, n_h), dtype=lra_e.dtype, device=dev)
+                            lra_pad[:r_e, :].copy_(lra_e)
+                            lrb_pad = torch.zeros((m_h, max_r), dtype=lrb_e.dtype, device=dev)
+                            lrb_pad[:, :r_e].copy_(lrb_e)
+                            lra_list.append(lra_pad)
+                            lrb_list.append(lrb_pad)
+                        else:
+                            lra_list.append(lra_e)
+                            lrb_list.append(lrb_e)
+                    lra_tbl = torch.stack(lra_list, dim=0).contiguous()
+                    lrb_tbl = torch.stack(lrb_list, dim=0).contiguous()
+                    gscales_tbl = torch.tensor(
+                        [float(self._hero_fast[(tag, e)][5]) for e in h_eids],
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                    # Replace per-expert buffers with exact zero-copy slice views (preserving original `r_e`)!
+                    for i, e in enumerate(h_eids):
+                        pkg = bank[e]
+                        r_e = int(self._hero_fast[(tag, e)][8])
+                        lra_view = lra_tbl[i, :r_e, :]
+                        lrb_view = lrb_tbl[i, :, :r_e]
+                        pkg.lr_a_bf16 = lra_view
+                        pkg.lr_b_bf16 = lrb_view
+                        if isinstance(pkg.residual_nvfp4, dict):
+                            pkg.residual_nvfp4["packed_u8"] = packed_tbl[i].view(torch.uint8)
+                            pkg.residual_nvfp4["block_scales_fp8"] = scales_tbl[i]
+                            pkg.residual_nvfp4["signs"] = signs_tbl[i]
+                        old_h = self._hero_fast[(tag, e)]
+                        self._hero_fast[(tag, e)] = (
+                            packed_tbl[i], scales_tbl[i], signs_tbl[i], lra_view, lrb_view,
+                            *old_h[5:],
+                        )
+                    self._hero_batched[tag] = _HeroBatchedTable(
+                        eid_to_cidx={e: i for i, e in enumerate(h_eids)},
+                        packed_tbl=packed_tbl,
+                        scales_tbl=scales_tbl,
+                        signs_tbl=signs_tbl,
+                        lra_tbl=lra_tbl,
+                        lrb_tbl=lrb_tbl,
+                        gscales_tbl=gscales_tbl,
+                        m=m_h,
+                        n=n_h,
+                        r_rank=max_r,
+                        block_m=h0[9],
+                        block_g16=h0[10],
+                        block_r=max_block_r,
+                        log2_n=h0[13],
+                        inv_sqrt_n=h0[14],
+                        grid_m=h0[15],
+                    )
+
+            # Hardware-Native Warm-to-FP8 Promotion (uses free GDDR7 / Unified RAM -> 0 FWHT, 0 Voronoi, ~7x faster Warm!)
+            if (
+                self.promote_warm_fp8
+                and dev.type == "cuda"
+                and hasattr(torch, "float8_e4m3fn")
+                and "fused_batched_fp8_gate_up_silu" in self._fast_kernels
+                and "batched_fp8_gemv" in self._fast_kernels
+                and "up" in self._warm_batched
+                and "gate" in self._warm_batched
+                and "down" in self._warm_batched
+            ):
+                self._promote_warm_to_fp8_tables(dev)
+
+            wb_up = self._warm_fp8_batched.get("up") or self._warm_batched.get("up")
+            wb_gt = self._warm_fp8_batched.get("gate") or self._warm_batched.get("gate")
+            wb_dn = self._warm_fp8_batched.get("down") or self._warm_batched.get("down")
             self._warm_identical_cidx = bool(
                 wb_up is not None
                 and wb_gt is not None
@@ -3138,6 +4098,120 @@ def _build_nn_classes() -> dict[str, type]:
                 and cp_up.eid_to_cidx == cp_gt.eid_to_cidx
                 and cp_up.eid_to_cidx == cp_dn.eid_to_cidx
             )
+            self._init_mixed_tier_zero_sync_lut(dev)
+
+        def _promote_warm_to_fp8_tables(self, dev: Any) -> None:
+            """Promote Warm E8-2bit experts into native Blackwell FP8 E4M3 tables (0 FWHT, 0 Voronoi, cos > 0.9995!)."""
+            from .e8_lattice_compressor import ActivationWeightedE8Compressor
+
+            promoted: dict[str, _WarmFP8BatchedTable] = {}
+            for tag, bank in (("up", self.warm_up), ("gate", self.warm_gate), ("down", self.warm_down)):
+                wb = self._warm_batched.get(tag)
+                if wb is None:
+                    return
+                w_eids = sorted(wb.eid_to_cidx.keys(), key=lambda e: wb.eid_to_cidx[e])
+                if not w_eids:
+                    return
+                p0 = bank.get(w_eids[0])
+                if not isinstance(p0, PackedE8Weight):
+                    return
+                m_dim, k_dim = int(p0.orig_shape[0]), int(p0.orig_shape[1])
+                w_fp8_l: list[Any] = []
+                rs_l: list[Any] = []
+                for e in w_eids:
+                    pkg = bank.get(e)
+                    if not isinstance(pkg, PackedE8Weight) or tuple(pkg.orig_shape) != (m_dim, k_dim):
+                        return
+                    w_f32 = ActivationWeightedE8Compressor.dequantize(pkg).to(device=dev, dtype=torch.float32)
+                    rs = (w_f32.abs().amax(dim=1) / 448.0).clamp_min(1e-12).contiguous()
+                    w_q = (w_f32 / rs.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+                    w_fp8_l.append(w_q)
+                    rs_l.append(rs)
+                    del w_f32
+                block_m = 16 if m_dim <= 4096 else 32
+                promoted[tag] = _WarmFP8BatchedTable(
+                    eid_to_cidx=dict(wb.eid_to_cidx),
+                    w_fp8_tbl=torch.stack(w_fp8_l, dim=0).contiguous(),
+                    rscales_tbl=torch.stack(rs_l, dim=0).contiguous(),
+                    m=m_dim,
+                    k=k_dim,
+                    block_m=block_m,
+                    grid_m=(m_dim + block_m - 1) // block_m,
+                )
+            self._warm_fp8_batched = promoted
+            # Reclaim duplicate Warm E8-2bit GPU tables now that FP8 tables own all Warm experts!
+            self._warm_batched.clear()
+            self._warm_fast.clear()
+            for tag, bank in (("up", self.warm_up), ("gate", self.warm_gate), ("down", self.warm_down)):
+                for e in promoted[tag].eid_to_cidx:
+                    bank.pop(e, None)
+
+        def _init_mixed_tier_zero_sync_lut(self, dev: Any) -> None:
+            """Build tiny GPU `int32[num_experts]` LUTs enabling 0-D2H-sync mixed Hero+Warm+Cold B=1 decode."""
+            n_exp = int(self.num_experts)
+            if n_exp <= 0 or dev.type != "cuda" or not self._use_fast_native_triton:
+                return
+            hb_up = self._hero_batched.get("up")
+            hb_gt = self._hero_batched.get("gate")
+            hb_dn = self._hero_batched.get("down")
+            hero_ok = bool(hb_up is not None and hb_gt is not None and hb_dn is not None)
+            wb_up = self._warm_fp8_batched.get("up") or self._warm_batched.get("up")
+            wb_gt = self._warm_fp8_batched.get("gate") or self._warm_batched.get("gate")
+            wb_dn = self._warm_fp8_batched.get("down") or self._warm_batched.get("down")
+            warm_ok = bool(wb_up is not None and wb_gt is not None and wb_dn is not None)
+            cp_up = self.cold_e8_up.batched_pool if isinstance(self.cold_e8_up, _ColdGroupPrepared) else None
+            cp_gt = self.cold_e8_gate.batched_pool if isinstance(self.cold_e8_gate, _ColdGroupPrepared) else None
+            cp_dn = self.cold_e8_down.batched_pool if isinstance(self.cold_e8_down, _ColdGroupPrepared) else None
+            cold_ok = bool(
+                cp_up is not None
+                and cp_gt is not None
+                and cp_dn is not None
+                and cp_up.predecoded_static
+                and cp_gt.predecoded_static
+                and cp_dn.predecoded_static
+            )
+
+            tiers = [-1] * n_exp
+            h_up, h_gt, h_dn = [-1] * n_exp, [-1] * n_exp, [-1] * n_exp
+            w_up, w_gt, w_dn = [-1] * n_exp, [-1] * n_exp, [-1] * n_exp
+            c_up, c_gt, c_dn = [-1] * n_exp, [-1] * n_exp, [-1] * n_exp
+            has_h = has_w = has_c = False
+            for eid in range(n_exp):
+                if hero_ok and eid in hb_up.eid_to_cidx and eid in hb_gt.eid_to_cidx and eid in hb_dn.eid_to_cidx:
+                    tiers[eid] = 0
+                    h_up[eid] = hb_up.eid_to_cidx[eid]
+                    h_gt[eid] = hb_gt.eid_to_cidx[eid]
+                    h_dn[eid] = hb_dn.eid_to_cidx[eid]
+                    has_h = True
+                elif warm_ok and eid in wb_up.eid_to_cidx and eid in wb_gt.eid_to_cidx and eid in wb_dn.eid_to_cidx:
+                    tiers[eid] = 1
+                    w_up[eid] = wb_up.eid_to_cidx[eid]
+                    w_gt[eid] = wb_gt.eid_to_cidx[eid]
+                    w_dn[eid] = wb_dn.eid_to_cidx[eid]
+                    has_w = True
+                elif cold_ok and eid in cp_up.eid_to_cidx and eid in cp_gt.eid_to_cidx and eid in cp_dn.eid_to_cidx:
+                    tiers[eid] = 2
+                    c_up[eid] = cp_up.eid_to_cidx[eid]
+                    c_gt[eid] = cp_gt.eid_to_cidx[eid]
+                    c_dn[eid] = cp_dn.eid_to_cidx[eid]
+                    has_c = True
+                else:
+                    return  # Incomplete coverage -> keep safe host-assisted fallback
+
+            self._mixed_tier_lut = torch.tensor(tiers, dtype=torch.int32, device=dev)
+            self._mixed_hero_cidx_up = torch.tensor(h_up, dtype=torch.int32, device=dev)
+            self._mixed_hero_cidx_gt = torch.tensor(h_gt, dtype=torch.int32, device=dev)
+            self._mixed_hero_cidx_dn = torch.tensor(h_dn, dtype=torch.int32, device=dev)
+            self._mixed_warm_cidx_up = torch.tensor(w_up, dtype=torch.int32, device=dev)
+            self._mixed_warm_cidx_gt = torch.tensor(w_gt, dtype=torch.int32, device=dev)
+            self._mixed_warm_cidx_dn = torch.tensor(w_dn, dtype=torch.int32, device=dev)
+            self._mixed_cold_cidx_up = torch.tensor(c_up, dtype=torch.int32, device=dev)
+            self._mixed_cold_cidx_gt = torch.tensor(c_gt, dtype=torch.int32, device=dev)
+            self._mixed_cold_cidx_dn = torch.tensor(c_dn, dtype=torch.int32, device=dev)
+            self._mixed_has_hero = has_h
+            self._mixed_has_warm = has_w
+            self._mixed_has_cold = has_c
+            self._mixed_tier_zero_sync_ready = True
 
         @staticmethod
         def _is_e8_fusable_pkg(pkg: Any) -> bool:
@@ -3701,25 +4775,56 @@ def _build_nn_classes() -> dict[str, type]:
             )
             zero_sync_active = bool(
                 self.use_zero_sync_dispatch
-                and self.use_fused_gate_up_silu
-                and self._zero_sync_dispatcher is not None
                 and (
-                    self._uniform_zero_sync_tier == "warm"
-                    or (self._uniform_zero_sync_tier == "cold" and self._cold_all_cached_ready)
+                    self._mixed_tier_zero_sync_ready
+                    or (
+                        self.use_fused_gate_up_silu
+                        and self._zero_sync_dispatcher is not None
+                        and (
+                            self._uniform_zero_sync_tier == "warm"
+                            or (self._uniform_zero_sync_tier == "cold" and self._cold_all_cached_ready)
+                        )
+                    )
                 )
+            )
+            cold_predecoded = bool(
+                isinstance(self.cold_e8_up, _ColdGroupPrepared)
+                and self.cold_e8_up.batched_pool is not None
+                and self.cold_e8_up.batched_pool.predecoded_static
+                and isinstance(self.cold_e8_gate, _ColdGroupPrepared)
+                and self.cold_e8_gate.batched_pool is not None
+                and self.cold_e8_gate.batched_pool.predecoded_static
+                and isinstance(self.cold_e8_down, _ColdGroupPrepared)
+                and self.cold_e8_down.batched_pool is not None
+                and self.cold_e8_down.batched_pool.predecoded_static
+            )
+            hero_batched_ready = bool(
+                "up" in self._hero_batched
+                and "gate" in self._hero_batched
+                and "down" in self._hero_batched
+            )
+            warm_fp8_promoted = bool(
+                "up" in self._warm_fp8_batched
+                and "gate" in self._warm_fp8_batched
+                and "down" in self._warm_fp8_batched
             )
             return {
                 "layer_idx": self.layer_idx,
                 "num_experts": self.num_experts,
                 "use_fused_gate_up_silu": self.use_fused_gate_up_silu,
                 "use_zero_sync_dispatch": self.use_zero_sync_dispatch,
-                "fused_warm_ready": warm_fused_ready,
+                "fused_warm_ready": bool(warm_fused_ready or warm_fp8_promoted),
                 "fused_warm_shared_fwht": warm_shared,
                 "fused_cold_ready": cold_fused_ready,
                 "fused_cold_shared_fwht": cold_shared,
                 "zero_sync_router_ready": self._zero_sync_dispatcher is not None,
                 "zero_sync_uniform_tier": self._uniform_zero_sync_tier,
                 "zero_sync_active": zero_sync_active,
+                "mixed_tier_zero_sync_ready": bool(self._mixed_tier_zero_sync_ready),
+                "mixed_tier_zero_sync_calls": int(self.dispatch_stats.get("mixed_tier_zero_sync_calls", 0)),
+                "hero_batched_ready": hero_batched_ready,
+                "warm_fp8_promoted": warm_fp8_promoted,
+                "cold_predecoded_static": cold_predecoded,
                 "fused_gate_up_silu_calls": int(self.dispatch_stats["fused_gate_up_silu_calls"]),
                 "fused_gate_up_silu_experts": int(self.dispatch_stats["fused_gate_up_silu_experts"]),
                 "zero_sync_dispatch_calls": int(self.dispatch_stats["zero_sync_dispatch_calls"]),
@@ -3728,6 +4833,7 @@ def _build_nn_classes() -> dict[str, type]:
                 "fwht_calls_saved": saved,
                 "fwht_kernel_launches": int(self.dispatch_stats["fwht_kernel_launches"]),
                 "gate_up_fwht_reduction_pct": fwht_red_pct,
+                "conformal_routing": self.conformal_routing_telemetry(),
                 "dispatch_stats": dict(self.dispatch_stats),
             }
 
@@ -3773,6 +4879,7 @@ def _build_nn_classes() -> dict[str, type]:
                 + _count_resident_bytes(self.warm_up)
                 + _count_resident_bytes(self.warm_down)
                 + _count_resident_bytes(self.warm_gate)
+                + _count_resident_bytes(self._warm_fp8_batched)
                 + _count_resident_bytes(self.cold_e8_up)
                 + _count_resident_bytes(self.cold_e8_down)
                 + _count_resident_bytes(self.cold_e8_gate)
@@ -3939,7 +5046,19 @@ def _build_nn_classes() -> dict[str, type]:
             return y_out
 
         def _get_or_decode_cold_codes(self, proj_tag: str, eid: int, tans_stream: Any) -> Any:
-            """Return GPU `uint8` codes from bounded LRU cache, decoding via 32-way Triton on miss."""
+            """Return GPU `uint8`/`uint16` codes from predecoded slab or bounded LRU cache, decoding via 32-way Triton on miss."""
+            if tans_stream is None:
+                grp_map = {"up": self.cold_e8_up, "gate": self.cold_e8_gate, "down": self.cold_e8_down}
+                grp = grp_map.get(proj_tag)
+                if (
+                    isinstance(grp, _ColdGroupPrepared)
+                    and grp.batched_pool is not None
+                    and grp.batched_pool.pool_u8 is not None
+                    and eid in grp.batched_pool.eid_to_cidx
+                ):
+                    self.dispatch_stats["cold_tans_e8_cache_hit"] += 1
+                    return grp.batched_pool.pool_u8[grp.batched_pool.eid_to_cidx[eid]]
+                raise RuntimeError(f"Cold expert ({proj_tag}, {eid}) has no tANS stream and no predecoded pool slot")
             cache_key = (proj_tag, eid)
             if self.cold_decode_cache_slots > 0:
                 cached = self._cold_code_cache.get(cache_key)
@@ -3977,6 +5096,9 @@ def _build_nn_classes() -> dict[str, type]:
 
         def _ensure_cold_pool_slots(self, pool: _ColdBatchedPool, eids: Sequence[int]) -> list[int]:
             """Return GPU slab slot indices for all `eids`, decoding ALL misses in 1 batched Triton tANS launch."""
+            if pool.predecoded_static:
+                self.dispatch_stats["cold_tans_e8_cache_hit"] += len(eids)
+                return [pool.eid_to_cidx[eid] for eid in eids]
             # 1. Promote already-resident experts & deduplicate misses so repeated eids in prefill never decode twice!
             misses_unique: list[int] = []
             miss_seen: set[int] = set()
@@ -4238,7 +5360,7 @@ def _build_nn_classes() -> dict[str, type]:
                 num_warps=4,
             )
             if wtbl.has_tower:
-                v_sel = wtbl.v_tbl.index_select(0, cidx_long)  # (K, R, N_pad)
+                v_sel = wtbl.v_tbl.index_select(0, cidx_long.clamp_min(0))  # (K, R, N_pad)
                 if x_shared:
                     # (K, R, N_pad) @ (N_pad, 1) -> (K, R)
                     z_t = torch.matmul(v_sel, x_bf16[0]).to(torch.float32).contiguous()
@@ -4300,7 +5422,7 @@ def _build_nn_classes() -> dict[str, type]:
                 )
 
             if wb_gt.has_tower:
-                vg_sel = wb_gt.v_tbl.index_select(0, cidx_gt_l)
+                vg_sel = wb_gt.v_tbl.index_select(0, cidx_gt_l.clamp_min(0))
                 zg_t = (
                     torch.matmul(vg_sel, x_bf16[0]).to(torch.float32).contiguous()
                     if x_shared
@@ -4312,7 +5434,7 @@ def _build_nn_classes() -> dict[str, type]:
                 ug_ptr = x_rot_g
 
             if wb_up.has_tower:
-                vu_sel = wb_up.v_tbl.index_select(0, cidx_up_l)
+                vu_sel = wb_up.v_tbl.index_select(0, cidx_up_l.clamp_min(0))
                 zu_t = (
                     torch.matmul(vu_sel, x_bf16[0]).to(torch.float32).contiguous()
                     if x_shared
@@ -4644,7 +5766,320 @@ def _build_nn_classes() -> dict[str, type]:
 
             return y_sorted
 
+        def _run_hero_batched_proj(
+            self,
+            htbl: _HeroBatchedTable,
+            cidx_t: Any,
+            cidx_long: Any,
+            x_f32: Any,
+            x_bf16: Any,
+            *,
+            x_shared: bool,
+            out_name: str,
+        ) -> Any:
+            """Single-launch batched K-expert Hero NVFP4+SVD projection (supports `< 0` zero-sync sentinel!)."""
+            k_n = int(cidx_t.shape[0])
+            dev = x_f32.device
+            self.dispatch_stats["hero_nvfp4_svd"] += k_n
+            x_rot = self._get_batch_scratch("hero_b_xrot", k_n, htbl.n, dev)
+            y_out = self._get_batch_scratch(out_name, k_n, htbl.m, dev)
+            self._fast_kernels["batched_signed_fwht_hero"][(k_n,)](
+                x_f32, htbl.signs_tbl, cidx_t, x_rot,
+                X_SHARED=x_shared, N=htbl.n, LOG2_N=htbl.log2_n, INV_SQRT_N=htbl.inv_sqrt_n,
+                num_warps=4,
+            )
+            a_sel = htbl.lra_tbl.index_select(0, cidx_long.clamp_min(0))
+            xv = x_bf16 if x_bf16.dtype == htbl.lra_tbl.dtype else x_f32.to(htbl.lra_tbl.dtype)
+            z_t = (
+                torch.matmul(a_sel, xv[0]).to(torch.float32).contiguous()
+                if x_shared
+                else torch.bmm(a_sel, xv.unsqueeze(-1)).squeeze(-1).to(torch.float32).contiguous()
+            )
+            self._fast_kernels["batched_hero_nvfp4_gemv"][(htbl.grid_m, k_n)](
+                htbl.packed_tbl, htbl.scales_tbl, htbl.gscales_tbl, htbl.lrb_tbl,
+                z_t, x_rot, cidx_t, y_out,
+                htbl.m, htbl.n, htbl.r_rank,
+                BLOCK_M=htbl.block_m, BLOCK_G16=htbl.block_g16, BLOCK_R=htbl.block_r,
+                num_warps=4,
+            )
+            return y_out
+
+        def _run_warm_fp8_fused_gate_up_silu(
+            self,
+            wf_gt: _WarmFP8BatchedTable,
+            wf_up: _WarmFP8BatchedTable,
+            cidx_gt_t: Any,
+            cidx_up_t: Any,
+            x_bf16: Any,
+            *,
+            x_shared: bool,
+        ) -> Any:
+            """Single-launch Blackwell FP8 E4M3 fused `SiLU(gate@x) * (up@x)` (0 FWHT, 0 Voronoi, `< 0` sentinel!)."""
+            k_n = int(cidx_gt_t.shape[0])
+            dev = x_bf16.device
+            h_out = self._get_batch_scratch("warm_fused_h", k_n, wf_gt.m, dev)
+            self._fast_kernels["fused_batched_fp8_gate_up_silu"][(wf_gt.grid_m, k_n)](
+                wf_gt.w_fp8_tbl, wf_up.w_fp8_tbl,
+                wf_gt.rscales_tbl, wf_up.rscales_tbl,
+                x_bf16, cidx_gt_t, cidx_up_t, h_out,
+                wf_gt.m, wf_gt.k,
+                X_SHARED=x_shared, BLOCK_M=wf_gt.block_m, BLOCK_K=128,
+                num_warps=4,
+            )
+            self.dispatch_stats["warm_fp8"] += 2 * k_n
+            self.dispatch_stats["fused_gate_up_silu_calls"] += 1
+            self.dispatch_stats["fused_gate_up_silu_experts"] += k_n
+            return h_out
+
+        def _run_warm_fp8_batched_proj(
+            self,
+            wf_tbl: _WarmFP8BatchedTable,
+            cidx_t: Any,
+            x_in: Any,
+            *,
+            x_shared: bool,
+            out_name: str,
+        ) -> Any:
+            """Single-launch Blackwell FP8 E4M3 batched expert GEMV (0 FWHT, 0 Voronoi, `< 0` sentinel!)."""
+            k_n = int(cidx_t.shape[0])
+            dev = x_in.device
+            y_out = self._get_batch_scratch(out_name, k_n, wf_tbl.m, dev)
+            self._fast_kernels["batched_fp8_gemv"][(wf_tbl.grid_m, k_n)](
+                wf_tbl.w_fp8_tbl, wf_tbl.rscales_tbl,
+                x_in, cidx_t, y_out,
+                wf_tbl.m, wf_tbl.k,
+                X_SHARED=x_shared, BLOCK_M=wf_tbl.block_m, BLOCK_K=128,
+                num_warps=4,
+            )
+            self.dispatch_stats["warm_fp8"] += k_n
+            return y_out
+
+        def _forward_warm_fp8_large_batch_cuda(
+            self,
+            wf_gt: _WarmFP8BatchedTable,
+            wf_up: _WarmFP8BatchedTable,
+            wf_dn: _WarmFP8BatchedTable,
+            eid: int,
+            x_e_bf16: Any,
+        ) -> Any:
+            """Fast CUDA `B_e >= 16` FP8-promoted Warm expert prefill using cuBLAS GEMM (0 E8 dequant, 0 FWHT!)."""
+            ci_g = wf_gt.eid_to_cidx[eid]
+            ci_u = wf_up.eid_to_cidx[eid]
+            ci_d = wf_dn.eid_to_cidx[eid]
+            wg = wf_gt.w_fp8_tbl[ci_g].to(x_e_bf16.dtype) * wf_gt.rscales_tbl[ci_g].to(x_e_bf16.dtype).unsqueeze(1)
+            wu = wf_up.w_fp8_tbl[ci_u].to(x_e_bf16.dtype) * wf_up.rscales_tbl[ci_u].to(x_e_bf16.dtype).unsqueeze(1)
+            h_e = self.act_fn(F.linear(x_e_bf16, wg).to(torch.float32)) * F.linear(x_e_bf16, wu).to(torch.float32)
+            wd = wf_dn.w_fp8_tbl[ci_d].to(x_e_bf16.dtype) * wf_dn.rscales_tbl[ci_d].to(x_e_bf16.dtype).unsqueeze(1)
+            self.dispatch_stats["warm_fp8"] += 3
+            return F.linear(h_e.to(x_e_bf16.dtype), wd).to(torch.float32)
+
+        def _can_mixed_tier_zero_sync_b1(self, dev: Any, idx_dev: Any, w_dev: Any) -> bool:
+            return bool(
+                self._mixed_tier_zero_sync_ready
+                and self.use_zero_sync_dispatch
+                and self.conformal_top_k_alpha is None
+                and dev.type == "cuda"
+                and idx_dev == dev
+                and w_dev == dev
+            )
+
+        @staticmethod
+        def _get_moe_side_streams(dev: Any) -> tuple[Any, Any, Any, Any, Any]:
+            idx = int(dev.index if dev.index is not None else 0)
+            entry = _MOE_SIDE_STREAMS.get(idx)
+            if entry is None:
+                entry = (
+                    torch.cuda.Stream(device=dev),
+                    torch.cuda.Stream(device=dev),
+                    torch.cuda.Event(enable_timing=False),
+                    torch.cuda.Event(enable_timing=False),
+                    torch.cuda.Event(enable_timing=False),
+                )
+                _MOE_SIDE_STREAMS[idx] = entry
+            return entry
+
+        def _forward_mixed_tier_zero_sync_b1(self, x_f32: Any, idx_2d: Any, w_2d: Any) -> Any:
+            """100% Zero-Sync (`0` D2H `.tolist()`, `0` H2D `torch.tensor()`) mixed Hero+Warm+Cold B=1 decode!
+
+            Runs Hero, Warm (FP8 or E8), and Cold concurrently on 3 persistent CUDA streams with
+            `torch.cuda.Event` fork/join (100% `torch.cuda.CUDAGraph`-capturable, ~2x faster MoE!).
+            """
+            dev = x_f32.device
+            eids_l = idx_2d[0].to(torch.long).clamp(0, self.num_experts - 1)
+            ws_1d = w_2d[0].to(torch.float32)
+            k_n = int(eids_l.shape[0])
+            x_bf16 = x_f32.to(self.compute_dtype).contiguous()
+            tiers = self._mixed_tier_lut.index_select(0, eids_l)
+            can_fuse_silu = bool(self.use_fused_gate_up_silu and self.hidden_act == "silu")
+
+            self.dispatch_stats["mixed_tier_zero_sync_calls"] += 1
+            self.dispatch_stats["zero_sync_dispatch_calls"] += 1
+            self.dispatch_stats["total_expert_calls"] += k_n
+
+            def _run_hero_tier() -> Any:
+                hb_up = self._hero_batched["up"]
+                hb_gt = self._hero_batched["gate"]
+                hb_dn = self._hero_batched["down"]
+                hc_up_t = self._mixed_hero_cidx_up.index_select(0, eids_l)
+                hc_gt_t = self._mixed_hero_cidx_gt.index_select(0, eids_l)
+                hc_dn_t = self._mixed_hero_cidx_dn.index_select(0, eids_l)
+                y_h_up = self._run_hero_batched_proj(
+                    hb_up, hc_up_t, hc_up_t.to(torch.long), x_f32, x_bf16, x_shared=True, out_name="hero_b_up",
+                )
+                y_h_gt = self._run_hero_batched_proj(
+                    hb_gt, hc_gt_t, hc_gt_t.to(torch.long), x_f32, x_bf16, x_shared=True, out_name="hero_b_gt",
+                )
+                h_h = (self.act_fn(y_h_gt) * y_h_up).contiguous()
+                y_h_dn = self._run_hero_batched_proj(
+                    hb_dn, hc_dn_t, hc_dn_t.to(torch.long), h_h, h_h.to(self.compute_dtype),
+                    x_shared=False, out_name="hero_b_dn",
+                )
+                w_h = torch.where(tiers == 0, ws_1d, 0.0)
+                return torch.matmul(w_h.unsqueeze(0), y_h_dn)
+
+            def _run_warm_tier() -> Any:
+                wc_up_t = self._mixed_warm_cidx_up.index_select(0, eids_l)
+                wc_gt_t = wc_up_t if self._warm_identical_cidx else self._mixed_warm_cidx_gt.index_select(0, eids_l)
+                wc_dn_t = wc_up_t if self._warm_identical_cidx else self._mixed_warm_cidx_dn.index_select(0, eids_l)
+                if self._warm_fp8_batched:
+                    wf_up = self._warm_fp8_batched["up"]
+                    wf_gt = self._warm_fp8_batched["gate"]
+                    wf_dn = self._warm_fp8_batched["down"]
+                    if can_fuse_silu:
+                        h_w = self._run_warm_fp8_fused_gate_up_silu(
+                            wf_gt, wf_up, wc_gt_t, wc_up_t, x_bf16, x_shared=True,
+                        )
+                    else:
+                        y_w_up = self._run_warm_fp8_batched_proj(wf_up, wc_up_t, x_bf16, x_shared=True, out_name="warm_up")
+                        y_w_gt = self._run_warm_fp8_batched_proj(wf_gt, wc_gt_t, x_bf16, x_shared=True, out_name="warm_gt")
+                        h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
+                    y_w_dn = self._run_warm_fp8_batched_proj(
+                        wf_dn, wc_dn_t, h_w.to(self.compute_dtype).contiguous(), x_shared=False, out_name="warm_dn",
+                    )
+                else:
+                    wb_up = self._warm_batched["up"]
+                    wb_gt = self._warm_batched["gate"]
+                    wb_dn = self._warm_batched["down"]
+                    wc_up_l = wc_up_t.to(torch.long)
+                    wc_gt_l = wc_up_l if self._warm_identical_cidx else wc_gt_t.to(torch.long)
+                    wc_dn_l = wc_up_l if self._warm_identical_cidx else wc_dn_t.to(torch.long)
+                    if can_fuse_silu and "fused_batched_warm_e8_2bit_gate_up_silu" in self._fast_kernels:
+                        h_w = self._run_warm_batched_fused_gate_up_silu_triton(
+                            wb_gt, wb_up, wc_gt_t, wc_up_t, wc_gt_l, wc_up_l, x_f32, x_bf16, x_shared=True,
+                        )
+                    else:
+                        y_w_up = self._run_warm_batched_proj(
+                            wb_up, wc_up_t, wc_up_l, x_f32, x_bf16, x_shared=True, out_name="warm_up", proj_tag="up",
+                        )
+                        y_w_gt = self._run_warm_batched_proj(
+                            wb_gt, wc_gt_t, wc_gt_l, x_f32, x_bf16, x_shared=True, out_name="warm_gt", proj_tag="gate",
+                        )
+                        h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
+                    y_w_dn = self._run_warm_batched_proj(
+                        wb_dn, wc_dn_t, wc_dn_l, h_w, h_w.to(self.compute_dtype),
+                        x_shared=False, out_name="warm_dn", proj_tag="down",
+                    )
+                w_w = torch.where(tiers == 1, ws_1d, 0.0)
+                return torch.matmul(w_w.unsqueeze(0), y_w_dn)
+
+            def _run_cold_tier() -> Any:
+                g_up = self.cold_e8_up
+                g_gt = self.cold_e8_gate
+                g_dn = self.cold_e8_down
+                cp_up = g_up.batched_pool
+                cp_gt = g_gt.batched_pool
+                cp_dn = g_dn.batched_pool
+                x_c_up = x_bf16 if x_bf16.dtype == g_up.w_mean_bf16.dtype else x_f32.to(g_up.w_mean_bf16.dtype)
+                up_mean_1 = F.linear(x_c_up, g_up.w_mean_bf16).to(torch.float32)
+                up_vproj_1 = (x_c_up @ g_up.v_shared_bf16).to(torch.float32)
+                x_c_gt = x_bf16 if x_bf16.dtype == g_gt.w_mean_bf16.dtype else x_f32.to(g_gt.w_mean_bf16.dtype)
+                gt_mean_1 = F.linear(x_c_gt, g_gt.w_mean_bf16).to(torch.float32)
+                gt_vproj_1 = (x_c_gt @ g_gt.v_shared_bf16).to(torch.float32)
+
+                cc_up_t = self._mixed_cold_cidx_up.index_select(0, eids_l)
+                cc_gt_t = cc_up_t if self._cold_identical_cidx else self._mixed_cold_cidx_gt.index_select(0, eids_l)
+                cc_dn_t = cc_up_t if self._cold_identical_cidx else self._mixed_cold_cidx_dn.index_select(0, eids_l)
+                fused_cold_key = (
+                    "fused_batched_cold_e8_2bit_gate_up_silu"
+                    if (cp_gt.e8_mode == "e8_2bit" and cp_up.e8_mode == "e8_2bit")
+                    else "fused_batched_cold_e8_1p6bit_gate_up_silu"
+                )
+                dummy_eids = range(k_n)
+                if can_fuse_silu and cp_gt.e8_mode == cp_up.e8_mode and fused_cold_key in self._fast_kernels:
+                    h_c_f32 = self._run_cold_batched_fused_gate_up_silu_triton(
+                        cp_gt, cp_up, dummy_eids, cc_gt_t, cc_up_t,
+                        x_f32, gt_mean_1, gt_vproj_1, up_mean_1, up_vproj_1,
+                        x_shared=True,
+                        precomputed_slot_gt_t=cc_gt_t,
+                        precomputed_slot_up_t=cc_up_t,
+                    )
+                else:
+                    y_c_up = self._run_cold_batched_proj(
+                        cp_up, dummy_eids, cc_up_t, x_f32, up_mean_1, up_vproj_1,
+                        x_shared=True, out_name="cold_up", proj_tag="up", precomputed_slot_t=cc_up_t,
+                    )
+                    y_c_gt = self._run_cold_batched_proj(
+                        cp_gt, dummy_eids, cc_gt_t, x_f32, gt_mean_1, gt_vproj_1,
+                        x_shared=True, out_name="cold_gt", proj_tag="gate", precomputed_slot_t=cc_gt_t,
+                    )
+                    h_c_f32 = (self.act_fn(y_c_gt) * y_c_up).contiguous()
+                h_c_bf = h_c_f32.to(g_dn.w_mean_bf16.dtype)
+                dn_means = F.linear(h_c_bf, g_dn.w_mean_bf16).to(torch.float32)
+                dn_vprojs = (h_c_bf @ g_dn.v_shared_bf16).to(torch.float32)
+                y_c_dn = self._run_cold_batched_proj(
+                    cp_dn, dummy_eids, cc_dn_t, h_c_f32, dn_means, dn_vprojs,
+                    x_shared=False, out_name="cold_dn", proj_tag="down", precomputed_slot_t=cc_dn_t,
+                )
+                w_c = torch.where(tiers == 2, ws_1d, 0.0)
+                return torch.matmul(w_c.unsqueeze(0), y_c_dn)
+
+            n_active_tiers = int(self._mixed_has_hero) + int(self._mixed_has_warm) + int(self._mixed_has_cold)
+            if self.use_moe_multi_stream and n_active_tiers >= 2:
+                cur_stream = torch.cuda.current_stream(dev)
+                s_hero, s_warm, ev_fork, ev_hero, ev_warm = self._get_moe_side_streams(dev)
+                ev_fork.record(cur_stream)
+                acc_h = acc_w = acc_c = None
+                if self._mixed_has_hero:
+                    for t_shared in (x_f32, x_bf16, eids_l, tiers, ws_1d):
+                        t_shared.record_stream(s_hero)
+                    with torch.cuda.stream(s_hero):
+                        s_hero.wait_event(ev_fork)
+                        acc_h = _run_hero_tier()
+                        acc_h.record_stream(cur_stream)
+                        ev_hero.record(s_hero)
+                if self._mixed_has_warm:
+                    for t_shared in (x_f32, x_bf16, eids_l, tiers, ws_1d):
+                        t_shared.record_stream(s_warm)
+                    with torch.cuda.stream(s_warm):
+                        s_warm.wait_event(ev_fork)
+                        acc_w = _run_warm_tier()
+                        acc_w.record_stream(cur_stream)
+                        ev_warm.record(s_warm)
+                if self._mixed_has_cold:
+                    acc_c = _run_cold_tier()
+                if acc_h is not None:
+                    cur_stream.wait_event(ev_hero)
+                if acc_w is not None:
+                    cur_stream.wait_event(ev_warm)
+                final_acc = acc_c if acc_c is not None else torch.zeros((1, int(x_f32.shape[-1])), dtype=torch.float32, device=dev)
+                if acc_h is not None:
+                    final_acc = final_acc + acc_h
+                if acc_w is not None:
+                    final_acc = final_acc + acc_w
+                return final_acc
+
+            final_acc = torch.zeros((1, int(x_f32.shape[-1])), dtype=torch.float32, device=dev)
+            if self._mixed_has_hero:
+                final_acc.add_(_run_hero_tier())
+            if self._mixed_has_warm:
+                final_acc.add_(_run_warm_tier())
+            if self._mixed_has_cold:
+                final_acc.add_(_run_cold_tier())
+            return final_acc
+
         def _can_zero_sync_uniform_b1(self, dev: Any, idx_dev: Any, w_dev: Any) -> bool:
+            if self.conformal_top_k_alpha is not None:
+                return False
             if not (
                 self.use_zero_sync_dispatch
                 and self.use_fused_gate_up_silu
@@ -4889,7 +6324,10 @@ def _build_nn_classes() -> dict[str, type]:
                 wb_gt.shifts_cpu[ci_g],
                 code_base_off=ci_g * wb_gt.m * wb_gt.b_per_row,
             )
-            acc_g = F.linear(x_rot_g, w_g)
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                acc_g = F.linear(x_rot_g.to(self.compute_dtype), w_g.to(self.compute_dtype)).to(torch.float32)
+            else:
+                acc_g = F.linear(x_rot_g, w_g)
             if wb_gt.has_tower:
                 xv_g = x_e_bf16 if x_e_bf16.dtype == wb_gt.v_tbl.dtype else x_e.to(wb_gt.v_tbl.dtype)
                 z_g = F.linear(xv_g, wb_gt.v_tbl[ci_g])
@@ -4904,7 +6342,10 @@ def _build_nn_classes() -> dict[str, type]:
                 wb_up.shifts_cpu[ci_u],
                 code_base_off=ci_u * wb_up.m * wb_up.b_per_row,
             )
-            acc_u = F.linear(x_rot_u, w_u)
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                acc_u = F.linear(x_rot_u.to(self.compute_dtype), w_u.to(self.compute_dtype)).to(torch.float32)
+            else:
+                acc_u = F.linear(x_rot_u, w_u)
             if wb_up.has_tower:
                 xv_u = x_e_bf16 if x_e_bf16.dtype == wb_up.v_tbl.dtype else x_e.to(wb_up.v_tbl.dtype)
                 z_u = F.linear(xv_u, wb_up.v_tbl[ci_u])
@@ -4928,7 +6369,10 @@ def _build_nn_classes() -> dict[str, type]:
                 wb_dn.shifts_cpu[ci_d],
                 code_base_off=ci_d * wb_dn.m * wb_dn.b_per_row,
             )
-            y_e = F.linear(h_rot, w_d)
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                y_e = F.linear(h_rot.to(self.compute_dtype), w_d.to(self.compute_dtype)).to(torch.float32)
+            else:
+                y_e = F.linear(h_rot, w_d)
             if wb_dn.has_tower:
                 z_d = F.linear(h_e.to(wb_dn.v_tbl.dtype), wb_dn.v_tbl[ci_d])
                 y_e = y_e + F.linear(z_d.to(wb_dn.u_tbl.dtype), wb_dn.u_tbl[ci_d]).to(torch.float32)
@@ -4991,7 +6435,10 @@ def _build_nn_classes() -> dict[str, type]:
                 code_base_off=slot_gt * pool_gt.num_bytes,
                 num_bytes=pool_gt.num_bytes,
             )
-            acc_g = F.linear(x_rot_g, w_g) + gt_mean
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                acc_g = F.linear(x_rot_g.to(self.compute_dtype), w_g.to(self.compute_dtype)).to(torch.float32) + gt_mean
+            else:
+                acc_g = F.linear(x_rot_g, w_g) + gt_mean
             acc_g = acc_g + F.linear((gt_vproj * pool_gt.cores_tbl[ci_g]).to(pool_gt.u_shared.dtype), pool_gt.u_shared).to(torch.float32)
 
             w_u = self._dequant_e8_fast_cuda(
@@ -5004,7 +6451,10 @@ def _build_nn_classes() -> dict[str, type]:
                 code_base_off=slot_up * pool_up.num_bytes,
                 num_bytes=pool_up.num_bytes,
             )
-            acc_u = F.linear(x_rot_u, w_u) + up_mean
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                acc_u = F.linear(x_rot_u.to(self.compute_dtype), w_u.to(self.compute_dtype)).to(torch.float32) + up_mean
+            else:
+                acc_u = F.linear(x_rot_u, w_u) + up_mean
             acc_u = acc_u + F.linear((up_vproj * pool_up.cores_tbl[ci_u]).to(pool_up.u_shared.dtype), pool_up.u_shared).to(torch.float32)
 
             h_e = (self.act_fn(acc_g) * acc_u).contiguous()
@@ -5030,7 +6480,10 @@ def _build_nn_classes() -> dict[str, type]:
                 code_base_off=slot_dn * pool_dn.num_bytes,
                 num_bytes=pool_dn.num_bytes,
             )
-            y_e = F.linear(h_rot, w_d) + dn_mean
+            if b_e >= 8 and self.compute_dtype in (torch.bfloat16, torch.float16):
+                y_e = F.linear(h_rot.to(self.compute_dtype), w_d.to(self.compute_dtype)).to(torch.float32) + dn_mean
+            else:
+                y_e = F.linear(h_rot, w_d) + dn_mean
             y_e = y_e + F.linear((dn_vproj * pool_dn.cores_tbl[ci_d]).to(pool_dn.u_shared.dtype), pool_dn.u_shared).to(torch.float32)
             self.dispatch_stats["prefill_batched_e8_gemm"] += 3
             return y_e
@@ -5142,6 +6595,18 @@ def _build_nn_classes() -> dict[str, type]:
 
         def _decode_tans_to_e8(self, proj_tag: str, eid: int, tans_pkg: PackedTANSE8Weight) -> PackedE8Weight:
             """Decode 32-way tANS codes 100% on-device (Triton GPU when on CUDA, zero CPU<->GPU bounce!)."""
+            if tans_pkg.tans_stream is None:
+                grp_map = {"up": self.cold_e8_up, "gate": self.cold_e8_gate, "down": self.cold_e8_down}
+                grp = grp_map.get(proj_tag)
+                if (
+                    isinstance(grp, _ColdGroupPrepared)
+                    and grp.batched_pool is not None
+                    and grp.batched_pool.pool_u8 is not None
+                    and eid in grp.batched_pool.eid_to_cidx
+                ):
+                    codes = grp.batched_pool.pool_u8[grp.batched_pool.eid_to_cidx[eid]]
+                    self.dispatch_stats["cold_tans_e8_cache_hit"] += 1
+                    return dataclasses.replace(tans_pkg.e8_template, packed_codes=codes)
             codes = self._get_or_decode_cold_codes(proj_tag, eid, tans_pkg.tans_stream)
             if tans_pkg.dual_tans is not None:
                 dual_e8 = self._decode_tans_to_e8(f"{proj_tag}_dual", eid, tans_pkg.dual_tans)
@@ -5228,6 +6693,12 @@ def _build_nn_classes() -> dict[str, type]:
             w_2d = top_k_weights.reshape(n_tokens, -1)
             top_k = int(idx_2d.shape[1])
 
+            # Wave 24B / Wave 31 Fast Path 0: Zero-Sync Mixed-Tier GPU LUT (`0` D2H `.tolist()`, Hero+Warm+Cold!)
+            if n_tokens == 1 and self._can_mixed_tier_zero_sync_b1(x_flat.device, idx_2d.device, w_2d.device):
+                x_f32 = x_flat.to(torch.float32).contiguous()
+                final_acc = self._forward_mixed_tier_zero_sync_b1(x_f32, idx_2d, w_2d)
+                return final_acc.reshape(orig_shape).to(dtype=out_dtype)
+
             # Wave 24B Fast Path 1: True Zero-Sync (`sync_calls == 0`) single-token B=1 decode on uniform/all-cached tiers!
             if n_tokens == 1 and self._can_zero_sync_uniform_b1(x_flat.device, idx_2d.device, w_2d.device):
                 x_f32 = x_flat.to(torch.float32).contiguous()
@@ -5250,6 +6721,10 @@ def _build_nn_classes() -> dict[str, type]:
                     eids_list = idx_2d[0].tolist()
                     ws_list = w_2d[0].to(torch.float32).tolist()
 
+                # Wave 29C: Live Conformal Dynamic Top-K MoE pruning (0 overhead when disabled!)
+                if self.conformal_top_k_alpha is not None and top_k >= 2:
+                    eids_list, ws_list = self._route_conformal_single(eids_list, ws_list)
+
                 use_fast = bool(self._use_fast_native_triton and dev.type == "cuda")
                 x_bf16 = x_flat.to(self.compute_dtype).contiguous() if use_fast else None
 
@@ -5265,11 +6740,23 @@ def _build_nn_classes() -> dict[str, type]:
                     and cold_pool_gt is not None
                     and cold_pool_dn is not None
                 )
+                wf_up = self._warm_fp8_batched.get("up") if use_fast else None
+                wf_gt = self._warm_fp8_batched.get("gate") if use_fast else None
+                wf_dn = self._warm_fp8_batched.get("down") if use_fast else None
+                can_batch_warm_fp8 = bool(wf_up is not None and wf_gt is not None and wf_dn is not None)
                 wb_up = self._warm_batched.get("up") if use_fast else None
                 wb_gt = self._warm_batched.get("gate") if use_fast else None
                 wb_dn = self._warm_batched.get("down") if use_fast else None
                 can_batch_warm = bool(wb_up is not None and wb_gt is not None and wb_dn is not None)
+                hb_up = self._hero_batched.get("up") if use_fast else None
+                hb_gt = self._hero_batched.get("gate") if use_fast else None
+                hb_dn = self._hero_batched.get("down") if use_fast else None
+                can_batch_hero = bool(hb_up is not None and hb_gt is not None and hb_dn is not None)
 
+                hero_batch_eids: list[int] = []
+                hero_batch_ws: list[float] = []
+                warm_fp8_eids: list[int] = []
+                warm_fp8_ws: list[float] = []
                 warm_batch_eids: list[int] = []
                 warm_batch_ws: list[float] = []
                 warm_cpu_fused_eids: list[int] = []
@@ -5290,7 +6777,15 @@ def _build_nn_classes() -> dict[str, type]:
                     self.dispatch_stats["total_expert_calls"] += 1
 
                     if eid in self.hero_up:
-                        if use_fast:
+                        if (
+                            can_batch_hero
+                            and eid in hb_up.eid_to_cidx
+                            and eid in hb_gt.eid_to_cidx
+                            and eid in hb_dn.eid_to_cidx
+                        ):
+                            hero_batch_eids.append(eid)
+                            hero_batch_ws.append(wt)
+                        elif use_fast:
                             up_out = self._mm_hero_1tok_fast("up", eid, x_f32, x_bf16, "up")
                             if eid in self.hero_gate:
                                 gate_out = self._mm_hero_1tok_fast("gate", eid, x_f32, x_bf16, "gate")
@@ -5298,6 +6793,7 @@ def _build_nn_classes() -> dict[str, type]:
                             else:
                                 h_e = self.act_fn(up_out)
                             y_e = self._mm_hero_1tok_fast("down", eid, h_e, h_e.to(self.compute_dtype), "down")
+                            final_acc.add_(y_e, alpha=wt)
                         else:
                             up_out = self._mm_hero(self.hero_up[eid], x_f32)
                             if eid in self.hero_gate:
@@ -5306,7 +6802,15 @@ def _build_nn_classes() -> dict[str, type]:
                             else:
                                 h_e = self.act_fn(up_out)
                             y_e = self._mm_hero(self.hero_down[eid], h_e)
-                        final_acc.add_(y_e, alpha=wt)
+                            final_acc.add_(y_e, alpha=wt)
+                    elif (
+                        can_batch_warm_fp8
+                        and eid in wf_up.eid_to_cidx
+                        and eid in wf_gt.eid_to_cidx
+                        and eid in wf_dn.eid_to_cidx
+                    ):
+                        warm_fp8_eids.append(eid)
+                        warm_fp8_ws.append(wt)
                     elif eid in self.warm_up:
                         if (
                             can_batch_warm
@@ -5415,6 +6919,57 @@ def _build_nn_classes() -> dict[str, type]:
                     else:
                         y_e = self._forward_cold_fallback(eid, x_f32)
                         final_acc.add_(y_e, alpha=wt)
+
+                # Execute ALL active Hero NVFP4+SVD experts on CUDA in 1 batched launch!
+                if hero_batch_eids:
+                    assert hb_up is not None and hb_gt is not None and hb_dn is not None and x_bf16 is not None
+                    hc_up = [hb_up.eid_to_cidx[e] for e in hero_batch_eids]
+                    hc_gt = [hb_gt.eid_to_cidx[e] for e in hero_batch_eids]
+                    hc_dn = [hb_dn.eid_to_cidx[e] for e in hero_batch_eids]
+                    cidx_hu_t = torch.tensor(hc_up, dtype=torch.int32, device=dev)
+                    cidx_hu_l = cidx_hu_t.to(torch.long)
+                    cidx_hg_t = cidx_hu_t if hc_gt == hc_up else torch.tensor(hc_gt, dtype=torch.int32, device=dev)
+                    cidx_hg_l = cidx_hu_l if hc_gt == hc_up else cidx_hg_t.to(torch.long)
+                    cidx_hd_t = cidx_hu_t if hc_dn == hc_up else torch.tensor(hc_dn, dtype=torch.int32, device=dev)
+                    cidx_hd_l = cidx_hu_l if hc_dn == hc_up else cidx_hd_t.to(torch.long)
+                    y_h_up = self._run_hero_batched_proj(
+                        hb_up, cidx_hu_t, cidx_hu_l, x_f32, x_bf16, x_shared=True, out_name="hero_b_up",
+                    )
+                    y_h_gt = self._run_hero_batched_proj(
+                        hb_gt, cidx_hg_t, cidx_hg_l, x_f32, x_bf16, x_shared=True, out_name="hero_b_gt",
+                    )
+                    h_h = (self.act_fn(y_h_gt) * y_h_up).contiguous()
+                    y_h_dn = self._run_hero_batched_proj(
+                        hb_dn, cidx_hd_t, cidx_hd_l, h_h, h_h.to(self.compute_dtype),
+                        x_shared=False, out_name="hero_b_dn",
+                    )
+                    w_vec_h = torch.tensor(hero_batch_ws, dtype=torch.float32, device=dev)
+                    final_acc.add_(torch.matmul(w_vec_h.unsqueeze(0), y_h_dn))
+
+                # Execute ALL active FP8-promoted Warm experts on CUDA in 1 fused Gate+Up+SiLU + 1 Down launch!
+                if warm_fp8_eids:
+                    assert wf_up is not None and wf_gt is not None and wf_dn is not None and x_bf16 is not None
+                    wc_up = [wf_up.eid_to_cidx[e] for e in warm_fp8_eids]
+                    if self._warm_identical_cidx:
+                        cidx_up_t = torch.tensor(wc_up, dtype=torch.int32, device=dev)
+                        cidx_gt_t = cidx_dn_t = cidx_up_t
+                    else:
+                        wc_gt = [wf_gt.eid_to_cidx[e] for e in warm_fp8_eids]
+                        wc_dn = [wf_dn.eid_to_cidx[e] for e in warm_fp8_eids]
+                        cidx_up_t = torch.tensor(wc_up, dtype=torch.int32, device=dev)
+                        cidx_gt_t = cidx_up_t if wc_gt == wc_up else torch.tensor(wc_gt, dtype=torch.int32, device=dev)
+                        cidx_dn_t = cidx_up_t if wc_dn == wc_up else torch.tensor(wc_dn, dtype=torch.int32, device=dev)
+                    if can_fuse_silu:
+                        h_w = self._run_warm_fp8_fused_gate_up_silu(wf_gt, wf_up, cidx_gt_t, cidx_up_t, x_bf16, x_shared=True)
+                    else:
+                        y_w_up = self._run_warm_fp8_batched_proj(wf_up, cidx_up_t, x_bf16, x_shared=True, out_name="warm_up")
+                        y_w_gt = self._run_warm_fp8_batched_proj(wf_gt, cidx_gt_t, x_bf16, x_shared=True, out_name="warm_gt")
+                        h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
+                    y_w_dn = self._run_warm_fp8_batched_proj(
+                        wf_dn, cidx_dn_t, h_w.to(self.compute_dtype).contiguous(), x_shared=False, out_name="warm_dn",
+                    )
+                    w_vec_wf = torch.tensor(warm_fp8_ws, dtype=torch.float32, device=dev)
+                    final_acc.add_(torch.matmul(w_vec_wf.unsqueeze(0), y_w_dn))
 
                 # Execute ALL active Warm E8-2bit experts on CUDA via Wave 24B Fused `Gate+Up+SiLU` (or unfused fallback)
                 if warm_batch_eids:
@@ -5614,6 +7169,9 @@ def _build_nn_classes() -> dict[str, type]:
                 return final_acc.reshape(orig_shape).to(dtype=out_dtype)
 
             # Multi-token prefill / batched path:
+            if self.conformal_top_k_alpha is not None and top_k >= 2:
+                idx_2d, w_2d = self._apply_conformal_topk_batch(idx_2d, w_2d)
+
             dev = x_flat.device
             flat_eids = idx_2d.reshape(-1)
             flat_ws = w_2d.reshape(-1).to(torch.float32)
@@ -5642,9 +7200,13 @@ def _build_nn_classes() -> dict[str, type]:
                 can_batch_cold = bool(
                     cold_pool_up is not None and cold_pool_gt is not None and cold_pool_dn is not None
                 )
-                wb_up = self._warm_batched.get("up")
-                wb_gt = self._warm_batched.get("gate")
-                wb_dn = self._warm_batched.get("down")
+                wf_up = self._warm_fp8_batched.get("up")
+                wf_gt = self._warm_fp8_batched.get("gate")
+                wf_dn = self._warm_fp8_batched.get("down")
+                can_batch_warm_fp8 = bool(wf_up is not None and wf_gt is not None and wf_dn is not None)
+                wb_up = wf_up if can_batch_warm_fp8 else self._warm_batched.get("up")
+                wb_gt = wf_gt if can_batch_warm_fp8 else self._warm_batched.get("gate")
+                wb_dn = wf_dn if can_batch_warm_fp8 else self._warm_batched.get("down")
                 can_batch_warm = bool(wb_up is not None and wb_gt is not None and wb_dn is not None)
                 can_deq_e8_2bit = "dequant_e8_2bit" in self._fast_kernels
                 can_deq_e8_1p6 = "dequant_e8_1p6bit" in self._fast_kernels
@@ -5687,7 +7249,7 @@ def _build_nn_classes() -> dict[str, type]:
                         and eid in wb_gt.eid_to_cidx
                         and eid in wb_dn.eid_to_cidx
                     ):
-                        if b_e >= 12 and can_deq_e8_2bit:
+                        if b_e >= 16 and (can_batch_warm_fp8 or can_deq_e8_2bit):
                             warm_large_eids.append(eid)
                         else:
                             warm_small_unique += 1
@@ -5704,7 +7266,7 @@ def _build_nn_classes() -> dict[str, type]:
                         can_deq_cold = (
                             can_deq_e8_2bit if cold_pool_up.e8_mode == "e8_2bit" else can_deq_e8_1p6
                         ) and (cold_pool_up.e8_mode == cold_pool_gt.e8_mode == cold_pool_dn.e8_mode)
-                        if b_e >= 12 and can_deq_cold:
+                        if b_e >= 16 and can_deq_cold:
                             cold_large_eids.append(eid)
                         else:
                             cold_small_groups.append((eid, toks_e, pidxs))
@@ -5747,31 +7309,44 @@ def _build_nn_classes() -> dict[str, type]:
 
                     x_w = x_all_f32.index_select(0, w_tok_t).contiguous()
                     x_w_bf = x_w.to(self.compute_dtype)
-                    use_triton_fused_warm = bool(
-                        can_fuse_silu and "fused_batched_warm_e8_2bit_gate_up_silu" in self._fast_kernels
-                    )
-                    if use_triton_fused_warm:
-                        h_w = self._run_warm_batched_fused_gate_up_silu_triton(
-                            wb_gt, wb_up, cidx_gt_t, cidx_up_t, cidx_gt_l, cidx_up_l,
-                            x_w, x_w_bf, x_shared=False,
+                    if can_batch_warm_fp8:
+                        if can_fuse_silu:
+                            h_w = self._run_warm_fp8_fused_gate_up_silu(
+                                wf_gt, wf_up, cidx_gt_t, cidx_up_t, x_w_bf, x_shared=False,
+                            )
+                        else:
+                            y_w_up = self._run_warm_fp8_batched_proj(wf_up, cidx_up_t, x_w_bf, x_shared=False, out_name="warm_up")
+                            y_w_gt = self._run_warm_fp8_batched_proj(wf_gt, cidx_gt_t, x_w_bf, x_shared=False, out_name="warm_gt")
+                            h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
+                        y_w_dn = self._run_warm_fp8_batched_proj(
+                            wf_dn, cidx_dn_t, h_w.to(self.compute_dtype).contiguous(), x_shared=False, out_name="warm_dn",
                         )
                     else:
-                        y_w_up = self._run_warm_batched_proj(
-                            wb_up, cidx_up_t, cidx_up_l, x_w, x_w_bf,
-                            x_shared=False, out_name="warm_up", proj_tag="up",
+                        use_triton_fused_warm = bool(
+                            can_fuse_silu and "fused_batched_warm_e8_2bit_gate_up_silu" in self._fast_kernels
                         )
-                        y_w_gt = self._run_warm_batched_proj(
-                            wb_gt, cidx_gt_t, cidx_gt_l, x_w, x_w_bf,
-                            x_shared=False, out_name="warm_gt", proj_tag="gate",
+                        if use_triton_fused_warm:
+                            h_w = self._run_warm_batched_fused_gate_up_silu_triton(
+                                wb_gt, wb_up, cidx_gt_t, cidx_up_t, cidx_gt_l, cidx_up_l,
+                                x_w, x_w_bf, x_shared=False,
+                            )
+                        else:
+                            y_w_up = self._run_warm_batched_proj(
+                                wb_up, cidx_up_t, cidx_up_l, x_w, x_w_bf,
+                                x_shared=False, out_name="warm_up", proj_tag="up",
+                            )
+                            y_w_gt = self._run_warm_batched_proj(
+                                wb_gt, cidx_gt_t, cidx_gt_l, x_w, x_w_bf,
+                                x_shared=False, out_name="warm_gt", proj_tag="gate",
+                            )
+                            h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
+                        y_w_dn = self._run_warm_batched_proj(
+                            wb_dn, cidx_dn_t, cidx_dn_l, h_w, h_w.to(self.compute_dtype),
+                            x_shared=False, out_name="warm_dn", proj_tag="down",
                         )
-                        h_w = (self.act_fn(y_w_gt) * y_w_up).contiguous()
-                    y_w_dn = self._run_warm_batched_proj(
-                        wb_dn, cidx_dn_t, cidx_dn_l, h_w, h_w.to(self.compute_dtype),
-                        x_shared=False, out_name="warm_dn", proj_tag="down",
-                    )
                     final_acc.index_add_(0, w_tok_t, y_w_dn * v_ws.index_select(0, w_pair_t).unsqueeze(-1))
 
-                # 2. Large-Batch Warm (`B_e >= 4`): Pure-FP32 Triton dequant + cuBLAS GEMM (ZERO FP64!)
+                # 2. Large-Batch Warm (`B_e >= 16`): FP8 cuBLAS or Pure-FP32 Triton dequant + cuBLAS GEMM!
                 if warm_large_eids:
                     assert wb_up is not None and wb_gt is not None and wb_dn is not None
                     wl_toks_flat: list[int] = []
@@ -5791,9 +7366,14 @@ def _build_nn_classes() -> dict[str, type]:
                         t_sel = wl_tok_all[s0:s1]
                         p_sel = wl_pair_all[s0:s1]
                         x_e = x_all_f32.index_select(0, t_sel).contiguous()
-                        y_e = self._forward_warm_large_batch_cuda(
-                            wb_gt, wb_up, wb_dn, eid, x_e, x_e.to(self.compute_dtype)
-                        )
+                        if can_batch_warm_fp8:
+                            y_e = self._forward_warm_fp8_large_batch_cuda(
+                                wf_gt, wf_up, wf_dn, eid, x_e.to(self.compute_dtype)
+                            )
+                        else:
+                            y_e = self._forward_warm_large_batch_cuda(
+                                wb_gt, wb_up, wb_dn, eid, x_e, x_e.to(self.compute_dtype)
+                            )
                         final_acc.index_add_(0, t_sel, y_e * v_ws.index_select(0, p_sel).unsqueeze(-1))
 
                 # 3. Cold Batched (`cold_small` + `cold_large`): 1 batched GPU tANS decode + 1 fused Triton / cuBLAS!
@@ -6588,13 +8168,150 @@ def _build_nn_classes() -> dict[str, type]:
                 f"gpu_triton={self._can_gpu_ple}"
             )
 
+    class BlackwellFP8Linear(nn.Module):
+        """Blackwell native FP8 E4M3fn per-row `nn.Linear` (`~2x` less VRAM & HBM bandwidth, `cos >= 0.999`!).
+
+        - `M <= 8` (`B=1` decode & Wave 29A `gamma+1` verify) on CUDA: single-launch `@triton.jit`
+          `_triton_fp8_e4m3_gemv_kernel` reading 1 byte/weight with exact FP32 accumulation & zero `x` quant error.
+        - `M >= 16` (prefill) on CUDA (`K%16==0`, `N%16==0`): Blackwell Tensor Core `torch._scaled_mm`
+          with automatic BF16 fallback on unsupported drivers/GPUs.
+        - CPU / fallback: exact per-row dequantized `F.linear`.
+        """
+
+        def __init__(
+            self,
+            weight_fp8: Any,
+            weight_scale: Any,
+            bias: Any = None,
+            *,
+            force_torch: bool | None = None,
+        ) -> None:
+            super().__init__()
+            self.out_features = int(weight_fp8.shape[0])
+            self.in_features = int(weight_fp8.shape[1])
+            self.register_buffer("weight_fp8", weight_fp8.detach().contiguous(), persistent=True)
+            self.register_buffer("weight_scale", weight_scale.detach().to(torch.float32).contiguous(), persistent=True)
+            if bias is not None:
+                self.register_buffer("bias", bias.detach().contiguous(), persistent=True)
+            else:
+                self.register_buffer("bias", None, persistent=False)
+            dev = self.weight_fp8.device
+            self.force_torch = bool(dev.type != "cuda") if force_torch is None else bool(force_torch)
+            fk = _build_fast_triton_kernels() if (dev.type == "cuda" and not self.force_torch) else {}
+            self._fp8_gemv_kernel = (
+                fk.get("fp8_e4m3_gemv")
+                if (dev.type == "cuda" and not self.force_torch and get_triton_backend_mode() == "native")
+                else None
+            )
+            self._block_n = 32 if self.out_features >= 4096 else 16
+            self._grid_n = (self.out_features + self._block_n - 1) // self._block_n
+            self._scaled_mm_tensorwise_ok: bool | None = None
+            self._one_scale_fp32: Any = None
+
+        @classmethod
+        def from_linear(cls, linear: Any, *, force_torch: bool | None = None) -> "BlackwellFP8Linear":
+            w = linear.weight.detach()
+            w_f32 = w.to(torch.float32)
+            row_scale = (w_f32.abs().amax(dim=1) / 448.0).clamp_min(1e-12).to(torch.float32).contiguous()
+            w_fp8 = (w_f32 / row_scale.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            b = linear.bias.detach().clone() if getattr(linear, "bias", None) is not None else None
+            return cls(w_fp8, row_scale, bias=b, force_torch=force_torch)
+
+        def resident_bytes(self) -> int:
+            tot = int(self.weight_fp8.numel() * self.weight_fp8.element_size()) + int(
+                self.weight_scale.numel() * self.weight_scale.element_size()
+            )
+            if self.bias is not None:
+                tot += int(self.bias.numel() * self.bias.element_size())
+            return tot
+
+        def forward(self, x: Any) -> Any:
+            orig_shape = x.shape
+            x2d = x.reshape(-1, self.in_features)
+            m_tok = int(x2d.shape[0])
+            if m_tok == 0:
+                return torch.empty((*orig_shape[:-1], self.out_features), dtype=x.dtype, device=x.device)
+
+            # Fast Path A: Single-launch Blackwell Triton FP8 E4M3 per-row GEMV (`M <= 8`, 2x less HBM!)
+            if self._fp8_gemv_kernel is not None and x2d.is_cuda and m_tok <= 8:
+                x_c = x2d.contiguous()
+                y_out = torch.empty((m_tok, self.out_features), dtype=x.dtype, device=x.device)
+                bias_ptr = self.bias if self.bias is not None else self.weight_scale
+                self._fp8_gemv_kernel[(self._grid_n, m_tok)](
+                    x_c,
+                    self.weight_fp8,
+                    self.weight_scale,
+                    bias_ptr,
+                    y_out,
+                    m_tok,
+                    self.out_features,
+                    self.in_features,
+                    HAS_BIAS=(self.bias is not None),
+                    BLOCK_N=self._block_n,
+                    BLOCK_K=128,
+                    num_warps=4,
+                )
+                return y_out.reshape(*orig_shape[:-1], self.out_features)
+
+            # Fast Path B: Blackwell FP8 Tensor Core `torch._scaled_mm` (tensor-wise scalar scale + post-row-scale,
+            # works on ALL sm_89/sm_120a/sm_121a shapes & eliminates full BF16 `w_deq` materialization!)
+            if (
+                x2d.is_cuda
+                and not self.force_torch
+                and m_tok >= 9
+                and (self.in_features % 16) == 0
+                and (self.out_features % 16) == 0
+                and hasattr(torch, "_scaled_mm")
+                and self._scaled_mm_tensorwise_ok is not False
+            ):
+                try:
+                    if self._one_scale_fp32 is None or self._one_scale_fp32.device != x2d.device:
+                        self._one_scale_fp32 = torch.ones((1,), dtype=torch.float32, device=x2d.device)
+                    x_f32 = x2d.to(torch.float32)
+                    x_sc = (x_f32.abs().amax() / 448.0).clamp_min(1e-12).reshape(1)
+                    x_fp8 = (x_f32 / x_sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+                    m_pad = ((m_tok + 15) // 16) * 16
+                    if m_pad != m_tok:
+                        x_fp8 = F.pad(x_fp8, (0, 0, 0, m_pad - m_tok))
+                    x_fp8 = x_fp8.contiguous()
+                    y_mm = torch._scaled_mm(
+                        x_fp8,
+                        self.weight_fp8.t(),
+                        scale_a=x_sc,
+                        scale_b=self._one_scale_fp32,
+                        out_dtype=torch.bfloat16,
+                    )
+                    if m_pad != m_tok:
+                        y_mm = y_mm[:m_tok]
+                    y_out = y_mm.to(dtype=x.dtype) * self.weight_scale.to(dtype=x.dtype).unsqueeze(0)
+                    if self.bias is not None:
+                        y_out = y_out + self.bias.to(dtype=x.dtype).unsqueeze(0)
+                    self._scaled_mm_tensorwise_ok = True
+                    return y_out.reshape(*orig_shape[:-1], self.out_features)
+                except Exception:
+                    self._scaled_mm_tensorwise_ok = False
+
+            # General / CPU exact per-row dequant path
+            w_deq = self.weight_fp8.to(dtype=x.dtype) * self.weight_scale.to(dtype=x.dtype).unsqueeze(1)
+            b_cast = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+            y = F.linear(x2d, w_deq, b_cast)
+            return y.reshape(*orig_shape[:-1], self.out_features)
+
+        def extra_repr(self) -> str:
+            return (
+                f"in_features={self.in_features}, out_features={self.out_features}, "
+                f"bias={self.bias is not None}, dtype=float8_e4m3fn, "
+                f"triton_gemv={self._fp8_gemv_kernel is not None}"
+            )
+
     _NN_CLASSES_CACHE["Qwen4CompressedE8Experts"] = Qwen4CompressedE8Experts
     _NN_CLASSES_CACHE["Qwen4CompressedPLEModule"] = Qwen4CompressedPLEModule
+    _NN_CLASSES_CACHE["BlackwellFP8Linear"] = BlackwellFP8Linear
     return _NN_CLASSES_CACHE
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("Qwen4CompressedE8Experts", "Qwen4CompressedPLEModule"):
+    if name in ("Qwen4CompressedE8Experts", "Qwen4CompressedPLEModule", "BlackwellFP8Linear"):
         return _build_nn_classes()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
@@ -6827,6 +8544,7 @@ class NativeGenerationResult:
     prefix_cache_lookup_ms: float = 0.0
     prefix_cache_restore_ms: float = 0.0
     self_critic_telemetry: dict[str, Any] = field(default_factory=dict)
+    lookahead_speculation: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -6914,7 +8632,114 @@ def _sample_next_token(
     return int(top_idx[pick_pos].item())
 
 
-def _install_deltanet_triton_fast_path(model: Any, device: Any) -> dict[str, Any]:
+def _target_dist_from_logits(
+    logits_1d: Any,
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    repetition_penalty: float = 1.0,
+    seen_token_ids: Sequence[int] | set[int] | None = None,
+    logits_f32_buf: Any = None,
+) -> tuple[Any, Any]:
+    """Return exact `(top_idx_cpu, probs_cpu)` matching `_sample_next_token` for lossless stochastic verification."""
+    torch = _get_torch()
+    import torch.nn.functional as F
+
+    rp = float(repetition_penalty)
+    vocab_n = int(logits_1d.shape[-1])
+    work_logits = logits_1d
+    if math.isfinite(rp) and rp > 0.0 and abs(rp - 1.0) > 1e-6 and seen_token_ids:
+        valid_seen = sorted({int(t) for t in seen_token_ids if 0 <= int(t) < vocab_n})
+        if valid_seen:
+            idx_t = torch.tensor(valid_seen, dtype=torch.long, device=logits_1d.device)
+            if (
+                logits_f32_buf is not None
+                and logits_f32_buf.device == logits_1d.device
+                and int(logits_f32_buf.numel()) == vocab_n
+            ):
+                logits_f32_buf.copy_(logits_1d)
+                work_logits = logits_f32_buf
+            else:
+                work_logits = logits_1d.to(torch.float32).clone()
+            vals = work_logits.index_select(0, idx_t)
+            penalized = torch.where(vals > 0.0, vals / rp, vals * rp)
+            work_logits.index_copy_(0, idx_t, penalized)
+
+    temp = max(float(temperature), 1e-6)
+    if (
+        work_logits is logits_1d
+        and logits_f32_buf is not None
+        and logits_f32_buf.device == logits_1d.device
+        and int(logits_f32_buf.numel()) == vocab_n
+    ):
+        logits_f32_buf.copy_(logits_1d)
+        scaled = logits_f32_buf
+        scaled.div_(temp)
+    else:
+        scaled = work_logits.to(torch.float32) / temp
+
+    k_eff = max(1, min(int(top_k), vocab_n))
+    if k_eff < vocab_n:
+        top_vals, top_idx = torch.topk(scaled, k=k_eff, dim=-1)
+    else:
+        top_vals, top_idx = torch.sort(scaled, descending=True)
+
+    probs = F.softmax(top_vals.to("cpu"), dim=-1)
+    if 0.0 < float(top_p) < 1.0:
+        cdf = torch.cumsum(probs, dim=-1)
+        keep = cdf <= float(top_p)
+        keep[0] = True
+        probs = torch.where(keep, probs, torch.zeros_like(probs))
+        probs = probs / probs.sum().clamp_min(1e-12)
+    return top_idx.to("cpu", dtype=torch.long), probs
+
+
+def _cache_supports_speculative_rollback(cache: Any) -> bool:
+    """Return True when `cache` supports exact multi-token speculative rollback (hybrid DeltaNet + Full-Attn + KV)."""
+    if cache is None or not hasattr(cache, "crop"):
+        return False
+    if hasattr(cache, "activate_past_recording"):
+        return True
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        return True
+    for lobj in layers:
+        if hasattr(lobj, "recurrent_states") or hasattr(lobj, "conv_states"):
+            return False
+    return True
+
+
+def _cache_begin_speculative_step(cache: Any, step_gamma: int) -> None:
+    if hasattr(cache, "activate_past_recording"):
+        cache.activate_past_recording(recurrent_states_to_keep=max(1, int(step_gamma)))
+
+
+def _cache_rollback_speculative_step(cache: Any, n_rejected: int) -> None:
+    rej = max(0, int(n_rejected))
+    if hasattr(cache, "activate_past_recording"):
+        # transformers >= 5.26: crop(0) also trims LinearAttentionLayer conv_states & clears history!
+        cache.crop(-rej)
+    elif rej > 0 and hasattr(cache, "crop"):
+        cache.crop(-rej)
+
+
+def _cache_end_speculative_mode(cache: Any) -> None:
+    if cache is None:
+        return
+    for lobj in (getattr(cache, "layers", None) or ()):
+        if hasattr(lobj, "record_past"):
+            lobj.record_past = False
+        if hasattr(lobj, "recurrent_states_to_keep"):
+            lobj.recurrent_states_to_keep = 0
+
+
+def _install_deltanet_triton_fast_path(
+    model: Any,
+    device: Any,
+    *,
+    graph_state_ref: list[_StaticCUDAGraphState | None] | None = None,
+) -> dict[str, Any]:
     """Patch `Qwen4MoeTextGatedDeltaNet` layers to use Wave 22A's single-launch Blackwell Triton kernel on `seq_len == 1`.
 
     Preserves bit-exact parity with HF's `torch_recurrent_gated_delta_rule`:
@@ -6933,6 +8758,7 @@ def _install_deltanet_triton_fast_path(model: Any, device: Any) -> dict[str, Any
         "prefill_fused_steps": 0,
         "prefill_fused_tokens": 0,
         "conv1d_prefill_fused_steps": 0,
+        "spec_verify_fused_steps": 0,
     }
     if device.type != "cuda" or not _get_triton_available():
         return info
@@ -7047,6 +8873,66 @@ def _install_deltanet_triton_fast_path(model: Any, device: Any) -> dict[str, Any
                 **kwargs: Any,
             ) -> Any:
                 batch_size, seq_len, _ = hidden_states.shape
+                # Static `CUDAGraph` B=1 fast path: 0 cache dict lookups, 0 host sync, strictly in-place GPU buffers!
+                g_st = graph_state_ref[0] if graph_state_ref else None
+                if (
+                    g_st is not None
+                    and g_st.active
+                    and seq_len == 1
+                    and batch_size == 1
+                    and sq_state
+                    and use_ck4
+                    and l_idx in g_st.dn_rec_bufs
+                    and l_idx in g_st.dn_conv_bufs
+                ):
+                    mixed_qkv = mod.in_proj_qkv(hidden_states)
+                    z = mod.in_proj_z(hidden_states)
+                    b_raw = mod.in_proj_b(hidden_states)
+                    a_raw = mod.in_proj_a(hidden_states)
+                    c_dim = int(mod.conv_dim)
+                    ckey = (1, c_dim, hidden_states.dtype)
+                    conv_out = conv_out_cache.get(ckey)
+                    if conv_out is None or conv_out.device != hidden_states.device:
+                        conv_out = torch.empty((1, c_dim), dtype=hidden_states.dtype, device=hidden_states.device)
+                        conv_out_cache[ckey] = conv_out
+                    conv1d_k4_kernel[((c_dim + 255) // 256, 1)](
+                        mixed_qkv[:, 0, :].contiguous(),
+                        g_st.dn_conv_bufs[l_idx],
+                        cw4,
+                        conv_out,
+                        1,
+                        c_dim,
+                        APPLY_SILU=True,
+                        BLOCK_C=256,
+                        num_warps=4,
+                    )
+                    q_flat, k_flat, v_flat = torch.split(
+                        conv_out, [mod.key_dim, mod.key_dim, mod.value_dim], dim=-1
+                    )
+                    q3 = q_flat.reshape(1, hk, dk).contiguous()
+                    k3 = k_flat.reshape(1, hk, dk).contiguous()
+                    v3 = v_flat.reshape(1, hv, dv).contiguous()
+                    beta2 = b_raw[:, 0, :].to(torch.float32).sigmoid().contiguous()
+                    g2 = (na_exp * F.softplus(a_raw[:, 0, :].to(torch.float32) + dtb)).contiguous()
+                    z_zero = _get_zero_z(1, hv, dv, hidden_states.device)
+                    okey = (1, hv, dv, v3.dtype)
+                    out3 = core_out_cache.get(okey)
+                    if out3 is None or out3.device != hidden_states.device:
+                        out3 = torch.empty((1, hv, dv), dtype=v3.dtype, device=hidden_states.device)
+                        core_out_cache[okey] = out3
+                    rec_buf = g_st.dn_rec_bufs[l_idx]
+                    fused_dn_kernel[(hv, gv)](
+                        q3, k3, v3, g2, beta2, z_zero,
+                        rec_buf, rec_buf, out3,
+                        eps_sqrt, qs2,
+                        H_K=hk, H_V=hv, GQA_GROUP=gqa, D_K=dk, D_V=dv,
+                        BLOCK_K=bk, BLOCK_V=bv,
+                    )
+                    core_2d = out3.reshape(-1, dv)
+                    z_2d = z.reshape(-1, dv)
+                    normed = mod.norm(core_2d, z_2d).reshape(1, 1, -1)
+                    return mod.out_proj(normed)
+
                 can_fast_base = (
                     cache is not None
                     and attention_mask is None
@@ -7303,6 +9189,83 @@ def _install_deltanet_triton_fast_path(model: Any, device: Any) -> dict[str, Any
                         normed = mod.norm(core_2d, z_2d).reshape(batch_size, seq_len, -1)
                         return mod.out_proj(normed)
 
+                # Fast Triton Speculative-Verify Recording-Past Path (`L = gamma + 1`, exact rollback history!):
+                if (
+                    cache is not None
+                    and attention_mask is None
+                    and hidden_states.is_cuda
+                    and seq_len > 1
+                    and cache.is_recording_past(l_idx)
+                    and hasattr(cache, "get_recurrent_states_to_keep")
+                ):
+                    recurrent_state = cache.get_recurrent_state(l_idx, state_idx=0)
+                    if recurrent_state is not None and recurrent_state.is_cuda and recurrent_state.dtype != torch.float64:
+                        tset = transposed_caches.get(cache) if sq_state else None
+                        if tset is not None and l_idx in tset:
+                            s_work = recurrent_state.clone()
+                            # Restore canonical HF `(B, H_v, D_k, D_v)` before update_recurrent_state snapshots S_prev!
+                            recurrent_state.copy_(recurrent_state.transpose(-1, -2).contiguous())
+                            tset.discard(l_idx)
+                        else:
+                            s_work = recurrent_state.transpose(-1, -2).contiguous()
+
+                        mixed_qkv = mod.in_proj_qkv(hidden_states)
+                        z = mod.in_proj_z(hidden_states)
+                        b_raw = mod.in_proj_b(hidden_states)
+                        a_raw = mod.in_proj_a(hidden_states)
+
+                        mixed_t = causal_conv1d_forward(
+                            mod.conv1d,
+                            mixed_qkv.transpose(1, 2),
+                            cache,
+                            l_idx,
+                            activation=mod.activation,
+                            **kwargs,
+                        )
+                        mixed_qkv_3d = mixed_t.transpose(1, 2).contiguous()
+                        q4 = mixed_qkv_3d[:, :, : mod.key_dim].view(batch_size, seq_len, hk, dk)
+                        k4 = mixed_qkv_3d[:, :, mod.key_dim : 2 * mod.key_dim].view(batch_size, seq_len, hk, dk)
+                        v4 = mixed_qkv_3d[:, :, 2 * mod.key_dim :].view(batch_size, seq_len, hv, dv)
+                        beta3 = b_raw.to(torch.float32).sigmoid().contiguous()
+                        g3 = (na_exp * F.softplus(a_raw.to(torch.float32) + dtb)).contiguous()
+
+                        z_zero = _get_zero_z(batch_size, hv, dv, hidden_states.device)
+                        out4 = torch.empty((batch_size, seq_len, hv, dv), dtype=v4.dtype, device=hidden_states.device)
+                        out3_step = torch.empty((batch_size, hv, dv), dtype=v4.dtype, device=hidden_states.device)
+                        num_keep = min(int(cache.get_recurrent_states_to_keep(l_idx)), seq_len)
+                        save_from = seq_len - num_keep - 1
+                        inter_states: list[Any] = []
+                        for t_step in range(seq_len):
+                            fused_dn_kernel[(batch_size * hv, gv)](
+                                q4[:, t_step].contiguous(),
+                                k4[:, t_step].contiguous(),
+                                v4[:, t_step].contiguous(),
+                                g3[:, t_step].contiguous(),
+                                beta3[:, t_step].contiguous(),
+                                z_zero,
+                                s_work,
+                                s_work,
+                                out3_step,
+                                eps_sqrt,
+                                qs2,
+                                H_K=hk, H_V=hv, GQA_GROUP=gqa, D_K=dk, D_V=dv,
+                                BLOCK_K=bk, BLOCK_V=bv,
+                            )
+                            out4[:, t_step].copy_(out3_step)
+                            if num_keep > 0 and t_step >= save_from:
+                                inter_states.append(s_work.transpose(-1, -2).contiguous())
+
+                        cache.update_recurrent_state(
+                            inter_states if inter_states else s_work.transpose(-1, -2).contiguous(),
+                            l_idx,
+                        )
+                        info["spec_verify_fused_steps"] += 1
+                        info["fused_steps"] += int(seq_len)
+                        core_2d = out4.reshape(-1, dv)
+                        z_2d = z.reshape(-1, dv)
+                        normed = mod.norm(core_2d, z_2d).reshape(batch_size, seq_len, -1)
+                        return mod.out_proj(normed)
+
                 # Non-fast fallback: restore HF `(B, H_v, D_k, D_v)` layout if transposed!
                 if sq_state and cache is not None:
                     tset = transposed_caches.get(cache)
@@ -7339,6 +9302,571 @@ def _install_deltanet_triton_fast_path(model: Any, device: Any) -> dict[str, Any
     info["enabled"] = patched > 0
     info["layers_patched"] = patched
     info["restore_canonical_layout"] = _restore_canonical_layout
+    return info
+
+
+def _convert_backbone_linears_to_fp8(
+    model: Any,
+    device: Any,
+    *,
+    mode: str = "auto",
+    min_dim: int = 256,
+) -> dict[str, Any]:
+    """Convert dense backbone `nn.Linear` + `lm_head` to Blackwell `BlackwellFP8Linear` (`~2x` less VRAM & bandwidth!).
+
+    - `mode == "off"`: disabled.
+    - `mode == "auto"`: auto-enabled on CUDA `sm_89+` (Ada / Hopper / Blackwell `sm_120a`/`sm_121a`).
+    - `mode == "on"`: enabled on any device supporting `torch.float8_e4m3fn` (including CPU for parity tests).
+    Preserves MoE router gates (`*.mlp.gate`) & tiny projections (`< min_dim` or `% 16 != 0`) in exact native precision.
+    """
+    torch = _get_torch()
+    import torch.nn as nn
+
+    mode_norm = str(mode or "auto").strip().lower()
+    if mode_norm in ("true", "1", "yes"):
+        mode_norm = "on"
+    elif mode_norm in ("false", "0", "no"):
+        mode_norm = "off"
+    if mode_norm not in ("auto", "on", "off"):
+        raise ValueError(f"Unsupported fp8_backbone mode {mode!r}; expected 'auto', 'on', or 'off'")
+
+    info: dict[str, Any] = {
+        "enabled": False,
+        "mode": mode_norm,
+        "layers_converted": 0,
+        "lm_head_fp8": False,
+        "bytes_before": 0,
+        "bytes_after": 0,
+        "bytes_saved": 0,
+        "gb_saved": 0.0,
+    }
+    if mode_norm == "off" or not hasattr(torch, "float8_e4m3fn"):
+        return info
+
+    if mode_norm == "auto":
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return info
+        idx = device.index if device.index is not None else 0
+        cap = torch.cuda.get_device_capability(idx)
+        if cap < (8, 9):
+            return info
+
+    FP8LinearCls = _build_nn_classes()["BlackwellFP8Linear"]
+    min_d = max(16, int(min_dim))
+
+    targets: list[tuple[str, Any]] = []
+    for full_name, mod in list(model.named_modules()):
+        if not isinstance(mod, nn.Linear):
+            continue
+        if (
+            full_name == "mlp.gate"
+            or full_name.endswith(".mlp.gate")
+            or ".mlp.gate." in full_name
+            or full_name.startswith("mlp.gate.")
+        ):
+            continue
+        in_f = int(mod.in_features)
+        out_f = int(mod.out_features)
+        if in_f < min_d or out_f < min_d or (in_f % 16) != 0 or (out_f % 16) != 0:
+            continue
+        if mod.weight.device.type == "meta":
+            continue
+        targets.append((full_name, mod))
+
+    bytes_before = 0
+    bytes_after = 0
+    lm_head_fp8 = False
+    for full_name, mod in targets:
+        b_old = int(mod.weight.numel() * mod.weight.element_size())
+        if mod.bias is not None:
+            b_old += int(mod.bias.numel() * mod.bias.element_size())
+        fp8_mod = FP8LinearCls.from_linear(mod)
+        b_new = int(fp8_mod.resident_bytes())
+        _set_submodule(model, full_name, fp8_mod)
+        bytes_before += b_old
+        bytes_after += b_new
+        if full_name == "lm_head" or full_name.endswith(".lm_head"):
+            lm_head_fp8 = True
+
+    if targets:
+        gc.collect()
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    saved = max(0, bytes_before - bytes_after)
+    info.update({
+        "enabled": len(targets) > 0,
+        "layers_converted": len(targets),
+        "lm_head_fp8": lm_head_fp8,
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "bytes_saved": saved,
+        "gb_saved": round(float(saved) / (1024.0 ** 3), 4),
+    })
+    return info
+
+
+def _install_gated_residual_triton_fast_path(model: Any, device: Any) -> dict[str, Any]:
+    """Fuse 80x `Qwen4MoeTextGatedResidual` grouped RMSNorm + sigmoid mix-mean into 2 Blackwell Triton kernels."""
+    info: dict[str, Any] = {"enabled": False, "modules_patched": 0, "fused_calls": 0}
+    if device.type != "cuda" or not _get_triton_available():
+        return info
+    try:
+        from .blackwell_triton_kernels import get_triton_backend_mode
+    except Exception:
+        return info
+    if get_triton_backend_mode() != "native":
+        return info
+
+    fk = _build_fast_triton_kernels()
+    g_rms_k = fk.get("grouped_rmsnorm")
+    g_mix_k = fk.get("gated_mix_mean")
+    if g_rms_k is None or g_mix_k is None:
+        return info
+
+    torch = _get_torch()
+    import torch.nn.functional as F
+
+    patched = 0
+    for mod in model.modules():
+        if type(mod).__name__ != "Qwen4MoeTextGatedResidual":
+            continue
+        if getattr(mod, "_helix_fused_gr_patched", False):
+            patched += 1
+            continue
+        hc = int(getattr(mod, "hc_count", 0) or 0)
+        h_dim = int(getattr(mod, "hidden_size", 0) or 0)
+        hc_norm = getattr(mod, "hc_norm", None)
+        if hc < 1 or hc > 8 or h_dim < 16 or h_dim > 4096 or hc_norm is None or not hasattr(hc_norm, "weight"):
+            continue
+
+        orig_fn = mod.forward
+        eps = float(getattr(hc_norm, "eps", 1e-6))
+        block_h_rms = 1 << max(4, (h_dim - 1).bit_length())
+        block_h_mix = 256 if h_dim >= 256 else block_h_rms
+        grid_h_mix = (h_dim + block_h_mix - 1) // block_h_mix
+        inv_hc = 1.0 / float(hc)
+        w_norm_c = hc_norm.weight.detach().contiguous()
+
+        def _make_gr_fast(
+            m_obj: Any,
+            o_fn: Any,
+            hc_c: int,
+            h_c: int,
+            eps_c: float,
+            bh_rms: int,
+            bh_mix: int,
+            gh_mix: int,
+            inv_hc_c: float,
+            w_n: Any,
+        ) -> Any:
+            def _fast_gr(hyper_input: Any) -> Any:
+                if not hyper_input.is_cuda or int(hyper_input.shape[-1]) != hc_c * h_c:
+                    return o_fn(hyper_input)
+                orig_shape = hyper_input.shape
+                n_tok = int(hyper_input.numel()) // (hc_c * h_c)
+                if n_tok <= 0:
+                    return o_fn(hyper_input)
+                x_flat = hyper_input.reshape(n_tok, hc_c * h_c).contiguous()
+                normed = torch.empty_like(x_flat)
+                g_rms_k[(n_tok * hc_c,)](
+                    x_flat,
+                    w_n,
+                    normed,
+                    n_tok,
+                    hc_c,
+                    h_c,
+                    eps_c,
+                    ADD_ONE=True,
+                    BLOCK_H=bh_rms,
+                    num_warps=4,
+                )
+                normed_nd = normed.reshape(orig_shape)
+                mix_mid = F.silu(m_obj.input_mix_weight_down(normed_nd) * inv_hc_c)
+                mix_logits = m_obj.input_mix_weight_up(mix_mid).reshape(n_tok, hc_c * h_c).contiguous()
+                mixed_2d = torch.empty((n_tok, h_c), dtype=hyper_input.dtype, device=hyper_input.device)
+                g_mix_k[(gh_mix, n_tok)](
+                    mix_logits,
+                    normed,
+                    mixed_2d,
+                    n_tok,
+                    HC=hc_c,
+                    H=h_c,
+                    BLOCK_H=bh_mix,
+                    num_warps=4,
+                )
+                mixed_out = mixed_2d.reshape(*orig_shape[:-1], h_c)
+                info["fused_calls"] += 1
+                if m_obj.block_inject_weight is None:
+                    return mixed_out
+                inj = 2.0 * torch.sigmoid(m_obj.block_inject_weight(normed_nd) * inv_hc_c)
+                return mixed_out, hyper_input, inj
+
+            return _fast_gr
+
+        mod.forward = _make_gr_fast(
+            mod, orig_fn, hc, h_dim, eps, block_h_rms, block_h_mix, grid_h_mix, inv_hc, w_norm_c
+        )
+        mod._helix_fused_gr_patched = True
+        patched += 1
+
+    info["enabled"] = patched > 0
+    info["modules_patched"] = patched
+    return info
+
+
+def _install_qsa_short_context_fast_path(
+    model: Any,
+    device: Any,
+    *,
+    graph_state_ref: list[_StaticCUDAGraphState | None] | None = None,
+) -> dict[str, Any]:
+    """Install 100% bit-exact short-context `QSAIndexer` bypass (`-14.7 ms/tok`, `0.0` drift!) + static-KV graph SDPA."""
+    info: dict[str, Any] = {
+        "enabled": False,
+        "layers_patched": 0,
+        "bypass_steps": 0,
+        "graph_steps": 0,
+        "token_budget": 0,
+    }
+    try:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
+    except Exception:
+        return info
+
+    torch = _get_torch()
+    import torch.nn.functional as F
+
+    # Detect PyTorch >= 2.5 native `enable_gqa` support once
+    try:
+        import inspect as _insp
+        sdpa_has_gqa = "enable_gqa" in _insp.signature(F.scaled_dot_product_attention).parameters
+    except Exception:
+        sdpa_has_gqa = False
+
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None:
+        return info
+
+    patched = 0
+    min_budget = 0
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None or type(attn).__name__ != "Qwen4MoeTextAttention":
+            continue
+        if getattr(attn, "_helix_qsa_fast_patched", False):
+            patched += 1
+            continue
+        indexer = getattr(attn, "indexer", None)
+        if indexer is None:
+            continue
+        tok_budget = int(getattr(indexer, "token_budget", 0) or 0)
+        if tok_budget <= 0:
+            continue
+        if min_budget == 0 or tok_budget < min_budget:
+            min_budget = tok_budget
+
+        orig_fn = attn.forward
+        l_idx = int(attn.layer_idx)
+        head_dim = int(attn.head_dim)
+        scaling = float(attn.scaling)
+        num_q_heads = int(getattr(attn.config, "num_attention_heads", 0) or 0)
+        num_kv_heads = int(getattr(attn.config, "num_key_value_heads", 0) or 0)
+        n_rep = (num_q_heads // num_kv_heads) if (num_q_heads > 0 and num_kv_heads > 0 and num_q_heads != num_kv_heads) else 1
+
+        def _make_qsa_fast(
+            m_attn: Any,
+            o_fn: Any,
+            li: int,
+            hd: int,
+            sc: float,
+            budget: int,
+            rep_kv: int,
+        ) -> Any:
+            def _fast_attn(
+                hidden_states: Any,
+                position_embeddings: tuple[Any, Any],
+                attention_mask: Any = None,
+                cache: Any = None,
+                **kwargs: Any,
+            ) -> tuple[Any, Any]:
+                batch_size, seq_len = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+                g_st = graph_state_ref[0] if graph_state_ref else None
+                in_graph = bool(
+                    g_st is not None
+                    and g_st.active
+                    and batch_size == 1
+                    and seq_len == 1
+                    and li in g_st.k_bufs
+                    and li in g_st.v_bufs
+                )
+                if in_graph:
+                    input_shape = hidden_states.shape[:-1]
+                    hidden_shape = (*input_shape, -1, hd)
+                    query_states, gate = torch.chunk(
+                        m_attn.q_proj(hidden_states).view(*input_shape, -1, hd * 2), 2, dim=-1
+                    )
+                    gate = gate.reshape(*input_shape, -1)
+                    query_states = m_attn.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+                    key_states = m_attn.k_norm(m_attn.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+                    value_states = m_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+                    cos, sin = position_embeddings
+                    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+                    k_buf = g_st.k_bufs[li]
+                    v_buf = g_st.v_bufs[li]
+                    k_buf.index_copy_(2, g_st.pos_idx, key_states.to(dtype=k_buf.dtype))
+                    v_buf.index_copy_(2, g_st.pos_idx, value_states.to(dtype=v_buf.dtype))
+                    if li == g_st.first_attn_layer:
+                        g_st.attn_mask_buf.copy_(
+                            (g_st.kv_arange <= g_st.pos_idx).view(1, 1, 1, g_st.max_kv_len)
+                        )
+                    if rep_kv > 1 and not sdpa_has_gqa:
+                        k_att = k_buf.repeat_interleave(rep_kv, dim=1)
+                        v_att = v_buf.repeat_interleave(rep_kv, dim=1)
+                        attn_out = F.scaled_dot_product_attention(
+                            query_states, k_att, v_att, attn_mask=g_st.attn_mask_buf, scale=sc
+                        )
+                    elif rep_kv > 1:
+                        attn_out = F.scaled_dot_product_attention(
+                            query_states, k_buf, v_buf, attn_mask=g_st.attn_mask_buf, scale=sc, enable_gqa=True
+                        )
+                    else:
+                        attn_out = F.scaled_dot_product_attention(
+                            query_states, k_buf, v_buf, attn_mask=g_st.attn_mask_buf, scale=sc
+                        )
+                    attn_out = attn_out.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+                    attn_out = attn_out * torch.sigmoid(gate)
+                    info["graph_steps"] += 1
+                    return m_attn.o_proj(attn_out), None
+
+                # Eager B=1 short-context exact QSAIndexer bypass (kv_len <= token_budget -> 100% KV kept -> 0.0 drift!)
+                if (
+                    batch_size == 1
+                    and seq_len == 1
+                    and cache is not None
+                    and getattr(cache, "_helix_qsa_bypass_ok", False)
+                ):
+                    past_len = int(cache.get_seq_length(li)) if hasattr(cache, "get_seq_length") else 0
+                    if (past_len + 1) <= budget:
+                        input_shape = hidden_states.shape[:-1]
+                        hidden_shape = (*input_shape, -1, hd)
+                        query_states, gate = torch.chunk(
+                            m_attn.q_proj(hidden_states).view(*input_shape, -1, hd * 2), 2, dim=-1
+                        )
+                        gate = gate.reshape(*input_shape, -1)
+                        query_states = m_attn.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+                        key_states = m_attn.k_norm(m_attn.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+                        value_states = m_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+                        cos, sin = position_embeddings
+                        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+                        key_states, value_states = cache.update(key_states, value_states, li, kwargs=kwargs)
+                        if rep_kv > 1 and not sdpa_has_gqa:
+                            k_att = key_states.repeat_interleave(rep_kv, dim=1)
+                            v_att = value_states.repeat_interleave(rep_kv, dim=1)
+                            attn_out = F.scaled_dot_product_attention(
+                                query_states, k_att, v_att, attn_mask=None, is_causal=False, scale=sc
+                            )
+                        elif rep_kv > 1:
+                            attn_out = F.scaled_dot_product_attention(
+                                query_states, key_states, value_states, attn_mask=None, is_causal=False, scale=sc, enable_gqa=True
+                            )
+                        else:
+                            attn_out = F.scaled_dot_product_attention(
+                                query_states, key_states, value_states, attn_mask=None, is_causal=False, scale=sc
+                            )
+                        attn_out = attn_out.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+                        attn_out = attn_out * torch.sigmoid(gate)
+                        info["bypass_steps"] += 1
+                        return m_attn.o_proj(attn_out), None
+
+                return o_fn(
+                    hidden_states,
+                    position_embeddings,
+                    attention_mask=attention_mask,
+                    cache=cache,
+                    **kwargs,
+                )
+
+            return _fast_attn
+
+        attn.forward = _make_qsa_fast(attn, orig_fn, l_idx, head_dim, scaling, tok_budget, n_rep)
+        attn._helix_qsa_fast_patched = True
+        patched += 1
+
+    info["enabled"] = patched > 0
+    info["layers_patched"] = patched
+    info["token_budget"] = min_budget
+    return info
+
+
+def _install_ple_fast_path(
+    model: Any,
+    device: Any,
+    *,
+    graph_state_ref: list[_StaticCUDAGraphState | None] | None = None,
+) -> dict[str, Any]:
+    """Patch `Qwen4MoeTextPLELayer` for dilated Triton `causal_conv1d` (0 HF fallback warning!) + `CUDAGraph` hook."""
+    info: dict[str, Any] = {
+        "enabled": False,
+        "layers_patched": 0,
+        "conv1d_triton_steps": 0,
+        "conv1d_direct_prefill_steps": 0,
+        "graph_emb_hits": 0,
+        "ple_layers": [],
+    }
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None:
+        return info
+
+    torch = _get_torch()
+    import torch.nn.functional as F
+
+    fast_k = _build_fast_triton_kernels() if (device.type == "cuda" and _get_triton_available()) else {}
+    dilated_step_kernel = fast_k.get("causal_conv1d_dilated_step")
+    patched = 0
+    ple_layer_refs: list[tuple[int, Any]] = []
+
+    for l_idx, layer in enumerate(layers):
+        ple = getattr(layer, "ple", None)
+        if ple is None or type(ple).__name__ != "Qwen4MoeTextPLELayer":
+            continue
+        ple_layer_refs.append((l_idx, ple))
+        if getattr(ple, "_helix_ple_fast_patched", False):
+            patched += 1
+            continue
+
+        # 1. Patch `ple.ple_embedding.forward` so CUDAGraph returns precomputed GPU `ple_emb_bufs[l_idx]`!
+        ple_emb_mod = getattr(ple, "ple_embedding", None)
+        if ple_emb_mod is not None:
+            orig_emb_fn = ple_emb_mod.forward
+
+            def _make_emb_fast(o_emb: Any, li: int) -> Any:
+                def _fast_emb(input_ids: Any, cache: Any, **kwargs: Any) -> Any:
+                    g_st = graph_state_ref[0] if graph_state_ref else None
+                    if g_st is not None and g_st.active and li in g_st.ple_emb_bufs:
+                        info["graph_emb_hits"] += 1
+                        return g_st.ple_emb_bufs[li]
+                    return o_emb(input_ids, cache, **kwargs)
+
+                return _fast_emb
+
+            ple_emb_mod._helix_orig_forward = orig_emb_fn
+            ple_emb_mod.forward = _make_emb_fast(orig_emb_fn, l_idx)
+
+        # 2. Patch `ple._short_conv` with dilated Triton step kernel (any K >= 2, D >= 1!) + direct cuDNN conv1d prefill
+        conv1d = getattr(ple, "conv1d", None)
+        orig_sc = getattr(ple, "_short_conv", None)
+        if orig_sc is not None and conv1d is not None:
+            k_sz = int(conv1d.kernel_size[0])
+            dil = int(conv1d.dilation[0])
+            st_len = int(getattr(ple, "short_conv_state_len", (k_sz - 1) * dil))
+            can_triton_step = bool(
+                dilated_step_kernel is not None
+                and k_sz >= 2
+                and dil >= 1
+                and st_len == (k_sz - 1) * dil
+                and conv1d.bias is None
+                and device.type == "cuda"
+            )
+            cw_2d = conv1d.weight.detach().squeeze(1).contiguous() if can_triton_step else None
+            c_dim = int(conv1d.weight.shape[0])
+            sc_out_cache: dict[Any, Any] = {}
+
+            def _make_sc_fast(
+                m_conv: Any,
+                o_sc: Any,
+                li: int,
+                use_tri: bool,
+                w_2d: Any,
+                cd: int,
+                ks: int,
+                dl: int,
+                slen_cfg: int,
+            ) -> Any:
+                def _fast_sc(hidden_states: Any, cache: Any, **kwargs: Any) -> Any:
+                    bsz, slen = int(hidden_states.shape[0]), int(hidden_states.shape[1])
+                    g_st = graph_state_ref[0] if graph_state_ref else None
+                    if (
+                        g_st is not None
+                        and g_st.active
+                        and bsz == 1
+                        and slen == 1
+                        and use_tri
+                        and li in g_st.ple_conv_bufs
+                    ):
+                        out_b = sc_out_cache.get(hidden_states.dtype)
+                        if out_b is None or out_b.device != hidden_states.device:
+                            out_b = torch.empty((1, cd), dtype=hidden_states.dtype, device=hidden_states.device)
+                            sc_out_cache[hidden_states.dtype] = out_b
+                        dilated_step_kernel[((cd + 255) // 256,)](
+                            hidden_states[:, 0, :].contiguous(),
+                            g_st.ple_conv_bufs[li],
+                            w_2d,
+                            out_b,
+                            cd,
+                            K_SZ=ks,
+                            DILATION=dl,
+                            STATE_LEN=slen_cfg,
+                            APPLY_SILU=True,
+                            BLOCK_C=256,
+                            num_warps=4,
+                        )
+                        info["conv1d_triton_steps"] += 1
+                        return out_b.unsqueeze(1)
+
+                    is_rec_past = bool(
+                        cache is not None and hasattr(cache, "is_recording_past") and cache.is_recording_past(li)
+                    )
+                    if use_tri and bsz == 1 and slen == 1 and hidden_states.is_cuda and cache is not None and not is_rec_past:
+                        cstate = cache.get_conv_state(li, state_idx=1) if hasattr(cache, "get_conv_state") else None
+                        if cstate is not None and cstate.is_cuda and int(cstate.shape[-1]) == slen_cfg:
+                            out_b = sc_out_cache.get(hidden_states.dtype)
+                            if out_b is None or out_b.device != hidden_states.device:
+                                out_b = torch.empty((1, cd), dtype=hidden_states.dtype, device=hidden_states.device)
+                                sc_out_cache[hidden_states.dtype] = out_b
+                            dilated_step_kernel[((cd + 255) // 256,)](
+                                hidden_states[:, 0, :].contiguous(),
+                                cstate,
+                                w_2d,
+                                out_b,
+                                cd,
+                                K_SZ=ks,
+                                DILATION=dl,
+                                STATE_LEN=slen_cfg,
+                                APPLY_SILU=True,
+                                BLOCK_C=256,
+                                num_warps=4,
+                            )
+                            info["conv1d_triton_steps"] += 1
+                            return out_b.unsqueeze(1)
+
+                    # Direct PyTorch/cuDNN depthwise dilated causal conv1d + SiLU (0 HF `causal_conv1d_fn` fallback warning!)
+                    if slen_cfg == (ks - 1) * dl:
+                        x_ct = hidden_states.transpose(1, 2)
+                        if cache is not None:
+                            x_ct = cache.update_conv_state(x_ct, li, state_idx=1, conv_kernel_size=slen_cfg)
+                        x_pad = F.pad(x_ct, (slen_cfg, 0))
+                        y_ct = F.silu(
+                            F.conv1d(x_pad, m_conv.weight, m_conv.bias, groups=cd, dilation=dl)
+                        )
+                        if cache is not None:
+                            y_ct = y_ct[:, :, -slen:]
+                        info["conv1d_direct_prefill_steps"] += 1
+                        return y_ct.transpose(1, 2)
+
+                    return o_sc(hidden_states, cache, **kwargs)
+
+                return _fast_sc
+
+            ple._short_conv = _make_sc_fast(conv1d, orig_sc, l_idx, can_triton_step, cw_2d, c_dim, k_sz, dil, st_len)
+
+        ple._helix_ple_fast_patched = True
+        patched += 1
+
+    info["enabled"] = patched > 0
+    info["layers_patched"] = patched
+    info["ple_layers"] = ple_layer_refs
     return info
 
 
@@ -7515,13 +10043,24 @@ class Qwen4E8NativeRuntime:
         expert_modules: list[Any],
         ple_modules: list[Any],
         deltanet_info: dict[str, Any] | None = None,
+        fp8_backbone_info: dict[str, Any] | None = None,
+        gated_residual_info: dict[str, Any] | None = None,
+        qsa_info: dict[str, Any] | None = None,
+        ple_fast_info: dict[str, Any] | None = None,
+        hardware_profile: dict[str, Any] | None = None,
+        graph_state_ref: list[_StaticCUDAGraphState | None] | None = None,
+        cuda_graph: str = "auto",
         enable_prefix_cache: bool = True,
-        prefix_cache_max_hot: int = 8,
-        prefix_cache_max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
-        prefix_cache_enable_cold_e8: bool = True,
+        prefix_cache_max_hot: int = 32,
+        prefix_cache_max_ram_bytes: int = 3 * 1024 * 1024 * 1024,
+        prefix_cache_enable_cold_e8: bool = False,
         prefill_chunk_size: int = 512,
         enable_self_critic: bool = False,
         self_critic_head: Any = None,
+        enable_lookahead_speculation: bool = False,
+        lookahead_gamma: int = 4,
+        lookahead_head: Any = None,
+        conformal_top_k_alpha: float | None = None,
     ) -> None:
         self.model = model
         self.text_config = text_config
@@ -7540,6 +10079,61 @@ class Qwen4E8NativeRuntime:
             "fused_steps": 0,
             "conv1d_fused_steps": 0,
         }
+        self._fp8_backbone_info: dict[str, Any] = fp8_backbone_info or {
+            "enabled": False,
+            "mode": "off",
+            "layers_converted": 0,
+            "lm_head_fp8": False,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "bytes_saved": 0,
+            "gb_saved": 0.0,
+        }
+        self._gated_residual_info: dict[str, Any] = gated_residual_info or {
+            "enabled": False,
+            "modules_patched": 0,
+            "fused_calls": 0,
+        }
+        self._qsa_info: dict[str, Any] = qsa_info or {
+            "enabled": False,
+            "layers_patched": 0,
+            "bypass_steps": 0,
+            "graph_steps": 0,
+            "token_budget": 0,
+        }
+        self._ple_fast_info: dict[str, Any] = ple_fast_info or {
+            "enabled": False,
+            "layers_patched": 0,
+            "conv1d_triton_steps": 0,
+            "conv1d_direct_prefill_steps": 0,
+            "graph_emb_hits": 0,
+            "ple_layers": [],
+        }
+        self._hardware_profile: dict[str, Any] = dict(
+            hardware_profile if hardware_profile is not None else resolve_hardware_profile("auto", device)
+        )
+        self._graph_state_ref: list[_StaticCUDAGraphState | None] = (
+            graph_state_ref if graph_state_ref is not None else [None]
+        )
+        cg_mode = str(cuda_graph or "auto").strip().lower()
+        if cg_mode not in ("auto", "on", "off"):
+            raise ValueError(f"Unsupported cuda_graph mode {cuda_graph!r}; expected 'auto', 'on', or 'off'")
+        self._cuda_graph_mode: str = cg_mode
+        self._cuda_graph_enabled: bool = bool(
+            device.type == "cuda"
+            and (
+                cg_mode == "on"
+                or (cg_mode == "auto" and bool(self._hardware_profile.get("cuda_graph", True)))
+            )
+        )
+        qsa_bud = int(self._qsa_info.get("token_budget", 0) or 0)
+        prof_kv = int(self._hardware_profile.get("cuda_graph_max_kv_len", 2048) or 2048)
+        self._cuda_graph_max_kv_len: int = min(qsa_bud, prof_kv) if qsa_bud > 0 else prof_kv
+        self._cuda_graph: Any = None
+        self._cuda_graph_state: _StaticCUDAGraphState | None = None
+        self._cuda_graph_failed: bool = False
+        self._cuda_graph_captures: int = 0
+        self._cuda_graph_replays: int = 0
         self.prefill_chunk_size: int = max(1, int(prefill_chunk_size))
 
         # Wave 28A: Hybrid Full-Attention KV + 30-Layer DeltaNet Prefix Radix Cache
@@ -7578,12 +10172,36 @@ class Qwen4E8NativeRuntime:
         if self_critic_head is not None or enable_self_critic:
             self.attach_self_critic(self_critic_head)
 
+        # Wave 29A: Optional Live Online Self-Distilled E8 Lookahead Parallel Decoder (< 1 MB when on; 0 overhead when off)
+        self._lookahead_head: Any = None
+        self._lookahead_enabled: bool = False
+        self._lookahead_gamma: int = max(1, min(8, int(lookahead_gamma)))
+        self._lookahead_totals: dict[str, int] = {
+            "steps": 0,
+            "draft_tokens": 0,
+            "accepted_tokens": 0,
+            "target_calls_saved": 0,
+        }
+        if lookahead_head is not None or enable_lookahead_speculation:
+            self.attach_lookahead_speculator(gamma=self._lookahead_gamma, head=lookahead_head)
+
+        # Wave 29C: Optional Live Conformal Dynamic Top-K MoE Routing (0 overhead when None)
+        self._conformal_top_k_alpha: float | None = None
+        if conformal_top_k_alpha is not None:
+            self.set_conformal_top_k_alpha(conformal_top_k_alpha)
+        else:
+            for mod in self.expert_modules:
+                ma = getattr(mod, "conformal_top_k_alpha", None)
+                if ma is not None:
+                    self._conformal_top_k_alpha = float(ma)
+                    break
+
     def _init_prefix_cache(
         self,
         *,
-        max_hot_snapshots: int = 8,
-        max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
-        enable_cold_e8: bool = True,
+        max_hot_snapshots: int = 32,
+        max_ram_bytes: int = 3 * 1024 * 1024 * 1024,
+        enable_cold_e8: bool = False,
     ) -> None:
         from .prefix_kv_deltanet_cache import HybridPrefixRadixCache
 
@@ -7604,6 +10222,7 @@ class Qwen4E8NativeRuntime:
         """Snapshot canonical Qwen4 `DynamicCache` into Wave 28A `HybridPrefixRadixCache` + verified extras."""
         if not self._prefix_cache_enabled or self._prefix_cache is None or len(prefix_ids) < 1:
             return False
+        _cache_end_speculative_mode(cache)
         restore_fn = self._deltanet_info.get("restore_canonical_layout")
         if callable(restore_fn):
             restore_fn(cache)
@@ -7828,6 +10447,691 @@ class Qwen4E8NativeRuntime:
             **dict(self._self_critic_totals),
         }
 
+    # -------------------------------------------------------------------------
+    # Wave 29A: Live Online Self-Distilled E8 Lookahead Parallel Speculator
+    # -------------------------------------------------------------------------
+
+    def attach_lookahead_speculator(self, *, gamma: int = 4, head: Any = None) -> None:
+        """Lazily attach a compact `< 1 MB` Wave 29A `OnlineSelfDistilledE8Head` for lossless parallel decoding."""
+        g_eff = max(1, min(8, int(gamma)))
+        if head is None:
+            from .jacobi_e8_parallel_decoder import OnlineE8HeadConfig, OnlineSelfDistilledE8Head
+
+            d_raw = int(getattr(self.text_config, "hidden_size", 2048) or 2048)
+            d_e8 = max(8, (d_raw // 8) * 8)
+            vocab_sz = int(getattr(self.text_config, "vocab_size", self.tokenizer.vocab_size) or self.tokenizer.vocab_size)
+            rank_e8 = min(32, max(8, ((d_e8 // 8) // 2) * 8 or 8))
+            if rank_e8 > d_e8:
+                rank_e8 = d_e8
+            # Budget buckets so total persistent footprint stays strictly < 1 MB even at d_model=2048!
+            ng_buckets = max(256, min(1024, (4096 // g_eff)))
+            e8_buckets = max(128, min(512, (2048 // g_eff)))
+            cfg = OnlineE8HeadConfig(
+                d_model=d_e8,
+                vocab_size=vocab_sz,
+                num_heads=g_eff,
+                rank=rank_e8,
+                ngram_buckets=ng_buckets,
+                e8ctx_buckets=e8_buckets,
+                top_k_slots=8,
+            )
+            head = OnlineSelfDistilledE8Head(cfg)
+        self._lookahead_head = head
+        self._lookahead_gamma = min(g_eff, int(head.config.num_heads))
+        self._lookahead_enabled = True
+
+    def detach_lookahead_speculator(self) -> None:
+        self._lookahead_head = None
+        self._lookahead_enabled = False
+
+    def lookahead_speculation_telemetry(self) -> dict[str, Any]:
+        """Return cumulative Wave 29A Online Self-Distilled E8 Lookahead telemetry for `/health`."""
+        head = self._lookahead_head
+        steps = int(self._lookahead_totals["steps"])
+        draft_tok = int(self._lookahead_totals["draft_tokens"])
+        acc_tok = int(self._lookahead_totals["accepted_tokens"])
+        saved_calls = int(self._lookahead_totals["target_calls_saved"])
+        mean_acc = round(float(steps + acc_tok) / float(steps), 4) if steps > 0 else 0.0
+        return {
+            "enabled": bool(self._lookahead_enabled and head is not None),
+            "gamma": int(self._lookahead_gamma),
+            "steps": steps,
+            "draft_tokens": draft_tok,
+            "accepted_tokens": acc_tok,
+            "mean_accepted_per_step": mean_acc,
+            "target_calls_saved": saved_calls,
+            "head_memory_bytes": int(head.memory_bytes()) if head is not None else 0,
+            "online_updates": int(head.total_updates) if head is not None else 0,
+        }
+
+    def _fit_hidden_for_lookahead(self, hidden_1d: Any, target_dim: int) -> Any:
+        torch = _get_torch()
+        import torch.nn.functional as F
+
+        h = hidden_1d.detach().to("cpu", dtype=torch.float32).reshape(-1)
+        cur_d = int(h.numel())
+        if cur_d == target_dim:
+            return h
+        if cur_d > target_dim:
+            return h[:target_dim]
+        return F.pad(h, (0, target_dim - cur_d), value=0.0)
+
+    def _get_lm_head_weight_opt(self) -> Any:
+        lm_head = getattr(self.model, "lm_head", None)
+        if lm_head is not None and hasattr(lm_head, "weight") and lm_head.weight is not None:
+            return lm_head.weight
+        if hasattr(self.model, "get_output_embeddings"):
+            emb = self.model.get_output_embeddings()
+            if emb is not None and hasattr(emb, "weight") and emb.weight is not None:
+                return emb.weight
+        return None
+
+    @staticmethod
+    def _sparse_omd_lookup(
+        table: Any,
+        head_idx: int,
+        bucket: int,
+        tag: int,
+        uniform_floor: float,
+    ) -> tuple[dict[int, float] | None, float, int]:
+        """O(K) sparse lookup into `_FixedCapacityOMDTable` with ZERO `O(V)` tensor allocation."""
+        torch = _get_torch()
+        if int(table.keys[head_idx, bucket].item()) != tag:
+            return None, 1.0, 0
+        cnt = int(table.counts[head_idx, bucket].item())
+        if cnt <= 0:
+            return None, 1.0, 0
+        tids = table.token_ids[head_idx, bucket]
+        valid = tids >= 0
+        if not bool(valid.any().item()):
+            return None, 1.0, 0
+        valid_ids = tids[valid].tolist()
+        lw = table.log_weights[head_idx, bucket][valid].to(torch.float32)
+        slot_probs = torch.softmax(lw, dim=0).tolist()
+        min_floor = min(max(float(uniform_floor), 1e-6), 0.25)
+        m_in = min(max(float(table.in_mass[head_idx, bucket].item()), 0.05), 1.0 - min_floor)
+        s_map = {int(tid): m_in * float(sp) for tid, sp in zip(valid_ids, slot_probs)}
+        return s_map, (1.0 - m_in), cnt
+
+    @staticmethod
+    def _sparse_omd_update(
+        table: Any,
+        head_idx: int,
+        bucket: int,
+        tag: int,
+        top_prob_map: dict[int, float],
+        accepted_token: int,
+        lr: float,
+    ) -> None:
+        """Exact O(K) Exponentiated-Gradient KL Mirror Descent update on `_FixedCapacityOMDTable`."""
+        torch = _get_torch()
+        k_slots = int(table.top_k_slots)
+        cur_tag = int(table.keys[head_idx, bucket].item())
+        cur_cnt = int(table.counts[head_idx, bucket].item())
+        if cur_tag != tag or cur_cnt == 0:
+            table.keys[head_idx, bucket] = tag
+            table.counts[head_idx, bucket] = 0
+            cur_cnt = 0
+            table.token_ids[head_idx, bucket].fill_(-1)
+            table.log_weights[head_idx, bucket].fill_(-8.0)
+            table.in_mass[head_idx, bucket] = 0.9
+
+        tids = table.token_ids[head_idx, bucket].tolist()
+        lws = table.log_weights[head_idx, bucket].to(torch.float32).tolist()
+
+        candidates: list[int] = [int(accepted_token)]
+        for tid_k, p_k in sorted(top_prob_map.items(), key=lambda kv: kv[1], reverse=True)[: min(4, k_slots)]:
+            if p_k > 0.01 and int(tid_k) not in candidates:
+                candidates.append(int(tid_k))
+
+        for tok in candidates:
+            if tok in tids:
+                continue
+            if -1 in tids:
+                slot = tids.index(-1)
+                tids[slot] = tok
+                lws[slot] = -2.0
+            else:
+                min_slot = min(range(k_slots), key=lambda s: lws[s])
+                if float(top_prob_map.get(tok, 0.0)) > 0.05 or tok == int(accepted_token):
+                    tids[min_slot] = tok
+                    lws[min_slot] = min(lws) - 0.5
+
+        active_slots = [s for s in range(k_slots) if tids[s] >= 0]
+        if not active_slots:
+            return
+        active_lw = torch.tensor([lws[s] for s in active_slots], dtype=torch.float32)
+        q_slot = torch.softmax(active_lw, dim=0)
+        p_slot = torch.tensor(
+            [max(float(top_prob_map.get(tids[s], 0.0)), 1e-7) for s in active_slots],
+            dtype=torch.float32,
+        )
+        p_in_mass = min(1.0, float(p_slot.sum().item()))
+        p_tilde = (p_slot / p_in_mass) if p_in_mass > 1e-9 else torch.full_like(p_slot, 1.0 / float(len(active_slots)))
+
+        new_lw = active_lw + float(lr) * (p_tilde - q_slot)
+        new_lw = (new_lw - new_lw.max()).clamp(-12.0, 0.0)
+        for idx_s, s in enumerate(active_slots):
+            lws[s] = float(new_lw[idx_s].item())
+
+        prev_m = float(table.in_mass[head_idx, bucket].item())
+        new_m = p_in_mass if cur_cnt == 0 else (0.5 * prev_m + 0.5 * p_in_mass)
+        table.in_mass[head_idx, bucket] = float(min(max(new_m, 0.05), 0.999))
+        table.token_ids[head_idx, bucket] = torch.tensor(tids, dtype=torch.int32)
+        table.log_weights[head_idx, bucket] = torch.tensor(lws, dtype=torch.float16)
+        table.counts[head_idx, bucket] = cur_cnt + 1
+
+    def _seed_lookahead_from_prompt(self, prompt_ids: Sequence[int]) -> None:
+        """Gently seed ONLY empty `ngram_table` buckets from recent prompt transitions (< 1 ms, never overwrites)."""
+        head = self._lookahead_head
+        if head is None or len(prompt_ids) < 2:
+            return
+        window = list(prompt_ids[-512:])
+        n_w = len(window)
+        h_max = int(head.config.num_heads)
+        tbl = head.ngram_table
+        for pos in range(1, n_w):
+            prefix_tail = window[max(0, pos - 3) : pos]
+            slots = head._ngram_slots(prefix_tail)
+            for h_idx in range(min(h_max, n_w - pos)):
+                tgt = int(window[pos + h_idx])
+                for _ord, bkt, tag in slots:
+                    if int(tbl.counts[h_idx, bkt].item()) == 0:
+                        tbl.keys[h_idx, bkt] = tag
+                        tbl.counts[h_idx, bkt] = 1
+                        tbl.token_ids[h_idx, bkt].fill_(-1)
+                        tbl.log_weights[h_idx, bkt].fill_(-8.0)
+                        tbl.token_ids[h_idx, bkt, 0] = tgt
+                        tbl.log_weights[h_idx, bkt, 0] = 0.0
+                        tbl.in_mass[h_idx, bkt] = 0.85
+
+    def _propose_lookahead_draft(
+        self,
+        anchor_hidden: Any,
+        prefix_tokens: Sequence[int],
+        step_gamma: int,
+        *,
+        temperature: float,
+        generator: Any,
+        vocab_size: int,
+        lm_head_weight: Any,
+    ) -> tuple[list[int], list[Any], bool]:
+        """Propose `step_gamma` draft tokens from `OnlineSelfDistilledE8Head` (`0` huge allocations for V=248K!)."""
+        torch = _get_torch()
+        import torch.nn.functional as F
+
+        head = self._lookahead_head
+        assert head is not None
+        d_e8 = int(head.config.d_model)
+        h_fit = self._fit_hidden_for_lookahead(anchor_hidden, d_e8)
+        temp_eff = float(temperature) if float(temperature) > 1e-6 else 1.0
+
+        # Small-vocab exact path (unit tests & synthetic models): call `OnlineSelfDistilledE8Head.predict_lookahead_window`!
+        if (
+            vocab_size <= 4096
+            and lm_head_weight is not None
+            and int(lm_head_weight.shape[0]) == vocab_size
+            and int(lm_head_weight.shape[1]) == d_e8
+        ):
+            lm_w_cpu = lm_head_weight.detach().to("cpu")
+            win = head.predict_lookahead_window(
+                h_fit,
+                prefix_tokens,
+                lm_w_cpu,
+                window_size=step_gamma,
+                temperature=temp_eff,
+            )
+            step_probs: list[Any] = win["step_probs"]
+            draft_ids: list[int] = []
+            for q_step in step_probs:
+                if float(temperature) <= 1e-6:
+                    draft_ids.append(int(q_step.argmax(dim=-1).item()))
+                else:
+                    q_c = q_step.detach().to("cpu", dtype=torch.float32).clamp_min(0.0)
+                    q_c = q_c / q_c.sum().clamp_min(1e-12)
+                    draft_ids.append(int(torch.multinomial(q_c, num_samples=1, generator=generator).item()))
+            return draft_ids, step_probs, False
+
+        # Large-vocab (`V > 4096`, e.g. Qwen4 248,320) zero-2GB sparse OMD path over the SAME `OnlineSelfDistilledE8Head`!
+        base_e8_tag = head.e8_hidden_signature(h_fit)
+        base_e8_bucket = base_e8_tag % int(head.config.e8ctx_buckets)
+        base_ng_slots = head._ngram_slots(prefix_tokens)
+        h_max = int(head.config.num_heads)
+        u_floor = float(head.config.uniform_floor)
+
+        draft_ids_s: list[int] = []
+        sparse_dists: list[tuple[dict[int, float], float]] = []
+        draft_prefix = list(prefix_tokens[-3:])
+
+        def _sparse_ngram_backoff(h_i: int, slots_list: Sequence[tuple[int, int, int]]) -> tuple[dict[int, float], float, bool]:
+            acc_map: dict[int, float] = {}
+            acc_tail = 0.0
+            tot_w = 0.0
+            for order, bkt, tag in slots_list:
+                s_map, t_m, cnt = self._sparse_omd_lookup(head.ngram_table, h_i, bkt, tag, u_floor)
+                if s_map is not None and cnt > 0:
+                    w_ord = (4.0 ** (order - 1)) * (float(cnt) / (float(cnt) + 1.0))
+                    for k_id, v_p in s_map.items():
+                        acc_map[k_id] = acc_map.get(k_id, 0.0) + w_ord * v_p
+                    acc_tail += w_ord * t_m
+                    tot_w += w_ord
+            if tot_w <= 0.0:
+                return {}, 1.0, False
+            inv_w = 1.0 / tot_w
+            return {k_id: v_p * inv_w for k_id, v_p in acc_map.items()}, acc_tail * inv_w, True
+
+        for step_idx in range(step_gamma):
+            h_idx = min(step_idx, h_max - 1)
+            ng_map, ng_tail, has_ng = _sparse_ngram_backoff(h_idx, base_ng_slots)
+            e8_map, e8_tail, e8_cnt = self._sparse_omd_lookup(
+                head.e8ctx_table, h_idx, base_e8_bucket, base_e8_tag, u_floor
+            )
+            has_e8 = e8_map is not None and e8_cnt > 0
+
+            comb: dict[int, float] = {}
+            tail_m = 0.0
+            w_row = head.expert_weights[h_idx]
+            w1 = float(w_row[1].item()) * (1.0 if has_ng else 0.0)
+            w2 = float(w_row[2].item()) * (1.0 if has_e8 else 0.0)
+
+            if w1 + w2 > 0.0:
+                wn = w1 + w2
+                if w1 > 0.0:
+                    f1 = w1 / wn
+                    for k_id, v_p in ng_map.items():
+                        comb[k_id] = comb.get(k_id, 0.0) + f1 * v_p
+                    tail_m += f1 * ng_tail
+                if w2 > 0.0 and e8_map is not None:
+                    f2 = w2 / wn
+                    for k_id, v_p in e8_map.items():
+                        comb[k_id] = comb.get(k_id, 0.0) + f2 * v_p
+                    tail_m += f2 * e8_tail
+            elif lm_head_weight is not None and int(lm_head_weight.shape[0]) == vocab_size:
+                # Cold-start fallback: native-dtype matmul (NEVER FP32 2GB cast!) -> sparse top-8 only!
+                v_w = head.v_proj_e8[h_idx].dequantize(dtype=torch.float32)
+                u_w = head.u_proj_e8[h_idx].dequantize(dtype=torch.float32)
+                c_w = head.core_fp16[h_idx].to(dtype=torch.float32)
+                b_w = head.bias_fp16[h_idx].to(dtype=torch.float32)
+                s_hat = h_fit + F.linear(F.linear(F.silu(F.linear(h_fit, v_w, b_w)), c_w), u_w)
+                lm_in_d = int(lm_head_weight.shape[1])
+                if int(s_hat.numel()) != lm_in_d:
+                    s_hat = s_hat[:lm_in_d] if int(s_hat.numel()) > lm_in_d else F.pad(s_hat, (0, lm_in_d - int(s_hat.numel())))
+                s_dev = s_hat.to(device=lm_head_weight.device, dtype=lm_head_weight.dtype)
+                logits_n = F.linear(s_dev, lm_head_weight).to(torch.float32) / max(temp_eff, 1e-4)
+                top_vals, top_idx = torch.topk(logits_n, k=min(8, vocab_size))
+                lse = float(torch.logsumexp(logits_n, dim=-1).item())
+                for tid_k, lv_k in zip(top_idx.tolist(), top_vals.tolist()):
+                    comb[int(tid_k)] = math.exp(float(lv_k) - lse)
+                tail_m = max(1e-6, 1.0 - sum(comb.values()))
+            elif getattr(self.model, "lm_head", None) is not None and callable(self.model.lm_head):
+                # Works seamlessly for `BlackwellFP8Linear` lm_head (1 B/weight FP8 GEMV, zero 2GB FP32 cast!)
+                lm_mod = self.model.lm_head
+                lm_in_d = int(getattr(lm_mod, "in_features", d_e8))
+                v_w = head.v_proj_e8[h_idx].dequantize(dtype=torch.float32)
+                u_w = head.u_proj_e8[h_idx].dequantize(dtype=torch.float32)
+                c_w = head.core_fp16[h_idx].to(dtype=torch.float32)
+                b_w = head.bias_fp16[h_idx].to(dtype=torch.float32)
+                s_hat = h_fit + F.linear(F.linear(F.silu(F.linear(h_fit, v_w, b_w)), c_w), u_w)
+                if int(s_hat.numel()) != lm_in_d:
+                    s_hat = s_hat[:lm_in_d] if int(s_hat.numel()) > lm_in_d else F.pad(s_hat, (0, lm_in_d - int(s_hat.numel())))
+                s_dev = s_hat.to(device=self.device, dtype=self.compute_dtype).unsqueeze(0)
+                logits_n = lm_mod(s_dev)[0].to(torch.float32) / max(temp_eff, 1e-4)
+                top_vals, top_idx = torch.topk(logits_n, k=min(8, vocab_size))
+                lse = float(torch.logsumexp(logits_n, dim=-1).item())
+                for tid_k, lv_k in zip(top_idx.tolist(), top_vals.tolist()):
+                    comb[int(tid_k)] = math.exp(float(lv_k) - lse)
+                tail_m = max(1e-6, 1.0 - sum(comb.values()))
+            else:
+                # Pure fallback without lm_head: repeat last token with modest prior
+                last_t = int(draft_prefix[-1]) if draft_prefix else 0
+                comb[last_t] = 0.25
+                tail_m = 0.75
+
+            if step_idx > 0:
+                ch_slots = head._ngram_slots(draft_prefix)
+                ch_map, ch_tail, has_ch = _sparse_ngram_backoff(0, ch_slots)
+                if has_ch:
+                    merged: dict[int, float] = {}
+                    for k_id, v_p in comb.items():
+                        merged[k_id] = 0.55 * v_p
+                    for k_id, v_p in ch_map.items():
+                        merged[k_id] = merged.get(k_id, 0.0) + 0.45 * v_p
+                    comb = merged
+                    tail_m = 0.55 * tail_m + 0.45 * ch_tail
+
+            # Normalize strictly so sum(comb.values()) + vocab_size * tail_per_tok == 1.0!
+            s_sum = sum(max(0.0, v) for v in comb.values())
+            if s_sum >= 0.999999:
+                scale_s = 0.999999 / s_sum
+                comb = {k_id: max(0.0, v) * scale_s for k_id, v in comb.items()}
+                s_sum = 0.999999
+            tail_per_tok = max(0.0, 1.0 - s_sum) / float(max(1, vocab_size))
+            sparse_dists.append((comb, tail_per_tok))
+
+            if float(temperature) <= 1e-6:
+                if comb:
+                    pick_tok = max(comb.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+                else:
+                    pick_tok = int(draft_prefix[-1]) if draft_prefix else 0
+            else:
+                u_draw = float(torch.rand((), generator=generator).item())
+                if comb and u_draw < s_sum:
+                    acc_p = 0.0
+                    pick_tok = next(iter(comb.keys()))
+                    for k_id, v_p in comb.items():
+                        acc_p += v_p
+                        if u_draw <= acc_p:
+                            pick_tok = k_id
+                            break
+                else:
+                    pick_tok = int(torch.randint(0, max(1, vocab_size), (1,), generator=generator).item())
+            draft_ids_s.append(int(pick_tok))
+            draft_prefix.append(int(pick_tok))
+            if len(draft_prefix) > 3:
+                draft_prefix = draft_prefix[-3:]
+
+        return draft_ids_s, sparse_dists, True
+
+    def _update_lookahead_online(
+        self,
+        prefix_before_step: Sequence[int],
+        verified_tokens: Sequence[int],
+        verify_logits_list: Sequence[Any],
+        anchor_hiddens_list: Sequence[Any],
+        *,
+        temperature: float,
+        vocab_size: int,
+        lm_head_weight: Any,
+    ) -> None:
+        """Distill `OnlineSelfDistilledE8Head` online via mirror descent from every verified token."""
+        torch = _get_torch()
+        head = self._lookahead_head
+        if head is None or not verified_tokens:
+            return
+        d_e8 = int(head.config.d_model)
+        sharp_greedy = float(temperature) <= 1e-6
+        distill_t = 0.25 if sharp_greedy else max(float(temperature), 0.1)
+
+        if (
+            vocab_size <= 4096
+            and lm_head_weight is not None
+            and int(lm_head_weight.shape[0]) == vocab_size
+            and int(lm_head_weight.shape[1]) == d_e8
+        ):
+            target_probs_list: list[Any] = []
+            h_fit_list: list[Any] = []
+            for tok_i, lg_i, h_i in zip(verified_tokens, verify_logits_list, anchor_hiddens_list):
+                p_i = torch.softmax(lg_i.detach().to("cpu", dtype=torch.float32) / distill_t, dim=-1)
+                if sharp_greedy and 0 <= int(tok_i) < vocab_size:
+                    p_i = 0.5 * p_i
+                    p_i[int(tok_i)] = p_i[int(tok_i)] + 0.5
+                target_probs_list.append(p_i)
+                h_fit_list.append(self._fit_hidden_for_lookahead(h_i, d_e8))
+            head.update_online(
+                prefix_before_step,
+                verified_tokens,
+                target_probs_list,
+                h_fit_list,
+                lm_head_weight.detach().to("cpu"),
+            )
+            return
+
+        # Large-vocab (`V > 4096`) zero-2GB sparse OMD mirror-descent update across the rolling anchor ring!
+        running_prefix = list(prefix_before_step)
+        n_steps = min(len(verified_tokens), len(verify_logits_list), len(anchor_hiddens_list))
+        h_max = int(head.config.num_heads)
+        omd_lr = float(head.config.omd_lr)
+
+        for i in range(n_steps):
+            h_fit = self._fit_hidden_for_lookahead(anchor_hiddens_list[i], d_e8)
+            head._anchor_hidden_fp16.append(h_fit.to(torch.float16))
+            head._anchor_prefix_tail.append(tuple(int(t) for t in running_prefix[-3:]))
+
+            tok_i = int(verified_tokens[i])
+            lg_f32 = verify_logits_list[i].detach().to(torch.float32) / distill_t
+            top_m = min(8, vocab_size)
+            top_vals, top_idx = torch.topk(lg_f32, k=top_m)
+            lse = float(torch.logsumexp(lg_f32, dim=-1).item())
+            top_pmap: dict[int, float] = {}
+            for tid_k, lv_k in zip(top_idx.tolist(), top_vals.tolist()):
+                p_val = math.exp(float(lv_k) - lse)
+                top_pmap[int(tid_k)] = (0.5 * p_val) if sharp_greedy else p_val
+            if 0 <= tok_i < vocab_size:
+                if tok_i not in top_pmap:
+                    p_tok = math.exp(float(lg_f32[tok_i].item()) - lse)
+                    top_pmap[tok_i] = (0.5 * p_tok) if sharp_greedy else p_tok
+                if sharp_greedy:
+                    top_pmap[tok_i] = top_pmap.get(tok_i, 0.0) + 0.5
+
+            n_anchors = len(head._anchor_hidden_fp16)
+            for offset in range(1, min(h_max, n_anchors) + 1):
+                anc_idx = n_anchors - offset
+                head_idx = offset - 1
+                anc_prefix = head._anchor_prefix_tail[anc_idx]
+                anc_hidden = head._anchor_hidden_fp16[anc_idx]
+                for _order, bkt, tag in head._ngram_slots(anc_prefix):
+                    self._sparse_omd_update(head.ngram_table, head_idx, bkt, tag, top_pmap, tok_i, omd_lr)
+                e8_tag = head.e8_hidden_signature(anc_hidden)
+                e8_bkt = e8_tag % int(head.config.e8ctx_buckets)
+                self._sparse_omd_update(head.e8ctx_table, head_idx, e8_bkt, e8_tag, top_pmap, tok_i, omd_lr)
+                head.total_updates += 1
+
+            running_prefix.append(tok_i)
+
+    # -------------------------------------------------------------------------
+    # Wave 29C: Live Conformal Dynamic Top-K MoE Routing Controls & Telemetry
+    # -------------------------------------------------------------------------
+
+    def set_conformal_top_k_alpha(self, alpha: float | None) -> None:
+        """Enable or disable Wave 29C Conformal Dynamic Top-K MoE pruning across all mounted expert layers."""
+        if alpha is None:
+            self._conformal_top_k_alpha = None
+            for mod in self.expert_modules:
+                if hasattr(mod, "set_conformal_top_k_alpha"):
+                    mod.set_conformal_top_k_alpha(None)
+            return
+        a_val = float(alpha)
+        if not math.isfinite(a_val) or not (0.0 < a_val < 1.0):
+            raise ValueError(f"conformal_top_k_alpha must be in (0, 1), got {alpha!r}")
+        self._conformal_top_k_alpha = a_val
+        for mod in self.expert_modules:
+            if hasattr(mod, "set_conformal_top_k_alpha"):
+                mod.set_conformal_top_k_alpha(a_val)
+
+    def conformal_routing_telemetry(self) -> dict[str, Any]:
+        """Return aggregated Wave 29C Conformal Dynamic Top-K MoE telemetry across all mounted expert layers."""
+        layer_cr = [
+            mod.conformal_routing_telemetry()
+            for mod in self.expert_modules
+            if hasattr(mod, "conformal_routing_telemetry")
+        ]
+        enabled = bool(self._conformal_top_k_alpha is not None or any(c.get("enabled") for c in layer_cr))
+        alpha_val = self._conformal_top_k_alpha
+        if alpha_val is None:
+            for c in layer_cr:
+                if c.get("alpha") is not None:
+                    alpha_val = float(c["alpha"])
+                    break
+        toks = sum(int(getattr(mod, "_conformal_totals", {}).get("tokens_routed", 0)) for mod in self.expert_modules)
+        act_k = sum(int(getattr(mod, "_conformal_totals", {}).get("active_k_sum", 0)) for mod in self.expert_modules)
+        max_k = sum(int(getattr(mod, "_conformal_totals", {}).get("max_k_sum", 0)) for mod in self.expert_modules)
+        pruned = sum(int(getattr(mod, "_conformal_totals", {}).get("experts_pruned", 0)) for mod in self.expert_modules)
+        aci_steps = sum(int(c.get("aci_steps", 0)) for c in layer_cr)
+        live_alphas = [float(c["aci_alpha_live"]) for c in layer_cr if c.get("enabled")]
+        mean_k = round(float(act_k) / float(toks), 4) if toks > 0 else 0.0
+        saved_pct = round(100.0 * float(pruned) / float(max_k), 2) if max_k > 0 else 0.0
+        aci_alpha_live = (
+            round(sum(live_alphas) / float(len(live_alphas)), 6)
+            if live_alphas
+            else (float(alpha_val) if alpha_val is not None else 0.0)
+        )
+        return {
+            "enabled": enabled,
+            "alpha": float(alpha_val) if alpha_val is not None else None,
+            "layers_enabled": sum(1 for c in layer_cr if c.get("enabled")),
+            "tokens_routed": toks,
+            "mean_active_k": mean_k,
+            "expert_calls_saved_pct": saved_pct,
+            "experts_pruned": pruned,
+            "aci_steps": aci_steps,
+            "aci_alpha_live": aci_alpha_live,
+        }
+
+    # -------------------------------------------------------------------------
+    # Wave 30B: Native `.hlx` / Triton Kernel Fast-Path Telemetry
+    # -------------------------------------------------------------------------
+
+    def kernel_telemetry(self) -> dict[str, Any]:
+        """Surface live active `.hlx` / Triton compiled Blackwell fast paths for `/health` & diagnostics."""
+        triton_backend = "unavailable"
+        if _get_triton_available():
+            try:
+                from .blackwell_triton_kernels import get_triton_backend_mode
+
+                triton_backend = str(get_triton_backend_mode())
+            except Exception:
+                triton_backend = "torch_fallback"
+
+        dn_enabled = bool(self._deltanet_info.get("enabled", False))
+        reg_kernels = sorted(_FAST_TRITON_KERNELS.keys())
+        fused_gu_triton = any(
+            bool(getattr(m, "_use_fast_native_triton", False))
+            and (
+                "fused_batched_cold_e8_1p6bit_gate_up_silu" in getattr(m, "_fast_kernels", {})
+                or "fused_batched_warm_e8_2bit_gate_up_silu" in getattr(m, "_fast_kernels", {})
+            )
+            for m in self.expert_modules
+        )
+        batched_tans_triton = any(
+            bool(getattr(m, "_use_triton_tans", False))
+            and "batched_tans_decode_to_pool" in getattr(m, "_fast_kernels", {})
+            for m in self.expert_modules
+        )
+        triton_e8_deq = any(
+            bool(getattr(m, "_use_fast_native_triton", False))
+            and (
+                "dequant_e8_2bit" in getattr(m, "_fast_kernels", {})
+                or "dequant_e8_1p6bit" in getattr(m, "_fast_kernels", {})
+            )
+            for m in self.expert_modules
+        )
+        ple_gpu_triton = any(bool(getattr(pm, "_can_gpu_ple", False)) for pm in self.ple_modules)
+        dn_prefill = bool(dn_enabled and "fused_deltanet_prefill" in _FAST_TRITON_KERNELS)
+        conv1d_prefill_k4 = bool(dn_enabled and "causal_conv1d_prefill_k4" in _FAST_TRITON_KERNELS)
+        fp8_enabled = bool(self._fp8_backbone_info.get("enabled", False))
+        fp8_gemv_triton = bool(fp8_enabled and "fp8_e4m3_gemv" in _FAST_TRITON_KERNELS)
+        gr_fused = bool(self._gated_residual_info.get("enabled", False))
+        batched_hero_triton = any(
+            bool(getattr(m, "_use_fast_native_triton", False))
+            and "up" in getattr(m, "_hero_batched", {})
+            and "gate" in getattr(m, "_hero_batched", {})
+            and "down" in getattr(m, "_hero_batched", {})
+            for m in self.expert_modules
+        )
+        mixed_zero_sync_layers = sum(
+            1 for m in self.expert_modules if bool(getattr(m, "_mixed_tier_zero_sync_ready", False))
+        )
+        cold_predecoded_layers = sum(
+            1
+            for m in self.expert_modules
+            if (
+                isinstance(getattr(m, "cold_e8_up", None), _ColdGroupPrepared)
+                and m.cold_e8_up.batched_pool is not None
+                and m.cold_e8_up.batched_pool.predecoded_static
+            )
+        )
+        warm_fp8_promoted_layers = sum(
+            1
+            for m in self.expert_modules
+            if (
+                "up" in getattr(m, "_warm_fp8_batched", {})
+                and "gate" in getattr(m, "_warm_fp8_batched", {})
+                and "down" in getattr(m, "_warm_fp8_batched", {})
+            )
+        )
+        moe_multi_stream_enabled = any(bool(getattr(m, "use_moe_multi_stream", False)) for m in self.expert_modules)
+        hlx_active = bool(
+            triton_backend == "native"
+            and self.device.type == "cuda"
+            and (
+                dn_enabled
+                or fused_gu_triton
+                or batched_tans_triton
+                or triton_e8_deq
+                or ple_gpu_triton
+                or fp8_gemv_triton
+                or gr_fused
+                or batched_hero_triton
+                or warm_fp8_promoted_layers > 0
+            )
+        )
+        totals = self.expert_dispatch_summary()
+        return {
+            "triton_backend": triton_backend,
+            "hlx_native_kernels_active": hlx_active,
+            "hardware_profile": dict(self._hardware_profile),
+            "deltanet_decode_triton": dn_enabled,
+            "deltanet_prefill_triton": dn_prefill,
+            "deltanet_spec_verify_triton": dn_enabled,
+            "conv1d_prefill_k4_triton": conv1d_prefill_k4,
+            "fused_gate_up_silu_triton": fused_gu_triton,
+            "batched_gpu_tans_triton": batched_tans_triton,
+            "triton_e8_dequant": triton_e8_deq,
+            "ple_gpu_triton": ple_gpu_triton,
+            "fp8_e4m3_gemv_triton": fp8_gemv_triton,
+            "batched_hero_nvfp4_triton": batched_hero_triton,
+            "gated_residual_fused_triton": gr_fused,
+            "mixed_tier_zero_sync_layers": mixed_zero_sync_layers,
+            "cold_predecoded_static_layers": cold_predecoded_layers,
+            "warm_fp8_promoted_layers": warm_fp8_promoted_layers,
+            "moe_multi_stream_enabled": moe_multi_stream_enabled,
+            "cuda_graph": {
+                "enabled": bool(self._cuda_graph_enabled),
+                "mode": self._cuda_graph_mode,
+                "captured": bool(self._cuda_graph is not None),
+                "failed": bool(self._cuda_graph_failed),
+                "captures": int(self._cuda_graph_captures),
+                "replays": int(self._cuda_graph_replays),
+                "max_kv_len": int(self._cuda_graph_max_kv_len),
+            },
+            "qsa_short_context_bypass": {
+                "enabled": bool(self._qsa_info.get("enabled", False)),
+                "layers_patched": int(self._qsa_info.get("layers_patched", 0)),
+                "token_budget": int(self._qsa_info.get("token_budget", 0)),
+                "bypass_steps": int(self._qsa_info.get("bypass_steps", 0)),
+                "graph_steps": int(self._qsa_info.get("graph_steps", 0)),
+            },
+            "ple_conv1d_triton": {
+                "enabled": bool(self._ple_fast_info.get("enabled", False)),
+                "layers_patched": int(self._ple_fast_info.get("layers_patched", 0)),
+                "conv1d_triton_steps": int(self._ple_fast_info.get("conv1d_triton_steps", 0)),
+                "conv1d_direct_prefill_steps": int(self._ple_fast_info.get("conv1d_direct_prefill_steps", 0)),
+                "graph_emb_hits": int(self._ple_fast_info.get("graph_emb_hits", 0)),
+            },
+            "fp8_backbone": dict(self._fp8_backbone_info),
+            "gated_residual_fused": {
+                "enabled": gr_fused,
+                "modules_patched": int(self._gated_residual_info.get("modules_patched", 0)),
+                "fused_calls": int(self._gated_residual_info.get("fused_calls", 0)),
+            },
+            "registered_kernels": reg_kernels,
+            "counters": {
+                "deltanet_fused_steps": int(self._deltanet_info.get("fused_steps", 0)),
+                "deltanet_prefill_fused_steps": int(self._deltanet_info.get("prefill_fused_steps", 0)),
+                "deltanet_spec_verify_fused_steps": int(self._deltanet_info.get("spec_verify_fused_steps", 0)),
+                "conv1d_fused_steps": int(self._deltanet_info.get("conv1d_fused_steps", 0)),
+                "conv1d_prefill_fused_steps": int(self._deltanet_info.get("conv1d_prefill_fused_steps", 0)),
+                "gated_residual_fused_calls": int(self._gated_residual_info.get("fused_calls", 0)),
+                "qsa_bypass_steps": int(self._qsa_info.get("bypass_steps", 0)),
+                "ple_conv1d_triton_steps": int(self._ple_fast_info.get("conv1d_triton_steps", 0)),
+                "cuda_graph_replays": int(self._cuda_graph_replays),
+                "fused_gate_up_silu_calls": int(totals.get("fused_gate_up_silu_calls", 0)),
+                "mixed_tier_zero_sync_calls": int(totals.get("mixed_tier_zero_sync_calls", 0)),
+                "cold_tans_batched_launches": int(totals.get("cold_tans_batched_launches", 0)),
+                "prefill_triton_dequant_gemm": int(totals.get("prefill_triton_dequant_gemm", 0)),
+            },
+        }
+
     def expert_dispatch_summary(self) -> dict[str, int]:
         totals: dict[str, int] = {}
         for mod in self.expert_modules:
@@ -7851,9 +11155,15 @@ class Qwen4E8NativeRuntime:
             "fused_cold_layers": sum(1 for t in layer_tels if t.get("fused_cold_ready")),
             "zero_sync_router_layers": sum(1 for t in layer_tels if t.get("zero_sync_router_ready")),
             "zero_sync_active_layers": sum(1 for t in layer_tels if t.get("zero_sync_active")),
+            "mixed_tier_zero_sync_layers": sum(1 for t in layer_tels if t.get("mixed_tier_zero_sync_ready")),
+            "hero_batched_layers": sum(1 for t in layer_tels if t.get("hero_batched_ready")),
+            "warm_fp8_promoted_layers": sum(1 for t in layer_tels if t.get("warm_fp8_promoted")),
+            "moe_multi_stream_enabled": any(bool(getattr(m, "use_moe_multi_stream", False)) for m in self.expert_modules),
+            "cold_predecoded_static_layers": sum(1 for t in layer_tels if t.get("cold_predecoded_static")),
             "fused_gate_up_silu_calls": int(totals.get("fused_gate_up_silu_calls", 0)),
             "fused_gate_up_silu_experts": int(totals.get("fused_gate_up_silu_experts", 0)),
             "zero_sync_dispatch_calls": int(totals.get("zero_sync_dispatch_calls", 0)),
+            "mixed_tier_zero_sync_calls": int(totals.get("mixed_tier_zero_sync_calls", 0)),
             "prefill_batched_e8_gemm": int(totals.get("prefill_batched_e8_gemm", 0)),
             "prefill_batched_hero_gemm": int(totals.get("prefill_batched_hero_gemm", 0)),
             "prefill_triton_batched_warm_pairs": int(totals.get("prefill_triton_batched_warm_pairs", 0)),
@@ -7865,6 +11175,7 @@ class Qwen4E8NativeRuntime:
             "fwht_calls_saved": saved,
             "fwht_kernel_launches": int(totals.get("fwht_kernel_launches", 0)),
             "gate_up_fwht_reduction_pct": fwht_red_pct,
+            "conformal_routing": self.conformal_routing_telemetry(),
             "dispatch_stats": totals,
         }
 
@@ -7903,6 +11214,10 @@ class Qwen4E8NativeRuntime:
         """Release model weights & cached GPU buffers cleanly to reclaim CUDA VRAM."""
         torch = _get_torch()
         self.detach_self_critic()
+        self.detach_lookahead_speculator()
+        self._cuda_graph = None
+        self._cuda_graph_state = None
+        self._graph_state_ref[0] = None
         self.clear_caches()
         self._prefix_cache = None
         self.expert_modules.clear()
@@ -7911,6 +11226,203 @@ class Qwen4E8NativeRuntime:
         gc.collect()
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    def _can_use_cuda_graph(
+        self,
+        n_prompt: int,
+        max_tok: int,
+        spec_active: bool,
+        critic_active: bool,
+    ) -> bool:
+        """Return True iff full-model static `B=1` `torch.cuda.CUDAGraph` replay is safe & bit-exact."""
+        if not self._cuda_graph_enabled or self._cuda_graph_failed:
+            return False
+        if spec_active or critic_active or self.device.type != "cuda":
+            return False
+        if (n_prompt + max_tok) > self._cuda_graph_max_kv_len:
+            return False
+        if not self._qsa_info.get("enabled", False) or not self._deltanet_info.get("enabled", False):
+            return False
+        if self.expert_modules and not all(
+            bool(getattr(m, "_mixed_tier_zero_sync_ready", False)) for m in self.expert_modules
+        ):
+            return False
+        torch = _get_torch()
+        return bool(torch.cuda.is_available() and hasattr(torch.cuda, "CUDAGraph"))
+
+    def _ensure_cuda_graph_captured(self, cache: Any, vocab_n: int) -> bool:
+        """Capture full-model static `B=1` `torch.cuda.CUDAGraph` once on first eligible decode (fail-closed!)."""
+        if self._cuda_graph is not None and self._cuda_graph_state is not None:
+            return True
+        if self._cuda_graph_failed:
+            return False
+        torch = _get_torch()
+        layers = getattr(cache, "layers", None)
+        if not layers:
+            return False
+
+        restore_fn = self._deltanet_info.get("restore_canonical_layout")
+        if callable(restore_fn):
+            restore_fn(cache)
+
+        g_st: _StaticCUDAGraphState | None = None
+        try:
+            max_kv = int(self._cuda_graph_max_kv_len)
+            dev = self.device
+            k_bufs: dict[int, Any] = {}
+            v_bufs: dict[int, Any] = {}
+            dn_conv_bufs: dict[int, Any] = {}
+            dn_rec_bufs: dict[int, Any] = {}
+            ple_emb_bufs: dict[int, Any] = {}
+            ple_conv_bufs: dict[int, Any] = {}
+            ple_conv_orig_lens: dict[int, int] = {}
+
+            for li, lobj in enumerate(layers):
+                k_src = getattr(lobj, "keys", None)
+                v_src = getattr(lobj, "values", None)
+                if k_src is not None and v_src is not None:
+                    h_kv = int(k_src.shape[1])
+                    d_hd = int(k_src.shape[3])
+                    k_bufs[li] = torch.zeros((1, h_kv, max_kv, d_hd), dtype=k_src.dtype, device=dev).contiguous()
+                    v_bufs[li] = torch.zeros((1, h_kv, max_kv, d_hd), dtype=v_src.dtype, device=dev).contiguous()
+                c_map = getattr(lobj, "conv_states", None)
+                r_map = getattr(lobj, "recurrent_states", None)
+                if isinstance(c_map, dict) and isinstance(r_map, dict):
+                    c0 = c_map.get(0)
+                    r0 = r_map.get(0)
+                    if c0 is not None and r0 is not None:
+                        dn_conv_bufs[li] = torch.zeros_like(c0, device=dev).contiguous()
+                        # Wave 22A transposed layout `(1, H_v, D_v, D_k)` float32!
+                        dn_rec_bufs[li] = torch.zeros(
+                            (int(r0.shape[0]), int(r0.shape[1]), int(r0.shape[3]), int(r0.shape[2])),
+                            dtype=torch.float32,
+                            device=dev,
+                        ).contiguous()
+
+            for li, ple_mod in self._ple_fast_info.get("ple_layers", ()):
+                c1 = cache.get_conv_state(li, state_idx=1) if hasattr(cache, "get_conv_state") else None
+                if c1 is None:
+                    return False
+                ple_conv_bufs[li] = torch.zeros_like(c1, device=dev).contiguous()
+                ple_conv_orig_lens[li] = int(c1.shape[-1])
+                ple_dim = int(
+                    getattr(self.text_config, "ple_embed_dim", 0)
+                    or getattr(getattr(ple_mod, "key_proj", None), "in_features", 0)
+                )
+                if ple_dim <= 0:
+                    return False
+                ple_emb_bufs[li] = torch.zeros((1, 1, ple_dim), dtype=self.compute_dtype, device=dev).contiguous()
+
+            if not k_bufs or not dn_rec_bufs:
+                return False
+
+            g_st = _StaticCUDAGraphState(
+                max_kv_len=max_kv,
+                input_ids=torch.zeros((1, 1), dtype=torch.long, device=dev),
+                pos_ids=torch.zeros((3, 1, 1), dtype=torch.long, device=dev),
+                pos_idx=torch.zeros((1,), dtype=torch.long, device=dev),
+                kv_arange=torch.arange(max_kv, dtype=torch.long, device=dev),
+                attn_mask_buf=torch.zeros((1, 1, 1, max_kv), dtype=torch.bool, device=dev),
+                k_bufs=k_bufs,
+                v_bufs=v_bufs,
+                dn_conv_bufs=dn_conv_bufs,
+                dn_rec_bufs=dn_rec_bufs,
+                ple_emb_bufs=ple_emb_bufs,
+                ple_conv_bufs=ple_conv_bufs,
+                ple_conv_orig_lens=ple_conv_orig_lens,
+                out_logits=torch.empty((int(vocab_n),), dtype=torch.float32, device=dev),
+                active=True,
+                first_attn_layer=min(k_bufs.keys()),
+            )
+            self._graph_state_ref[0] = g_st
+            prev_critic_phase = self._self_critic_phase
+            self._self_critic_phase = "idle"
+            static_mask = {"indexed_attention": None, "linear_attention": None}
+
+            cap_stream = torch.cuda.Stream(device=dev)
+            cap_stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(cap_stream):
+                for _ in range(2):
+                    out_w = self.model(
+                        input_ids=g_st.input_ids,
+                        position_ids=g_st.pos_ids,
+                        attention_mask=static_mask,
+                        cache=None,
+                        use_cache=False,
+                        logits_to_keep=1,
+                    )
+                    g_st.out_logits.copy_(out_w.logits[0, -1, :].to(torch.float32))
+            torch.cuda.current_stream(dev).wait_stream(cap_stream)
+            torch.cuda.synchronize(dev)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=cap_stream):
+                out_g = self.model(
+                    input_ids=g_st.input_ids,
+                    position_ids=g_st.pos_ids,
+                    attention_mask=static_mask,
+                    cache=None,
+                    use_cache=False,
+                    logits_to_keep=1,
+                )
+                g_st.out_logits.copy_(out_g.logits[0, -1, :].to(torch.float32))
+            torch.cuda.synchronize(dev)
+
+            g_st.active = False
+            self._self_critic_phase = prev_critic_phase
+            self._cuda_graph = graph
+            self._cuda_graph_state = g_st
+            self._cuda_graph_captures += 1
+            logger.info(
+                "Captured full-model static B=1 CUDAGraph (max_kv_len=%d, attn=%d, deltanet=%d, ple=%d)",
+                max_kv,
+                len(k_bufs),
+                len(dn_rec_bufs),
+                len(ple_conv_bufs),
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Full-model CUDAGraph capture unavailable (falling back cleanly to eager): %s", exc)
+            if g_st is not None:
+                g_st.active = False
+            self._graph_state_ref[0] = None
+            self._cuda_graph = None
+            self._cuda_graph_state = None
+            self._cuda_graph_failed = True
+            return False
+        finally:
+            if g_st is not None:
+                g_st.active = False
+
+    def _sync_cache_to_graph_state(self, cache: Any, cur_pos: int) -> None:
+        """Copy post-prefill KV, DeltaNet, and PLE conv states into fixed-address `CUDAGraph` GPU buffers."""
+        torch = _get_torch()
+        g_st = self._cuda_graph_state
+        assert g_st is not None
+        restore_fn = self._deltanet_info.get("restore_canonical_layout")
+        if callable(restore_fn):
+            restore_fn(cache)
+
+        layers = cache.layers
+        for li, k_buf in g_st.k_bufs.items():
+            lobj = layers[li]
+            k_src = lobj.keys
+            v_src = lobj.values
+            k_len = min(int(k_src.shape[2]), int(cur_pos), g_st.max_kv_len)
+            if k_len > 0:
+                k_buf[:, :, :k_len, :].copy_(k_src[:, :, :k_len, :])
+                g_st.v_bufs[li][:, :, :k_len, :].copy_(v_src[:, :, :k_len, :])
+
+        for li, c_buf in g_st.dn_conv_bufs.items():
+            lobj = layers[li]
+            c_buf.copy_(lobj.conv_states[0])
+            r_src = lobj.recurrent_states[0]
+            g_st.dn_rec_bufs[li].copy_(r_src.transpose(-1, -2).to(dtype=torch.float32))
+
+        for li, pc_buf in g_st.ple_conv_bufs.items():
+            c1 = cache.get_conv_state(li, state_idx=1)
+            if c1 is not None:
+                pc_buf.copy_(c1)
 
     def stream_generate_ids(
         self,
@@ -7928,6 +11440,7 @@ class Qwen4E8NativeRuntime:
         checkpoint_positions: Sequence[int] | None = None,
         prefill_chunk_size: int | None = None,
         enable_self_critic: bool | None = None,
+        enable_lookahead_speculation: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream incremental token deltas (`{'type': 'delta', 'text': ..., 'token_id': ...}`) + final `{'type': 'done', 'result': ...}`."""
         torch = _get_torch()
@@ -7995,15 +11508,21 @@ class Qwen4E8NativeRuntime:
         cache = restored_cache if restored_cache is not None else DynamicCache(config=self.text_config)
         delta_len = n_prompt - matched_len
 
-        # Compute clean ordered prefill segments respecting checkpoint_positions & chunk_sz
-        req_cps = {int(cp) for cp in (checkpoint_positions or ()) if matched_len < int(cp) < n_prompt}
+        # Compute clean ordered prefill segments respecting checkpoint_positions & chunk_sz.
+        # Fold boundaries within <= 4 tokens of `n_prompt` into `n_prompt` (avoids duplicate back-to-back snapshots!).
+        req_cps = {
+            int(cp)
+            for cp in (checkpoint_positions or ())
+            if matched_len < int(cp) < n_prompt and (n_prompt - int(cp)) > 4
+        }
+        skip_short_cuda_snap = bool(self.device.type == "cuda" and match_info.get("hit") and delta_len < 64)
         cut_targets = sorted(req_cps | {n_prompt})
         segments: list[tuple[int, int, bool]] = []
         cur_pos = matched_len
         for target_end in cut_targets:
             while cur_pos < target_end:
                 nxt = min(cur_pos + chunk_sz, target_end)
-                is_cp = (nxt in req_cps) or (nxt == n_prompt)
+                is_cp = (not skip_short_cuda_snap) and ((nxt in req_cps) or (nxt == n_prompt))
                 segments.append((cur_pos, nxt, is_cp))
                 cur_pos = nxt
 
@@ -8024,6 +11543,125 @@ class Qwen4E8NativeRuntime:
             "last_alpha": 0.0,
         }
 
+        # Wave 29A: Optional Live Online Self-Distilled E8 Lookahead Parallel Speculator
+        want_lookahead = (
+            self._lookahead_enabled
+            if enable_lookahead_speculation is None
+            else bool(enable_lookahead_speculation)
+        )
+        if want_lookahead and self._lookahead_head is None:
+            self.attach_lookahead_speculator(gamma=self._lookahead_gamma)
+        spec_active = bool(
+            want_lookahead
+            and self._lookahead_head is not None
+            and not critic_active
+            and _cache_supports_speculative_rollback(cache)
+        )
+        spec_steps = 0
+        spec_draft_tokens = 0
+        spec_accepted_tokens = 0
+        spec_target_calls_saved = 0
+        spec_updates_before = int(self._lookahead_head.total_updates) if self._lookahead_head is not None else 0
+        norm_capture_box: list[Any] = [None]
+        norm_hook_handle: Any = None
+        if spec_active:
+            norm_mod = getattr(getattr(self.model, "model", None), "norm", None)
+            if norm_mod is None:
+                norm_mod = getattr(self.model, "norm", None)
+            if norm_mod is not None and hasattr(norm_mod, "register_forward_hook"):
+                def _capture_norm_hidden(_m: Any, _inp: Any, out_h: Any) -> None:
+                    norm_capture_box[0] = out_h
+
+                norm_hook_handle = norm_mod.register_forward_hook(_capture_norm_hidden)
+            self._lookahead_head.reset_stream_anchors()
+            self._seed_lookahead_from_prompt(prompt_list)
+
+        def _emit_one_token(tok_val: int) -> list[dict[str, Any]]:
+            nonlocal seen_count, pending_stop_buf, emitted_text, hit_stop, finish_reason
+            out_events: list[dict[str, Any]] = []
+            generated_ids.append(tok_val)
+            if use_rep_pen and 0 <= tok_val < vocab_n and tok_val not in seen_ids:
+                seen_ids.add(tok_val)
+                if seen_idx_buf is not None and seen_count < max_tok:
+                    seen_idx_buf[seen_count].fill_(tok_val)
+                    seen_count += 1
+            else:
+                seen_ids.add(tok_val)
+
+            if stream_dec is not None:
+                piece = stream_dec.push(tok_val)
+                if not stop_seqs:
+                    if piece:
+                        emitted_parts.append(piece)
+                        out_events.append({"type": "delta", "text": piece, "token_id": tok_val})
+                else:
+                    if piece:
+                        pending_stop_buf += piece
+                    earliest_idx = -1
+                    for sseq in stop_seqs:
+                        pos = pending_stop_buf.find(sseq)
+                        if pos != -1 and (earliest_idx == -1 or pos < earliest_idx):
+                            earliest_idx = pos
+                    if earliest_idx != -1:
+                        flush_txt = pending_stop_buf[:earliest_idx]
+                        pending_stop_buf = ""
+                        if flush_txt:
+                            emitted_parts.append(flush_txt)
+                            out_events.append({"type": "delta", "text": flush_txt, "token_id": tok_val})
+                        finish_reason = "stop"
+                        hit_stop = True
+                    else:
+                        hold = 0
+                        p_len = len(pending_stop_buf)
+                        for sseq in stop_seqs:
+                            lim = min(p_len, len(sseq) - 1)
+                            for k in range(lim, hold, -1):
+                                if pending_stop_buf.endswith(sseq[:k]):
+                                    hold = k
+                                    break
+                        emit_len = p_len - hold
+                        if emit_len > 0:
+                            delta = pending_stop_buf[:emit_len]
+                            pending_stop_buf = pending_stop_buf[emit_len:]
+                            emitted_parts.append(delta)
+                            out_events.append({"type": "delta", "text": delta, "token_id": tok_val})
+            else:
+                decoded_so_far = self.tokenizer.decode(
+                    generated_ids, skip_special_tokens=True, preserve_structural_tokens=True
+                )
+                safe_text = decoded_so_far
+                if safe_text.endswith("\ufffd") and len(generated_ids) < max_tok:
+                    safe_text = safe_text.rstrip("\ufffd")
+
+                if stop_seqs:
+                    earliest_idx = -1
+                    for sseq in stop_seqs:
+                        pos = safe_text.find(sseq)
+                        if pos != -1 and (earliest_idx == -1 or pos < earliest_idx):
+                            earliest_idx = pos
+                    if earliest_idx != -1:
+                        safe_text = safe_text[:earliest_idx]
+                        finish_reason = "stop"
+                        hit_stop = True
+
+                if len(safe_text) > len(emitted_text) and safe_text.startswith(emitted_text):
+                    delta = safe_text[len(emitted_text) :]
+                    emitted_text = safe_text
+                    if delta:
+                        out_events.append({"type": "delta", "text": delta, "token_id": tok_val})
+                elif safe_text != emitted_text and not safe_text.startswith(emitted_text):
+                    delta = self.tokenizer.decode(
+                        [tok_val], skip_special_tokens=True, preserve_structural_tokens=True
+                    )
+                    if stop_seqs:
+                        for sseq in stop_seqs:
+                            if sseq in delta:
+                                delta = delta.split(sseq, 1)[0]
+                    emitted_text = safe_text
+                    if delta:
+                        out_events.append({"type": "delta", "text": delta, "token_id": tok_val})
+            return out_events
+
         try:
             with torch.no_grad():
                 # 1. Chunked Delta Prefill (computes lm_head logits ONLY for the final position of each chunk!)
@@ -8038,6 +11676,8 @@ class Qwen4E8NativeRuntime:
                         self._snapshot_and_insert_prefix(cache, prompt_list[:seg_end])
                 if self.device.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.synchronize(self.device)
+                    if delta_len >= 256:
+                        torch.cuda.empty_cache()
                 prefill_ms = (time.perf_counter() - t_pre_0) * 1000.0
                 assert out is not None
 
@@ -8057,111 +11697,320 @@ class Qwen4E8NativeRuntime:
                     logits_f32_buf=logits_f32_buf,
                 )
 
-                # 2. Autoregressive single-token decode yielding O(1) incremental UTF-8-safe deltas
+                # Enable bit-exact short-context QSAIndexer bypass for B=1 decode when total context stays within budget
+                # (prefill already ran full QSAIndexer so compressed_states remains valid for future prefix-cache turns!).
+                qsa_budget = int(self._qsa_info.get("token_budget", 0) or 0)
+                if (
+                    self._qsa_info.get("enabled", False)
+                    and qsa_budget > 0
+                    and (n_prompt + max_tok) <= qsa_budget
+                    and not spec_active
+                ):
+                    cache._helix_qsa_bypass_ok = True
+
+                # 2. Autoregressive decode (Wave 29A Lossless Lookahead Parallel Verify OR Static CUDAGraph / Eager decode)
                 t_dec_0 = time.perf_counter()
-                for step in range(max_tok):
-                    if next_id in stop_set:
-                        finish_reason = "stop"
-                        break
-                    generated_ids.append(next_id)
-                    if use_rep_pen and 0 <= next_id < vocab_n and next_id not in seen_ids:
-                        seen_ids.add(next_id)
-                        if seen_idx_buf is not None and seen_count < max_tok:
-                            seen_idx_buf[seen_count].fill_(next_id)
-                            seen_count += 1
+                if spec_active:
+                    d_e8_dim = int(self._lookahead_head.config.d_model)
+                    lm_w_opt = self._get_lm_head_weight_opt()
+                    if norm_capture_box[0] is not None and hasattr(norm_capture_box[0], "ndim") and int(norm_capture_box[0].ndim) == 3:
+                        cur_hidden = norm_capture_box[0][0, -1, :].detach().to("cpu", dtype=torch.float32)
                     else:
-                        seen_ids.add(next_id)
+                        cur_hidden = torch.zeros((d_e8_dim,), dtype=torch.float32)
+                    context_tail: list[int] = list(prompt_list[-8:])
 
-                    if stream_dec is not None:
-                        piece = stream_dec.push(next_id)
-                        if not stop_seqs:
-                            if piece:
-                                emitted_parts.append(piece)
-                                yield {"type": "delta", "text": piece, "token_id": next_id}
-                        else:
-                            if piece:
-                                pending_stop_buf += piece
-                            earliest_idx = -1
-                            for sseq in stop_seqs:
-                                pos = pending_stop_buf.find(sseq)
-                                if pos != -1 and (earliest_idx == -1 or pos < earliest_idx):
-                                    earliest_idx = pos
-                            if earliest_idx != -1:
-                                flush_txt = pending_stop_buf[:earliest_idx]
-                                pending_stop_buf = ""
-                                if flush_txt:
-                                    emitted_parts.append(flush_txt)
-                                    yield {"type": "delta", "text": flush_txt, "token_id": next_id}
-                                finish_reason = "stop"
-                                hit_stop = True
-                            else:
-                                hold = 0
-                                p_len = len(pending_stop_buf)
-                                for sseq in stop_seqs:
-                                    lim = min(p_len, len(sseq) - 1)
-                                    for k in range(lim, hold, -1):
-                                        if pending_stop_buf.endswith(sseq[:k]):
-                                            hold = k
-                                            break
-                                emit_len = p_len - hold
-                                if emit_len > 0:
-                                    delta = pending_stop_buf[:emit_len]
-                                    pending_stop_buf = pending_stop_buf[emit_len:]
-                                    emitted_parts.append(delta)
-                                    yield {"type": "delta", "text": delta, "token_id": next_id}
-                    else:
-                        decoded_so_far = self.tokenizer.decode(
-                            generated_ids, skip_special_tokens=True, preserve_structural_tokens=True
-                        )
-                        safe_text = decoded_so_far
-                        if safe_text.endswith("\ufffd") and step + 1 < max_tok:
-                            safe_text = safe_text.rstrip("\ufffd")
+                    while len(generated_ids) < max_tok:
+                        if next_id in stop_set:
+                            finish_reason = "stop"
+                            break
+                        for ev_d in _emit_one_token(next_id):
+                            yield ev_d
+                        context_tail.append(int(next_id))
+                        if len(context_tail) > 16:
+                            context_tail = context_tail[-16:]
 
-                        if stop_seqs:
-                            earliest_idx = -1
-                            for sseq in stop_seqs:
-                                pos = safe_text.find(sseq)
-                                if pos != -1 and (earliest_idx == -1 or pos < earliest_idx):
-                                    earliest_idx = pos
-                            if earliest_idx != -1:
-                                safe_text = safe_text[:earliest_idx]
-                                finish_reason = "stop"
-                                hit_stop = True
+                        rem = max_tok - len(generated_ids)
+                        if hit_stop or rem <= 0:
+                            break
 
-                        if len(safe_text) > len(emitted_text) and safe_text.startswith(emitted_text):
-                            delta = safe_text[len(emitted_text) :]
-                            emitted_text = safe_text
-                            if delta:
-                                yield {"type": "delta", "text": delta, "token_id": next_id}
-                        elif safe_text != emitted_text and not safe_text.startswith(emitted_text):
-                            delta = self.tokenizer.decode(
-                                [next_id], skip_special_tokens=True, preserve_structural_tokens=True
+                        if rem == 1:
+                            # Final token needs only 1-token forward pass (0 wasted draft slots).
+                            step_id_buf.fill_(next_id)
+                            out = self.model(input_ids=step_id_buf, cache=cache, use_cache=True, logits_to_keep=1)
+                            next_id = _sample_next_token(
+                                out.logits[0, -1, :],
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                generator=gen,
+                                repetition_penalty=rep_pen,
+                                seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
+                                logits_f32_buf=logits_f32_buf,
                             )
-                            if stop_seqs:
-                                for sseq in stop_seqs:
-                                    if sseq in delta:
-                                        delta = delta.split(sseq, 1)[0]
-                            emitted_text = safe_text
-                            if delta:
-                                yield {"type": "delta", "text": delta, "token_id": next_id}
+                            decode_steps += 1
+                            continue
 
-                    if hit_stop or (step + 1 >= max_tok):
-                        break
+                        step_gamma = min(self._lookahead_gamma, rem - 1)
+                        draft_ids, draft_dists, is_sparse_draft = self._propose_lookahead_draft(
+                            cur_hidden,
+                            context_tail,
+                            step_gamma,
+                            temperature=temperature,
+                            generator=gen,
+                            vocab_size=vocab_n,
+                            lm_head_weight=lm_w_opt,
+                        )
+                        cand_list = [int(next_id)] + [int(d) for d in draft_ids]
+                        cand_t = torch.tensor([cand_list], dtype=torch.long, device=self.device)
+                        norm_capture_box[0] = None
+                        _cache_begin_speculative_step(cache, step_gamma)
+                        out = self.model(
+                            input_ids=cand_t,
+                            cache=cache,
+                            use_cache=True,
+                            logits_to_keep=step_gamma + 1,
+                        )
+                        verify_logits = out.logits[0]  # (step_gamma + 1, vocab_n)
+                        if (
+                            norm_capture_box[0] is not None
+                            and hasattr(norm_capture_box[0], "ndim")
+                            and int(norm_capture_box[0].ndim) == 3
+                            and int(norm_capture_box[0].shape[1]) >= step_gamma + 1
+                        ):
+                            v_h_ten = norm_capture_box[0][0, -(step_gamma + 1) :, :].detach().to("cpu", dtype=torch.float32)
+                            verify_hiddens = [v_h_ten[j] for j in range(step_gamma + 1)]
+                        else:
+                            verify_hiddens = [torch.zeros((d_e8_dim,), dtype=torch.float32) for _ in range(step_gamma + 1)]
 
-                    self._self_critic_phase = "decode" if critic_active else "idle"
-                    step_id_buf.fill_(next_id)
-                    out = self.model(input_ids=step_id_buf, cache=cache, use_cache=True, logits_to_keep=1)
-                    next_id = _sample_next_token(
-                        out.logits[0, -1, :],
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        generator=gen,
-                        repetition_penalty=rep_pen,
-                        seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
-                        logits_f32_buf=logits_f32_buf,
+                        # Exact lossless verification: greedy (T == 0) OR Leviathan-Chen-Matias (T > 0)
+                        verify_seen = set(seen_ids)
+                        accepted_drafts: list[int] = []
+                        verified_toks_for_omd: list[int] = []
+                        verified_logits_for_omd: list[Any] = []
+                        anchor_hiddens_for_omd: list[Any] = []
+                        bonus_or_corr: int | None = None
+
+                        if float(temperature) <= 1e-6:
+                            for j in range(step_gamma):
+                                tgt_j = _sample_next_token(
+                                    verify_logits[j],
+                                    temperature=0.0,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    generator=gen,
+                                    repetition_penalty=rep_pen,
+                                    seen_token_ids=(verify_seen if use_rep_pen else None),
+                                    logits_f32_buf=logits_f32_buf,
+                                )
+                                anchor_h_j = cur_hidden if j == 0 else verify_hiddens[j - 1]
+                                verified_toks_for_omd.append(tgt_j)
+                                verified_logits_for_omd.append(verify_logits[j])
+                                anchor_hiddens_for_omd.append(anchor_h_j)
+                                if tgt_j in stop_set:
+                                    bonus_or_corr = tgt_j
+                                    break
+                                if tgt_j == draft_ids[j]:
+                                    accepted_drafts.append(tgt_j)
+                                    verify_seen.add(tgt_j)
+                                else:
+                                    bonus_or_corr = tgt_j
+                                    break
+                            if bonus_or_corr is None:
+                                bonus_or_corr = _sample_next_token(
+                                    verify_logits[step_gamma],
+                                    temperature=0.0,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    generator=gen,
+                                    repetition_penalty=rep_pen,
+                                    seen_token_ids=(verify_seen if use_rep_pen else None),
+                                    logits_f32_buf=logits_f32_buf,
+                                )
+                                verified_toks_for_omd.append(bonus_or_corr)
+                                verified_logits_for_omd.append(verify_logits[step_gamma])
+                                anchor_hiddens_for_omd.append(verify_hiddens[step_gamma - 1])
+                        else:
+                            for j in range(step_gamma):
+                                top_idx_j, p_vals_j = _target_dist_from_logits(
+                                    verify_logits[j],
+                                    temperature=temperature,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    repetition_penalty=rep_pen,
+                                    seen_token_ids=(verify_seen if use_rep_pen else None),
+                                    logits_f32_buf=logits_f32_buf,
+                                )
+                                p_map_j = {int(ti): float(pv) for ti, pv in zip(top_idx_j.tolist(), p_vals_j.tolist())}
+                                d_tok = int(draft_ids[j])
+                                p_x = float(p_map_j.get(d_tok, 0.0))
+                                if is_sparse_draft:
+                                    s_map_j, t_per_tok = draft_dists[j]
+                                    q_x = float(s_map_j.get(d_tok, 0.0)) + float(t_per_tok)
+                                else:
+                                    q_x = float(draft_dists[j][d_tok].item())
+                                acc_p = 1.0 if (p_x >= q_x and p_x > 0.0) else (p_x / max(q_x, 1e-12))
+                                u_acc = float(torch.rand((), generator=gen).item())
+                                anchor_h_j = cur_hidden if j == 0 else verify_hiddens[j - 1]
+                                if p_x > 0.0 and u_acc <= acc_p:
+                                    verified_toks_for_omd.append(d_tok)
+                                    verified_logits_for_omd.append(verify_logits[j])
+                                    anchor_hiddens_for_omd.append(anchor_h_j)
+                                    if d_tok in stop_set:
+                                        bonus_or_corr = d_tok
+                                        break
+                                    accepted_drafts.append(d_tok)
+                                    verify_seen.add(d_tok)
+                                else:
+                                    # Exact Leviathan-Chen-Matias residual resampling: norm(max(0, p_j - q_j))
+                                    res_ids: list[int] = []
+                                    res_ws: list[float] = []
+                                    for ti, pv in p_map_j.items():
+                                        if is_sparse_draft:
+                                            s_map_j, t_per_tok = draft_dists[j]
+                                            qv = float(s_map_j.get(ti, 0.0)) + float(t_per_tok)
+                                        else:
+                                            qv = float(draft_dists[j][ti].item())
+                                        diff = pv - qv
+                                        if diff > 0.0:
+                                            res_ids.append(ti)
+                                            res_ws.append(diff)
+                                    if res_ids:
+                                        rw_t = torch.tensor(res_ws, dtype=torch.float32)
+                                        rw_t = rw_t / rw_t.sum().clamp_min(1e-12)
+                                        pick_k = int(torch.multinomial(rw_t, num_samples=1, generator=gen).item())
+                                        corr_tok = int(res_ids[pick_k])
+                                    else:
+                                        pick_k = int(torch.multinomial(p_vals_j, num_samples=1, generator=gen).item())
+                                        corr_tok = int(top_idx_j[pick_k].item())
+                                    verified_toks_for_omd.append(corr_tok)
+                                    verified_logits_for_omd.append(verify_logits[j])
+                                    anchor_hiddens_for_omd.append(anchor_h_j)
+                                    bonus_or_corr = corr_tok
+                                    break
+                            if bonus_or_corr is None:
+                                bonus_or_corr = _sample_next_token(
+                                    verify_logits[step_gamma],
+                                    temperature=temperature,
+                                    top_p=top_p,
+                                    top_k=top_k,
+                                    generator=gen,
+                                    repetition_penalty=rep_pen,
+                                    seen_token_ids=(verify_seen if use_rep_pen else None),
+                                    logits_f32_buf=logits_f32_buf,
+                                )
+                                verified_toks_for_omd.append(bonus_or_corr)
+                                verified_logits_for_omd.append(verify_logits[step_gamma])
+                                anchor_hiddens_for_omd.append(verify_hiddens[step_gamma - 1])
+
+                        n_draft_acc = len(accepted_drafts)
+                        n_rejected = step_gamma - n_draft_acc
+                        _cache_rollback_speculative_step(cache, n_rejected)
+
+                        # Distill OnlineSelfDistilledE8Head online via mirror descent from every verified token!
+                        self._update_lookahead_online(
+                            context_tail,
+                            verified_toks_for_omd,
+                            verified_logits_for_omd,
+                            anchor_hiddens_for_omd,
+                            temperature=temperature,
+                            vocab_size=vocab_n,
+                            lm_head_weight=lm_w_opt,
+                        )
+
+                        spec_steps += 1
+                        spec_draft_tokens += step_gamma
+                        spec_accepted_tokens += n_draft_acc
+                        spec_target_calls_saved += n_draft_acc
+                        self._lookahead_totals["steps"] += 1
+                        self._lookahead_totals["draft_tokens"] += step_gamma
+                        self._lookahead_totals["accepted_tokens"] += n_draft_acc
+                        self._lookahead_totals["target_calls_saved"] += n_draft_acc
+
+                        # Emit all verified accepted draft tokens cleanly in exact order
+                        for d_acc in accepted_drafts:
+                            for ev_d in _emit_one_token(d_acc):
+                                yield ev_d
+                            context_tail.append(int(d_acc))
+                            if len(context_tail) > 16:
+                                context_tail = context_tail[-16:]
+                            decode_steps += 1
+                            if hit_stop or len(generated_ids) >= max_tok:
+                                break
+                        if hit_stop or len(generated_ids) >= max_tok:
+                            break
+
+                        assert bonus_or_corr is not None
+                        cur_hidden = verify_hiddens[n_draft_acc]
+                        next_id = int(bonus_or_corr)
+                        decode_steps += 1
+                else:
+                    use_graph = bool(
+                        max_tok > 1
+                        and next_id not in stop_set
+                        and self._can_use_cuda_graph(n_prompt, max_tok, spec_active, critic_active)
+                        and self._ensure_cuda_graph_captured(cache, vocab_n)
                     )
-                    decode_steps += 1
+                    if use_graph:
+                        self._sync_cache_to_graph_state(cache, n_prompt)
+                        g_st = self._cuda_graph_state
+                        assert g_st is not None and self._cuda_graph is not None
+                        ple_layers = self._ple_fast_info.get("ple_layers", ())
+                        for step in range(max_tok):
+                            if next_id in stop_set:
+                                finish_reason = "stop"
+                                break
+                            for ev_d in _emit_one_token(next_id):
+                                yield ev_d
+                            if hit_stop or (step + 1 >= max_tok):
+                                break
+
+                            cur_pos = n_prompt + step
+                            step_id_buf.fill_(next_id)
+                            g_st.input_ids.fill_(next_id)
+                            g_st.pos_ids.fill_(cur_pos)
+                            g_st.pos_idx.fill_(cur_pos)
+                            for li_ple, ple_mod in ple_layers:
+                                ple_emb_mod = getattr(ple_mod, "ple_embedding", None)
+                                orig_emb = getattr(ple_emb_mod, "_helix_orig_forward", None)
+                                if orig_emb is not None and li_ple in g_st.ple_emb_bufs:
+                                    g_st.ple_emb_bufs[li_ple].copy_(orig_emb(step_id_buf, cache))
+                            self._cuda_graph.replay()
+                            self._cuda_graph_replays += 1
+                            next_id = _sample_next_token(
+                                g_st.out_logits,
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                generator=gen,
+                                repetition_penalty=rep_pen,
+                                seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
+                                logits_f32_buf=logits_f32_buf,
+                            )
+                            decode_steps += 1
+                    else:
+                        for step in range(max_tok):
+                            if next_id in stop_set:
+                                finish_reason = "stop"
+                                break
+                            for ev_d in _emit_one_token(next_id):
+                                yield ev_d
+                            if hit_stop or (step + 1 >= max_tok):
+                                break
+
+                            self._self_critic_phase = "decode" if critic_active else "idle"
+                            step_id_buf.fill_(next_id)
+                            out = self.model(input_ids=step_id_buf, cache=cache, use_cache=True, logits_to_keep=1)
+                            next_id = _sample_next_token(
+                                out.logits[0, -1, :],
+                                temperature=temperature,
+                                top_p=top_p,
+                                top_k=top_k,
+                                generator=gen,
+                                repetition_penalty=rep_pen,
+                                seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
+                                logits_f32_buf=logits_f32_buf,
+                            )
+                            decode_steps += 1
 
                 # Flush any held-back partial UTF-8 bytes or stop-prefix buffer at end of generation
                 if stream_dec is not None:
@@ -8209,6 +12058,13 @@ class Qwen4E8NativeRuntime:
                 decode_ms = (time.perf_counter() - t_dec_0) * 1000.0
         finally:
             self._self_critic_phase = "idle"
+            if norm_hook_handle is not None:
+                try:
+                    norm_hook_handle.remove()
+                except Exception:
+                    pass
+            if spec_active:
+                _cache_end_speculative_mode(cache)
 
         total_ms = (time.perf_counter() - t_total_0) * 1000.0
         n_gen = len(generated_ids)
@@ -8236,6 +12092,23 @@ class Qwen4E8NativeRuntime:
             "chunks_decoded": int(ple_after.get("chunks_decoded", 0)) - int(ple_before.get("chunks_decoded", 0)),
         }
         dn_delta = int(self._deltanet_info.get("fused_steps", 0)) - dn_before
+        spec_updates_after = int(self._lookahead_head.total_updates) if self._lookahead_head is not None else 0
+        lookahead_run_tel = {
+            "enabled": bool(spec_active),
+            "gamma": int(self._lookahead_gamma),
+            "steps": int(spec_steps),
+            "draft_tokens": int(spec_draft_tokens),
+            "accepted_tokens": int(spec_accepted_tokens),
+            "mean_accepted_per_step": (
+                round(float(spec_steps + spec_accepted_tokens) / float(spec_steps), 4)
+                if spec_steps > 0
+                else 0.0
+            ),
+            "target_calls_saved": int(spec_target_calls_saved),
+            "head_memory_bytes": int(self._lookahead_head.memory_bytes()) if self._lookahead_head is not None else 0,
+            "online_updates": max(0, spec_updates_after - spec_updates_before),
+            "total_online_updates": spec_updates_after,
+        }
 
         result = NativeGenerationResult(
             text=clean_text,
@@ -8262,6 +12135,7 @@ class Qwen4E8NativeRuntime:
             prefix_cache_lookup_ms=round(float(match_info["lookup_ms"]), 3),
             prefix_cache_restore_ms=round(float(match_info["restore_ms"]), 3),
             self_critic_telemetry=dict(self._self_critic_run_stats),
+            lookahead_speculation=lookahead_run_tel,
         )
         yield {"type": "done", "result": result}
 
@@ -8281,6 +12155,7 @@ class Qwen4E8NativeRuntime:
         use_prefix_cache: bool = True,
         prefill_chunk_size: int | None = None,
         enable_self_critic: bool | None = None,
+        enable_lookahead_speculation: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Format chat messages with official Qwen4 ChatML + safe `encode_chat` and stream tokens incrementally."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -8303,6 +12178,7 @@ class Qwen4E8NativeRuntime:
             checkpoint_positions=boundaries,
             prefill_chunk_size=prefill_chunk_size,
             enable_self_critic=enable_self_critic,
+            enable_lookahead_speculation=enable_lookahead_speculation,
         )
 
     def generate_ids(
@@ -8321,6 +12197,7 @@ class Qwen4E8NativeRuntime:
         checkpoint_positions: Sequence[int] | None = None,
         prefill_chunk_size: int | None = None,
         enable_self_critic: bool | None = None,
+        enable_lookahead_speculation: bool | None = None,
     ) -> NativeGenerationResult:
         """Run exact prefill + cached single-token autoregressive decode on `Qwen4MoeForCausalLM`."""
         final_res: NativeGenerationResult | None = None
@@ -8338,6 +12215,7 @@ class Qwen4E8NativeRuntime:
             checkpoint_positions=checkpoint_positions,
             prefill_chunk_size=prefill_chunk_size,
             enable_self_critic=enable_self_critic,
+            enable_lookahead_speculation=enable_lookahead_speculation,
         ):
             if ev["type"] == "done":
                 final_res = ev["result"]
@@ -8360,6 +12238,7 @@ class Qwen4E8NativeRuntime:
         use_prefix_cache: bool = True,
         prefill_chunk_size: int | None = None,
         enable_self_critic: bool | None = None,
+        enable_lookahead_speculation: bool | None = None,
     ) -> NativeGenerationResult:
         """Format chat messages with official Qwen4 ChatML + offline `tiktoken` and generate a reply."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -8382,6 +12261,7 @@ class Qwen4E8NativeRuntime:
             checkpoint_positions=boundaries,
             prefill_chunk_size=prefill_chunk_size,
             enable_self_critic=enable_self_critic,
+            enable_lookahead_speculation=enable_lookahead_speculation,
         )
 
 
@@ -8435,10 +12315,18 @@ def load_native_qwen4_e8_model(
     use_fused_gate_up_silu: bool = True,
     use_zero_sync_dispatch: bool = True,
     enable_prefix_cache: bool = True,
-    prefix_cache_max_hot: int = 8,
-    prefix_cache_max_ram_bytes: int = 2 * 1024 * 1024 * 1024,
+    prefix_cache_max_hot: int = 32,
+    prefix_cache_max_ram_bytes: int = 3 * 1024 * 1024 * 1024,
+    prefix_cache_enable_cold_e8: bool = False,
     prefill_chunk_size: int = 512,
     enable_self_critic: bool = False,
+    enable_lookahead_speculation: bool = False,
+    lookahead_gamma: int = 4,
+    conformal_top_k_alpha: float | None = None,
+    fp8_backbone: str = "auto",
+    hardware_profile: str = "auto",
+    cuda_graph: str = "auto",
+    promote_warm_fp8: bool | None = None,
     verify_checkpoint: bool = False,
     verbose: bool = True,
 ) -> Qwen4E8NativeRuntime:
@@ -8488,6 +12376,14 @@ def load_native_qwen4_e8_model(
 
     dev = _resolve_device(device)
     c_dtype = _resolve_dtype(dtype, dev)
+    hw_prof = resolve_hardware_profile(hardware_profile, dev)
+    want_promote_warm = (
+        bool(hw_prof.get("promote_warm_fp8", False))
+        if promote_warm_fp8 is None
+        else bool(promote_warm_fp8)
+    )
+    promote_vram_budget_gib = float(hw_prof.get("promote_vram_budget_gib", 26.0))
+    use_moe_multi_stream = bool(hw_prof.get("moe_multi_stream", True))
     if cold_decode_cache_slots is None:
         resolved_cold_slots = 192
         if dev.type == "cuda" and torch.cuda.is_available():
@@ -8584,6 +12480,11 @@ def load_native_qwen4_e8_model(
 
         # 2d. Mount GPU-resident `Qwen4CompressedE8Experts` directly into `model.model.layers[layer_idx].mlp.experts`
         if int(comp_layer.num_experts) > 0:
+            can_promote_layer = False
+            if want_promote_warm and dev.type == "cuda" and torch.cuda.is_available():
+                cur_alloc_gib = float(torch.cuda.memory_allocated(dev)) / (1024.0 ** 3)
+                # Reserve 2.5 GiB headroom for Step 3 global shards (`embed_tokens` + FP8 `lm_head`) + static KV!
+                can_promote_layer = (cur_alloc_gib + 2.65) <= promote_vram_budget_gib
             experts_mod = ExpertsCls(
                 comp_layer,
                 hidden_act=str(getattr(text_cfg, "hidden_act", "silu") or "silu"),
@@ -8592,6 +12493,10 @@ def load_native_qwen4_e8_model(
                 cold_decode_cache_slots=resolved_cold_slots,
                 use_fused_gate_up_silu=use_fused_gate_up_silu,
                 use_zero_sync_dispatch=use_zero_sync_dispatch,
+                promote_warm_fp8=can_promote_layer,
+                use_moe_multi_stream=use_moe_multi_stream,
+                conformal_top_k_alpha=conformal_top_k_alpha,
+                num_layers=max(1, int(getattr(text_cfg, "num_hidden_layers", len(layer_shards)) or len(layer_shards))),
             )
             model.model.layers[layer_idx].mlp.experts = experts_mod
             expert_modules.append(experts_mod)
@@ -8600,7 +12505,7 @@ def load_native_qwen4_e8_model(
             loaded_keys.add(f"{exp_prefix}.down_proj")
 
         del comp_layer, passthrough
-        if (layer_idx + 1) % 8 == 0:
+        if (layer_idx + 1) % 4 == 0:
             gc.collect()
             if dev.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -8782,8 +12687,14 @@ def load_native_qwen4_e8_model(
             f"{lingering_meta[:12]}"
         )
 
-    # 7. Install Wave 22A fused Blackwell Triton Gated-DeltaNet decode fast path on `linear_attention` layers
-    deltanet_info = _install_deltanet_triton_fast_path(model, dev)
+    # 7. Install Wave 22A/31/33 fused Blackwell Triton fast paths + shared static `CUDAGraph` state hook
+    graph_state_ref: list[_StaticCUDAGraphState | None] = [None]
+    deltanet_info = _install_deltanet_triton_fast_path(model, dev, graph_state_ref=graph_state_ref)
+    eff_fp8_backbone = str(hw_prof.get("fp8_backbone", "auto")) if fp8_backbone == "auto" else str(fp8_backbone)
+    fp8_info = _convert_backbone_linears_to_fp8(model, dev, mode=eff_fp8_backbone)
+    gr_info = _install_gated_residual_triton_fast_path(model, dev)
+    qsa_info = _install_qsa_short_context_fast_path(model, dev, graph_state_ref=graph_state_ref)
+    ple_fast_info = _install_ple_fast_path(model, dev, graph_state_ref=graph_state_ref)
 
     # 8. Final cache flush so VRAM stays tight (< 24 GiB on RTX 5090!)
     gc.collect()
@@ -8818,6 +12729,22 @@ def load_native_qwen4_e8_model(
         "ple_ram_mb": ple_ram_mb,
         "ple_gpu_triton_enabled": any(getattr(m, "_can_gpu_ple", False) for m in ple_modules),
         "deltanet_fused_layers_patched": int(deltanet_info.get("layers_patched", 0)),
+        "hardware_profile": dict(hw_prof),
+        "cuda_graph_mode": str(cuda_graph),
+        "fp8_backbone": dict(fp8_info),
+        "gated_residual_fused": {
+            "enabled": bool(gr_info.get("enabled", False)),
+            "modules_patched": int(gr_info.get("modules_patched", 0)),
+        },
+        "qsa_short_context_bypass": {
+            "enabled": bool(qsa_info.get("enabled", False)),
+            "layers_patched": int(qsa_info.get("layers_patched", 0)),
+            "token_budget": int(qsa_info.get("token_budget", 0)),
+        },
+        "ple_conv1d_triton": {
+            "enabled": bool(ple_fast_info.get("enabled", False)),
+            "layers_patched": int(ple_fast_info.get("layers_patched", 0)),
+        },
         "use_fused_gate_up_silu": bool(use_fused_gate_up_silu),
         "use_zero_sync_dispatch": bool(use_zero_sync_dispatch),
         "fused_gate_up_silu_layers": sum(
@@ -8828,6 +12755,19 @@ def load_native_qwen4_e8_model(
         "zero_sync_dispatch_layers": sum(
             1 for m in expert_modules if m._zero_sync_dispatcher is not None
         ),
+        "mixed_tier_zero_sync_layers": sum(
+            1 for m in expert_modules if bool(getattr(m, "_mixed_tier_zero_sync_ready", False))
+        ),
+        "hero_batched_layers": sum(
+            1 for m in expert_modules if m.expert_telemetry()["hero_batched_ready"]
+        ),
+        "warm_fp8_promoted_layers": sum(
+            1 for m in expert_modules if m.expert_telemetry()["warm_fp8_promoted"]
+        ),
+        "moe_multi_stream_enabled": bool(use_moe_multi_stream),
+        "cold_predecoded_static_layers": sum(
+            1 for m in expert_modules if m.expert_telemetry()["cold_predecoded_static"]
+        ),
         "experts_resident_mb": experts_gpu_mb,
         "expected_keys": len(expected_keys),
         "loaded_keys": len(loaded_keys),
@@ -8837,8 +12777,13 @@ def load_native_qwen4_e8_model(
         "stripped_aux_keys_count": len(stripped_manifest_keys),
         "tokenizer_backend": tokenizer.backend,
         "enable_prefix_cache": bool(enable_prefix_cache),
+        "prefix_cache_max_hot": int(prefix_cache_max_hot),
+        "prefix_cache_enable_cold_e8": bool(prefix_cache_enable_cold_e8),
         "prefill_chunk_size": int(prefill_chunk_size),
         "enable_self_critic": bool(enable_self_critic),
+        "enable_lookahead_speculation": bool(enable_lookahead_speculation),
+        "lookahead_gamma": int(lookahead_gamma),
+        "conformal_top_k_alpha": (float(conformal_top_k_alpha) if conformal_top_k_alpha is not None else None),
         "load_elapsed_s": load_elapsed_s,
         **vram_tel,
     }
@@ -8855,15 +12800,28 @@ def load_native_qwen4_e8_model(
         expert_modules=expert_modules,
         ple_modules=ple_modules,
         deltanet_info=deltanet_info,
+        fp8_backbone_info=fp8_info,
+        gated_residual_info=gr_info,
+        qsa_info=qsa_info,
+        ple_fast_info=ple_fast_info,
+        hardware_profile=hw_prof,
+        graph_state_ref=graph_state_ref,
+        cuda_graph=cuda_graph,
         enable_prefix_cache=enable_prefix_cache,
         prefix_cache_max_hot=prefix_cache_max_hot,
         prefix_cache_max_ram_bytes=prefix_cache_max_ram_bytes,
+        prefix_cache_enable_cold_e8=prefix_cache_enable_cold_e8,
         prefill_chunk_size=prefill_chunk_size,
         enable_self_critic=enable_self_critic,
+        enable_lookahead_speculation=enable_lookahead_speculation,
+        lookahead_gamma=lookahead_gamma,
+        conformal_top_k_alpha=conformal_top_k_alpha,
     )
 
 
 __all__ = [
+    "BlackwellFP8Linear",
+    "HARDWARE_PROFILES",
     "KV_TIER_INFO",
     "NativeGenerationResult",
     "NativeQwen4E8Runtime",
@@ -8871,12 +12829,14 @@ __all__ = [
     "Qwen4CompressedPLEModule",
     "Qwen4E8NativeRuntime",
     "Qwen4TiktokenTokenizer",
+    "VALID_HARDWARE_PROFILES",
     "VALID_KV_TIERS",
     "VERSION",
     "compress_dense_qwen4_experts",
     "get_vram_telemetry",
     "is_native_qwen4_available",
     "load_native_qwen4_e8_model",
+    "resolve_hardware_profile",
 ]
 
 

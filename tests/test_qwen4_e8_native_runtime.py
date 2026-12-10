@@ -1760,5 +1760,755 @@ def test_ple_single_token_cache_hit_and_shared_scratch_helpers() -> None:
     assert d1.data_ptr() == d2.data_ptr()
 
 
+def test_wave29a_lookahead_speculator_bit_exact_parity_and_speedup_native_qwen4(tmp_path: Path) -> None:
+    """Wave 30B proof: 100.0% bit-exact greedy parity + fewer target calls on real mixed DeltaNet+Full-Attn Qwen4."""
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe is not installed in this environment")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4E8NativeRuntime
+
+    torch.manual_seed(2026)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=2,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    # Sharpen lm_head slightly so synthetic greedy trajectories are non-degenerate
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    # Count actual model forward calls cleanly
+    call_counter = {"n": 0}
+    orig_forward = model.forward
+
+    def _counting_forward(*args: Any, **kwargs: Any) -> Any:
+        call_counter["n"] += 1
+        return orig_forward(*args, **kwargs)
+
+    model.forward = _counting_forward  # type: ignore[method-assign]
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=128)
+    rt = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        enable_prefix_cache=False,
+        enable_lookahead_speculation=True,
+        lookahead_gamma=4,
+    )
+    try:
+        # 1. Verify < 1 MB persistent footprint BOTH on tiny model AND at full Qwen4 d_model=2048!
+        assert rt._lookahead_head is not None
+        assert rt._lookahead_head.memory_bytes() < 1_048_576
+        from qwen_learning.jacobi_e8_parallel_decoder import OnlineE8HeadConfig, OnlineSelfDistilledE8Head
+
+        full_head = OnlineSelfDistilledE8Head(
+            OnlineE8HeadConfig(
+                d_model=2048, vocab_size=248320, num_heads=4, rank=32,
+                ngram_buckets=1024, e8ctx_buckets=512, top_k_slots=8,
+            )
+        )
+        assert full_head.memory_bytes() < 1_048_576
+
+        prompt_ids = [10, 14, 22, 31, 10, 14, 22, 31, 45, 52]
+
+        # 2. Baseline single-token greedy decode (Turn 1)
+        call_counter["n"] = 0
+        ref_t1 = rt.generate_ids(
+            prompt_ids, max_new_tokens=16, temperature=0.0, use_prefix_cache=False,
+            enable_lookahead_speculation=False,
+        )
+        ref_calls = call_counter["n"]
+        assert ref_t1.lookahead_speculation["enabled"] is False
+
+        # 3. Speculative greedy decode Turn 1 (warms up online OMD weights!) + Turn 2 (high acceptance!)
+        call_counter["n"] = 0
+        spec_t1 = rt.generate_ids(
+            prompt_ids, max_new_tokens=16, temperature=0.0, use_prefix_cache=False,
+            enable_lookahead_speculation=True,
+        )
+        assert spec_t1.token_ids == ref_t1.token_ids
+        assert spec_t1.raw_text == ref_t1.raw_text
+        assert spec_t1.lookahead_speculation["enabled"] is True
+        assert spec_t1.lookahead_speculation["online_updates"] > 0
+
+        call_counter["n"] = 0
+        spec_t2 = rt.generate_ids(
+            prompt_ids, max_new_tokens=16, temperature=0.0, use_prefix_cache=False,
+            enable_lookahead_speculation=True,
+        )
+        spec_t2_calls = call_counter["n"]
+        assert spec_t2.token_ids == ref_t1.token_ids
+        assert spec_t2.raw_text == ref_t1.raw_text
+        tel2 = spec_t2.lookahead_speculation
+        assert tel2["accepted_tokens"] > 0
+        assert tel2["target_calls_saved"] > 0
+        assert tel2["mean_accepted_per_step"] > 1.0
+        assert spec_t2_calls < ref_calls, f"Expected fewer model forward calls ({spec_t2_calls} vs {ref_calls})"
+
+        # 4. Bit-exact greedy parity ALSO holds with repetition_penalty != 1.0!
+        ref_rp = rt.generate_ids(
+            prompt_ids, max_new_tokens=14, temperature=0.0, repetition_penalty=1.18,
+            use_prefix_cache=False, enable_lookahead_speculation=False,
+        )
+        spec_rp = rt.generate_ids(
+            prompt_ids, max_new_tokens=14, temperature=0.0, repetition_penalty=1.18,
+            use_prefix_cache=False, enable_lookahead_speculation=True,
+        )
+        assert spec_rp.token_ids == ref_rp.token_ids
+        assert spec_rp.raw_text == ref_rp.raw_text
+
+        # 5. Stochastic Leviathan-Chen-Matias verification (`temperature > 0`) runs cleanly!
+        spec_stoch = rt.generate_ids(
+            prompt_ids, max_new_tokens=10, temperature=0.7, top_k=20, top_p=0.95, seed=1234,
+            use_prefix_cache=False, enable_lookahead_speculation=True,
+        )
+        assert len(spec_stoch.token_ids) >= 1
+        assert spec_stoch.lookahead_speculation["enabled"] is True
+        assert rt.lookahead_speculation_telemetry()["mean_accepted_per_step"] > 1.0
+        assert rt.lookahead_speculation_telemetry()["head_memory_bytes"] < 1_048_576
+    finally:
+        rt.unload()
+
+
+def test_wave29a_lookahead_large_vocab_sparse_omd_and_kernel_telemetry(tmp_path: Path) -> None:
+    """Verify Wave 29A large-vocab (`V > 4096`) zero-2GB sparse OMD path & `.hlx` `kernel_telemetry()` in all envs."""
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4E8NativeRuntime
+
+    vocab_n = 8192  # Triggers sparse OMD path (`V > 4096`), never casting full `lm_head` to FP32!
+
+    class _MarkovStubModel:
+        """Deterministic cyclic next-token model supporting multi-token speculative verification + KV rollback."""
+
+        def __init__(self, vocab_size: int = 8192) -> None:
+            self.vocab_size = vocab_size
+            self.cycle = [11, 22, 33, 44, 55, 66]
+            self.next_map = {self.cycle[i]: self.cycle[(i + 1) % len(self.cycle)] for i in range(len(self.cycle))}
+            self.calls = 0
+
+        def __call__(self, input_ids: Any, cache: Any = None, use_cache: bool = True, logits_to_keep: int = 1) -> Any:
+            self.calls += 1
+            b, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+            keep = min(seq_len, max(1, int(logits_to_keep)))
+            logits = torch.full((b, keep, self.vocab_size), -6.0, dtype=torch.float32)
+            ids_row = input_ids[0].tolist()
+            start_pos = seq_len - keep
+            for out_j in range(keep):
+                tok_in = int(ids_row[start_pos + out_j])
+                nxt = self.next_map.get(tok_in, self.cycle[0])
+                logits[0, out_j, nxt] = 8.0
+            return type("_Out", (), {"logits": logits})()
+
+    stub = _MarkovStubModel(vocab_size=vocab_n)
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=vocab_n)
+    rt = Qwen4E8NativeRuntime(
+        model=stub,
+        text_config=None,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="dynamic",
+        model_dir=tmp_path,
+        load_report={},
+        expert_modules=[],
+        ple_modules=[],
+        enable_prefix_cache=False,
+        enable_lookahead_speculation=True,
+        lookahead_gamma=4,
+    )
+    try:
+        prompt = [11, 22, 33, 44, 55, 66, 11]
+        stub.calls = 0
+        ref = rt.generate_ids(prompt, max_new_tokens=18, temperature=0.0, enable_lookahead_speculation=False)
+        ref_calls = stub.calls
+
+        stub.calls = 0
+        spec = rt.generate_ids(prompt, max_new_tokens=18, temperature=0.0, enable_lookahead_speculation=True)
+        spec_calls = stub.calls
+
+        assert spec.token_ids == ref.token_ids
+        assert spec.raw_text == ref.raw_text
+        assert spec.lookahead_speculation["enabled"] is True
+        assert spec.lookahead_speculation["accepted_tokens"] > 0
+        assert spec.lookahead_speculation["target_calls_saved"] > 0
+        assert spec.lookahead_speculation["mean_accepted_per_step"] > 1.5
+        assert spec.lookahead_speculation["head_memory_bytes"] < 1_048_576
+        assert spec_calls < ref_calls
+
+        # Verify stochastic sparse OMD path runs cleanly too!
+        spec_st = rt.generate_ids(prompt, max_new_tokens=10, temperature=0.6, seed=99, enable_lookahead_speculation=True)
+        assert len(spec_st.token_ids) == 10
+
+        # Verify `.hlx` / Triton kernel telemetry structure
+        ktel = rt.kernel_telemetry()
+        for req_k in (
+            "triton_backend",
+            "hlx_native_kernels_active",
+            "deltanet_decode_triton",
+            "deltanet_prefill_triton",
+            "deltanet_spec_verify_triton",
+            "conv1d_prefill_k4_triton",
+            "fused_gate_up_silu_triton",
+            "batched_gpu_tans_triton",
+            "triton_e8_dequant",
+            "ple_gpu_triton",
+            "registered_kernels",
+            "counters",
+        ):
+            assert req_k in ktel
+    finally:
+        rt.unload()
+
+
+def test_wave29c_conformal_dynamic_topk_moe_routing_prunes_easy_preserves_hard() -> None:
+    """Wave 30B proof: Wave 29C Conformal Dynamic Top-K prunes easy tokens (<8), keeps hard (8), renormalizes sum==1."""
+    torch.manual_seed(2903)
+    num_experts, d_model, h_inter = 16, 64, 64
+    gate_up = torch.randn((num_experts, 2 * h_inter, d_model), dtype=torch.float32) * 0.08
+    down = torch.randn((num_experts, d_model, h_inter), dtype=torch.float32) * 0.08
+    comp_layer = compress_dense_qwen4_experts(
+        gate_up, down, layer_idx=4,
+        hero_expert_ids=(0, 1, 2, 3), warm_expert_ids=(4, 5, 6, 7),
+        hero_svd_rank=8, warm_tower_rank=8, cold_shared_rank=4,
+        warm_codec="e8_2bit", cold_codec="e8_tans_ldlq", cold_e8_mode="e8_1p6bit",
+        device="cpu", seed=2026,
+    )
+
+    # Baseline (disabled, conformal_top_k_alpha=None) vs Enabled (alpha=0.005)
+    exp_base = Qwen4CompressedE8Experts(
+        comp_layer, hidden_act="silu", device="cpu", compute_dtype=torch.float32,
+        conformal_top_k_alpha=None, num_layers=40,
+    )
+    exp_conf = Qwen4CompressedE8Experts(
+        comp_layer, hidden_act="silu", device="cpu", compute_dtype=torch.float32,
+        conformal_top_k_alpha=0.005, num_layers=40,
+    )
+    assert exp_base.conformal_routing_telemetry()["enabled"] is False
+    assert exp_conf.conformal_routing_telemetry()["enabled"] is True
+    assert exp_conf.conformal_routing_telemetry()["alpha"] == pytest.approx(0.005)
+
+    # 1. Easy / peaked single token (top-2 carry 94% mass -> MUST prune k_t < 8 with exact weight sum == 1.0!)
+    x_easy = torch.randn((1, d_model), dtype=torch.float32)
+    idx_easy = torch.tensor([[0, 5, 2, 7, 9, 11, 13, 15]], dtype=torch.long)
+    w_easy = torch.tensor([[0.72, 0.22, 0.015, 0.012, 0.010, 0.009, 0.008, 0.006]], dtype=torch.float32)
+
+    pe_host, pw_host = exp_conf._route_conformal_single(idx_easy[0].tolist(), w_easy[0].tolist())
+    active_ws = [w for e, w in zip(pe_host, pw_host) if e >= 0 and w > 0.0]
+    assert len(active_ws) < 8, f"Expected easy token to prune below 8 experts, got {len(active_ws)}"
+    assert abs(sum(active_ws) - 1.0) < 1e-6, f"Renormalized weights must sum to 1.0, got {sum(active_ws)}"
+
+    exp_base.reset_stats()
+    exp_conf.reset_stats()
+    y_easy_base = exp_base(x_easy, idx_easy, w_easy)
+    y_easy_conf = exp_conf(x_easy, idx_easy, w_easy)
+    assert exp_conf.dispatch_stats["total_expert_calls"] < exp_base.dispatch_stats["total_expert_calls"]
+    cos_easy = float(
+        torch.nn.functional.cosine_similarity(y_easy_base.reshape(1, -1), y_easy_conf.reshape(1, -1)).item()
+    )
+    assert cos_easy > 0.98
+
+    # 2. Hard / flat uniform token (all 8 experts equal 0.125 -> MUST retain full k_t == 8 with 0.0 drift!)
+    x_hard = torch.randn((1, d_model), dtype=torch.float32)
+    idx_hard = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7]], dtype=torch.long)
+    w_hard = torch.full((1, 8), 0.125, dtype=torch.float32)
+    exp_base.reset_stats()
+    exp_conf.reset_stats()
+    y_hard_base = exp_base(x_hard, idx_hard, w_hard)
+    y_hard_conf = exp_conf(x_hard, idx_hard, w_hard)
+    assert exp_conf.dispatch_stats["total_expert_calls"] == 8
+    assert float((y_hard_base - y_hard_conf).abs().max().item()) < 1e-5
+
+    # 3. Multi-token batch (2 easy + 2 hard tokens) verifies batched pruning + Online ACI + telemetry!
+    x_batch = torch.randn((4, d_model), dtype=torch.float32)
+    idx_batch = torch.cat([idx_easy, idx_easy, idx_hard, idx_hard], dim=0)
+    w_batch = torch.cat([w_easy, w_easy, w_hard, w_hard], dim=0)
+    y_batch = exp_conf(x_batch, idx_batch, w_batch)
+    assert tuple(y_batch.shape) == (4, d_model)
+    assert torch.isfinite(y_batch).all()
+
+    ctel = exp_conf.expert_telemetry()["conformal_routing"]
+    assert ctel["enabled"] is True
+    assert ctel["alpha"] == pytest.approx(0.005)
+    assert ctel["tokens_routed"] >= 6
+    assert 2.0 <= ctel["mean_active_k"] < 8.0
+    assert ctel["expert_calls_saved_pct"] > 0.0
+    assert ctel["aci_steps"] >= 6
+    assert ctel["aci_alpha_live"] > 0.0
+
+
+def test_wave31_blackwell_fp8_linear_and_backbone_conversion_parity() -> None:
+    """Verify `BlackwellFP8Linear` parity (`cos > 0.999`, ~2x memory cut) & router-gate preservation."""
+    import torch.nn as nn
+    import qwen_learning.qwen4_e8_native_runtime as rt_mod
+    from qwen_learning.qwen4_e8_native_runtime import (
+        BlackwellFP8Linear,
+        _convert_backbone_linears_to_fp8,
+    )
+
+    assert "BlackwellFP8Linear" in rt_mod.__all__
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn is not available in this torch build")
+
+    torch.manual_seed(2031)
+    for use_bias in (False, True):
+        lin = nn.Linear(128, 64, bias=use_bias, dtype=torch.bfloat16)
+        orig_bytes = int(lin.weight.numel() * lin.weight.element_size()) + (
+            int(lin.bias.numel() * lin.bias.element_size()) if use_bias else 0
+        )
+        fp8_lin = BlackwellFP8Linear.from_linear(lin)
+        assert fp8_lin.weight_fp8.dtype == torch.float8_e4m3fn
+        assert fp8_lin.resident_bytes() < int(orig_bytes * 0.60)
+
+        for n_tok in (1, 20):
+            x = torch.randn((n_tok, 128), dtype=torch.bfloat16)
+            y_ref = lin(x).to(torch.float32)
+            y_fp8 = fp8_lin(x).to(torch.float32)
+            assert y_fp8.shape == y_ref.shape
+            assert torch.isfinite(y_fp8).all()
+            cos = float(torch.nn.functional.cosine_similarity(y_ref.reshape(1, -1), y_fp8.reshape(1, -1)).item())
+            assert cos > 0.999, f"Expected cos > 0.999 for bias={use_bias} M={n_tok}, got {cos:.6f}"
+
+    # Verify `_convert_backbone_linears_to_fp8` converts backbone + lm_head, keeps `*.mlp.gate` & tiny layers intact!
+    class _TinyMLP(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gate = nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)  # router gate -> MUST stay nn.Linear!
+            self.shared_up = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+
+    class _TinyBackboneModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+            self.tiny_proj = nn.Linear(64, 8, bias=False, dtype=torch.bfloat16)  # < min_dim -> MUST stay nn.Linear!
+            self.mlp = _TinyMLP()
+            self.lm_head = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.q_proj(x) + self.mlp.shared_up(x)
+            return self.lm_head(h)
+
+    model = _TinyBackboneModel().eval()
+    x_in = torch.randn((2, 64), dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref_out = model(x_in).to(torch.float32)
+
+    # `auto` on CPU & `off` cleanly no-op; invalid mode fails closed
+    info_auto = _convert_backbone_linears_to_fp8(model, torch.device("cpu"), mode="auto", min_dim=32)
+    assert info_auto["enabled"] is False and info_auto["layers_converted"] == 0
+    info_off = _convert_backbone_linears_to_fp8(model, torch.device("cpu"), mode="off", min_dim=32)
+    assert info_off["enabled"] is False
+    with pytest.raises(ValueError, match="Unsupported fp8_backbone"):
+        _convert_backbone_linears_to_fp8(model, torch.device("cpu"), mode="bogus")
+
+    # `on` converts q_proj, mlp.shared_up, and lm_head (3 layers), preserving mlp.gate & tiny_proj!
+    info_on = _convert_backbone_linears_to_fp8(model, torch.device("cpu"), mode="on", min_dim=32)
+    assert info_on["enabled"] is True
+    assert info_on["layers_converted"] == 3
+    assert info_on["lm_head_fp8"] is True
+    assert info_on["bytes_saved"] > 0 and info_on["bytes_after"] < info_on["bytes_before"]
+    assert isinstance(model.q_proj, BlackwellFP8Linear)
+    assert isinstance(model.mlp.shared_up, BlackwellFP8Linear)
+    assert isinstance(model.lm_head, BlackwellFP8Linear)
+    assert isinstance(model.mlp.gate, nn.Linear) and not isinstance(model.mlp.gate, BlackwellFP8Linear)
+    assert isinstance(model.tiny_proj, nn.Linear) and not isinstance(model.tiny_proj, BlackwellFP8Linear)
+
+    with torch.no_grad():
+        fp8_out = model(x_in).to(torch.float32)
+    cos_m = float(torch.nn.functional.cosine_similarity(ref_out.reshape(1, -1), fp8_out.reshape(1, -1)).item())
+    assert cos_m > 0.999
+
+
+def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
+    """AST-verify Wave 31 `tl.int64` safety, `< 0` zero-sync sentinel early-exit, `BLOCK_M=16/32`, `b_e>=2` & predecode."""
+    import ast
+
+    src_path = Path(__file__).resolve().parent.parent / "qwen_learning" / "qwen4_e8_native_runtime.py"
+    src = src_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+
+    # 1. All 5 new Wave 31 Blackwell Triton kernels exist & use `z64 = tl.zeros((), dtype=tl.int64)` (zero scalar `.to(tl.int64)`!)
+    new_kernels = (
+        "_triton_fp8_e4m3_gemv_kernel",
+        "_triton_batched_signed_fwht_hero_kernel",
+        "_triton_batched_hero_nvfp4_lorc_gemv_kernel",
+        "_triton_grouped_rmsnorm_kernel",
+        "_triton_gated_mix_mean_kernel",
+        "_triton_fused_batched_fp8_gate_up_silu_kernel",
+        "_triton_batched_fp8_gemv_kernel",
+        "_triton_causal_conv1d_dilated_step_kernel",
+    )
+    for kname in new_kernels:
+        assert kname in funcs, f"Missing Triton kernel {kname}"
+        ksrc = ast.get_source_segment(src, funcs[kname]) or ""
+        assert "tl.zeros((), dtype=tl.int64)" in ksrc, f"{kname} must define z64 for scalar int64 promotion"
+        assert ".to(tl.int64)" in ksrc, f"{kname} must compute pointer offsets in tl.int64"
+
+    # 2. All 11 batched E8 / Hero / Warm-FP8 Triton kernels implement `< 0` zero-sync sentinel early-exit!
+    sentinel_kernels = (
+        "_triton_batched_blocked_fwht_kernel",
+        "_triton_batched_e8_1p6bit_gemv_kernel",
+        "_triton_batched_e8_2bit_gemv_kernel",
+        "_triton_fused_batched_e8_1p6bit_cold_gate_up_silu_kernel",
+        "_triton_fused_batched_e8_2bit_warm_gate_up_silu_kernel",
+        "_triton_batched_cold_e8_2bit_gemv_kernel",
+        "_triton_fused_batched_e8_2bit_cold_gate_up_silu_kernel",
+        "_triton_batched_signed_fwht_hero_kernel",
+        "_triton_batched_hero_nvfp4_lorc_gemv_kernel",
+        "_triton_fused_batched_fp8_gate_up_silu_kernel",
+        "_triton_batched_fp8_gemv_kernel",
+    )
+    for kname in sentinel_kernels:
+        assert kname in funcs, f"Missing batched Triton kernel {kname}"
+        ksrc = ast.get_source_segment(src, funcs[kname]) or ""
+        assert ("if cidx < 0:" in ksrc) or ("if cidx_g < 0:" in ksrc), (
+            f"{kname} missing `< 0` zero-sync sentinel early-exit"
+        )
+
+    # 3. Verify key Wave 31/33 runtime invariants: predecoded_static drop, BLOCK_M=16/32, b_e>=16 prefill, ADD_ONE=True
+    assert "predecoded_static=True" in src
+    assert "tans_stream=None" in src
+    assert "block_m = 16 if m <= 4096 else 32" in src
+    assert "b_e >= 16" in src
+    assert "ADD_ONE=True" in src
+    assert "torch.cuda.empty_cache()" in src
+    assert "prefix_cache_max_hot: int = 32" in src
+    assert "prefix_cache_enable_cold_e8: bool = False" in src
+    assert "torch.cuda.CUDAGraph" in src
+    assert "rtx5090-max-speed" in src
+    assert "spark-gb10-max-speed" in src
+
+
+def test_wave31_runtime_fp8_and_kernel_telemetry_exposure(tmp_path: Path) -> None:
+    """Verify `Qwen4E8NativeRuntime` exposes Wave 31 FP8 backbone, GatedResidual & zero-sync telemetry cleanly."""
+    from types import SimpleNamespace
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4E8NativeRuntime
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lm_head = torch.nn.Linear(32, 64, bias=False)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=64)
+    fp8_info = {
+        "enabled": True,
+        "mode": "auto",
+        "layers_converted": 241,
+        "lm_head_fp8": True,
+        "bytes_before": 4_600_000_000,
+        "bytes_after": 2_300_000_000,
+        "bytes_saved": 2_300_000_000,
+        "gb_saved": 2.142,
+    }
+    gr_info = {"enabled": True, "modules_patched": 80, "fused_calls": 160}
+    rt = Qwen4E8NativeRuntime(
+        model=_DummyModel(),
+        text_config=SimpleNamespace(hidden_size=32, num_hidden_layers=2, vocab_size=64),
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2, "fp8_backbone": fp8_info},
+        expert_modules=[],
+        ple_modules=[],
+        fp8_backbone_info=fp8_info,
+        gated_residual_info=gr_info,
+        enable_prefix_cache=False,
+    )
+    ktel = rt.kernel_telemetry()
+    assert ktel["fp8_backbone"]["enabled"] is True
+    assert ktel["fp8_backbone"]["layers_converted"] == 241
+    assert ktel["fp8_backbone"]["lm_head_fp8"] is True
+    assert ktel["gated_residual_fused"]["enabled"] is True
+    assert ktel["gated_residual_fused"]["modules_patched"] == 80
+    assert ktel["counters"]["gated_residual_fused_calls"] == 160
+    assert "mixed_tier_zero_sync_layers" in ktel
+    assert "cold_predecoded_static_layers" in ktel
+    etel = rt.expert_telemetry()
+    assert "mixed_tier_zero_sync_layers" in etel
+    assert "hero_batched_layers" in etel
+    assert "cold_predecoded_static_layers" in etel
+    assert "warm_fp8_promoted_layers" in etel
+    assert "moe_multi_stream_enabled" in etel
+
+
+def test_wave33_dual_silicon_profiles_prefix_defaults_and_mixed_hero_ranks(tmp_path: Path) -> None:
+    """Verify Wave 33 dual-silicon profiles (5090 `sm_120a` + Spark `sm_121a`), prefix cache defaults, & mixed Hero SVD ranks."""
+    from types import SimpleNamespace
+    from qwen_learning.adaptive_moe_efficiency import ActivationWeightedHessianSVDTower
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        resolve_hardware_profile,
+    )
+
+    p_5090 = resolve_hardware_profile("rtx5090-max-speed", None)
+    assert p_5090["name"] == "rtx5090-max-speed"
+    assert p_5090["arch"] == "sm_120a"
+    assert p_5090["promote_vram_budget_gib"] == pytest.approx(26.0)
+    assert p_5090["cuda_graph"] is True
+    assert p_5090["promote_warm_fp8"] is True
+    assert p_5090["moe_multi_stream"] is True
+    assert p_5090["deltanet_chunk_size"] == 64
+    assert p_5090["thermal_cap_c"] == pytest.approx(82.0)
+
+    p_5090_cpu = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    assert p_5090_cpu["cuda_graph"] is False
+    assert p_5090_cpu["promote_warm_fp8"] is False
+    assert p_5090_cpu["moe_multi_stream"] is False
+
+    p_spark = resolve_hardware_profile("spark-gb10-max-speed", None)
+    assert p_spark["name"] == "spark-gb10-max-speed"
+    assert p_spark["arch"] == "sm_121a"
+    assert p_spark["promote_vram_budget_gib"] == pytest.approx(48.0)
+    assert p_spark["cuda_graph"] is True
+    assert p_spark["promote_warm_fp8"] is True
+    assert p_spark["unified_zero_copy_ple"] is True
+    assert p_spark["deltanet_chunk_size"] == 32
+    assert p_spark["thermal_cap_c"] == pytest.approx(75.0)
+
+    p_auto_cpu = resolve_hardware_profile("auto", torch.device("cpu"))
+    assert p_auto_cpu["name"] == "cpu-reference"
+    assert p_auto_cpu["arch"] == "cpu"
+    assert p_auto_cpu["cuda_graph"] is False
+
+    with pytest.raises(ValueError, match="Unsupported hardware_profile"):
+        resolve_hardware_profile("bogus-gpu", torch.device("cpu"))
+
+    # Verify default prefix cache kills 3.19s Cold-E8 demotion (`max_hot=32`, `enable_cold_e8=False`)
+    class _DummyModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lm_head = torch.nn.Linear(32, 64, bias=False)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=64)
+    rt = Qwen4E8NativeRuntime(
+        model=_DummyModel(),
+        text_config=SimpleNamespace(hidden_size=32, num_hidden_layers=2, vocab_size=64),
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=p_spark,
+        cuda_graph="auto",
+        enable_prefix_cache=True,
+    )
+    assert rt._prefix_cache is not None
+    assert rt._prefix_cache.max_hot_snapshots == 32
+    assert rt._prefix_cache.enable_cold_e8 is False
+    ktel = rt.kernel_telemetry()
+    assert ktel["hardware_profile"]["name"] == "spark-gb10-max-speed"
+    assert ktel["cuda_graph"]["mode"] == "auto"
+    assert ktel["cuda_graph"]["enabled"] is False  # CPU device
+    assert "qsa_short_context_bypass" in ktel
+    assert "ple_conv1d_triton" in ktel
+    assert "warm_fp8_promoted_layers" in ktel
+    assert "moe_multi_stream_enabled" in ktel
+
+    # Verify mixed Hero SVD ranks (`r=4` and `r=8` in the same layer!) produce high-fidelity parity
+    gen = torch.Generator(device="cpu").manual_seed(3301)
+    d_m, h_i = 64, 32
+    gate_up, down, x_cal = _make_synthetic_moe_weights(n_exp=4, d_model=d_m, h_inter=h_i, seed=3301)
+    comp = compress_dense_qwen4_experts(
+        gate_up,
+        down,
+        layer_idx=0,
+        hero_expert_ids=(0, 1),
+        warm_expert_ids=(2,),
+        cold_codec="e8_tans_ldlq",
+        cold_e8_mode="e8_1p6bit",
+        warm_codec="e8_2bit",
+        hero_svd_rank=4,
+        warm_tower_rank=4,
+        cold_shared_rank=4,
+        activations=x_cal,
+        device="cpu",
+        seed=3301,
+    )
+    # Re-compress expert 1 with rank 8 so expert 0 has r=4 and expert 1 has r=8 (exact Qwen4 mixed-rank case!)
+    g1, u1 = gate_up[1].chunk(2, dim=0)
+    comp.hero_gate[1] = ActivationWeightedHessianSVDTower.compress(g1, activations=x_cal, svd_rank=8, seed=3302)
+    comp.hero_up[1] = ActivationWeightedHessianSVDTower.compress(u1, activations=x_cal, svd_rank=8, seed=3303)
+    comp.hero_down[1] = ActivationWeightedHessianSVDTower.compress(down[1], svd_rank=8, seed=3304)
+    mod_mix = Qwen4CompressedE8Experts(
+        comp,
+        hidden_act="silu",
+        device="cpu",
+        compute_dtype=torch.float32,
+        force_torch=True,
+        promote_warm_fp8=False,
+        use_moe_multi_stream=True,
+    )
+    x_in = torch.randn((1, d_m), generator=gen)
+    idx_in = torch.tensor([[0, 1]], dtype=torch.long)
+    w_in = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
+    y_comp = mod_mix(x_in, idx_in, w_in)
+    y_ref = _dense_qwen4_experts_forward(x_in, idx_in, w_in, gate_up, down)
+    cos = float(F.cosine_similarity(y_comp.reshape(-1), y_ref.reshape(-1), dim=0).item())
+    assert cos >= 0.99, f"Mixed-rank Hero experts cosine too low: {cos:.5f}"
+
+
+def test_wave33_qsa_short_context_bypass_and_ple_dilated_conv1d_bit_exact() -> None:
+    """Prove 100% bit-exact (`< 1e-5` & identical greedy tokens) QSA short-context bypass + PLE dilated conv1d on real Qwen4."""
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    import copy
+    from transformers.cache_utils import DynamicCache
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(3309)
+    cfg = Qwen4MoeTextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=4,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=12,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+    )
+    cfg._attn_implementation = "eager"
+    m_ref = Qwen4MoeForCausalLM(cfg).eval()
+    m_fast = copy.deepcopy(m_ref).eval()
+
+    dev = torch.device("cpu")
+    qsa_info = rt_mod._install_qsa_short_context_fast_path(m_fast, dev)
+    ple_info = rt_mod._install_ple_fast_path(m_fast, dev)
+    assert qsa_info["enabled"] is True
+    assert qsa_info["layers_patched"] == 1
+    assert qsa_info["token_budget"] == 12
+    assert ple_info["enabled"] is True
+    assert ple_info["layers_patched"] == 1
+
+    cache_ref = DynamicCache(config=cfg)
+    cache_fast = DynamicCache(config=cfg)
+    prompt = torch.tensor([[5, 11, 19, 27, 33, 41]], dtype=torch.long)
+
+    with torch.no_grad():
+        out_r = m_ref(input_ids=prompt, cache=cache_ref, use_cache=True, logits_to_keep=1)
+        out_f = m_fast(input_ids=prompt, cache=cache_fast, use_cache=True, logits_to_keep=1)
+        prefill_err = float((out_r.logits - out_f.logits).abs().max().item())
+        assert prefill_err < 1e-5, f"Prefill PLE direct conv1d drift: {prefill_err:.3e}"
+        assert ple_info["conv1d_direct_prefill_steps"] >= 1
+
+        # Enable short-context QSA bypass after prefill (kv_len=7..12 <= budget=12 -> bypass active; 13..16 -> fallback!)
+        cache_fast._helix_qsa_bypass_ok = True
+        tok_r = int(out_r.logits[0, -1, :].argmax().item())
+        tok_f = int(out_f.logits[0, -1, :].argmax().item())
+        assert tok_r == tok_f
+
+        # Phase A: 6 decode steps strictly inside `indexer_budget == 12` (kv_len = 7..12)
+        for step_i in range(6):
+            inp = torch.tensor([[tok_r]], dtype=torch.long)
+            lr = m_ref(input_ids=inp, cache=cache_ref, use_cache=True, logits_to_keep=1).logits[0, -1, :]
+            lf = m_fast(input_ids=inp, cache=cache_fast, use_cache=True, logits_to_keep=1).logits[0, -1, :]
+            err = float((lr - lf).abs().max().item())
+            assert err < 1e-5, f"QSA short-context bypass drift at step {step_i}: {err:.3e}"
+            tok_r = int(lr.argmax().item())
+            tok_f = int(lf.argmax().item())
+            assert tok_r == tok_f, f"Greedy token mismatch at step {step_i}: {tok_r} != {tok_f}"
+        assert qsa_info["bypass_steps"] == 6
+
+        # Phase B: 4 MORE decode steps strictly ABOVE `indexer_budget == 12` (kv_len = 13..16 -> auto fallback!)
+        for step_i in range(4):
+            inp = torch.tensor([[tok_r]], dtype=torch.long)
+            lr = m_ref(input_ids=inp, cache=cache_ref, use_cache=True, logits_to_keep=1).logits[0, -1, :]
+            lf = m_fast(input_ids=inp, cache=cache_fast, use_cache=True, logits_to_keep=1).logits[0, -1, :]
+            err = float((lr - lf).abs().max().item())
+            assert err < 1e-5, f"Post-budget QSA fallback drift at step {step_i}: {err:.3e}"
+            tok_r = int(lr.argmax().item())
+            tok_f = int(lf.argmax().item())
+            assert tok_r == tok_f
+        assert qsa_info["bypass_steps"] == 6  # must NOT bypass above token_budget!
+
+
+
+
+
 
 

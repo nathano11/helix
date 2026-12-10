@@ -1453,3 +1453,307 @@ def test_12_structural_special_token_decode_reasoning_effort_prefix_cache_and_cr
         th.join(timeout=5)
 
 
+def test_13_wave30b_lookahead_spec_conformal_topk_and_hlx_kernel_telemetry() -> None:
+    """Verify Wave 30B CLI flags (`--lookahead-spec`, `--lookahead-gamma`, `--conformal-topk-alpha`), `/health`, & `helix_telemetry`."""
+    # 1. CLI flag defaults & overrides
+    parser = s5.build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.lookahead_spec is False
+    assert defaults.lookahead_gamma == 4
+    assert defaults.conformal_topk_alpha is None
+
+    parsed = parser.parse_args([
+        "--model-dir", "C:/dummy",
+        "--lookahead-spec",
+        "--lookahead-gamma", "6",
+        "--conformal-topk-alpha", "0.005",
+    ])
+    assert parsed.lookahead_spec is True
+    assert parsed.lookahead_gamma == 6
+    assert parsed.conformal_topk_alpha == pytest.approx(0.005)
+
+    # 2. `/health` & `/v1/chat/completions` (non-SSE + SSE) expose lookahead_speculation, conformal_routing, & hlx_native_kernels!
+    class _MockWave30BNative:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def prefix_cache_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True, "hits": 1, "misses": 0, "total_prefill_tokens_saved": 64}
+
+        def self_critic_telemetry(self) -> dict[str, Any]:
+            return {"enabled": False, "attached": False}
+
+        def lookahead_speculation_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "gamma": 4,
+                "steps": 12,
+                "draft_tokens": 48,
+                "accepted_tokens": 22,
+                "mean_accepted_per_step": 2.8333,
+                "target_calls_saved": 22,
+                "head_memory_bytes": 491520,
+                "online_updates": 64,
+            }
+
+        def conformal_routing_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "alpha": 0.005,
+                "layers_enabled": 40,
+                "tokens_routed": 400,
+                "mean_active_k": 4.2,
+                "expert_calls_saved_pct": 47.5,
+                "experts_pruned": 1520,
+                "aci_steps": 400,
+                "aci_alpha_live": 0.0051,
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "deltanet_decode_triton": True,
+                "deltanet_prefill_triton": True,
+                "deltanet_spec_verify_triton": True,
+                "conv1d_prefill_k4_triton": True,
+                "fused_gate_up_silu_triton": True,
+                "batched_gpu_tans_triton": True,
+                "triton_e8_dequant": True,
+                "ple_gpu_triton": True,
+                "registered_kernels": ["batched_tans_decode_to_pool", "fused_deltanet_prefill"],
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            yield {"type": "delta", "text": "Spec ", "token_id": 21}
+            yield {"type": "delta", "text": "fast!", "token_id": 22}
+            res = _MockNativeResult("Spec fast!", [21, 22], prompt_tokens=32)
+            res.lookahead_speculation = {
+                "enabled": True,
+                "gamma": 4,
+                "steps": 1,
+                "draft_tokens": 4,
+                "accepted_tokens": 2,
+                "mean_accepted_per_step": 3.0,
+                "target_calls_saved": 2,
+                "head_memory_bytes": 491520,
+                "online_updates": 6,
+            }
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave30BNative())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["lookahead_speculation"]["enabled"] is True
+        assert health["lookahead_speculation"]["mean_accepted_per_step"] == pytest.approx(2.8333)
+        assert health["lookahead_speculation"]["head_memory_bytes"] < 1_048_576
+        assert health["conformal_routing"]["enabled"] is True
+        assert health["conformal_routing"]["alpha"] == pytest.approx(0.005)
+        assert health["conformal_routing"]["mean_active_k"] == pytest.approx(4.2)
+        assert health["conformal_routing"]["expert_calls_saved_pct"] == pytest.approx(47.5)
+        assert health["hlx_native_kernels"]["hlx_native_kernels_active"] is True
+        assert health["hlx_native_kernels"]["deltanet_spec_verify_triton"] is True
+
+        req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Go fast"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req)
+        assert st_c == 200
+        assert resp["helix_telemetry"]["lookahead_speculation"]["enabled"] is True
+        assert resp["helix_telemetry"]["lookahead_speculation"]["accepted_tokens"] == 2
+        assert resp["helix_telemetry"]["lookahead_speculation"]["target_calls_saved"] == 2
+
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(req, stream=True),
+        )
+        assert saw_done is True and sse_c == "Spec fast!"
+        assert sse_tel is not None
+        assert sse_tel["lookahead_speculation"]["enabled"] is True
+        assert sse_tel["lookahead_speculation"]["mean_accepted_per_step"] == pytest.approx(3.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_15_wave31_allocator_conf_fp8_cli_and_timings_telemetry() -> None:
+    """Verify WDDM `PYTORCH_CUDA_ALLOC_CONF` before `import torch`, `--fp8-backbone`, `/health` & `timings`."""
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "serve_compressed_5090.py"
+    src = script_path.read_text(encoding="utf-8")
+    alloc_pos = src.find('PYTORCH_CUDA_ALLOC_CONF')
+    torch_pos = src.find("\nimport torch\n")
+    assert alloc_pos != -1 and torch_pos != -1 and alloc_pos < torch_pos, (
+        "PYTORCH_CUDA_ALLOC_CONF must be set BEFORE `import torch` to prevent Windows WDDM VRAM fragmentation"
+    )
+    assert "max_split_size_mb:128,garbage_collection_threshold:0.8" in src
+
+    # CLI `--fp8-backbone` defaults to `auto` and accepts `on` / `off`
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.fp8_backbone == "auto"
+    assert parser.parse_args(["--fp8-backbone", "on"]).fp8_backbone == "on"
+    assert parser.parse_args(["--fp8-backbone", "off"]).fp8_backbone == "off"
+
+    class _MockWave31Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {
+                "deltanet_fused_layers_patched": 30,
+                "ple_gpu_triton_enabled": True,
+                "fp8_backbone": {
+                    "enabled": True,
+                    "mode": "auto",
+                    "layers_converted": 241,
+                    "lm_head_fp8": True,
+                    "gb_saved": 2.31,
+                },
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "fp8_e4m3_gemv_triton": True,
+                "batched_hero_nvfp4_triton": True,
+                "gated_residual_fused_triton": True,
+                "mixed_tier_zero_sync_layers": 40,
+                "cold_predecoded_static_layers": 40,
+                "fp8_backbone": dict(self.load_report["fp8_backbone"]),
+                "registered_kernels": ["fp8_e4m3_gemv", "batched_hero_nvfp4_gemv"],
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            yield {"type": "delta", "text": "Fast ", "token_id": 31}
+            yield {"type": "delta", "text": "5090!", "token_id": 32}
+            res = _MockNativeResult("Fast 5090!", [31, 32], prompt_tokens=100)
+            res.prefill_ms = 250.0
+            res.decode_ms = 50.0
+            res.decode_tok_per_s = 40.0
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave31Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["fp8_backbone"]["enabled"] is True
+        assert health["fp8_backbone"]["layers_converted"] == 241
+        assert health["fp8_backbone"]["lm_head_fp8"] is True
+        assert health["hlx_native_kernels"]["mixed_tier_zero_sync_layers"] == 40
+        assert health["hlx_native_kernels"]["cold_predecoded_static_layers"] == 40
+
+        req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Measure timings"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req)
+        assert st_c == 200
+        t_block = resp.get("timings")
+        assert isinstance(t_block, dict)
+        assert t_block["predicted_per_second"] == pytest.approx(40.0)
+        assert t_block["predicted_n"] == 2
+        assert t_block["predicted_ms"] == pytest.approx(50.0)
+        assert t_block["prompt_n"] == 100
+        assert t_block["prompt_ms"] == pytest.approx(250.0)
+        assert t_block["prompt_per_second"] == pytest.approx(400.0)
+
+        # Verify final SSE chunk ALSO carries exact matching `timings`!
+        req_sse = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(dict(req, stream=True)).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        sse_timings: dict[str, Any] | None = None
+        with urllib.request.urlopen(req_sse, timeout=15) as r_sse:
+            for raw_line in r_sse:
+                line = raw_line.decode("utf-8").strip()
+                if line.startswith("data: ") and line != "data: [DONE]":
+                    obj = json.loads(line[6:])
+                    if isinstance(obj.get("timings"), dict):
+                        sse_timings = obj["timings"]
+        assert sse_timings is not None
+        assert sse_timings["predicted_per_second"] == pytest.approx(40.0)
+        assert sse_timings["predicted_n"] == 2
+        assert sse_timings["prompt_per_second"] == pytest.approx(400.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_16_wave33_hardware_profile_and_cuda_graph_cli_and_health() -> None:
+    """Verify Wave 33 `--hardware-profile` (5090 + Spark) & `--cuda-graph` CLI flags and `/health` telemetry."""
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.hardware_profile == "auto"
+    assert a_def.cuda_graph == "auto"
+
+    a_5090 = parser.parse_args(["--hardware-profile", "rtx5090-max-speed", "--cuda-graph", "on"])
+    assert a_5090.hardware_profile == "rtx5090-max-speed"
+    assert a_5090.cuda_graph == "on"
+
+    a_spark = parser.parse_args(["--hardware-profile", "spark-gb10-max-speed", "--cuda-graph", "off"])
+    assert a_spark.hardware_profile == "spark-gb10-max-speed"
+    assert a_spark.cuda_graph == "off"
+
+    class _MockWave33Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {
+                "deltanet_fused_layers_patched": 30,
+                "ple_gpu_triton_enabled": True,
+                "hardware_profile": {"name": "rtx5090-max-speed", "arch": "sm_120a"},
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "hardware_profile": {"name": "rtx5090-max-speed", "arch": "sm_120a", "promote_vram_budget_gib": 26.0},
+                "cuda_graph": {"enabled": True, "mode": "auto", "captured": True, "replays": 128, "max_kv_len": 2048},
+                "warm_fp8_promoted_layers": 40,
+                "moe_multi_stream_enabled": True,
+                "mixed_tier_zero_sync_layers": 40,
+            }
+
+    rt = _make_stub_runtime(_MockWave33Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        st_h, _, health = _http_json(f"http://127.0.0.1:{port}/health")
+        assert st_h == 200
+        assert health["hardware_profile"]["name"] == "rtx5090-max-speed"
+        assert health["hardware_profile"]["arch"] == "sm_120a"
+        assert health["cuda_graph"]["enabled"] is True
+        assert health["cuda_graph"]["captured"] is True
+        assert health["cuda_graph"]["replays"] == 128
+        assert health["hlx_native_kernels"]["warm_fp8_promoted_layers"] == 40
+        assert health["hlx_native_kernels"]["moe_multi_stream_enabled"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+
+
+

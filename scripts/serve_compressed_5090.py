@@ -45,7 +45,11 @@ import hmac
 import inspect
 import json
 import math
+import os
 import re
+
+# Guard Windows WDDM CUDA allocator fragmentation BEFORE importing torch (prevents PCIe sysmem spill!).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128,garbage_collection_threshold:0.8")
 import secrets
 import shutil
 import sys
@@ -1184,6 +1188,7 @@ class GenerationResult:
     prefix_cache_lookup_ms: float = 0.0
     prefix_cache_restore_ms: float = 0.0
     self_critic_telemetry: dict[str, Any] = dataclasses.field(default_factory=dict)
+    lookahead_speculation: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
@@ -1274,6 +1279,12 @@ class CompressedModelRuntime:
         enable_prefix_cache: bool = True,
         prefill_chunk_size: int = 512,
         enable_self_critic: bool = False,
+        enable_lookahead_speculation: bool = False,
+        lookahead_gamma: int = 4,
+        conformal_top_k_alpha: float | None = None,
+        fp8_backbone: str = "auto",
+        hardware_profile: str = "auto",
+        cuda_graph: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1294,6 +1305,14 @@ class CompressedModelRuntime:
         self.nvme_dir = Path(nvme_dir).resolve() if nvme_dir is not None else None
         self.shortlist_fraction = float(shortlist_fraction)
         self.use_adaptive_router = bool(use_adaptive_router)
+        self.enable_lookahead_speculation = bool(enable_lookahead_speculation)
+        self.lookahead_gamma = max(1, min(8, int(lookahead_gamma)))
+        self.conformal_top_k_alpha = (
+            float(conformal_top_k_alpha) if conformal_top_k_alpha is not None else None
+        )
+        self.fp8_backbone: str = str(fp8_backbone or "auto").strip().lower()
+        self.hardware_profile: str = str(hardware_profile or "auto").strip().lower()
+        self.cuda_graph: str = str(cuda_graph or "auto").strip().lower()
         self._lock = threading.Lock()
         self.created_ts = int(time.time())
         self.requests_served = 0
@@ -1372,6 +1391,12 @@ class CompressedModelRuntime:
                 enable_prefix_cache=bool(enable_prefix_cache),
                 prefill_chunk_size=max(1, int(prefill_chunk_size)),
                 enable_self_critic=bool(enable_self_critic),
+                enable_lookahead_speculation=self.enable_lookahead_speculation,
+                lookahead_gamma=self.lookahead_gamma,
+                conformal_top_k_alpha=self.conformal_top_k_alpha,
+                fp8_backbone=self.fp8_backbone,
+                hardware_profile=self.hardware_profile,
+                cuda_graph=self.cuda_graph,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2034,6 +2059,7 @@ class CompressedModelRuntime:
             prefix_cache_lookup_ms=round(float(getattr(nres, "prefix_cache_lookup_ms", 0.0)), 3),
             prefix_cache_restore_ms=round(float(getattr(nres, "prefix_cache_restore_ms", 0.0)), 3),
             self_critic_telemetry=dict(getattr(nres, "self_critic_telemetry", None) or {}),
+            lookahead_speculation=dict(getattr(nres, "lookahead_speculation", None) or {}),
         )
 
     def _estimate_chat_prompt_tokens(
@@ -2778,13 +2804,81 @@ class CompressedModelRuntime:
                 self._native_qwen4.self_critic_telemetry
             ):
                 payload["self_critic"] = self._native_qwen4.self_critic_telemetry()
+            if hasattr(self._native_qwen4, "lookahead_speculation_telemetry") and callable(
+                self._native_qwen4.lookahead_speculation_telemetry
+            ):
+                payload["lookahead_speculation"] = self._native_qwen4.lookahead_speculation_telemetry()
+            if hasattr(self._native_qwen4, "conformal_routing_telemetry") and callable(
+                self._native_qwen4.conformal_routing_telemetry
+            ):
+                payload["conformal_routing"] = self._native_qwen4.conformal_routing_telemetry()
+            fp8_mode = str(getattr(self, "fp8_backbone", "auto"))
+            hw_prof_req = str(getattr(self, "hardware_profile", "auto"))
+            cg_mode = str(getattr(self, "cuda_graph", "auto"))
+            if hasattr(self._native_qwen4, "kernel_telemetry") and callable(
+                self._native_qwen4.kernel_telemetry
+            ):
+                ktel = self._native_qwen4.kernel_telemetry()
+                payload["hlx_native_kernels"] = ktel
+                payload["fp8_backbone"] = dict(
+                    ktel.get("fp8_backbone") or lrep.get("fp8_backbone") or {"enabled": False, "mode": fp8_mode}
+                )
+                payload["hardware_profile"] = dict(
+                    ktel.get("hardware_profile") or lrep.get("hardware_profile") or {"name": hw_prof_req}
+                )
+                payload["cuda_graph"] = dict(
+                    ktel.get("cuda_graph") or {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
+                )
+            else:
+                payload["fp8_backbone"] = dict(lrep.get("fp8_backbone") or {"enabled": False, "mode": fp8_mode})
+                payload["hardware_profile"] = dict(lrep.get("hardware_profile") or {"name": hw_prof_req})
+                payload["cuda_graph"] = {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
         else:
+            fp8_mode = str(getattr(self, "fp8_backbone", "auto"))
+            hw_prof_req = str(getattr(self, "hardware_profile", "auto"))
+            cg_mode = str(getattr(self, "cuda_graph", "auto"))
+            payload["fp8_backbone"] = {
+                "enabled": False,
+                "mode": fp8_mode,
+                "layers_converted": 0,
+                "lm_head_fp8": False,
+                "gb_saved": 0.0,
+            }
+            payload["hardware_profile"] = {"name": hw_prof_req}
+            payload["cuda_graph"] = {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
             payload["prefix_cache"] = {"enabled": False, "hits": 0, "misses": 0, "total_prefill_tokens_saved": 0}
             payload["prefix_cache_hit_tokens"] = 0
             payload["prefix_delta_tokens"] = 0
             payload["prefill_ms"] = 0.0
             payload["decode_tok_per_s"] = 0.0
             payload["self_critic"] = {"enabled": False, "attached": False}
+            payload["lookahead_speculation"] = {
+                "enabled": False,
+                "gamma": int(self.lookahead_gamma),
+                "steps": 0,
+                "draft_tokens": 0,
+                "accepted_tokens": 0,
+                "mean_accepted_per_step": 0.0,
+                "target_calls_saved": 0,
+                "head_memory_bytes": 0,
+                "online_updates": 0,
+            }
+            payload["conformal_routing"] = {
+                "enabled": False,
+                "alpha": self.conformal_top_k_alpha,
+                "layers_enabled": 0,
+                "tokens_routed": 0,
+                "mean_active_k": 0.0,
+                "expert_calls_saved_pct": 0.0,
+                "experts_pruned": 0,
+                "aci_steps": 0,
+                "aci_alpha_live": 0.0,
+            }
+            payload["hlx_native_kernels"] = {
+                "triton_backend": "unavailable",
+                "hlx_native_kernels_active": False,
+                "registered_kernels": [],
+            }
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -2832,6 +2926,26 @@ class CompressedModelRuntime:
 
 def _json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _build_timings_payload(res: GenerationResult) -> dict[str, Any]:
+    """Return llama.cpp/HELIX-compatible `timings` block so live SSE & final decode tok/s match exactly."""
+    pred_tps = float(res.decode_tok_per_s) if float(res.decode_tok_per_s) > 0.0 else float(res.tok_per_s)
+    pred_ms = float(res.decode_ms) if float(res.decode_ms) > 0.0 else float(res.elapsed_ms)
+    prompt_ms = float(res.prefill_ms)
+    prompt_tps = (
+        round(float(res.prompt_tokens) / max(1e-6, prompt_ms / 1000.0), 2)
+        if prompt_ms > 0.0
+        else 0.0
+    )
+    return {
+        "predicted_per_second": round(pred_tps, 2),
+        "predicted_n": int(res.completion_tokens),
+        "predicted_ms": round(pred_ms, 2),
+        "prompt_n": int(res.prompt_tokens),
+        "prompt_ms": round(prompt_ms, 2),
+        "prompt_per_second": prompt_tps,
+    }
 
 
 class CompressedModelHTTPServer(ThreadingHTTPServer):
@@ -3110,6 +3224,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "completion_tokens": res.completion_tokens,
                     "total_tokens": res.prompt_tokens + res.completion_tokens,
                 },
+                "timings": _build_timings_payload(res),
                 "helix_telemetry": {
                     "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
@@ -3125,6 +3240,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_lookup_ms": float(res.prefix_cache_lookup_ms),
                     "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
                     "self_critic": dict(res.self_critic_telemetry),
+                    "lookahead_speculation": dict(res.lookahead_speculation),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3191,6 +3307,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 "created": created,
                 "model": model_name,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": final_res.finish_reason}],
+                "timings": _build_timings_payload(final_res),
                 "helix_telemetry": {
                     "runtime_backend": final_res.runtime_backend,
                     "elapsed_ms": final_res.elapsed_ms,
@@ -3206,6 +3323,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_lookup_ms": float(final_res.prefix_cache_lookup_ms),
                     "prefix_cache_restore_ms": float(final_res.prefix_cache_restore_ms),
                     "self_critic": dict(final_res.self_critic_telemetry),
+                    "lookahead_speculation": dict(final_res.lookahead_speculation),
                     "repetition_loop_detected": bool(final_res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(final_res.repetition_loop_recovered),
                     "kv_mode": final_res.kv_mode,
@@ -3270,6 +3388,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "completion_tokens": res.completion_tokens,
                     "total_tokens": res.prompt_tokens + res.completion_tokens,
                 },
+                "timings": _build_timings_payload(res),
                 "helix_telemetry": {
                     "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
@@ -3285,6 +3404,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_lookup_ms": float(res.prefix_cache_lookup_ms),
                     "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
                     "self_critic": dict(res.self_critic_telemetry),
+                    "lookahead_speculation": dict(res.lookahead_speculation),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3331,6 +3451,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 "created": created,
                 "model": model_name,
                 "choices": [{"index": 0, "text": "", "finish_reason": final_res.finish_reason}],
+                "timings": _build_timings_payload(final_res),
             })
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
@@ -3680,6 +3801,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--disable-prefix-cache", action="store_true", help="Disable Wave 28A HybridPrefixRadixCache multi-turn reuse.")
     p.add_argument("--prefill-chunk-size", type=int, default=512, help="Max tokens per chunked prefill step (default: 512).")
     p.add_argument("--enable-self-critic", action="store_true", help="Attach lightweight Wave 27B BakedLaggedSelfCriticHead hook.")
+    p.add_argument("--lookahead-spec", action="store_true", help="Enable Wave 29A Online Self-Distilled E8 Lookahead Parallel Speculator (< 1 MB).")
+    p.add_argument("--lookahead-gamma", type=int, default=4, help="Wave 29A lookahead draft window size gamma (default: 4).")
+    p.add_argument("--conformal-topk-alpha", type=float, default=None, help="Enable Wave 29C Conformal Dynamic Top-K MoE pruning at risk target alpha (e.g. 0.005).")
+    p.add_argument("--fp8-backbone", choices=("auto", "on", "off"), default="auto", help="Blackwell FP8 E4M3 dense backbone + lm_head mode (default: auto on sm_89+ CUDA).")
+    p.add_argument(
+        "--hardware-profile",
+        choices=("auto", "rtx5090-max-speed", "spark-gb10-max-speed"),
+        default="auto",
+        help="Dual-silicon Blackwell hardware profile: auto (sm_120a RTX 5090 vs sm_121a DGX Spark GB10), rtx5090-max-speed, or spark-gb10-max-speed.",
+    )
+    p.add_argument(
+        "--cuda-graph",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Full-model static B=1 torch.cuda.CUDAGraph decode mode: auto (default), on, or off.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -3761,6 +3898,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         enable_prefix_cache=not bool(args.disable_prefix_cache),
         prefill_chunk_size=max(1, int(args.prefill_chunk_size)),
         enable_self_critic=bool(args.enable_self_critic),
+        enable_lookahead_speculation=bool(args.lookahead_spec),
+        lookahead_gamma=max(1, int(args.lookahead_gamma)),
+        conformal_top_k_alpha=(float(args.conformal_topk_alpha) if args.conformal_topk_alpha is not None else None),
+        fp8_backbone=str(args.fp8_backbone),
+        hardware_profile=str(args.hardware_profile),
+        cuda_graph=str(args.cuda_graph),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

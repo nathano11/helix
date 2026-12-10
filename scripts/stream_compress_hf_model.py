@@ -123,7 +123,7 @@ from qwen_learning.vocab_ple_compressor import (
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 PLE_CODECS: tuple[str, ...] = ("auto", "ple_e8_tans", "ple_e8_2bit")
@@ -138,6 +138,9 @@ DEFAULT_IQ_HQ_PLE_MIN_COSINE: float = 0.92
 DEFAULT_IQ_HQ_MAX_COL_SCALE_RATIO: float = 2.0
 DEFAULT_IQ_HQ_LDLQ_DAMP_RATIO: float = 0.10
 DEFAULT_FUSED_3D_CACHE_MAX_BYTES: int = 4 * 1024 * 1024 * 1024  # 4.0 GiB per-layer fused-3D single-read cache cap
+DEFAULT_VORONOI_BATCH_SIZE: int = 0  # 0 = auto memory-safe (<= 2.0 GiB peak scratch)
+DEFAULT_VORONOI_BLOCK_CHUNK: int = 32
+DEFAULT_VORONOI_MAX_SCRATCH_BYTES: int = 2 * 1024 * 1024 * 1024  # 2.0 GiB strict peak scratch cap for TurboVoronoi
 
 UNIFIED_CODECS: tuple[str, ...] = (
     "bitnet158",
@@ -5309,6 +5312,42 @@ def _refit_e8_row_scales_kfac_zero_byte(
     return orig_rs
 
 
+def _resolve_memory_safe_voronoi_batch_size(
+    m_rows: int,
+    n_pad: int,
+    *,
+    requested_batch_size: int = DEFAULT_VORONOI_BATCH_SIZE,
+    block_chunk_size: int = DEFAULT_VORONOI_BLOCK_CHUNK,
+    max_scratch_bytes: int = DEFAULT_VORONOI_MAX_SCRATCH_BYTES,
+    max_auto_batch: int = 32,
+) -> tuple[int, int]:
+    """Compute memory-safe `(batch_size, block_chunk_size)` keeping TurboVoronoi peak scratch `<= max_scratch_bytes`.
+
+    When `requested_batch_size == 0` (auto), computes exact per-expert peak footprint combining:
+      - Persistent SwiGLU FP32 state (`~48 B/weight` across up/down/gate + shared bases + snapshots), AND
+      - Peak 240-root chunk scratch (`~7,168 B` per `(B, M, min(b_blk, block_chunk))` block covering
+        `dots_120`/`sd`/`dq_120`, top-16 Voronoi LUT check, and boundary fallback).
+    For Qwen4-35B (`2048x512`, `block_chunk=32`), selects `batch_size=4` (`< 1.2 GiB` typical / `<= 2.0 GiB` worst-case).
+    For giant frontier models (`7168x2048`), selects `batch_size=1` and halves `block_chunk` down to `8` if needed.
+    When `requested_batch_size > 0`, honors the caller's explicit batch override verbatim.
+    """
+    eff_chunk = max(1, int(block_chunk_size))
+    if int(requested_batch_size) > 0:
+        return int(requested_batch_size), eff_chunk
+    m_eff = max(1, int(m_rows))
+    n_eff = max(8, int(n_pad))
+    b_blk = max(1, (n_eff + 7) // 8)
+    cap = max(64 * 1024 * 1024, int(max_scratch_bytes))
+    s_len = min(b_blk, eff_chunk)
+    per_expert_bytes = (48 * m_eff * n_eff) + (7_168 * m_eff * s_len)
+    while eff_chunk > 8 and per_expert_bytes > cap:
+        eff_chunk = max(8, eff_chunk // 2)
+        s_len = min(b_blk, eff_chunk)
+        per_expert_bytes = (48 * m_eff * n_eff) + (7_168 * m_eff * s_len)
+    auto_b = max(1, min(int(max_auto_batch), cap // max(1, per_expert_bytes)))
+    return auto_b, eff_chunk
+
+
 def _voronoi_heal_compressed_layer(
     compressed: CompressedMoELayer,
     get_exp: Callable[[str, int], torch.Tensor],
@@ -5324,7 +5363,8 @@ def _voronoi_heal_compressed_layer(
     train_target_transform: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     val_target_transform: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     turbo_voronoi: bool = True,
-    turbo_batch_size: int = 32,
+    turbo_batch_size: int = DEFAULT_VORONOI_BATCH_SIZE,
+    voronoi_block_chunk: int = DEFAULT_VORONOI_BLOCK_CHUNK,
     turbo_codec: bool = True,
     device: str | torch.device = "cpu",
 ) -> dict[str, Any]:
@@ -5365,6 +5405,8 @@ def _voronoi_heal_compressed_layer(
             "enabled": True,
             "mode": str(heal_mode),
             "turbo_voronoi": bool(use_turbo),
+            "batch_size_used": 0,
+            "block_chunk_used": int(max(1, int(voronoi_block_chunk))),
             "device": str(dev),
             "passes": n_passes,
             "flips_accepted": 0,
@@ -5561,19 +5603,11 @@ def _voronoi_heal_compressed_layer(
     experts_accepted_total = 0
     val_rejections = 0
     all_valid_e8 = True
+    used_batch_size = 1
+    used_block_chunk = max(1, int(voronoi_block_chunk))
 
     if use_turbo:
-        # Wave 37C GPU/CPU-Batched Analytical Exact 240-Root Voronoi Healer (B=32 experts/batch!)
-        turbo_b = max(1, int(turbo_batch_size))
-        turbo_cfg = TurboVoronoiConfig(
-            batch_size=turbo_b,
-            num_passes=n_passes,
-            enable_row_scale_polish=True,
-            verify_valid_e8=True,
-            seed=int(seed) + int(compressed.layer_idx) * 131,
-        )
-        healer = BlackwellTurboVoronoiHealer(turbo_cfg)
-
+        # Wave 37C/v2.7.1 GPU/CPU-Batched Analytical Exact 240-Root Voronoi Healer (auto <= 2.0 GiB peak scratch!)
         # Group eligible experts into homogeneous (tier_kind, mode_triple, shape_triple) buckets for batched GEMMs
         turbo_groups: dict[tuple[Any, ...], list[int]] = {}
         for tier_kind, eid in expert_specs:
@@ -5704,8 +5738,34 @@ def _voronoi_heal_compressed_layer(
                 if not val_targets_ok:
                     break
                 tier_kind = str(gkey[0])
-                for c0 in range(0, len(g_eids), turbo_b):
-                    chunk_eids = g_eids[c0 : c0 + turbo_b]
+                b_up_s, ch_up_s = _resolve_memory_safe_voronoi_batch_size(
+                    int(gkey[4][0]),
+                    int(gkey[6]),
+                    requested_batch_size=int(turbo_batch_size),
+                    block_chunk_size=int(voronoi_block_chunk),
+                )
+                b_dn_s, ch_dn_s = _resolve_memory_safe_voronoi_batch_size(
+                    int(gkey[5][0]),
+                    int(gkey[7]),
+                    requested_batch_size=int(turbo_batch_size),
+                    block_chunk_size=int(voronoi_block_chunk),
+                )
+                eff_turbo_b = max(1, min(b_up_s, b_dn_s))
+                eff_block_chunk = max(1, min(ch_up_s, ch_dn_s))
+                used_batch_size = eff_turbo_b
+                used_block_chunk = eff_block_chunk
+                healer = BlackwellTurboVoronoiHealer(
+                    TurboVoronoiConfig(
+                        batch_size=eff_turbo_b,
+                        block_chunk_size=eff_block_chunk,
+                        num_passes=n_passes,
+                        enable_row_scale_polish=True,
+                        verify_valid_e8=True,
+                        seed=int(seed) + int(compressed.layer_idx) * 131,
+                    )
+                )
+                for c0 in range(0, len(g_eids), eff_turbo_b):
+                    chunk_eids = g_eids[c0 : c0 + eff_turbo_b]
                     b_cnt = len(chunk_eids)
 
                     # Compute exact teacher SwiGLU outputs for all B experts in ONE batched GEMM pass!
@@ -5865,7 +5925,10 @@ def _voronoi_heal_compressed_layer(
                         if tier_kind != "cold_tans":
                             for p_st, orig_d in staged_chunk:
                                 _move_packed_e8_device_inplace(p_st, orig_d)
-                    del y_tr_ref, y_va_ref, base_up_b, base_dn_b, base_gt_b
+                    del y_tr_ref, y_va_ref, base_up_b, base_dn_b, base_gt_b, up_pkgs_b, dn_pkgs_b, gt_pkgs_b, staged_chunk
+                    gc.collect()
+                    if dev.type == "cuda" and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
 
             # Refresh `PackedColdTANSE8MoEGroup` byte accounting after accepted tANS re-encodes
             if cold_tans_groups is not None:
@@ -6252,6 +6315,8 @@ def _voronoi_heal_compressed_layer(
                 "enabled": True,
                 "mode": str(heal_mode),
                 "turbo_voronoi": bool(use_turbo),
+                "batch_size_used": int(used_batch_size),
+                "block_chunk_used": int(used_block_chunk),
                 "device": str(dev),
                 "passes": n_passes,
                 "flips_accepted": 0,
@@ -6272,6 +6337,8 @@ def _voronoi_heal_compressed_layer(
             "enabled": True,
             "mode": str(heal_mode),
             "turbo_voronoi": bool(use_turbo),
+            "batch_size_used": int(used_batch_size),
+            "block_chunk_used": int(used_block_chunk),
             "device": str(dev),
             "passes": n_passes,
             "flips_accepted": int(flips_candidate),
@@ -6328,6 +6395,8 @@ def _compress_single_layer_streaming(
     target_ids: torch.Tensor | None = None,
     turbo_codec: bool = True,
     turbo_voronoi: bool = True,
+    voronoi_batch_size: int = DEFAULT_VORONOI_BATCH_SIZE,
+    voronoi_block_chunk: int = DEFAULT_VORONOI_BLOCK_CHUNK,
     speed_codesign: str = "off",
     model_type: str = "",
     device: str | torch.device = "cpu",
@@ -7804,7 +7873,8 @@ def _compress_single_layer_streaming(
                 train_target_transform=voronoi_train_target_transform,
                 val_target_transform=voronoi_val_target_transform,
                 turbo_voronoi=bool(turbo_voronoi),
-                turbo_batch_size=32,
+                turbo_batch_size=int(voronoi_batch_size),
+                voronoi_block_chunk=int(voronoi_block_chunk),
                 turbo_codec=bool(turbo_codec),
                 device=compute_device,
             )
@@ -7814,6 +7884,7 @@ def _compress_single_layer_streaming(
                 print(
                     f"[layer {int(layer_seq):02d}/{int(total_layers):02d}] stage=voronoi_heal ({voronoi_summary['device']}) "
                     f"turbo_voronoi={voronoi_summary['turbo_voronoi']} "
+                    f"batch_size={voronoi_summary['batch_size_used']} block_chunk={voronoi_summary['block_chunk_used']} "
                     f"elapsed={voronoi_summary['elapsed_s']:.2f}s (layer={time.perf_counter() - t0:.1f}s) "
                     f"flips_accepted={voronoi_summary['flips_accepted']} "
                     f"experts_accepted={voronoi_summary['experts_accepted']} "
@@ -8089,6 +8160,8 @@ def _compress_single_layer_streaming(
         "voronoi_heal_mode": str(voronoi_heal_mode) if voronoi_heal else None,
         "voronoi_turbo_enabled": bool(turbo_voronoi),
         "voronoi_turbo_used": bool(voronoi_summary["turbo_voronoi"]) if voronoi_summary is not None else False,
+        "voronoi_batch_size_used": int(voronoi_summary["batch_size_used"]) if voronoi_summary is not None else 0,
+        "voronoi_block_chunk_used": int(voronoi_summary["block_chunk_used"]) if voronoi_summary is not None else 0,
         "voronoi_heal_device": str(voronoi_summary["device"]) if voronoi_summary is not None else None,
         "voronoi_flips_accepted": int(voronoi_summary["flips_accepted"]) if voronoi_summary is not None else 0,
         "voronoi_experts_accepted": int(voronoi_summary["experts_accepted"]) if voronoi_summary is not None else 0,
@@ -8210,6 +8283,8 @@ def compress_hf_model_streaming(
     heldout_eval_tokens: int = DEFAULT_HELDOUT_EVAL_TOKENS,
     turbo_codec: bool = True,
     turbo_voronoi: bool | None = None,
+    voronoi_batch_size: int = DEFAULT_VORONOI_BATCH_SIZE,
+    voronoi_block_chunk: int = DEFAULT_VORONOI_BLOCK_CHUNK,
     speed_codesign: str = "off",
     reader_backend: str = "auto",
     device: str = "auto",
@@ -8238,6 +8313,10 @@ def compress_hf_model_streaming(
         raise ValueError(f"Unsupported voronoi_heal_mode {voronoi_heal_mode!r}; expected one of {VORONOI_HEAL_MODES}")
     if int(voronoi_heal_passes) < 1:
         raise ValueError(f"voronoi_heal_passes must be >= 1, got {voronoi_heal_passes}")
+    if int(voronoi_batch_size) < 0:
+        raise ValueError(f"voronoi_batch_size must be >= 0 (0=auto), got {voronoi_batch_size}")
+    if int(voronoi_block_chunk) < 1:
+        raise ValueError(f"voronoi_block_chunk must be >= 1, got {voronoi_block_chunk}")
     if str(ot_align_method) not in OT_ALIGN_METHODS:
         raise ValueError(f"Unsupported ot_align_method {ot_align_method!r}; expected one of {OT_ALIGN_METHODS}")
     if str(speed_codesign) not in SPEED_CODESIGN_MODES:
@@ -8582,6 +8661,8 @@ def compress_hf_model_streaming(
                     voronoi_val_target_transform=voronoi_val_target_transform,
                     turbo_codec=bool(turbo_codec),
                     turbo_voronoi=bool(eff_turbo_voronoi),
+                    voronoi_batch_size=int(voronoi_batch_size),
+                    voronoi_block_chunk=int(voronoi_block_chunk),
                     speed_codesign=str(speed_codesign),
                     model_type=str(parsed_cfg["model_type"]),
                     device=compute_device,
@@ -9538,8 +9619,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Enable (`--turbo-voronoi`, default ON whenever --voronoi-heal runs on CUDA or with --turbo-codec) "
             "or disable (`--no-turbo-voronoi`, legacy per-expert fallback) Wave 37C `BlackwellTurboVoronoiHealer` "
-            "B=32 GPU/CPU-batched exact analytical 240-root Voronoi healer (+0 B, ~100x+ faster)."
+            "memory-bounded GPU/CPU-batched exact analytical 240-root Voronoi healer (+0 B, ~15x-100x+ faster)."
         ),
+    )
+    p.add_argument(
+        "--voronoi-batch-size",
+        type=int,
+        default=DEFAULT_VORONOI_BATCH_SIZE,
+        help=(
+            "Expert batch size for Wave 37C `--turbo-voronoi` (default: 0 = auto memory-safe keeping peak "
+            "scratch <= 2.0 GiB, e.g. batch_size=4 on Qwen4 2048x512)."
+        ),
+    )
+    p.add_argument(
+        "--voronoi-block-chunk",
+        type=int,
+        default=DEFAULT_VORONOI_BLOCK_CHUNK,
+        help=f"8-D E8 block chunk size for Wave 37C `--turbo-voronoi` 240-root scoring (default: {DEFAULT_VORONOI_BLOCK_CHUNK}).",
     )
     p.add_argument(
         "--speed-codesign",
@@ -9720,6 +9816,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             heldout_eval_tokens=args.heldout_eval_tokens,
             turbo_codec=args.turbo_codec,
             turbo_voronoi=args.turbo_voronoi,
+            voronoi_batch_size=args.voronoi_batch_size,
+            voronoi_block_chunk=args.voronoi_block_chunk,
             speed_codesign=args.speed_codesign,
             reader_backend=args.reader_backend,
             device=args.device,

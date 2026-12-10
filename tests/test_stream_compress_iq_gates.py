@@ -1478,7 +1478,7 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
             "-c",
             (
                 "import sys; from scripts import stream_compress_hf_model as scm; "
-                "assert scm.VERSION == '2.7.0'; "
+                "assert scm.VERSION == '2.7.1'; "
                 "assert 'qwen_learning.blackwell_turbo_voronoi_healer' not in sys.modules; "
                 "assert 'qwen_learning.blackwell_speed_codesign_compressor' not in sys.modules; "
                 "assert 'qwen_learning.blackwell_turbo_e8_codec' not in sys.modules; "
@@ -1488,6 +1488,10 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
                 "assert p.parse_args([]).turbo_voronoi is None; "
                 "assert p.parse_args(['--turbo-voronoi']).turbo_voronoi is True; "
                 "assert p.parse_args(['--no-turbo-voronoi']).turbo_voronoi is False; "
+                "assert p.parse_args([]).voronoi_batch_size == 0; "
+                "assert p.parse_args([]).voronoi_block_chunk == 32; "
+                "assert p.parse_args(['--voronoi-batch-size', '4', '--voronoi-block-chunk', '16']).voronoi_batch_size == 4; "
+                "assert p.parse_args(['--voronoi-batch-size', '4', '--voronoi-block-chunk', '16']).voronoi_block_chunk == 16; "
                 "assert p.parse_args([]).speed_codesign == 'off'; "
                 "assert p.parse_args(['--speed-codesign', 'rtx5090']).speed_codesign == 'rtx5090'; "
                 "assert p.parse_args(['--speed-codesign', 'spark']).speed_codesign == 'spark'"
@@ -1527,6 +1531,7 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
     out_tv = capsys.readouterr().out
     assert "stage=voronoi_heal" in out_tv, out_tv
     assert "turbo_voronoi=True" in out_tv, out_tv
+    assert "batch_size=" in out_tv and "block_chunk=" in out_tv, out_tv
     assert "elapsed=" in out_tv, out_tv
     assert "flips_accepted=" in out_tv, out_tv
     assert "experts_accepted=" in out_tv, out_tv
@@ -1534,7 +1539,7 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
     assert "extra_bytes=0" in out_tv, out_tv
 
     m_tv = json.loads((dst_tv / "helix_compression_manifest.json").read_text(encoding="utf-8"))
-    assert m_tv["version"] == "2.7.0"
+    assert m_tv["version"] == "2.7.1"
     assert m_tv["voronoi_heal_enabled"] is True
     assert m_tv["voronoi_turbo_enabled"] is True
     assert m_tv["voronoi_turbo_used"] is True
@@ -1849,3 +1854,105 @@ def test_12_wave36a_speed_codesign_rtx5090_and_spark_cli_and_gates(
             device="cpu",
             verbose=False,
         )
+
+
+def test_13_wave37c_v271_memory_safe_voronoi_batch_sizing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 37C v2.7.1 regression test: auto memory-safe Voronoi batch sizing (`<= 2.0 GiB`) & Spark `--resume` compat."""
+    # 1. Qwen4-35B-A3B real expert shapes: down_proj=(2048, 512), up_proj/gate_proj=(512, 2048)
+    b_dn, ch_dn = scm._resolve_memory_safe_voronoi_batch_size(2048, 512)
+    b_up, ch_up = scm._resolve_memory_safe_voronoi_batch_size(512, 2048)
+    eff_qwen4_b = min(b_dn, b_up)
+    eff_qwen4_ch = min(ch_dn, ch_up)
+    assert b_dn == 4 and ch_dn == 32, (b_dn, ch_dn)
+    assert 1 <= eff_qwen4_b <= 8, (eff_qwen4_b, eff_qwen4_ch)
+    assert eff_qwen4_b == 4 and eff_qwen4_ch == 32
+
+    # Confirm exact worst-case peak scratch stays strictly <= 2.0 GiB cap
+    peak_qwen4_bytes = eff_qwen4_b * ((48 * 2048 * 512) + (7_168 * 2048 * min(512 // 8, eff_qwen4_ch)))
+    assert peak_qwen4_bytes <= scm.DEFAULT_VORONOI_MAX_SCRATCH_BYTES
+
+    # 2. Giant frontier MoE expert (7168, 2048): shrinks batch to 1 and halves block_chunk to stay <= 2.0 GiB
+    b_big, ch_big = scm._resolve_memory_safe_voronoi_batch_size(7168, 2048)
+    assert b_big == 1 and ch_big <= 16, (b_big, ch_big)
+    peak_big_bytes = b_big * ((48 * 7168 * 2048) + (7_168 * 7168 * min(2048 // 8, ch_big)))
+    assert peak_big_bytes <= scm.DEFAULT_VORONOI_MAX_SCRATCH_BYTES
+
+    # 3. Small synthetic shape (128, 64) caps cleanly at max_auto_batch=32; explicit overrides respected verbatim
+    assert scm._resolve_memory_safe_voronoi_batch_size(128, 64) == (32, 32)
+    assert scm._resolve_memory_safe_voronoi_batch_size(2048, 512, requested_batch_size=6, block_chunk_size=16) == (6, 16)
+
+    # 4. Invalid CLI / API values fail closed
+    src = tmp_path / "src_v271"
+    _make_semantic_embed_moe_checkpoint(src, e_cnt=8, d_model=128, h_inter=64, seed=3727)
+    with pytest.raises(ValueError, match="voronoi_batch_size"):
+        scm.compress_hf_model_streaming(src, tmp_path / "bad_b", voronoi_batch_size=-1, device="cpu", verbose=False)
+    with pytest.raises(ValueError, match="voronoi_block_chunk"):
+        scm.compress_hf_model_streaming(src, tmp_path / "bad_c", voronoi_block_chunk=0, device="cpu", verbose=False)
+
+    # 5. End-to-end CLI `--voronoi-batch-size 2 --voronoi-block-chunk 16` vs auto default keeps identical `config_fingerprint`!
+    dst_cap = tmp_path / "dst_v271_cap"
+    rc_cap = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_cap),
+        "--iq-hq",
+        "--voronoi-heal",
+        "--turbo-voronoi",
+        "--voronoi-batch-size", "2",
+        "--voronoi-block-chunk", "16",
+        "--voronoi-heal-passes", "1",
+        "--top-m-hero", "0",
+        "--top-m-warm", "2",
+        "--warm-tower-rank", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--min-warm-cosine", "0.75",
+        "--min-cold-cosine", "0.75",
+        "--min-layer-output-cosine", "0.75",
+        "--device", "cpu",
+    ])
+    assert rc_cap == 0
+    out_cap = capsys.readouterr().out
+    assert "stage=voronoi_heal" in out_cap
+    assert "batch_size=2 block_chunk=16" in out_cap, out_cap
+
+    m_cap = json.loads((dst_cap / "helix_compression_manifest.json").read_text(encoding="utf-8"))
+    assert m_cap["version"] == "2.7.1"
+    assert m_cap["voronoi_turbo_used"] is True
+    assert m_cap["voronoi_flips_accepted"] > 0
+    assert m_cap["voronoi_extra_bytes"] == 0
+    assert m_cap["voronoi_oos_mse_after"] < m_cap["voronoi_oos_mse_before"]
+    assert m_cap["layers"][0]["voronoi_batch_size_used"] == 2
+    assert m_cap["layers"][0]["voronoi_block_chunk_used"] == 16
+    assert scm.verify_compressed_checkpoint(dst_cap)["ok"] is True
+
+    dst_auto = tmp_path / "dst_v271_auto"
+    m_auto = scm.compress_hf_model_streaming(
+        src,
+        dst_auto,
+        iq_hq=True,
+        voronoi_heal=True,
+        turbo_voronoi=True,
+        voronoi_batch_size=0,
+        voronoi_block_chunk=32,
+        voronoi_heal_passes=1,
+        top_m_hero=0,
+        top_m_warm=2,
+        warm_tower_rank=0,
+        cold_shared_rank=4,
+        cal_tokens=256,
+        heldout_eval_tokens=64,
+        min_warm_cosine=0.75,
+        min_cold_cosine=0.75,
+        min_layer_output_cosine=0.75,
+        device="cpu",
+        verbose=False,
+    )
+    assert m_auto["config_fingerprint"] == m_cap["config_fingerprint"]
+    assert m_auto["layers"][0]["voronoi_batch_size_used"] == 32
+    assert m_auto["layers"][0]["voronoi_block_chunk_used"] == 32
+    assert scm.verify_compressed_checkpoint(dst_auto)["ok"] is True
+

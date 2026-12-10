@@ -133,7 +133,10 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert resp1["object"] == "chat.completion"
         assert resp1["choices"][0]["message"]["role"] == "assistant"
         text1 = resp1["choices"][0]["message"]["content"]
-        assert isinstance(text1, str) and len(text1) > 0
+        reasoning1 = resp1["choices"][0]["message"]["reasoning_content"]
+        # reasoning_effort="low" opens `<think>\n` in the prompt; 8 synthetic tokens without `</think>` route to reasoning_content!
+        assert isinstance(text1, str) and text1 == ""
+        assert isinstance(reasoning1, str) and len(reasoning1) > 0
         assert resp1["choices"][0]["finish_reason"] in ("stop", "length")
         assert resp1["usage"]["prompt_tokens"] > 0
         assert resp1["usage"]["completion_tokens"] > 0
@@ -188,6 +191,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
             headers={"Content-Type": "application/json"},
         )
         streamed_parts: list[str] = []
+        streamed_reasoning: list[str] = []
         finish_reason_sse: str | None = None
         sse_usage: dict[str, Any] | None = None
         sse_tel: dict[str, Any] | None = None
@@ -206,6 +210,8 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
                 assert chunk["object"] == "chat.completion.chunk"
                 choice = chunk["choices"][0]
                 delta = choice.get("delta") or {}
+                if delta.get("reasoning_content"):
+                    streamed_reasoning.append(str(delta["reasoning_content"]))
                 if delta.get("content"):
                     streamed_parts.append(str(delta["content"]))
                 if choice.get("finish_reason") is not None:
@@ -215,6 +221,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
                 if "helix_telemetry" in chunk:
                     sse_tel = chunk["helix_telemetry"]
         assert saw_done is True
+        assert "".join(streamed_reasoning) == reasoning1
         assert "".join(streamed_parts) == text1
         assert finish_reason_sse == resp1["choices"][0]["finish_reason"]
         assert sse_usage is not None and sse_usage["completion_tokens"] == resp1["usage"]["completion_tokens"]
@@ -683,3 +690,766 @@ def test_7_native_qwen4_checkpoint_auto_detection_discrimination() -> None:
     }) is False
     assert s5._is_native_qwen4_checkpoint({"model_type": "llama", "layer_types": ["full_attention"]}) is False
     assert s5._is_native_qwen4_checkpoint({}) is False
+
+
+def _http_sse_chat(url: str, payload: dict[str, Any]) -> tuple[str, str, str | None, dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """Send streaming SSE POST /v1/chat/completions and return `(reasoning, content, finish_reason, usage, tel, saw_done)`."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    reasoning_parts: list[str] = []
+    content_parts: list[str] = []
+    finish_reason: str | None = None
+    usage: dict[str, Any] | None = None
+    tel: dict[str, Any] | None = None
+    saw_done = False
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        assert "text/event-stream" in str(resp.headers.get("Content-Type", ""))
+        for raw_line in resp:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:]
+            if data_str == "[DONE]":
+                saw_done = True
+                break
+            chunk = json.loads(data_str)
+            assert chunk["object"] == "chat.completion.chunk"
+            choice = chunk["choices"][0]
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                reasoning_parts.append(str(delta["reasoning_content"]))
+            if delta.get("content"):
+                content_parts.append(str(delta["content"]))
+            if choice.get("finish_reason") is not None:
+                finish_reason = str(choice["finish_reason"])
+            if "usage" in chunk:
+                usage = chunk["usage"]
+            if "helix_telemetry" in chunk:
+                tel = chunk["helix_telemetry"]
+    return "".join(reasoning_parts), "".join(content_parts), finish_reason, usage, tel, saw_done
+
+
+class _MockNativeTokenizer:
+    vocab_size = 248320
+    backend = "mock_tiktoken"
+    eos_token_id = 2
+    bos_token_id = 1
+
+    def format_chat(
+        self,
+        messages: Any,
+        *,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
+    ) -> str:
+        body = "".join(f"<|im_start|>{m.get('role', 'user')}\n{m.get('content', '')}<|im_end|>\n" for m in messages)
+        if add_generation_prompt:
+            body += "<|im_start|>assistant\n<think>\n" if enable_thinking else "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        return body
+
+    def encode(self, text: str) -> list[int]:
+        return [3 + (b % 200) for b in text.encode("utf-8")] or [1]
+
+    def decode(self, token_ids: Any, *, skip_special_tokens: bool = True) -> str:
+        return "".join(chr(65 + (int(i) % 26)) for i in token_ids)
+
+
+class _MockNativeResult:
+    def __init__(self, raw_text: str, token_ids: list[int], prompt_tokens: int = 16, finish_reason: str = "stop") -> None:
+        self.raw_text = raw_text
+        self.token_ids = list(token_ids)
+        self.prompt_tokens = int(prompt_tokens)
+        self.completion_tokens = len(token_ids)
+        self.finish_reason = finish_reason
+        self.elapsed_ms = 12.5
+        self.tok_per_s = 80.0
+        self.decode_tok_per_s = 85.0
+        self.prefill_ms = 2.5
+        self.decode_ms = 10.0
+        self.expert_dispatch = {"hero_nvfp4_svd": 4, "warm_e8": 4, "cold_tans_e8_fused": 4}
+        self.ple_telemetry = {"lookup_calls": len(token_ids)}
+        self.deltanet_fused_steps = len(token_ids)
+
+
+def _make_stub_runtime(mock_native: Any, model_id: str = "qwen4-35b-a3b-e8-mock") -> s5.CompressedModelRuntime:
+    """Construct a lightweight CPU-only `CompressedModelRuntime` wired to a mock native backend."""
+    rt = object.__new__(s5.CompressedModelRuntime)
+    rt.model_dir = Path(".").resolve()
+    rt.device = torch.device("cpu")
+    rt.force_torch = True
+    rt.kv_mode = "fractal100m"
+    rt.kv_tier = "10b"
+    rt.kv_engine = "HelixTenBillionMemoryEngine"
+    rt.max_context_tokens = 10_000_000_000
+    rt.kv_levels = 4
+    rt._active_kv_session = None
+    rt.kv_last_ram_bytes = 0
+    rt.kv_total_tokens_indexed = 0
+    rt.kv_consolidated_blocks = 0
+    rt.kv_evicted_bytes = 0
+    rt.nvme_dir = None
+    rt.shortlist_fraction = 0.04
+    rt.use_adaptive_router = False
+    rt._lock = threading.Lock()
+    rt.created_ts = 1_700_000_000
+    rt.requests_served = 0
+    rt.tokens_generated = 0
+    rt.kernel_dispatch_totals = {
+        "nvfp4_lorc": 0,
+        "triton_fwht_e8_gemv": 0,
+        "triton_fused_tans_e8_gemv": 0,
+        "tans_decode_to_e8_gemv": 0,
+        "bitnet158_lut243": 0,
+        "leech24_tans": 0,
+        "cross_expert_motif": 0,
+        "xnor_shortlist_lm_head": 0,
+        "ple_e8_tans_lookup": 0,
+        "deltanet_triton_fused": 0,
+        "kv_ten_billion_10b": 0,
+        "kv_billion_1b": 0,
+        "kv_fractal100m": 0,
+        "kv_e8_flash_decode": 0,
+    }
+    rt.model_id = model_id
+    rt._native_qwen4 = mock_native
+    rt.runtime_backend = "native_qwen4_e8"
+    rt._native_num_layers = 40
+    rt._native_ple_shards = 128
+    rt.d_model = 2048
+    rt.vocab_size = 248320
+    rt.top_k = 8
+    rt.kv_head_dim = 256
+    rt.kv_num_q_heads = 16
+    rt.kv_num_kv_heads = 2
+    rt.omni = None
+    rt.tokenizer = s5._NativeQwen4TokenizerBridge(mock_native.tokenizer)  # type: ignore[assignment]
+    rt.resident_weights_bytes = 1024 * 1024
+    rt.layers = []
+    rt.ple_tables = {}
+    return rt
+
+
+def test_8_think_stream_splitter_prompt_opened_inline_split_chunks_and_passthrough() -> None:
+    """Verify `ThinkStreamSplitter` across Case A (prompt-opened), Case B (inline), split chunks & passthrough."""
+    # Case A: prompt already ended with `<think>\n` (`in_think=True`)
+    sp_a = s5.ThinkStreamSplitter(in_think=True)
+    r_acc: list[str] = []
+    c_acc: list[str] = []
+    for ch in ("Step 1: 2 + 2 = 4.\n", "Done thinking.</th", "ink>\n", "\nThe answer is 4."):
+        r_d, c_d = sp_a.feed(ch)
+        r_acc.append(r_d)
+        c_acc.append(c_d)
+    r_f, c_f = sp_a.flush()
+    r_acc.append(r_f)
+    c_acc.append(c_f)
+    assert "".join(r_acc) == "Step 1: 2 + 2 = 4.\nDone thinking."
+    assert "".join(c_acc) == "The answer is 4."
+    assert sp_a.in_think is False
+    assert sp_a.think_closed is True
+    assert "<think>" not in "".join(c_acc) and "</think>" not in "".join(c_acc)
+    assert "<think>" not in "".join(r_acc) and "</think>" not in "".join(r_acc)
+
+    # Case A edge: redundant leading `<think>\n` right after prompt-opened `<think>\n`
+    r_red, c_red = s5.ThinkStreamSplitter.split_text("<think>\nChecking math.</think>\n\n42", in_think=True)
+    assert r_red == "Checking math."
+    assert c_red == "42"
+
+    # Case A edge: immediate `</think>` (empty reasoning) split 1 char at a time
+    sp_empty = s5.ThinkStreamSplitter(in_think=True)
+    re_parts, ce_parts = [], []
+    for ch in "</think>\n\nDirect answer.":
+        rd, cd = sp_empty.feed(ch)
+        re_parts.append(rd)
+        ce_parts.append(cd)
+    rf, cf = sp_empty.flush()
+    re_parts.append(rf)
+    ce_parts.append(cf)
+    assert "".join(re_parts) == ""
+    assert "".join(ce_parts) == "Direct answer."
+
+    # Case B: inline `<think>...</think>` with split-chunk tags (`"<th"` + `"ink>"`, `"</t"` + `"hink>"`)
+    sp_b = s5.ThinkStreamSplitter(in_think=False)
+    rb, cb = [], []
+    chunks_b = ["<th", "ink>\nLet me ", "verify ", "1+1=2.", "</t", "hink>\n\n", "Result: 2"]
+    for ch in chunks_b:
+        rd, cd = sp_b.feed(ch)
+        rb.append(rd)
+        cb.append(cd)
+    rf, cf = sp_b.flush()
+    rb.append(rf)
+    cb.append(cf)
+    assert "".join(rb) == "Let me verify 1+1=2."
+    assert "".join(cb) == "Result: 2"
+
+    # Case B: 1-character-at-a-time streaming parity across multiple `<think>` blocks + math `<` symbols
+    tricky = "Intro < 5 <think>a < b</think> mid <THINK>c > d</THINK> end <"
+    sp_char = s5.ThinkStreamSplitter(in_think=False)
+    rc, cc = [], []
+    for ch in tricky:
+        rd, cd = sp_char.feed(ch)
+        rc.append(rd)
+        cc.append(cd)
+    rf, cf = sp_char.flush()
+    rc.append(rf)
+    cc.append(cf)
+    r_whole, c_whole = s5.ThinkStreamSplitter.split_text(tricky, in_think=False)
+    assert "".join(rc) == r_whole == "a < bc > d"
+    assert "".join(cc) == c_whole == "Intro < 5  mid  end <"
+
+    # No-think passthrough with false-alarm `<thi` prefix (`<this>`) & math operators
+    plain = "Check x < y, <this> tag, and <div>block</div>."
+    sp_plain = s5.ThinkStreamSplitter(in_think=False)
+    rp, cp = [], []
+    for i in range(0, len(plain), 3):
+        rd, cd = sp_plain.feed(plain[i : i + 3])
+        rp.append(rd)
+        cp.append(cd)
+    rf, cf = sp_plain.flush()
+    rp.append(rf)
+    cp.append(cf)
+    assert "".join(rp) == ""
+    assert "".join(cp) == plain
+
+
+def test_9_http_chat_completions_think_separation_sse_non_sse_and_repetition_penalty() -> None:
+    """Verify SSE + non-SSE `reasoning_content`/`content` separation and `inspect.signature` `repetition_penalty` forwarding."""
+    recorded_calls: list[dict[str, Any]] = []
+
+    class _MockQwen4WithRepPen:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+            self.chunks_for_think: list[str] = ["Analyze 2+2=4.\n", "Verify cleanly.</th", "ink>\n\n", "Final answer: 4."]
+            self.chunks_for_no_think: list[str] = ["<thi", "nk>\nHidden plan", "</t", "hink>\n\n", "Visible answer: 42."]
+
+        def stream_generate_chat(
+            self,
+            messages: Any,
+            *,
+            max_new_tokens: int = 128,
+            temperature: float = 0.0,
+            top_p: float = 0.95,
+            top_k: int = 20,
+            enable_thinking: bool = False,
+            stop: Any = None,
+            seed: int = 2026,
+            repetition_penalty: float = 1.0,
+        ) -> Any:
+            recorded_calls.append({
+                "enable_thinking": enable_thinking,
+                "temperature": temperature,
+                "repetition_penalty": repetition_penalty,
+            })
+            chunks = self.chunks_for_think if enable_thinking else self.chunks_for_no_think
+            tok_ids = list(range(10, 10 + len(chunks)))
+            for tid, ch in zip(tok_ids, chunks):
+                yield {"type": "delta", "text": ch, "token_id": tid}
+            yield {"type": "done", "result": _MockNativeResult("".join(chunks), tok_ids)}
+
+    mock_native = _MockQwen4WithRepPen()
+    rt = _make_stub_runtime(mock_native)
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Case A (prompt-opened `<think>\n` via reasoning_effort="high", temperature=0.7 -> rep_pen=1.08)
+        payload_a = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "What is 2+2?"}],
+            "max_tokens": 64,
+            "temperature": 0.7,
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        }
+        st_a, _, resp_a = _http_json(f"{base}/v1/chat/completions", method="POST", payload=payload_a)
+        assert st_a == 200
+        msg_a = resp_a["choices"][0]["message"]
+        assert msg_a["reasoning_content"] == "Analyze 2+2=4.\nVerify cleanly."
+        assert msg_a["content"] == "Final answer: 4."
+        assert recorded_calls[-1]["enable_thinking"] is True
+        assert recorded_calls[-1]["repetition_penalty"] == pytest.approx(1.08)
+
+        # Case A SSE parity
+        sse_r_a, sse_c_a, fin_a, _, _, done_a = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(payload_a, stream=True, stream_options={"include_usage": True}),
+        )
+        assert done_a is True and fin_a == "stop"
+        assert sse_r_a == msg_a["reasoning_content"]
+        assert sse_c_a == msg_a["content"]
+
+        # 2. Case B (inline `<think>...</think>` split across chunks with enable_thinking=False, greedy -> rep_pen=1.05)
+        payload_b = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Answer?"}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        st_b, _, resp_b = _http_json(f"{base}/v1/chat/completions", method="POST", payload=payload_b)
+        assert st_b == 200
+        msg_b = resp_b["choices"][0]["message"]
+        assert msg_b["reasoning_content"] == "Hidden plan"
+        assert msg_b["content"] == "Visible answer: 42."
+        assert recorded_calls[-1]["enable_thinking"] is False
+        assert recorded_calls[-1]["repetition_penalty"] == pytest.approx(1.05)
+
+        sse_r_b, sse_c_b, fin_b, _, _, done_b = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(payload_b, stream=True),
+        )
+        assert done_b is True and fin_b == "stop"
+        assert sse_r_b == "Hidden plan"
+        assert sse_c_b == "Visible answer: 42."
+
+        # 3. No-think passthrough + explicit repetition_penalty override
+        mock_native.chunks_for_no_think = ["Plain ", "response ", "with 2 < 3."]
+        payload_c = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Hi"}],
+            "max_tokens": 32,
+            "temperature": 0.5,
+            "repetition_penalty": 1.15,
+        }
+        st_c, _, resp_c = _http_json(f"{base}/v1/chat/completions", method="POST", payload=payload_c)
+        assert st_c == 200
+        assert resp_c["choices"][0]["message"]["reasoning_content"] is None
+        assert resp_c["choices"][0]["message"]["content"] == "Plain response with 2 < 3."
+        assert recorded_calls[-1]["repetition_penalty"] == pytest.approx(1.15)
+
+        sse_r_c, sse_c_c, fin_c, _, _, done_c = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(payload_c, stream=True),
+        )
+        assert done_c is True and fin_c == "stop"
+        assert sse_r_c == ""
+        assert sse_c_c == "Plain response with 2 < 3."
+
+        # Invalid repetition_penalty -> 400
+        st_bad_rp, _, _ = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            payload={"messages": [{"role": "user", "content": "Hi"}], "repetition_penalty": 0.0},
+        )
+        assert st_bad_rp == 400
+
+        # 4. Legacy native runtime WITHOUT `repetition_penalty` kwarg works cleanly via `inspect.signature`!
+        class _MockLegacyQwen4NoRepPen:
+            def __init__(self) -> None:
+                self.tokenizer = _MockNativeTokenizer()
+                self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+            def stream_generate_chat(
+                self,
+                messages: Any,
+                *,
+                max_new_tokens: int = 128,
+                temperature: float = 0.0,
+                top_p: float = 0.95,
+                top_k: int = 20,
+                enable_thinking: bool = False,
+                stop: Any = None,
+                seed: int = 2026,
+            ) -> Any:
+                chunks = ["Legacy ", "OK!"]
+                for idx, ch in enumerate(chunks):
+                    yield {"type": "delta", "text": ch, "token_id": 20 + idx}
+                yield {"type": "done", "result": _MockNativeResult("Legacy OK!", [20, 21])}
+
+        rt._native_qwen4 = _MockLegacyQwen4NoRepPen()
+        st_leg, _, resp_leg = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            payload={"messages": [{"role": "user", "content": "Legacy check"}], "temperature": 0.6},
+        )
+        assert st_leg == 200
+        assert resp_leg["choices"][0]["message"]["content"] == "Legacy OK!"
+        assert resp_leg["choices"][0]["message"]["reasoning_content"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_10_repetition_loop_guard_thinking_loop_repro_and_legitimate_long_text() -> None:
+    """Verify `RepetitionLoopGuard` catches exact 30x thinking-loop repro while passing legitimate long text."""
+    # 1. Exact user repro: `"Let me be honest and clear..."` looping 30x inside thinking (streamed token-by-token!)
+    loop_unit = "Let me be honest and clear about what I can actually verify right now.\n"
+    full_30x = "Thinking about the user's question.\n" + (loop_unit * 30)
+    guard_tok = s5.RepetitionLoopGuard()
+    consumed = 0
+    for i in range(0, len(full_30x), 4):
+        piece = full_30x[i : i + 4]
+        consumed += len(piece)
+        if guard_tok.feed(piece):
+            break
+    assert guard_tok.triggered is True
+    assert guard_tok.repeat_count >= 3
+    # Caught right on repeat #3 (~250 chars), NOT after 30x (~2,160 chars)!
+    assert consumed < len("Thinking about the user's question.\n") + (len(loop_unit) * 4)
+
+    # 2. Non-adjacent repeated thinking block separated by short filler transitions
+    guard_nonadj = s5.RepetitionLoopGuard()
+    nonadj_chunks = [
+        "Wait, let me be honest and clear about what I can actually verify here. ",
+        "Hmm, let me double check. ",
+        "Actually, let me be honest and clear about what I can actually verify here. ",
+        "Hold on, one more check. ",
+        "Really, let me be honest and clear about what I can actually verify here. ",
+    ]
+    hit_nonadj = any(guard_nonadj.feed(c) for c in nonadj_chunks)
+    assert hit_nonadj is True
+    assert guard_nonadj.triggered is True
+
+    # 3. Short-word 10-word n-gram loop (< 48 chars per block, >= 10 words repeating 3x)
+    short_10w = "i do not know if it is a bad idea "  # 34 chars (< 48), 10 words!
+    assert len(short_10w) < 48
+    guard_words = s5.RepetitionLoopGuard()
+    hit_words = False
+    for rep_i in range(5):
+        for tok in short_10w.split(" "):
+            if tok and guard_words.feed(tok + " "):
+                hit_words = True
+                break
+        if hit_words:
+            break
+    assert hit_words is True
+    assert guard_words.reason == "word_ngram_repeat"
+
+    # 4. Runaway pure-symbol & whitespace loops caught cleanly
+    guard_sym = s5.RepetitionLoopGuard()
+    assert guard_sym.feed("!!!" * 80) is True
+    assert guard_sym.reason == "symbol_runaway"
+
+    guard_ws = s5.RepetitionLoopGuard()
+    assert guard_ws.feed("\n" * 140) is True
+    assert guard_ws.reason == "whitespace_runaway"
+
+    # 5. Legitimate long non-looping text (diverse prose, repeated short phrases, 2x quote, 3 markdown dividers) passes untouched!
+    guard_clean = s5.RepetitionLoopGuard()
+    repeated_short_term = "RTX 5090 Blackwell GPU"  # < 48 chars & < 10 words
+    quoted_twice = "Lattice quantization packs eight coordinates into a single Voronoi cell."  # > 48 chars, appears ONLY 2x!
+    topics = [
+        ("Memory bandwidth", "coalesced register tiling cuts HBM traffic dramatically during single-token decode"),
+        ("Fast Walsh-Hadamard transform", "random sign flips equalize outlier magnitudes across hidden channels"),
+        ("Gosset E8 lattice", "nearest-point Babai rounding finds optimal eight-dimensional codewords in nanoseconds"),
+        ("Tabled asymmetric numeral systems", "warp-parallel 32-lane decoding streams compressed weights straight into registers"),
+        ("Gated DeltaNet recurrence", "fused Triton causal convolutions update recurrent state without Python syncs"),
+        ("Sparse mixture of experts", "top-k routing activates hero, warm, and cold tiers proportionally to token entropy"),
+        ("Per-layer n-gram embeddings", "random-access chunk lookups pull only active rows from host memory"),
+        ("Wavelet KV pyramids", "hierarchical db4 compression archives distant context pages onto NVMe storage"),
+        ("Spin-8 consolidation", "periodic sleep passes merge frequently queried pages into compact representations"),
+        ("XNOR shortlist scoring", "one-bit popcount filtering eliminates ninety-six percent of vocabulary rows early"),
+        ("OpenAI streaming transport", "server-sent events separate internal reasoning deltas from visible assistant text"),
+        ("Sampling calibration", "moderate repetition penalties prevent greedy trajectories from stalling in cycles"),
+    ]
+    paragraphs = []
+    for idx, (title, detail) in enumerate(topics, start=1):
+        paragraphs.append(
+            f"{idx}. {title} ({repeated_short_term}): {detail.capitalize()}. "
+            f"Benchmark run #{idx * 11} confirmed stable latency at {42.5 + idx * 1.7:.1f} tok/s "
+            f"with zero numerical drift across {idx * 512} evaluated context positions."
+        )
+        if idx in (3, 10):
+            paragraphs.append(quoted_twice)
+        if idx in (4, 8, 12):
+            paragraphs.append("-" * 64)
+    long_clean_text = "\n\n".join(paragraphs)
+    assert len(long_clean_text) > 2500
+    for i in range(0, len(long_clean_text), 5):
+        assert guard_clean.feed(long_clean_text[i : i + 5]) is False
+    assert guard_clean.triggered is False
+
+
+def test_11_http_chat_repetition_loop_recovery_and_content_loop_stop() -> None:
+    """Verify live HTTP SSE & non-SSE thinking-loop recovery (`enable_thinking=False`) and content-loop clean stop."""
+    loop_sentence = "Let me be honest and clear about what I can actually verify right now.\n"
+    state: dict[str, Any] = {"think_chunks_yielded": 0, "content_chunks_yielded": 0, "recovery_calls": 0}
+
+    class _MockLoopingQwen4:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+            self.mode = "think_loop"
+
+        def stream_generate_chat(
+            self,
+            messages: Any,
+            *,
+            max_new_tokens: int = 128,
+            temperature: float = 0.0,
+            top_p: float = 0.95,
+            top_k: int = 20,
+            enable_thinking: bool = False,
+            stop: Any = None,
+            seed: int = 2026,
+            repetition_penalty: float = 1.0,
+        ) -> Any:
+            if self.mode == "think_loop":
+                if enable_thinking:
+                    # Stuck inside prompt-opened `<think>\n`, looping 30x without ever emitting `</think>`!
+                    for rep_idx in range(30):
+                        for off in range(0, len(loop_sentence), 8):
+                            state["think_chunks_yielded"] += 1
+                            yield {"type": "delta", "text": loop_sentence[off : off + 8], "token_id": 100 + rep_idx}
+                    yield {"type": "done", "result": _MockNativeResult(loop_sentence * 30, [100] * 30, finish_reason="length")}
+                else:
+                    # Clean non-thinking recovery pass!
+                    state["recovery_calls"] += 1
+                    ans = "Here is the crisp direct answer: 4."
+                    toks = [201, 202, 203]
+                    for tid, part in zip(toks, ["Here is the crisp ", "direct answer: ", "4."]):
+                        yield {"type": "delta", "text": part, "token_id": tid}
+                    yield {"type": "done", "result": _MockNativeResult(ans, toks, finish_reason="stop")}
+            elif self.mode == "content_loop":
+                for rep_idx in range(30):
+                    for off in range(0, len(loop_sentence), 8):
+                        state["content_chunks_yielded"] += 1
+                        yield {"type": "delta", "text": loop_sentence[off : off + 8], "token_id": 300 + rep_idx}
+                yield {"type": "done", "result": _MockNativeResult(loop_sentence * 30, [300] * 30, finish_reason="length")}
+            else:
+                yield {"type": "delta", "text": "Healthy follow-up reply.", "token_id": 401}
+                yield {"type": "done", "result": _MockNativeResult("Healthy follow-up reply.", [401], finish_reason="stop")}
+
+    mock_loop = _MockLoopingQwen4()
+    rt = _make_stub_runtime(mock_loop)
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Thinking-loop recovery (non-SSE)
+        think_req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "What is 2+2?"}],
+            "max_tokens": 512,
+            "temperature": 0.6,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+        st_1, _, resp_1 = _http_json(f"{base}/v1/chat/completions", method="POST", payload=think_req)
+        assert st_1 == 200
+        assert resp_1["choices"][0]["finish_reason"] == "stop"
+        assert resp_1["choices"][0]["message"]["content"] == "Here is the crisp direct answer: 4."
+        assert resp_1["choices"][0]["message"]["reasoning_content"]
+        assert resp_1["choices"][0]["message"]["reasoning_content"].count("Let me be honest and clear") <= 3
+        assert resp_1["helix_telemetry"]["repetition_loop_detected"] is True
+        assert resp_1["helix_telemetry"]["repetition_loop_recovered"] is True
+        assert state["recovery_calls"] == 1
+        assert state["think_chunks_yielded"] < 40  # stopped around repeat #3, nowhere near 30x (~270 chunks)!
+
+        # 2. Thinking-loop recovery (SSE streaming!)
+        state["think_chunks_yielded"] = 0
+        sse_r, sse_c, sse_fin, sse_usage, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(think_req, stream=True, stream_options={"include_usage": True}),
+        )
+        assert saw_done is True
+        assert sse_fin == "stop"
+        assert sse_c == "Here is the crisp direct answer: 4."
+        assert sse_r and sse_r.count("Let me be honest and clear") <= 3
+        assert sse_tel is not None
+        assert sse_tel["repetition_loop_detected"] is True
+        assert sse_tel["repetition_loop_recovered"] is True
+        assert sse_usage is not None and sse_usage["completion_tokens"] > 0
+        assert state["recovery_calls"] == 2
+        assert state["think_chunks_yielded"] < 40
+
+        # 3. Content-loop stop (non-SSE + SSE, no duplicate repeats emitted!)
+        mock_loop.mode = "content_loop"
+        content_req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Write something."}],
+            "max_tokens": 512,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        st_2, _, resp_2 = _http_json(f"{base}/v1/chat/completions", method="POST", payload=content_req)
+        assert st_2 == 200
+        assert resp_2["choices"][0]["finish_reason"] == "stop"
+        assert resp_2["choices"][0]["message"]["reasoning_content"] is None
+        assert resp_2["choices"][0]["message"]["content"].count("Let me be honest and clear") <= 3
+        assert resp_2["helix_telemetry"]["repetition_loop_detected"] is True
+        assert resp_2["helix_telemetry"]["repetition_loop_recovered"] is False
+        assert state["content_chunks_yielded"] < 40
+
+        state["content_chunks_yielded"] = 0
+        sse_r2, sse_c2, sse_fin2, _, sse_tel2, saw_done2 = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(content_req, stream=True),
+        )
+        assert saw_done2 is True
+        assert sse_fin2 == "stop"
+        assert sse_r2 == ""
+        assert sse_c2.count("Let me be honest and clear") <= 3
+        assert sse_tel2 is not None and sse_tel2["repetition_loop_detected"] is True
+        assert sse_tel2["repetition_loop_recovered"] is False
+        assert state["content_chunks_yielded"] < 40
+
+        # 4. Follow-up request proves `self._lock` was cleanly released after early stop & recovery!
+        mock_loop.mode = "healthy"
+        st_3, _, resp_3 = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            payload={"model": rt.model_id, "messages": [{"role": "user", "content": "Still alive?"}]},
+        )
+        assert st_3 == 200
+        assert resp_3["choices"][0]["message"]["content"] == "Healthy follow-up reply."
+        assert resp_3["helix_telemetry"]["repetition_loop_detected"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_12_structural_special_token_decode_reasoning_effort_prefix_cache_and_critic_telemetry(tmp_path: Path) -> None:
+    """Verify Fix #1 structural token preservation in `LocalTokenizerAdapter`, `reasoning_effort` forwarding, & prefix-cache/critic telemetry."""
+    import base64
+
+    # 1. Verify `LocalTokenizerAdapter` keeps structural tokens (<think>, </think>, <tool_call>, </tool_call>) & FIM (`special=False`)!
+    tok_dir = tmp_path / "tok_q4"
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    lines = [f"{base64.b64encode(bytes([b])).decode('ascii')} {b}" for b in range(256)]
+    (tok_dir / "tiktoken.model").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text(
+        json.dumps({
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "added_tokens_decoder": {
+                "256": {"content": "<|endoftext|>", "special": True},
+                "257": {"content": "<|im_start|>", "special": True},
+                "258": {"content": "<|im_end|>", "special": True},
+                "259": {"content": "<think>", "special": True},
+                "260": {"content": "</think>", "special": True},
+                "261": {"content": "<tool_call>", "special": True},
+                "262": {"content": "</tool_call>", "special": True},
+                "263": {"content": "<|fim_middle|>", "special": False},
+            },
+        }),
+        encoding="utf-8",
+    )
+    tok = s5.LocalTokenizerAdapter(tok_dir, vocab_size=268)
+    if tok.backend == "tiktoken_qwen4":
+        dec = tok.decode([257, 259, 65, 260, 261, 66, 262, 263, 258, 256])
+        assert dec == "<think>A</think><tool_call>B</tool_call><|fim_middle|>"
+
+    # 2. Verify `/health` + `/v1/chat/completions` (non-SSE & SSE) forward `reasoning_effort` & expose prefix-cache + critic telemetry!
+    seen_calls: list[dict[str, Any]] = []
+
+    class _MockPrefixNative:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+            self.calls = 0
+
+        def prefix_cache_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "hits": max(0, self.calls - 1),
+                "misses": 1 if self.calls >= 1 else 0,
+                "total_prefill_tokens_saved": 120 * max(0, self.calls - 1),
+                "last_prefix_cache_hit_tokens": 120 if self.calls >= 2 else 0,
+                "last_prefix_delta_tokens": 16 if self.calls >= 2 else 136,
+                "last_prefill_ms": 1.2 if self.calls >= 2 else 18.5,
+                "last_decode_tok_per_s": 92.4,
+            }
+
+        def self_critic_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True, "attached": True, "d_model": 2048, "attach_layer": 36, "steps": self.calls * 2}
+
+        def stream_generate_chat(
+            self,
+            messages: Any,
+            *,
+            max_new_tokens: int = 128,
+            temperature: float = 0.0,
+            top_p: float = 0.95,
+            top_k: int = 20,
+            enable_thinking: bool = False,
+            reasoning_effort: str | None = None,
+            repetition_penalty: float = 1.0,
+            stop: Any = None,
+            seed: int = 2026,
+        ) -> Any:
+            self.calls += 1
+            seen_calls.append({
+                "enable_thinking": enable_thinking,
+                "reasoning_effort": reasoning_effort,
+                "repetition_penalty": repetition_penalty,
+            })
+            yield {"type": "delta", "text": "Fast ", "token_id": 11}
+            yield {"type": "delta", "text": "reply.", "token_id": 12}
+            res = _MockNativeResult("Fast reply.", [11, 12], prompt_tokens=136)
+            res.prefix_cache_hit = self.calls >= 2
+            res.prefix_cache_hit_tokens = 120 if self.calls >= 2 else 0
+            res.prefix_delta_tokens = 16 if self.calls >= 2 else 136
+            res.prefix_cache_tier = "hot" if self.calls >= 2 else "none"
+            res.prefix_cache_lookup_ms = 0.08
+            res.prefix_cache_restore_ms = 0.35 if self.calls >= 2 else 0.0
+            res.prefill_ms = 1.2 if self.calls >= 2 else 18.5
+            res.decode_tok_per_s = 92.4
+            res.self_critic_telemetry = {"enabled": True, "steps": 2, "steered_steps": 0, "rewind_events": 0}
+            yield {"type": "done", "result": res}
+
+    mock_native = _MockPrefixNative()
+    rt = _make_stub_runtime(mock_native)
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Turn 1 (miss) + Turn 2 (prefix hit!)
+        body = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"reasoning_effort": "xhigh", "enable_thinking": False},
+        }
+        st1, _, r1 = _http_json(f"{base}/v1/chat/completions", method="POST", payload=body)
+        assert st1 == 200
+        assert seen_calls[-1]["reasoning_effort"] == "xhigh"
+        assert r1["helix_telemetry"]["prefix_cache_hit"] is False
+        assert r1["helix_telemetry"]["prefix_cache_hit_tokens"] == 0
+        assert r1["helix_telemetry"]["prefix_delta_tokens"] == 136
+        assert r1["helix_telemetry"]["self_critic"]["enabled"] is True
+
+        st2, _, r2 = _http_json(f"{base}/v1/chat/completions", method="POST", payload=body)
+        assert st2 == 200
+        tel2 = r2["helix_telemetry"]
+        assert tel2["prefix_cache_hit"] is True
+        assert tel2["prefix_cache_hit_tokens"] == 120
+        assert tel2["prefix_delta_tokens"] == 16
+        assert tel2["prefill_ms"] == pytest.approx(1.2)
+        assert tel2["decode_tok_per_s"] == pytest.approx(92.4)
+        assert tel2["prefix_cache_tier"] == "hot"
+
+        # SSE also exposes prefix_cache_hit_tokens / prefix_delta_tokens / prefill_ms / decode_tok_per_s!
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(body, stream=True),
+        )
+        assert saw_done is True and sse_c == "Fast reply."
+        assert sse_tel is not None
+        assert sse_tel["prefix_cache_hit"] is True
+        assert sse_tel["prefix_cache_hit_tokens"] == 120
+        assert sse_tel["prefix_delta_tokens"] == 16
+        assert sse_tel["prefill_ms"] == pytest.approx(1.2)
+        assert sse_tel["decode_tok_per_s"] == pytest.approx(92.4)
+
+        # `/health` exposes full `prefix_cache` & `self_critic` telemetry!
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["prefix_cache"]["enabled"] is True
+        assert health["prefix_cache"]["hits"] >= 2
+        assert health["prefix_cache_hit_tokens"] == 120
+        assert health["prefix_delta_tokens"] == 16
+        assert health["prefill_ms"] == pytest.approx(1.2)
+        assert health["decode_tok_per_s"] == pytest.approx(92.4)
+        assert health["self_critic"]["enabled"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+

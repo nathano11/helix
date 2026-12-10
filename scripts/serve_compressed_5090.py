@@ -42,8 +42,10 @@ import contextlib
 import copy
 import dataclasses
 import hmac
+import inspect
 import json
 import math
+import re
 import secrets
 import shutil
 import sys
@@ -111,6 +113,8 @@ DEFAULT_PORT = 8000
 DEFAULT_MAX_NEW_TOKENS = 256
 DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
 MAX_COMPLETION_TOKENS_CAP = 4096
+DEFAULT_REPETITION_PENALTY_SAMPLING = 1.08
+DEFAULT_REPETITION_PENALTY_GREEDY = 1.05
 VALID_KV_TIERS = ("10b", "1b", "100m")
 DEFAULT_KV_TIER = "10b"
 KV_TIER_MAX_CONTEXT_TOKENS: dict[str, int] = {
@@ -139,6 +143,410 @@ try:
     _TRITON_AVAILABLE = True
 except Exception:
     _TRITON_AVAILABLE = False
+
+
+# =============================================================================
+# 1b. Thinking Separation (`ThinkStreamSplitter`) & Anti-Repetition Loop Guard
+# =============================================================================
+
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_WORD_TOKEN_RE = re.compile(r"[\w']+", re.UNICODE)
+
+
+def _resolve_enable_thinking(
+    reasoning_effort: str | None = None,
+    enable_thinking: bool | None = None,
+) -> bool:
+    """Return True iff thinking mode is enabled via `enable_thinking` or `reasoning_effort`."""
+    if enable_thinking is not None:
+        return bool(enable_thinking)
+    if reasoning_effort is not None:
+        return str(reasoning_effort).strip().lower() not in ("", "off", "none", "false", "0")
+    return False
+
+
+def _resolve_repetition_penalty(
+    temperature: float,
+    repetition_penalty: float | None = None,
+) -> float:
+    """Default to 1.08 when sampling (`temperature > 0`) or 1.05 on greedy unless explicitly provided."""
+    if repetition_penalty is not None:
+        val = float(repetition_penalty)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return DEFAULT_REPETITION_PENALTY_SAMPLING if float(temperature) > 1e-6 else DEFAULT_REPETITION_PENALTY_GREEDY
+
+
+def _supports_kwarg(fn: Any, kwarg_name: str) -> bool:
+    """Return True iff callable `fn` accepts `kwarg_name` (explicitly or via `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
+
+
+def _longest_tag_prefix_suffix(buf_lower: str, tag_lower: str) -> int:
+    """Return length `k` of the longest non-empty suffix of `buf_lower` that is a strict prefix of `tag_lower`."""
+    max_k = min(len(buf_lower), len(tag_lower) - 1)
+    for k in range(max_k, 0, -1):
+        if buf_lower.endswith(tag_lower[:k]):
+            return k
+    return 0
+
+
+class ThinkStreamSplitter:
+    """Streaming state machine separating `<think>...</think>` into `reasoning_content` vs visible `content`.
+
+    Handles BOTH:
+      - Case A: Prompt already ended with `<think>\\n` (`in_think=True` at init):
+        streams tokens into `reasoning_content` until `</think>`, then streams
+        the remaining visible reply into `content`.
+      - Case B: Generation emits `<think>...</think>` inline (`in_think=False` at init):
+        buffers partial tag prefixes split arbitrarily across chunks (e.g. `"<thi"` + `"nk>"`
+        or `"</th"` + `"ink>"`) without ever leaking tag fragments into either stream.
+    """
+
+    def __init__(
+        self,
+        in_think: bool = False,
+        *,
+        open_tag: str = "<think>",
+        close_tag: str = "</think>",
+    ) -> None:
+        self.open_tag = str(open_tag)
+        self.close_tag = str(close_tag)
+        self._open_lower = self.open_tag.lower()
+        self._close_lower = self.close_tag.lower()
+        self.in_think: bool = bool(in_think)
+        self.saw_think: bool = bool(in_think)
+        self.think_closed: bool = False
+        self._buf: str = ""
+        self._reasoning_parts: list[str] = []
+        self._content_parts: list[str] = []
+        self._emitted_any_reasoning: bool = False
+        self._emitted_any_content: bool = False
+        self._strip_leading_think_newlines: bool = bool(in_think)
+        self._strip_leading_content_newlines: bool = False
+        self._allow_redundant_leading_open: bool = bool(in_think)
+
+    @property
+    def reasoning_text(self) -> str:
+        return "".join(self._reasoning_parts)
+
+    @property
+    def content_text(self) -> str:
+        return "".join(self._content_parts)
+
+    def _emit_reasoning(self, text: str, r_out: list[str]) -> None:
+        if not text:
+            return
+        if self._strip_leading_think_newlines and not self._emitted_any_reasoning:
+            text = text.lstrip("\r\n")
+            if not text:
+                return
+            self._strip_leading_think_newlines = False
+        self._emitted_any_reasoning = True
+        self._allow_redundant_leading_open = False
+        self._reasoning_parts.append(text)
+        r_out.append(text)
+
+    def _emit_content(self, text: str, c_out: list[str]) -> None:
+        if not text:
+            return
+        if self._strip_leading_content_newlines and not self._emitted_any_content:
+            text = text.lstrip("\r\n")
+            if not text:
+                return
+            self._strip_leading_content_newlines = False
+        self._emitted_any_content = True
+        self._content_parts.append(text)
+        c_out.append(text)
+
+    def feed(self, chunk: str) -> tuple[str, str]:
+        """Feed an incremental text chunk and return `(reasoning_delta, content_delta)`."""
+        if not chunk:
+            return "", ""
+        self._buf += chunk
+        r_out: list[str] = []
+        c_out: list[str] = []
+
+        while self._buf:
+            if self.in_think:
+                # Tolerate a rare redundant `<think>` at the very start of a prompt-opened block
+                if self._allow_redundant_leading_open and not self._emitted_any_reasoning:
+                    stripped = self._buf.lstrip("\r\n")
+                    if not stripped:
+                        self._buf = ""
+                        break
+                    s_low = stripped.lower()
+                    if s_low.startswith(self._open_lower):
+                        self._buf = stripped[len(self.open_tag):]
+                        self._allow_redundant_leading_open = False
+                        self._strip_leading_think_newlines = True
+                        continue
+                    if len(s_low) < len(self._open_lower) and self._open_lower.startswith(s_low):
+                        self._buf = stripped
+                        break
+                    self._allow_redundant_leading_open = False
+
+                buf_low = self._buf.lower()
+                idx = buf_low.find(self._close_lower)
+                if idx != -1:
+                    self._emit_reasoning(self._buf[:idx], r_out)
+                    self._buf = self._buf[idx + len(self.close_tag):]
+                    self.in_think = False
+                    self.think_closed = True
+                    self._allow_redundant_leading_open = False
+                    if not self._emitted_any_content:
+                        self._strip_leading_content_newlines = True
+                    continue
+
+                hold = _longest_tag_prefix_suffix(buf_low, self._close_lower)
+                if hold > 0:
+                    emit = self._buf[:-hold]
+                    self._buf = self._buf[-hold:]
+                    self._emit_reasoning(emit, r_out)
+                else:
+                    self._emit_reasoning(self._buf, r_out)
+                    self._buf = ""
+                break
+            else:
+                buf_low = self._buf.lower()
+                idx = buf_low.find(self._open_lower)
+                if idx != -1:
+                    self._emit_content(self._buf[:idx], c_out)
+                    self._buf = self._buf[idx + len(self.open_tag):]
+                    self.in_think = True
+                    self.saw_think = True
+                    if not self._emitted_any_reasoning:
+                        self._strip_leading_think_newlines = True
+                    continue
+
+                hold = _longest_tag_prefix_suffix(buf_low, self._open_lower)
+                if hold > 0:
+                    emit = self._buf[:-hold]
+                    self._buf = self._buf[-hold:]
+                    self._emit_content(emit, c_out)
+                else:
+                    self._emit_content(self._buf, c_out)
+                    self._buf = ""
+                break
+
+        return "".join(r_out), "".join(c_out)
+
+    def flush(self) -> tuple[str, str]:
+        """Flush any buffered partial tag fragment at end-of-stream -> `(reasoning_delta, content_delta)`."""
+        if not self._buf:
+            return "", ""
+        rem = self._buf
+        self._buf = ""
+        r_out: list[str] = []
+        c_out: list[str] = []
+        if self.in_think:
+            self._emit_reasoning(rem, r_out)
+        else:
+            self._emit_content(rem, c_out)
+        return "".join(r_out), "".join(c_out)
+
+    @classmethod
+    def split_text(
+        cls,
+        text: str,
+        *,
+        in_think: bool = False,
+        open_tag: str = "<think>",
+        close_tag: str = "</think>",
+    ) -> tuple[str, str]:
+        """Convenience helper splitting a complete string into `(reasoning_content, content)`."""
+        sp = cls(in_think=in_think, open_tag=open_tag, close_tag=close_tag)
+        sp.feed(text)
+        sp.flush()
+        return sp.reasoning_text, sp.content_text
+
+
+def _is_meaningful_char_window(text: str, min_alnum: int) -> bool:
+    """Return True if `text` represents real text (enough alnum chars and not dominated by a single rule symbol like `---`)."""
+    alnum = 0
+    sym_limit = max(6, len(text) // 4)
+    sym_counts: dict[str, int] = {}
+    for ch in text:
+        if ch.isalnum():
+            alnum += 1
+        elif not ch.isspace():
+            c = sym_counts.get(ch, 0) + 1
+            if c >= sym_limit:
+                return False
+            sym_counts[ch] = c
+    return alnum >= min_alnum
+
+
+def _count_non_overlapping_word_ngram(words: Sequence[str], gram: tuple[str, ...]) -> int:
+    w = len(gram)
+    if w == 0 or len(words) < w:
+        return 0
+    w0 = gram[0]
+    count = 0
+    i = 0
+    limit = len(words) - w + 1
+    while i < limit:
+        if words[i] == w0 and tuple(words[i : i + w]) == gram:
+            count += 1
+            i += w
+        else:
+            i += 1
+    return count
+
+
+def _find_contiguous_symbol_runaway(norm: str, min_total_chars: int = 192) -> str | None:
+    """Catch degenerate contiguous punctuation/symbol loops (e.g. `'!!!...' >= 192` chars) while allowing normal rules."""
+    if len(norm) < min_total_chars:
+        return None
+    tail = norm[-min_total_chars:]
+    for period in range(1, 33):
+        unit = tail[-period:]
+        if not unit.strip():
+            continue
+        reps = (min_total_chars // period) + 1
+        if (unit * reps)[-min_total_chars:] == tail:
+            return unit
+    return None
+
+
+class RepetitionLoopGuard:
+    """Live streaming anti-repetition loop guard over a sliding tail window.
+
+    Triggers when ANY of the following occurs in the sliding tail window:
+      1. Any meaningful character window of `>= min_window_chars` (default 48)
+         repeats `>= min_repeats` (default 3) non-overlapping times.
+      2. Any word n-gram of `>= min_window_words` (default 10) words repeats
+         `>= min_repeats` (default 3) non-overlapping times.
+      3. Degenerate runaway symbol/whitespace repetition (`>= 192` contiguous repeating
+         punctuation chars or `>= 128` consecutive whitespace chars).
+    """
+
+    def __init__(
+        self,
+        *,
+        min_window_chars: int = 48,
+        min_window_words: int = 10,
+        min_repeats: int = 3,
+        tail_window_chars: int = 4096,
+        tail_window_words: int = 640,
+    ) -> None:
+        self.min_window_chars = max(16, int(min_window_chars))
+        self.min_window_words = max(4, int(min_window_words))
+        self.min_repeats = max(2, int(min_repeats))
+        self.tail_window_chars = max(self.min_window_chars * self.min_repeats * 2, int(tail_window_chars))
+        self.tail_window_words = max(self.min_window_words * self.min_repeats * 2, int(tail_window_words))
+        self._min_alnum = min(16, max(4, self.min_window_chars // 3))
+        self._raw_tail: str = ""
+        self.triggered: bool = False
+        self.reason: str = ""
+        self.matched_phrase: str = ""
+        self.repeat_count: int = 0
+
+    def reset(self) -> None:
+        self._raw_tail = ""
+        self.triggered = False
+        self.reason = ""
+        self.matched_phrase = ""
+        self.repeat_count = 0
+
+    def _trigger(self, reason: str, phrase: str, count: int) -> bool:
+        self.triggered = True
+        self.reason = reason
+        self.matched_phrase = phrase
+        self.repeat_count = int(count)
+        return True
+
+    def feed(self, chunk: str) -> bool:
+        """Ingest incremental text chunk; return True immediately if a repetition loop is detected."""
+        if self.triggered:
+            return True
+        if not chunk:
+            return False
+
+        self._raw_tail += chunk
+        max_raw = self.tail_window_chars + 512
+        if len(self._raw_tail) > max_raw:
+            self._raw_tail = self._raw_tail[-max_raw:]
+
+        # Guard 0: degenerate consecutive whitespace runaway (e.g. 128+ blank lines/spaces)
+        if len(self._raw_tail) >= 128 and not self._raw_tail[-128:].strip():
+            return self._trigger("whitespace_runaway", "\\s*128", 128)
+
+        window_raw = self._raw_tail[-self.tail_window_chars:]
+        norm = _WS_COLLAPSE_RE.sub(" ", window_raw).lower()
+        win_c = self.min_window_chars
+
+        # Guard 1: Character window >= min_window_chars repeating >= min_repeats non-overlapping times
+        if len(norm) >= win_c * self.min_repeats:
+            delta_est = len(chunk)
+            if delta_est <= 64:
+                start_end = max(win_c, len(norm) - max(delta_est, 8))
+                for end in range(len(norm), start_end - 1, -1):
+                    cand = norm[end - win_c : end]
+                    if not _is_meaningful_char_window(cand, self._min_alnum):
+                        continue
+                    cnt = norm.count(cand)
+                    if cnt >= self.min_repeats:
+                        return self._trigger("char_window_repeat", cand, cnt)
+            else:
+                tail_cand = norm[-win_c:]
+                if _is_meaningful_char_window(tail_cand, self._min_alnum):
+                    cnt = norm.count(tail_cand)
+                    if cnt >= self.min_repeats:
+                        return self._trigger("char_window_repeat", tail_cand, cnt)
+                seen_end: dict[str, int] = {}
+                counts: dict[str, int] = {}
+                for i in range(len(norm) - win_c + 1):
+                    cand = norm[i : i + win_c]
+                    if i >= seen_end.get(cand, -1):
+                        c = counts.get(cand, 0) + 1
+                        counts[cand] = c
+                        seen_end[cand] = i + win_c
+                        if c >= self.min_repeats and _is_meaningful_char_window(cand, self._min_alnum):
+                            return self._trigger("char_window_repeat", cand, c)
+
+            # Guard 1b: Contiguous pure-symbol/punctuation runaway (>= 192 chars)
+            sym_limit = max(192, win_c * 4)
+            sym_unit = _find_contiguous_symbol_runaway(norm, min_total_chars=sym_limit)
+            if sym_unit is not None:
+                return self._trigger("symbol_runaway", sym_unit, sym_limit // max(1, len(sym_unit)))
+
+        # Guard 2: Word n-gram >= min_window_words repeating >= min_repeats non-overlapping times
+        win_w = self.min_window_words
+        if len(norm) >= win_w * 2 * self.min_repeats:
+            words = _WORD_TOKEN_RE.findall(norm)
+            if len(words) > self.tail_window_words:
+                words = words[-self.tail_window_words:]
+            n_words = len(words)
+            if n_words >= win_w * self.min_repeats:
+                chunk_words = len(_WORD_TOKEN_RE.findall(chunk))
+                if chunk_words <= 16 and len(chunk) <= 64:
+                    delta_w = max(1, chunk_words + 1)
+                    start_end = max(win_w, n_words - max(delta_w, 3))
+                    for end in range(n_words, start_end - 1, -1):
+                        gram = tuple(words[end - win_w : end])
+                        cnt = _count_non_overlapping_word_ngram(words, gram)
+                        if cnt >= self.min_repeats:
+                            return self._trigger("word_ngram_repeat", " ".join(gram), cnt)
+                else:
+                    w_seen_end: dict[tuple[str, ...], int] = {}
+                    w_counts: dict[tuple[str, ...], int] = {}
+                    for i in range(n_words - win_w + 1):
+                        gram = tuple(words[i : i + win_w])
+                        if i >= w_seen_end.get(gram, -1):
+                            c = w_counts.get(gram, 0) + 1
+                            w_counts[gram] = c
+                            w_seen_end[gram] = i + win_w
+                            if c >= self.min_repeats:
+                                return self._trigger("word_ngram_repeat", " ".join(gram), c)
+        return False
 
 
 # =============================================================================
@@ -265,6 +673,16 @@ def _get_vram_telemetry(device: torch.device) -> dict[str, float]:
 # 2. Tokenizer Adapter (Offline HF Tokenizer + Deterministic Byte Fallback)
 # =============================================================================
 
+_STRUCTURAL_PRESERVE_TOKENS: frozenset[str] = frozenset({
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+})
+
+
 class LocalTokenizerAdapter:
     """Offline tokenizer adapter: uses local `tokenizer.json` / HF tokenizer if present, else UTF-8 bytes."""
 
@@ -277,6 +695,7 @@ class LocalTokenizerAdapter:
         self._fast_tok: Any = None
         self._tiktoken_enc: Any = None
         self._special_id_set: set[int] = set()
+        self._skip_on_decode_id_set: set[int] = set()
 
         if model_dir is not None and (model_dir / "tiktoken.model").is_file():
             try:
@@ -294,12 +713,32 @@ class LocalTokenizerAdapter:
                         tok_b64, rank_s = line.split()
                         mergeable[base64.b64decode(tok_b64)] = int(rank_s)
                 specials: dict[str, int] = {}
+                true_special_ids: set[int] = set()
+                skip_ids: set[int] = set()
+                used_ids: set[int] = set(mergeable.values())
                 for tid_s, info in (tc.get("added_tokens_decoder") or {}).items():
                     if isinstance(info, dict) and info.get("content"):
-                        specials[str(info["content"])] = int(tid_s)
+                        content = str(info["content"])
+                        tid = int(tid_s)
+                        specials[content] = tid
+                        used_ids.add(tid)
+                        if bool(info.get("special", True)):
+                            true_special_ids.add(tid)
+                            if content not in _STRUCTURAL_PRESERVE_TOKENS:
+                                skip_ids.add(tid)
+                if specials:
+                    start_res = max(max(mergeable.values(), default=-1) + 1, min(specials.values()))
+                    for tid in range(start_res, self.vocab_size):
+                        if tid not in used_ids:
+                            slot_name = f"<|reserved_special_{tid}|>"
+                            if slot_name not in specials:
+                                specials[slot_name] = tid
+                                used_ids.add(tid)
+                                true_special_ids.add(tid)
+                                skip_ids.add(tid)
                 pat = str(
                     tc.get("pretokenize_regex")
-                    or r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                    or r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
                 )
                 self._tiktoken_enc = _tiktoken.Encoding(
                     name="qwen4_local_tiktoken",
@@ -307,7 +746,8 @@ class LocalTokenizerAdapter:
                     mergeable_ranks=mergeable,
                     special_tokens=specials,
                 )
-                self._special_id_set = set(specials.values())
+                self._special_id_set = true_special_ids
+                self._skip_on_decode_id_set = skip_ids
                 self.backend = "tiktoken_qwen4"
                 eos_tok = str(tc.get("eos_token") or "<|im_end|>")
                 eos_id = specials.get(eos_tok) or specials.get("<|im_end|>") or specials.get("<|endoftext|>")
@@ -352,6 +792,7 @@ class LocalTokenizerAdapter:
         messages: Sequence[dict[str, Any]],
         *,
         reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
     ) -> str:
         """Render OpenAI `messages` list into ChatML prompt (Qwen4-compatible)."""
         parts: list[str] = []
@@ -370,7 +811,7 @@ class LocalTokenizerAdapter:
             else:
                 content = str(raw_content)
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
-        if reasoning_effort and reasoning_effort != "off":
+        if _resolve_enable_thinking(reasoning_effort, enable_thinking):
             parts.append("<|im_start|>assistant\n<think>\n")
         else:
             parts.append("<|im_start|>assistant\n")
@@ -398,7 +839,7 @@ class LocalTokenizerAdapter:
                 max_tid = int(self._tiktoken_enc.n_vocab)
                 clean_ids = [
                     int(i) for i in token_ids
-                    if 0 <= int(i) < max_tid and int(i) not in self._special_id_set
+                    if 0 <= int(i) < max_tid and int(i) not in self._skip_on_decode_id_set
                 ]
                 return str(self._tiktoken_enc.decode(clean_ids, errors="replace")) if clean_ids else ""
             except Exception:
@@ -733,6 +1174,16 @@ class GenerationResult:
     decode_ms: float = 0.0
     deltanet_fused_steps: int = 0
     runtime_backend: str = "generic_compressed"
+    reasoning_content: str = ""
+    repetition_loop_detected: bool = False
+    repetition_loop_recovered: bool = False
+    prefix_cache_hit: bool = False
+    prefix_cache_hit_tokens: int = 0
+    prefix_delta_tokens: int = 0
+    prefix_cache_tier: str = "none"
+    prefix_cache_lookup_ms: float = 0.0
+    prefix_cache_restore_ms: float = 0.0
+    self_critic_telemetry: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
@@ -771,7 +1222,16 @@ class _NativeQwen4TokenizerBridge:
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
     ) -> str:
-        think = bool(enable_thinking) if enable_thinking is not None else bool(reasoning_effort and reasoning_effort != "off")
+        think = _resolve_enable_thinking(reasoning_effort, enable_thinking)
+        if _supports_kwarg(self._tok.format_chat, "reasoning_effort"):
+            return str(
+                self._tok.format_chat(
+                    messages,
+                    add_generation_prompt=True,
+                    enable_thinking=think,
+                    reasoning_effort=reasoning_effort,
+                )
+            )
         return str(self._tok.format_chat(messages, add_generation_prompt=True, enable_thinking=think))
 
     def encode(self, text: str) -> list[int]:
@@ -811,6 +1271,9 @@ class CompressedModelRuntime:
         verify_checkpoint: bool = True,
         use_adaptive_router: bool = False,
         use_native_qwen4: bool | None = None,
+        enable_prefix_cache: bool = True,
+        prefill_chunk_size: int = 512,
+        enable_self_critic: bool = False,
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -906,6 +1369,9 @@ class CompressedModelRuntime:
                 device=self.device,
                 kv_tier=self.kv_tier,
                 attn_implementation="sdpa" if self.device.type == "cuda" else "eager",
+                enable_prefix_cache=bool(enable_prefix_cache),
+                prefill_chunk_size=max(1, int(prefill_chunk_size)),
+                enable_self_critic=bool(enable_self_critic),
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -1459,11 +1925,22 @@ class CompressedModelRuntime:
         temperature: float,
         top_p: float,
         generator: torch.Generator,
+        repetition_penalty: float = 1.0,
+        seen_token_ids: set[int] | None = None,
     ) -> int:
         ids_1d = top_ids.reshape(-1)
         logits_1d = top_logits.reshape(-1).to(torch.float32)
+        if repetition_penalty > 1.0 and seen_token_ids and int(ids_1d.numel()) > 1:
+            logits_1d = logits_1d.clone()
+            rp = float(repetition_penalty)
+            for idx_pos in range(int(ids_1d.numel())):
+                tid = int(ids_1d[idx_pos].item())
+                if tid in seen_token_ids:
+                    val = float(logits_1d[idx_pos].item())
+                    logits_1d[idx_pos] = (val / rp) if val > 0.0 else (val * rp)
         if temperature <= 1e-6 or int(ids_1d.numel()) == 1:
-            return int(ids_1d[0].item())
+            best_idx = int(torch.argmax(logits_1d).item()) if int(ids_1d.numel()) > 1 else 0
+            return int(ids_1d[best_idx].item())
         scaled = (logits_1d / float(temperature)).to("cpu")
         probs = F.softmax(scaled, dim=-1)
         if 0.0 < top_p < 1.0:
@@ -1550,6 +2027,143 @@ class CompressedModelRuntime:
             decode_ms=round(float(nres.decode_ms), 2),
             deltanet_fused_steps=dn_steps,
             runtime_backend=self.runtime_backend,
+            prefix_cache_hit=bool(getattr(nres, "prefix_cache_hit", False)),
+            prefix_cache_hit_tokens=int(getattr(nres, "prefix_cache_hit_tokens", 0)),
+            prefix_delta_tokens=int(getattr(nres, "prefix_delta_tokens", int(nres.prompt_tokens))),
+            prefix_cache_tier=str(getattr(nres, "prefix_cache_tier", "none")),
+            prefix_cache_lookup_ms=round(float(getattr(nres, "prefix_cache_lookup_ms", 0.0)), 3),
+            prefix_cache_restore_ms=round(float(getattr(nres, "prefix_cache_restore_ms", 0.0)), 3),
+            self_critic_telemetry=dict(getattr(nres, "self_critic_telemetry", None) or {}),
+        )
+
+    def _estimate_chat_prompt_tokens(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+    ) -> int:
+        try:
+            if _supports_kwarg(self.tokenizer.format_chat_prompt, "enable_thinking"):
+                prompt = self.tokenizer.format_chat_prompt(
+                    messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
+                )
+            else:
+                prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
+            return max(1, len(self.tokenizer.encode(prompt)))
+        except Exception:
+            return max(1, len(str(messages)) // 4)
+
+    def _build_early_stop_result(
+        self,
+        *,
+        text: str,
+        reasoning_content: str,
+        token_ids: list[int],
+        prompt_tokens: int,
+        elapsed_ms: float,
+        repetition_loop_detected: bool,
+        repetition_loop_recovered: bool,
+        finish_reason: str = "stop",
+    ) -> GenerationResult:
+        """Synthesize a complete `GenerationResult` when a stream is cleanly cut short by `RepetitionLoopGuard`."""
+        n_tok = len(token_ids)
+        tok_per_s = (float(n_tok) / max(1e-6, elapsed_ms / 1000.0)) if n_tok > 0 else 0.0
+        self.requests_served += 1
+        self.tokens_generated += n_tok
+        kv_pyr = self.kv_pyramid_telemetry()
+        vram_tel = _get_vram_telemetry(self.device)
+        dispatch: dict[str, int] = {k: 0 for k in self.kernel_dispatch_totals}
+        return GenerationResult(
+            text=text,
+            token_ids=token_ids,
+            prompt_tokens=max(1, int(prompt_tokens)),
+            completion_tokens=n_tok,
+            finish_reason=finish_reason,
+            elapsed_ms=round(float(elapsed_ms), 3),
+            tok_per_s=round(float(tok_per_s), 3),
+            kernel_dispatch=dispatch,
+            xnor_skip_fraction=0.0,
+            kv_mode=self.kv_mode,
+            kv_resident_bytes=int(kv_pyr.get("ram_bytes", 0)),
+            vram_telemetry=vram_tel,
+            kv_tier=self.kv_tier,
+            kv_engine=self.kv_engine,
+            max_context_tokens=self.max_context_tokens,
+            consolidated_blocks=int(kv_pyr.get("consolidated_blocks", 0)),
+            evicted_bytes=int(kv_pyr.get("evicted_bytes", 0)),
+            kv_pyramid=kv_pyr,
+            decode_tok_per_s=round(float(tok_per_s), 3),
+            runtime_backend=self.runtime_backend,
+            reasoning_content=reasoning_content,
+            repetition_loop_detected=repetition_loop_detected,
+            repetition_loop_recovered=repetition_loop_recovered,
+        )
+
+    def _stream_raw_chat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        stop: Sequence[str] | None = None,
+        seed: int | None = None,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+        repetition_penalty: float | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Raw chat token stream without think-splitting or repetition-loop interception."""
+        if self._native_qwen4 is not None:
+            think = _resolve_enable_thinking(reasoning_effort, enable_thinking)
+            max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
+            temp = max(0.0, float(temperature))
+            tp = max(0.01, min(1.0, float(top_p)))
+            tk = max(1, min(int(top_k), self.vocab_size))
+            seed_i = int(seed) if seed is not None else 2026
+            rep_pen = _resolve_repetition_penalty(temp, repetition_penalty)
+            native_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_tok,
+                "temperature": temp,
+                "top_p": tp,
+                "top_k": tk,
+                "enable_thinking": think,
+                "stop": stop,
+                "seed": seed_i,
+            }
+            if _supports_kwarg(self._native_qwen4.stream_generate_chat, "repetition_penalty"):
+                native_kwargs["repetition_penalty"] = rep_pen
+            if _supports_kwarg(self._native_qwen4.stream_generate_chat, "reasoning_effort"):
+                native_kwargs["reasoning_effort"] = reasoning_effort
+            with self._lock:
+                native_gen = self._native_qwen4.stream_generate_chat(messages, **native_kwargs)
+                try:
+                    for ev in native_gen:
+                        if ev["type"] in ("delta", "reasoning_delta"):
+                            yield ev
+                        elif ev["type"] == "done":
+                            yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
+                finally:
+                    with contextlib.suppress(Exception):
+                        native_gen.close()
+            return
+
+        if _supports_kwarg(self.tokenizer.format_chat_prompt, "enable_thinking"):
+            prompt = self.tokenizer.format_chat_prompt(
+                messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
+            )
+        else:
+            prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
+        yield from self._stream_generate_raw(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            stop=stop,
+            seed=seed,
+            repetition_penalty=repetition_penalty,
         )
 
     def stream_generate_chat(
@@ -1564,46 +2178,238 @@ class CompressedModelRuntime:
         seed: int | None = None,
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
+        repetition_penalty: float | None = None,
     ) -> Iterator[dict[str, Any]]:
-        """Stream chat completion deltas; delegates directly to `NativeQwen4E8Runtime` when loaded."""
-        if self._native_qwen4 is not None:
-            think = (
-                bool(enable_thinking)
-                if enable_thinking is not None
-                else bool(reasoning_effort and reasoning_effort != "off")
-            )
-            max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
-            temp = max(0.0, float(temperature))
-            tp = max(0.01, min(1.0, float(top_p)))
-            tk = max(1, min(int(top_k), self.vocab_size))
-            seed_i = int(seed) if seed is not None else 2026
-            with self._lock:
-                for ev in self._native_qwen4.stream_generate_chat(
-                    messages,
-                    max_new_tokens=max_tok,
-                    temperature=temp,
-                    top_p=tp,
-                    top_k=tk,
-                    enable_thinking=think,
-                    stop=stop,
-                    seed=seed_i,
-                ):
-                    if ev["type"] == "delta":
-                        yield ev
-                    elif ev["type"] == "done":
-                        yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
-            return
+        """Stream chat completion deltas with live `<think>` separation and anti-repetition loop protection."""
+        t_chat_0 = time.perf_counter()
+        starts_in_think = _resolve_enable_thinking(reasoning_effort, enable_thinking)
+        splitter = ThinkStreamSplitter(in_think=starts_in_think)
+        think_guard = RepetitionLoopGuard()
+        content_guard = RepetitionLoopGuard()
 
-        prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
-        yield from self.stream_generate(
-            prompt,
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        primary_token_ids: list[int] = []
+        last_tok_id: int | None = None
+        raw_final_res: GenerationResult | None = None
+        loop_detected = False
+        loop_in_think = False
+
+        raw_stream = self._stream_raw_chat(
+            messages,
             max_tokens=max_tokens,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
             stop=stop,
             seed=seed,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            repetition_penalty=repetition_penalty,
         )
+        try:
+            for ev in raw_stream:
+                ev_type = ev.get("type")
+                if ev_type == "done":
+                    raw_final_res = ev["result"]
+                    continue
+                if ev_type not in ("delta", "reasoning_delta"):
+                    continue
+                tok_id = ev.get("token_id")
+                if tok_id is not None:
+                    last_tok_id = int(tok_id)
+                    primary_token_ids.append(last_tok_id)
+                chunk_txt = str(ev.get("text") or "")
+                if not chunk_txt:
+                    continue
+                if ev_type == "reasoning_delta":
+                    r_delta, c_delta = chunk_txt, ""
+                else:
+                    r_delta, c_delta = splitter.feed(chunk_txt)
+
+                if r_delta:
+                    if think_guard.feed(r_delta):
+                        loop_detected = True
+                        loop_in_think = True
+                        break
+                    reasoning_parts.append(r_delta)
+                    yield {
+                        "type": "reasoning_delta",
+                        "text": r_delta,
+                        "reasoning_content": r_delta,
+                        "token_id": tok_id,
+                    }
+
+                if c_delta:
+                    if content_guard.feed(c_delta):
+                        loop_detected = True
+                        loop_in_think = False
+                        break
+                    content_parts.append(c_delta)
+                    yield {
+                        "type": "delta",
+                        "text": c_delta,
+                        "content": c_delta,
+                        "token_id": tok_id,
+                    }
+        finally:
+            # Always close raw stream before any recovery pass so `self._lock` and caches are cleanly released!
+            with contextlib.suppress(Exception):
+                raw_stream.close()
+
+        # Normal completion: flush any buffered partial tag fragment cleanly
+        if not loop_detected:
+            r_tail, c_tail = splitter.flush()
+            if r_tail and not think_guard.feed(r_tail):
+                reasoning_parts.append(r_tail)
+                yield {
+                    "type": "reasoning_delta",
+                    "text": r_tail,
+                    "reasoning_content": r_tail,
+                    "token_id": last_tok_id,
+                }
+            if c_tail and not content_guard.feed(c_tail):
+                content_parts.append(c_tail)
+                yield {
+                    "type": "delta",
+                    "text": c_tail,
+                    "content": c_tail,
+                    "token_id": last_tok_id,
+                }
+            final_content = "".join(content_parts)
+            final_reasoning = "".join(reasoning_parts)
+            if raw_final_res is not None:
+                final_res = dataclasses.replace(
+                    raw_final_res,
+                    text=final_content,
+                    reasoning_content=final_reasoning,
+                    repetition_loop_detected=False,
+                    repetition_loop_recovered=False,
+                )
+            else:
+                final_res = self._build_early_stop_result(
+                    text=final_content,
+                    reasoning_content=final_reasoning,
+                    token_ids=primary_token_ids,
+                    prompt_tokens=self._estimate_chat_prompt_tokens(
+                        messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
+                    ),
+                    elapsed_ms=(time.perf_counter() - t_chat_0) * 1000.0,
+                    repetition_loop_detected=False,
+                    repetition_loop_recovered=False,
+                    finish_reason="stop",
+                )
+            yield {"type": "done", "result": final_res}
+            return
+
+        # Loop detected! If stuck inside `<think>` with no final answer yet, run a crisp non-thinking recovery pass.
+        rec_final_res: GenerationResult | None = None
+        recovery_token_ids: list[int] = []
+        if loop_in_think and not "".join(content_parts).strip():
+            rec_max_tokens = max(1, min(int(max_tokens), 512))
+            rec_rep_pen = max(_resolve_repetition_penalty(temperature, repetition_penalty), 1.10)
+            rec_seed = (int(seed) + 1) if seed is not None else 2027
+            rec_splitter = ThinkStreamSplitter(in_think=False)
+            rec_think_guard = RepetitionLoopGuard()
+            rec_content_guard = RepetitionLoopGuard()
+            rec_loop_hit = False
+            rec_last_tok: int | None = None
+
+            rec_stream = self._stream_raw_chat(
+                messages,
+                max_tokens=rec_max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop,
+                seed=rec_seed,
+                reasoning_effort="off",
+                enable_thinking=False,
+                repetition_penalty=rec_rep_pen,
+            )
+            try:
+                for ev in rec_stream:
+                    ev_type = ev.get("type")
+                    if ev_type == "done":
+                        rec_final_res = ev["result"]
+                        continue
+                    if ev_type not in ("delta", "reasoning_delta"):
+                        continue
+                    tok_id = ev.get("token_id")
+                    if tok_id is not None:
+                        rec_last_tok = int(tok_id)
+                        recovery_token_ids.append(rec_last_tok)
+                    chunk_txt = str(ev.get("text") or "")
+                    if not chunk_txt:
+                        continue
+                    if ev_type == "reasoning_delta":
+                        rr_delta, rc_delta = chunk_txt, ""
+                    else:
+                        rr_delta, rc_delta = rec_splitter.feed(chunk_txt)
+                    if rr_delta and rec_think_guard.feed(rr_delta):
+                        rec_loop_hit = True
+                        break
+                    if rc_delta:
+                        if rec_content_guard.feed(rc_delta):
+                            rec_loop_hit = True
+                            break
+                        content_parts.append(rc_delta)
+                        yield {
+                            "type": "delta",
+                            "text": rc_delta,
+                            "content": rc_delta,
+                            "token_id": tok_id,
+                        }
+            finally:
+                with contextlib.suppress(Exception):
+                    rec_stream.close()
+
+            if not rec_loop_hit:
+                _, rc_tail = rec_splitter.flush()
+                if rc_tail and not rec_content_guard.feed(rc_tail):
+                    content_parts.append(rc_tail)
+                    yield {
+                        "type": "delta",
+                        "text": rc_tail,
+                        "content": rc_tail,
+                        "token_id": rec_last_tok,
+                    }
+
+        final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
+        recovered = bool(loop_in_think and final_content.strip())
+        total_elapsed_ms = (time.perf_counter() - t_chat_0) * 1000.0
+
+        if rec_final_res is not None:
+            all_ids = primary_token_ids + list(rec_final_res.token_ids)
+            self.tokens_generated += len(primary_token_ids)
+            tok_per_s = (float(len(all_ids)) / max(1e-6, total_elapsed_ms / 1000.0)) if all_ids else 0.0
+            final_res = dataclasses.replace(
+                rec_final_res,
+                text=final_content,
+                reasoning_content=final_reasoning,
+                token_ids=all_ids,
+                completion_tokens=len(all_ids),
+                finish_reason="stop",
+                elapsed_ms=round(total_elapsed_ms, 3),
+                tok_per_s=round(tok_per_s, 3),
+                repetition_loop_detected=True,
+                repetition_loop_recovered=recovered,
+            )
+        else:
+            final_res = self._build_early_stop_result(
+                text=final_content,
+                reasoning_content=final_reasoning,
+                token_ids=primary_token_ids + recovery_token_ids,
+                prompt_tokens=self._estimate_chat_prompt_tokens(
+                    messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
+                ),
+                elapsed_ms=total_elapsed_ms,
+                repetition_loop_detected=True,
+                repetition_loop_recovered=recovered,
+                finish_reason="stop",
+            )
+        yield {"type": "done", "result": final_res}
 
     def generate_chat(
         self,
@@ -1617,6 +2423,7 @@ class CompressedModelRuntime:
         seed: int | None = None,
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
+        repetition_penalty: float | None = None,
     ) -> GenerationResult:
         final: GenerationResult | None = None
         for ev in self.stream_generate_chat(
@@ -1629,6 +2436,7 @@ class CompressedModelRuntime:
             seed=seed,
             reasoning_effort=reasoning_effort,
             enable_thinking=enable_thinking,
+            repetition_penalty=repetition_penalty,
         ):
             if ev["type"] == "done":
                 final = ev["result"]
@@ -1641,7 +2449,7 @@ class CompressedModelRuntime:
             self._native_qwen4.unload()
             self._native_qwen4 = None
 
-    def stream_generate(
+    def _stream_generate_raw(
         self,
         prompt: str,
         *,
@@ -1651,31 +2459,40 @@ class CompressedModelRuntime:
         top_k: int = 20,
         stop: Sequence[str] | None = None,
         seed: int | None = None,
+        repetition_penalty: float | None = None,
     ) -> Iterator[dict[str, Any]]:
-        """Yield incremental token deltas (`{'type': 'delta', ...}`) followed by final summary (`{'type': 'done', ...}`)."""
+        """Yield raw incremental token deltas (`{'type': 'delta', ...}`) followed by final summary (`{'type': 'done', ...}`)."""
         max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
         temp = max(0.0, float(temperature))
         tp = max(0.01, min(1.0, float(top_p)))
         tk = max(1, min(int(top_k), self.vocab_size))
         stop_seqs = [str(s) for s in (stop or []) if s]
+        rep_pen = _resolve_repetition_penalty(temp, repetition_penalty)
 
         if self._native_qwen4 is not None:
             prompt_ids = self._native_qwen4.tokenizer.encode(prompt)
             seed_i = int(seed) if seed is not None else 2026
+            native_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_tok,
+                "temperature": temp,
+                "top_p": tp,
+                "top_k": tk,
+                "stop": stop_seqs,
+                "seed": seed_i,
+            }
+            if _supports_kwarg(self._native_qwen4.stream_generate_ids, "repetition_penalty"):
+                native_kwargs["repetition_penalty"] = rep_pen
             with self._lock:
-                for ev in self._native_qwen4.stream_generate_ids(
-                    prompt_ids,
-                    max_new_tokens=max_tok,
-                    temperature=temp,
-                    top_p=tp,
-                    top_k=tk,
-                    stop=stop_seqs,
-                    seed=seed_i,
-                ):
-                    if ev["type"] == "delta":
-                        yield ev
-                    elif ev["type"] == "done":
-                        yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
+                native_gen = self._native_qwen4.stream_generate_ids(prompt_ids, **native_kwargs)
+                try:
+                    for ev in native_gen:
+                        if ev["type"] == "delta":
+                            yield ev
+                        elif ev["type"] == "done":
+                            yield {"type": "done", "result": self._native_res_to_generation_result(ev["result"])}
+                finally:
+                    with contextlib.suppress(Exception):
+                        native_gen.close()
             return
 
         prompt_ids = self.tokenizer.encode(prompt)
@@ -1685,6 +2502,7 @@ class CompressedModelRuntime:
         dispatch: dict[str, int] = {k: 0 for k in self.kernel_dispatch_totals}
         xnor_skips: list[float] = []
         generated_ids: list[int] = []
+        seen_ids: set[int] = set()
         accumulated_text = ""
         finish_reason = "length"
 
@@ -1706,7 +2524,7 @@ class CompressedModelRuntime:
                 try:
                     # Prefill prompt tokens -> first hidden vector
                     cur_ids = torch.tensor(prompt_ids, dtype=torch.long, device=self.device)
-                    eval_k = 1 if temp <= 1e-6 else tk
+                    eval_k = 1 if (temp <= 1e-6 and repetition_penalty is None) else tk
                     for step in range(max_tok):
                         h_last = self._forward_tokens(cur_ids, kv_sess, dispatch)
                         top_logits, top_ids, lm_tel = self.lm_head.forward_shortlist(h_last, top_k=eval_k)
@@ -1715,12 +2533,19 @@ class CompressedModelRuntime:
                         xnor_skips.append(max(0.0, min(1.0, skip_pct / 100.0)))
 
                         next_id = self._sample_from_shortlist(
-                            top_ids, top_logits, temperature=temp, top_p=tp, generator=gen,
+                            top_ids,
+                            top_logits,
+                            temperature=temp,
+                            top_p=tp,
+                            generator=gen,
+                            repetition_penalty=rep_pen if eval_k > 1 else 1.0,
+                            seen_token_ids=seen_ids,
                         )
                         if next_id == self.tokenizer.eos_token_id and step > 0:
                             finish_reason = "stop"
                             break
                         generated_ids.append(next_id)
+                        seen_ids.add(next_id)
                         new_text = self.tokenizer.decode(generated_ids)
                         delta = new_text[len(accumulated_text):] if new_text.startswith(accumulated_text) else self.tokenizer.decode([next_id])
                         accumulated_text = new_text
@@ -1787,6 +2612,72 @@ class CompressedModelRuntime:
         )
         yield {"type": "done", "result": result}
 
+    def stream_generate(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        stop: Sequence[str] | None = None,
+        seed: int | None = None,
+        repetition_penalty: float | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield incremental token deltas (`{'type': 'delta', ...}`) guarded by `RepetitionLoopGuard`, followed by `done`."""
+        t0 = time.perf_counter()
+        guard = RepetitionLoopGuard()
+        emitted_parts: list[str] = []
+        emitted_ids: list[int] = []
+        loop_detected = False
+        final_res: GenerationResult | None = None
+
+        raw_stream = self._stream_generate_raw(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            stop=stop,
+            seed=seed,
+            repetition_penalty=repetition_penalty,
+        )
+        try:
+            for ev in raw_stream:
+                if ev["type"] == "delta":
+                    tok_id = ev.get("token_id")
+                    if tok_id is not None:
+                        emitted_ids.append(int(tok_id))
+                    delta_txt = str(ev.get("text") or "")
+                    if delta_txt and guard.feed(delta_txt):
+                        loop_detected = True
+                        break
+                    if delta_txt:
+                        emitted_parts.append(delta_txt)
+                    yield ev
+                elif ev["type"] == "done":
+                    final_res = ev["result"]
+        finally:
+            with contextlib.suppress(Exception):
+                raw_stream.close()
+
+        if loop_detected or final_res is None:
+            try:
+                p_tok = len(self.tokenizer.encode(prompt))
+            except Exception:
+                p_tok = max(1, len(prompt) // 4)
+            final_res = self._build_early_stop_result(
+                text="".join(emitted_parts),
+                reasoning_content="",
+                token_ids=emitted_ids,
+                prompt_tokens=p_tok,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                repetition_loop_detected=loop_detected,
+                repetition_loop_recovered=False,
+                finish_reason="stop",
+            )
+        yield {"type": "done", "result": final_res}
+
     def generate(
         self,
         prompt: str,
@@ -1797,6 +2688,7 @@ class CompressedModelRuntime:
         top_k: int = 20,
         stop: Sequence[str] | None = None,
         seed: int | None = None,
+        repetition_penalty: float | None = None,
     ) -> GenerationResult:
         final: GenerationResult | None = None
         for ev in self.stream_generate(
@@ -1807,6 +2699,7 @@ class CompressedModelRuntime:
             top_k=top_k,
             stop=stop,
             seed=seed,
+            repetition_penalty=repetition_penalty,
         ):
             if ev["type"] == "done":
                 final = ev["result"]
@@ -1872,6 +2765,26 @@ class CompressedModelRuntime:
             lrep = self._native_qwen4.load_report
             payload["deltanet_fused_layers"] = int(lrep.get("deltanet_fused_layers_patched", 0))
             payload["ple_gpu_triton_enabled"] = bool(lrep.get("ple_gpu_triton_enabled", False))
+            if hasattr(self._native_qwen4, "prefix_cache_telemetry") and callable(
+                self._native_qwen4.prefix_cache_telemetry
+            ):
+                pc_tel = self._native_qwen4.prefix_cache_telemetry()
+                payload["prefix_cache"] = pc_tel
+                payload["prefix_cache_hit_tokens"] = int(pc_tel.get("last_prefix_cache_hit_tokens", 0))
+                payload["prefix_delta_tokens"] = int(pc_tel.get("last_prefix_delta_tokens", 0))
+                payload["prefill_ms"] = float(pc_tel.get("last_prefill_ms", 0.0))
+                payload["decode_tok_per_s"] = float(pc_tel.get("last_decode_tok_per_s", 0.0))
+            if hasattr(self._native_qwen4, "self_critic_telemetry") and callable(
+                self._native_qwen4.self_critic_telemetry
+            ):
+                payload["self_critic"] = self._native_qwen4.self_critic_telemetry()
+        else:
+            payload["prefix_cache"] = {"enabled": False, "hits": 0, "misses": 0, "total_prefill_tokens_saved": 0}
+            payload["prefix_cache_hit_tokens"] = 0
+            payload["prefix_delta_tokens"] = 0
+            payload["prefill_ms"] = 0.0
+            payload["decode_tok_per_s"] = 0.0
+            payload["self_critic"] = {"enabled": False, "attached": False}
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -2056,6 +2969,9 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             else:
                 self._handle_completions(body)
         except Exception as exc:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
             if not getattr(self, "_sse_started", False):
                 self._send_error_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -2078,6 +2994,13 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             top_k = int(body.get("top_k", 20))
             if top_k < 1:
                 return None, "top_k must be >= 1"
+            rep_pen_raw = body.get("repetition_penalty")
+            if rep_pen_raw is not None:
+                repetition_penalty: float | None = float(rep_pen_raw)
+                if not math.isfinite(repetition_penalty) or repetition_penalty <= 0.0 or repetition_penalty > 5.0:
+                    return None, "repetition_penalty must be a finite number in (0.0, 5.0]"
+            else:
+                repetition_penalty = None
             seed_val = body.get("seed")
             seed = int(seed_val) if seed_val is not None else None
         except (TypeError, ValueError) as exc:
@@ -2098,6 +3021,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             "temperature": temperature,
             "top_p": top_p,
             "top_k": top_k,
+            "repetition_penalty": repetition_penalty,
             "stop": stop,
             "seed": seed,
             "stream": bool(body.get("stream", False)),
@@ -2136,12 +3060,17 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             return
 
         ctk = body.get("chat_template_kwargs")
-        reasoning_effort = str(ctk.get("reasoning_effort")) if isinstance(ctk, dict) and ctk.get("reasoning_effort") else None
-        enable_thinking = (
-            bool(ctk.get("enable_thinking"))
-            if isinstance(ctk, dict) and "enable_thinking" in ctk
-            else None
+        reasoning_effort = (
+            str(ctk.get("reasoning_effort"))
+            if isinstance(ctk, dict) and ctk.get("reasoning_effort")
+            else (str(body.get("reasoning_effort")) if body.get("reasoning_effort") else None)
         )
+        enable_thinking: bool | None = None
+        if isinstance(ctk, dict) and "enable_thinking" in ctk and ctk.get("enable_thinking") is not None:
+            enable_thinking = bool(ctk.get("enable_thinking"))
+        elif "enable_thinking" in body and body.get("enable_thinking") is not None:
+            enable_thinking = bool(body.get("enable_thinking"))
+
         rt = self.server.runtime
         req_id = f"chatcmpl-helix-{secrets.token_hex(8)}"
         created = int(time.time())
@@ -2158,6 +3087,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 seed=params["seed"],
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
+                repetition_penalty=params["repetition_penalty"],
             )
             payload = {
                 "id": req_id,
@@ -2170,7 +3100,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                         "message": {
                             "role": "assistant",
                             "content": res.text,
-                            "reasoning_content": None,
+                            "reasoning_content": res.reasoning_content if res.reasoning_content else None,
                         },
                         "finish_reason": res.finish_reason,
                     }
@@ -2188,6 +3118,15 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tok_per_s": res.tok_per_s,
                     "decode_tok_per_s": res.decode_tok_per_s,
                     "deltanet_fused_steps": res.deltanet_fused_steps,
+                    "prefix_cache_hit": bool(res.prefix_cache_hit),
+                    "prefix_cache_hit_tokens": int(res.prefix_cache_hit_tokens),
+                    "prefix_delta_tokens": int(res.prefix_delta_tokens),
+                    "prefix_cache_tier": str(res.prefix_cache_tier),
+                    "prefix_cache_lookup_ms": float(res.prefix_cache_lookup_ms),
+                    "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
+                    "self_critic": dict(res.self_critic_telemetry),
+                    "repetition_loop_detected": bool(res.repetition_loop_detected),
+                    "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
                     "kv_tier": res.kv_tier,
                     "kv_engine": res.kv_engine,
@@ -2224,8 +3163,17 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             seed=params["seed"],
             reasoning_effort=reasoning_effort,
             enable_thinking=enable_thinking,
+            repetition_penalty=params["repetition_penalty"],
         ):
-            if ev["type"] == "delta":
+            if ev["type"] == "reasoning_delta" and ev.get("text"):
+                self._write_sse({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
+                })
+            elif ev["type"] == "delta" and ev.get("text"):
                 self._write_sse({
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -2251,6 +3199,15 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tok_per_s": final_res.tok_per_s,
                     "decode_tok_per_s": final_res.decode_tok_per_s,
                     "deltanet_fused_steps": final_res.deltanet_fused_steps,
+                    "prefix_cache_hit": bool(final_res.prefix_cache_hit),
+                    "prefix_cache_hit_tokens": int(final_res.prefix_cache_hit_tokens),
+                    "prefix_delta_tokens": int(final_res.prefix_delta_tokens),
+                    "prefix_cache_tier": str(final_res.prefix_cache_tier),
+                    "prefix_cache_lookup_ms": float(final_res.prefix_cache_lookup_ms),
+                    "prefix_cache_restore_ms": float(final_res.prefix_cache_restore_ms),
+                    "self_critic": dict(final_res.self_critic_telemetry),
+                    "repetition_loop_detected": bool(final_res.repetition_loop_detected),
+                    "repetition_loop_recovered": bool(final_res.repetition_loop_recovered),
                     "kv_mode": final_res.kv_mode,
                     "kv_tier": final_res.kv_tier,
                     "kv_engine": final_res.kv_engine,
@@ -2300,6 +3257,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 top_k=params["top_k"],
                 stop=params["stop"],
                 seed=params["seed"],
+                repetition_penalty=params["repetition_penalty"],
             )
             self._send_json(HTTPStatus.OK, {
                 "id": req_id,
@@ -2320,6 +3278,15 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "tok_per_s": res.tok_per_s,
                     "decode_tok_per_s": res.decode_tok_per_s,
                     "deltanet_fused_steps": res.deltanet_fused_steps,
+                    "prefix_cache_hit": bool(res.prefix_cache_hit),
+                    "prefix_cache_hit_tokens": int(res.prefix_cache_hit_tokens),
+                    "prefix_delta_tokens": int(res.prefix_delta_tokens),
+                    "prefix_cache_tier": str(res.prefix_cache_tier),
+                    "prefix_cache_lookup_ms": float(res.prefix_cache_lookup_ms),
+                    "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
+                    "self_critic": dict(res.self_critic_telemetry),
+                    "repetition_loop_detected": bool(res.repetition_loop_detected),
+                    "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
                     "kv_tier": res.kv_tier,
                     "kv_engine": res.kv_engine,
@@ -2345,6 +3312,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             top_k=params["top_k"],
             stop=params["stop"],
             seed=params["seed"],
+            repetition_penalty=params["repetition_penalty"],
         ):
             if ev["type"] == "delta":
                 self._write_sse({
@@ -2709,6 +3677,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key", type=str, default=None, help="Optional Bearer token required for /v1/* endpoints.")
     p.add_argument("--skip-verify", action="store_true", help="Skip SHA-256 shard verification on startup.")
     p.add_argument("--adaptive-router", action="store_true", help="Enable EntropyAdaptiveMoERouter dynamic top-K.")
+    p.add_argument("--disable-prefix-cache", action="store_true", help="Disable Wave 28A HybridPrefixRadixCache multi-turn reuse.")
+    p.add_argument("--prefill-chunk-size", type=int, default=512, help="Max tokens per chunked prefill step (default: 512).")
+    p.add_argument("--enable-self-critic", action="store_true", help="Attach lightweight Wave 27B BakedLaggedSelfCriticHead hook.")
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -2787,6 +3758,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         shortlist_fraction=float(args.shortlist_fraction),
         verify_checkpoint=not bool(args.skip_verify),
         use_adaptive_router=bool(args.adaptive_router),
+        enable_prefix_cache=not bool(args.disable_prefix_cache),
+        prefill_chunk_size=max(1, int(args.prefill_chunk_size)),
+        enable_self_critic=bool(args.enable_self_critic),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

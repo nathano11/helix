@@ -125,7 +125,14 @@ class BlackwellNVFP4Microscaler:
     def unpack_nvfp4(pkg: dict[str, Any]) -> torch.Tensor:
         """Unpack Blackwell NVFP4 nibbles + FP8 scales (+ inverse FWHT if rotated) back to fp32."""
         packed: torch.Tensor = pkg["packed_u8"]
-        scales: torch.Tensor = pkg["block_scales_f32"]
+        scales_raw = pkg.get("block_scales_f32")
+        if scales_raw is None:
+            fp8_raw = pkg.get("block_scales_fp8")
+            if fp8_raw is None:
+                raise KeyError("NVFP4 package missing both 'block_scales_f32' and 'block_scales_fp8'")
+            scales = fp8_raw.to(device=packed.device, dtype=torch.float32)
+        else:
+            scales = scales_raw.to(device=packed.device, dtype=torch.float32)
         g_scale = float(pkg["global_scale"])
         m, n = pkg["shape"]
         bs = int(pkg["block_size"])

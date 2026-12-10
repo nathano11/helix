@@ -17,7 +17,7 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 
 
 MAX_PROMPT_CHARS = 600_000
-MAX_OUTPUT_TOKENS = 4_194_304
+MAX_OUTPUT_TOKENS = 1 << 30  # 1,073,741,824 (1B+ unbounded generation ceiling)
 CONTEXT_HEADROOM = 32
 MIN_ADAPTER_SCALE = -1.0
 MAX_ADAPTER_SCALE = 1.0
@@ -198,8 +198,9 @@ class LocalClient:
         if self.timeout is None:
             return None
         timeout = self.timeout
-        if type(payload.get("max_tokens")) is int:
-            timeout = max(timeout, 45 + payload["max_tokens"] / 60)
+        max_tok = payload.get("max_tokens")
+        if type(max_tok) is int and max_tok > 0:
+            timeout = max(timeout, 45 + min(max_tok, 4_194_304) / 60)
         return timeout
 
     def open_chat_completion(self, payload):
@@ -294,7 +295,7 @@ class LocalClient:
         try:
             settings = ask("/props").get("default_generation_settings", {})
             limit = settings.get("n_ctx")
-            if type(limit) is not int or not 128 <= limit <= 2**22:
+            if type(limit) is not int or not 128 <= limit <= (1 << 34):
                 raise ValueError("The local model did not advertise its usable context")
             template = ask("/apply-template", {
                 key: payload[key] for key in ("messages", "tools", "tool_choice") if key in payload
@@ -308,7 +309,7 @@ class LocalClient:
             if ex.code not in (404, 405, 501):
                 raise
             ex.close()
-            return {"mode": "fallback", "max_output_tokens": 4096}
+            return {"mode": "fallback", "max_output_tokens": MAX_OUTPUT_TOKENS, "unbounded": True}
         room = limit - len(tokens) - CONTEXT_HEADROOM
         if room < 64:
             raise ValueError(f"Prompt uses about {len(tokens):,} of the model's {limit:,} context tokens "
@@ -343,7 +344,11 @@ class LocalClient:
         budget = None
         if max_tokens is None:
             budget = self.context_budget(payload) if cancel is None else self.context_budget(payload, cancel)
-            payload["max_tokens"] = budget["max_output_tokens"]
+            payload.pop("max_tokens", None)
+            payload["n_predict"] = -1
+        elif type(max_tokens) is int and max_tokens <= 0:
+            payload.pop("max_tokens", None)
+            payload["n_predict"] = -1
         if cancel is None:
             response = self.request("/v1/chat/completions", payload)
         else:
@@ -394,11 +399,18 @@ class LocalClient:
             payload["lora"] = [_checked_adapter(adapter)]
         if max_tokens is None:
             budget = self.context_budget(payload) if cancel is None else self.context_budget(payload, cancel)
-            payload["max_tokens"] = budget["max_output_tokens"]
             if type(max_output) is int and max_output > 0:
-                payload["max_tokens"] = min(payload["max_tokens"], max_output)
+                payload["max_tokens"] = min(budget["max_output_tokens"], max_output)
+                budget_event = dict(budget, max_tokens=payload["max_tokens"])
+            else:
+                payload.pop("max_tokens", None)
+                payload["n_predict"] = -1
+                budget_event = dict(budget, max_tokens=budget["max_output_tokens"], unbounded=True)
             yield {"delta": "", "finish_reason": None, "usage": None,
-                   "stream_used": None, "context_budget": dict(budget, max_tokens=payload["max_tokens"])}
+                   "stream_used": None, "context_budget": budget_event}
+        elif type(max_tokens) is int and max_tokens <= 0:
+            payload.pop("max_tokens", None)
+            payload["n_predict"] = -1
         usage = None
         finish_seen = None
         completed = False

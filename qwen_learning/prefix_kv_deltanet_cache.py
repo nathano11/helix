@@ -916,13 +916,16 @@ class HybridPrefixRadixCache:
         snapshot: HybridCacheSnapshot,
         *,
         compress_cold: bool = False,
+        _already_cloned_verified: bool = False,
     ) -> dict[str, Any]:
         """Insert a verified hybrid checkpoint into the compressed token-ID radix trie."""
-        ok, reason = snapshot.verify_integrity(self.spec)
-        if not ok:
-            raise ValueError(f"Refusing to insert invalid snapshot: {reason}")
-
-        stored = self._clone_snapshot_for_storage(snapshot)
+        if not _already_cloned_verified:
+            ok, reason = snapshot.verify_integrity(self.spec)
+            if not ok:
+                raise ValueError(f"Refusing to insert invalid snapshot: {reason}")
+            stored = self._clone_snapshot_for_storage(snapshot)
+        else:
+            stored = snapshot
         if compress_cold and stored.storage_tier == "hot" and self.spec.deltanet_layer_indices:
             stored = compress_snapshot_deltanet_to_e8(
                 stored,
@@ -1012,7 +1015,7 @@ class HybridPrefixRadixCache:
             compress_cold_e8=compress_cold,
             e8_mode=self.cold_e8_mode,
         )
-        return self.insert_checkpoint(snap, compress_cold=False)
+        return self.insert_checkpoint(snap, compress_cold=False, _already_cloned_verified=True)
 
     def _prune_empty_node_locked(self, node: _RadixNode) -> None:
         cur = node
@@ -1140,7 +1143,7 @@ class HybridPrefixRadixCache:
                 if child is None:
                     break
                 edge = child.edge_tokens
-                if pos + len(edge) > n:
+                if pos + len(edge) > max_allowed_prefix:
                     break
                 if toks[pos: pos + len(edge)] != edge:
                     break

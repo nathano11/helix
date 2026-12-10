@@ -121,7 +121,25 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_MAX_NEW_TOKENS = 256
 DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
-MAX_COMPLETION_TOKENS_CAP = 4096
+MAX_COMPLETION_TOKENS_CAP = 1 << 30  # 1,073,741,824 (1B+ unbounded generation cap)
+
+
+def _resolve_max_tokens(raw_max: Any, *, default: int = MAX_COMPLETION_TOKENS_CAP) -> int:
+    """Resolve `max_tokens` / `max_completion_tokens` / `n_predict` to `[1, MAX_COMPLETION_TOKENS_CAP]`.
+
+    `None`, `0`, and `-1` all mean unbounded generation (`MAX_COMPLETION_TOKENS_CAP = 1 << 30`),
+    stopping only on natural EOS, client cancel / Stop button, or the repetition loop-checker.
+    """
+    if raw_max is None:
+        return int(default) if int(default) > 0 else MAX_COMPLETION_TOKENS_CAP
+    if isinstance(raw_max, bool):
+        raise ValueError("max_tokens must be an integer, None, 0, or -1")
+    val = int(raw_max)
+    if val in (0, -1):
+        return MAX_COMPLETION_TOKENS_CAP
+    if val < -1:
+        raise ValueError("max_tokens must be >= 1, or None/0/-1 for unbounded generation")
+    return min(val, MAX_COMPLETION_TOKENS_CAP)
 DEFAULT_REPETITION_PENALTY_SAMPLING = 1.08
 DEFAULT_REPETITION_PENALTY_GREEDY = 1.05
 VALID_KV_TIERS = ("10b", "1b", "100m")
@@ -2618,7 +2636,7 @@ class CompressedModelRuntime:
         """Raw chat token stream without think-splitting or repetition-loop interception."""
         if self._native_qwen4 is not None:
             think = _resolve_enable_thinking(reasoning_effort, enable_thinking)
-            max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
+            max_tok = _resolve_max_tokens(max_tokens)
             temp = max(0.0, float(temperature))
             tp = max(0.01, min(1.0, float(top_p)))
             tk = max(1, min(int(top_k), self.vocab_size))
@@ -2822,7 +2840,7 @@ class CompressedModelRuntime:
         rec_final_res: GenerationResult | None = None
         recovery_token_ids: list[int] = []
         if loop_in_think and not "".join(content_parts).strip():
-            rec_max_tokens = max(1, min(int(max_tokens), 512))
+            rec_max_tokens = max(1, min(_resolve_max_tokens(max_tokens), 512))
             rec_rep_pen = max(_resolve_repetition_penalty(temperature, repetition_penalty), 1.10)
             rec_seed = (int(seed) + 1) if seed is not None else 2027
             rec_splitter = ThinkStreamSplitter(in_think=False)
@@ -3064,7 +3082,7 @@ class CompressedModelRuntime:
         repetition_penalty: float | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield raw incremental token deltas (`{'type': 'delta', ...}`) followed by final summary (`{'type': 'done', ...}`)."""
-        max_tok = max(1, min(int(max_tokens), MAX_COMPLETION_TOKENS_CAP))
+        max_tok = _resolve_max_tokens(max_tokens)
         temp = max(0.0, float(temperature))
         tp = max(0.01, min(1.0, float(top_p)))
         tk = max(1, min(int(top_k), self.vocab_size))
@@ -4470,12 +4488,12 @@ class CompressedModelHTTPServer(ThreadingHTTPServer):
         *,
         api_key: str | None = None,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
-        default_max_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        default_max_tokens: int | None = None,
     ) -> None:
         self.runtime = runtime
         self.api_key = str(api_key) if api_key else None
         self.max_request_bytes = max(1024, int(max_request_bytes))
-        self.default_max_tokens = max(1, min(int(default_max_tokens), MAX_COMPLETION_TOKENS_CAP))
+        self.default_max_tokens = _resolve_max_tokens(default_max_tokens)
         super().__init__(server_address, CompressedServerHandler)
 
 
@@ -4607,11 +4625,20 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 )
 
     def _parse_sampling_args(self, body: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-        raw_max = body.get("max_completion_tokens", body.get("max_tokens", self.server.default_max_tokens))
+        if "max_completion_tokens" in body:
+            raw_max = body.get("max_completion_tokens")
+            explicit_unbounded_default = MAX_COMPLETION_TOKENS_CAP
+        elif "max_tokens" in body:
+            raw_max = body.get("max_tokens")
+            explicit_unbounded_default = MAX_COMPLETION_TOKENS_CAP
+        elif "n_predict" in body:
+            raw_max = body.get("n_predict")
+            explicit_unbounded_default = MAX_COMPLETION_TOKENS_CAP
+        else:
+            raw_max = None
+            explicit_unbounded_default = self.server.default_max_tokens
         try:
-            max_tokens = int(raw_max)
-            if max_tokens < 1 or max_tokens > MAX_COMPLETION_TOKENS_CAP:
-                return None, f"max_tokens must be in [1, {MAX_COMPLETION_TOKENS_CAP}]"
+            max_tokens = _resolve_max_tokens(raw_max, default=explicit_unbounded_default)
             temperature = float(body.get("temperature", 0.0))
             if not math.isfinite(temperature) or temperature < 0.0 or temperature > 5.0:
                 return None, "temperature must be a finite number in [0.0, 5.0]"
@@ -4853,6 +4880,9 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                             })
                     elif ev["type"] == "done":
                         final_res = ev["result"]
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Client cancelled / Stop button closed socket; stop generation cleanly.
+            return
         except Exception as exc:
             stream_error = f"{type(exc).__name__}: {exc}"
             if torch.cuda.is_available():
@@ -5449,7 +5479,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind TCP port (default: 8000).")
     p.add_argument("--device", type=str, default="auto", help="Compute device: auto | cuda | cuda:0 | cpu (default: auto).")
     p.add_argument("--model-id", type=str, default=None, help="Override OpenAI model id returned by /v1/models.")
-    p.add_argument("--max-new-tokens", type=int, default=DEFAULT_MAX_NEW_TOKENS, help="Default max_tokens if omitted.")
+    p.add_argument("--max-new-tokens", type=int, default=0, help="Default max_tokens if omitted (0 or -1 = unbounded 1B+ tokens).")
     p.add_argument("--max-request-bytes", type=int, default=DEFAULT_MAX_REQUEST_BYTES, help="Max HTTP POST body size in bytes.")
     p.add_argument("--shortlist-fraction", type=float, default=0.04, help="XNORShortlistLMHead Stage-2 fraction (default: 0.04 = 96%% skip).")
     p.add_argument("--api-key", type=str, default=None, help="Optional Bearer token required for /v1/* endpoints.")

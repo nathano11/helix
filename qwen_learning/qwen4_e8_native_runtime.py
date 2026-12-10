@@ -24630,7 +24630,11 @@ class Qwen4E8NativeRuntime:
                 auto_compile=(self.device.type == "cuda"),
                 fix_flash_prefill_gate=True,
                 accelerate_ple_prefill=True,
-                accelerate_moe_prefill=True,
+                # Keep native fused Qwen4CompressedE8Experts prefill active instead of
+                # Wave 45G's per-slice BF16/INT64 LUT2 materialization (which thrashes
+                # PyTorch's caching allocator GC under strict Windows WDDM VRAM caps:
+                # 88 tok/s vs 1,275+ tok/s native!).
+                accelerate_moe_prefill=False,
                 apply_vram_safe_chunk_size=(self.device.type == "cuda"),
                 bind_telemetry_method=False,
             )

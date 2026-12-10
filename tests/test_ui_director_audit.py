@@ -425,7 +425,10 @@ assert.equal(els.ctxText.textContent, '~1,420 / 10,000,000,000');
     assert "#mainWinBar{height:38px;" in html_part
     assert "#panel-chat.empty #hero{display:flex;margin-top:auto}" in html_part
     assert "#panel-chat.empty .compose-wrap{margin-bottom:auto}" in html_part
-    assert "#wmLayer{position:fixed;inset:0;pointer-events:none}" in html_part
+    assert "#wmLayer{position:fixed;inset:0;z-index:200;pointer-events:none}" in html_part
+    assert "#sidebar{position:relative;z-index:300;" in html_part
+    assert "#panel-chat.main-win.floating{position:fixed;z-index:100;" in html_part
+    assert "overflow:visible" in html_part.split("#panel-chat.main-win.floating{", 1)[1].split("}", 1)[0]
     assert "#wmSnapGhost{position:fixed;z-index:450;" in html_part
     assert "-moz-appearance:none" in html_part and "select::-ms-expand{display:none}" in html_part
     assert "font:500 11.5px/24px var(--f-body)" in html_part
@@ -546,9 +549,211 @@ assert.equal(decodeTextBuffer(Buffer.from([0x00,0x01,0x02,0x03])), null);
     assert "#topWinStrip button.active{" in html_part
     assert "function focusMainWindow(focusInput)" in js_part
     assert "function focusDesktopWindow(winId, focusContent)" in js_part
-    assert "panel.style.zIndex = String(nextWinZ());" in js_part
+    assert "panel.style.zIndex = '210';" in js_part
+    assert "win.el.style.zIndex = win.el.classList.contains('pinned') ? '445' : String(nextWinZ());" in js_part
     assert "panel.inert = false;" in js_part
     assert "document.body.classList.remove('wm-dragging');" in js_part
     assert "wm-focus-input" in js_part
     assert "panel.addEventListener('pointerdown',() => focusMainWindow(false),true);" in js_part
     assert "focusDesktopWindow(win.id,true)" in js_part
+
+
+def test_mobile_native_login_modal_and_mobile_ui_overhaul() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Native top-level DOM modal for Account (ALWAYS) + all non-URL template panels in #modal
+    m_modal = re.search(r'<dialog id="modal"[^>]*>(.*?)</dialog>', html_part, re.S)
+    assert m_modal is not None
+    assert '<div id="modalNativeBody" class="panel-body" hidden></div>' in m_modal.group(1)
+    assert '<iframe id="frame"' in m_modal.group(1)
+    # Keep tests/test_users.py:913 contract: interactive tags in <dialog id="modal"> stay strictly {"mclose", "frame"}
+    modal_controls = set(re.findall(r'<(?:button|input|textarea|select|iframe)\b[^>]*\bid="([^"]+)"', m_modal.group(1)))
+    assert modal_controls == {"mclose", "frame"}
+    assert '<template id="accountView">' in html_part
+
+    for tok in (
+        "async function mountNativeModal(host, p, spec)",
+        "if (useDesktopWM() && name !== 'Account')",
+        "mountNativeModal(nb,p,spec);",
+        "p.main.contains(active)",
+        "const scope = p.main || p.doc;",
+        "window.visualViewport",
+        "--vvh",
+        "--vvt",
+        "scrollIntoView(",
+    ):
+        assert tok in js_part, f"Missing native DOM modal / mobile keyboard token: {tok}"
+
+    # 2. Mobile UI bugs fixed: visible #projectNewBtn '+' icon, single caret on #projectSelect, no #sideTab bleed
+    assert "#projectPickerBar .ic{display:none}" not in html_part, (
+        "Descendant selector #projectPickerBar .ic{display:none} hides #projectNewBtn's '+' icon!"
+    )
+    assert "#projectPickerBar>.ic{display:none}" in html_part
+    assert "select::picker-icon{display:none}" in html_part
+    assert "#projectNewBtn .ic{display:block;width:13px;height:13px;color:currentColor}" in html_part
+
+    # 3. Mobile layout <= 900px & <= 760px & <= 640px: hidden #sideTab, symmetric padding, bottom-anchored composer, 16px inputs
+    assert "#sideTab{display:none!important}" in html_part
+    assert ".thread,.compose-wrap,#hero{padding-left:24px}" not in html_part
+    assert ".thread,.compose-wrap,#hero{padding-left:22px;padding-right:12px}" not in html_part
+    assert ".thread,.compose-wrap,#hero{padding-left:12px;padding-right:12px}" in html_part
+    assert "#panel-chat.empty #hero{margin-top:auto;margin-bottom:auto;padding-bottom:12px}" in html_part
+    assert "#panel-chat.empty .compose-wrap{margin-top:0;margin-bottom:0;padding-top:4px;padding-bottom:max(10px,env(safe-area-inset-bottom))}" in html_part
+    assert "#workspace{height:var(--vvh,100dvh)}" in html_part
+    assert "#modalNativeBody{padding:16px max(16px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}" in html_part
+    assert "input,select,textarea,#input,#chatSearch{font-size:16px}" in html_part
+    assert "#mainWinBar select{min-height:36px;height:36px;line-height:34px;font-size:16px}" in html_part
+    assert "#send,#stop{position:sticky;" not in html_part, "#send/#stop must not use position:sticky and occlude .actions buttons on 390px"
+    assert "#status{display:none!important}" in html_part
+    assert "#thinkBtn,#toolsBtn,#webBtn{display:none!important}" in html_part
+    assert 'id="mobileModesBtn"' in html_part and 'id="mobileModesBadge"' in html_part
+    assert 'id="mobileModesMenu"' in html_part
+    for mob_id in ("thinkMobBtn", "toolsMobBtn", "webMobBtn"):
+        assert f'id="{mob_id}"' in html_part
+    assert "#mobileModesMenu{right:6px;left:auto;bottom:calc(100% + 6px);" in html_part
+    assert "wirePopup('mobileModesMenu','mobileModesBtn');" in js_part
+    assert "#modePills:empty{display:none}" in html_part
+    for aria in ('id="thinkBtn" class="bar-toggle" aria-pressed="true" aria-label="Think"',
+                 'id="toolsBtn" class="bar-toggle" aria-pressed="true" aria-label="Tools"',
+                 'id="webBtn" class="bar-toggle" aria-pressed="true" aria-label="Web search"'):
+        assert aria in html_part
+
+    # 4. #scrim sits cleanly beside #sidebar (never occluded!) & drawer/inert sync on openPanel/resize
+    assert "#scrim{position:absolute;top:0;right:0;bottom:0;left:min(86vw,320px);z-index:444;" in html_part
+    assert "if (narrow.matches && navOpen()) setNav(false);" in js_part
+    assert "if (narrow.matches || mainWin.mode === 'max') panel.style.zIndex = '';" in js_part
+    assert "if (mainWin.mode === 'floating') {" in js_part
+
+
+def test_helix_os_floating_windows_3d_script_terminal_apps_and_five_tools() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    assert "new Function" not in txt and "eval(" not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. All 7 OS window launchers in #menu + #i-terminal SVG symbol
+    assert '<symbol id="i-terminal"' in html_part
+    for btn_id in (
+        "open3DStudioBtn", "openTerminalBtn", "openAudioDeckBtn",
+        "openMediaInspectorBtn", "openGpuHudBtn", "openFileExplorerBtn", "openDataPlotterBtn",
+    ):
+        assert f'id="{btn_id}"' in html_part, f"Missing OS window menu button #{btn_id}"
+
+    # 2. All 9 HELIX OS floating window functions + strict sandbox (NO allow-same-origin!) + envelope router
+    for tok in (
+        "function openOSWindow(",
+        "function open3DStudioWindow(",
+        "function openScriptWindow(",
+        "function openTerminalWindow(",
+        "function appendTerminalEntry(",
+        "function openCustomAppWindow(",
+        "function openAudioDeckWindow(",
+        "function openMediaInspectorWindow(",
+        "function openGpuHudWindow(",
+        "function openFileExplorerWindow(",
+        "function openDataPlotterWindow(",
+        "function evalMathExpr(",
+        "function describe3DMesh(",
+        "function handleWindowArtifactEvent(",
+        "function maybeOpenWindowFromToolPayload(",
+        "const sandbox = 'allow-scripts allow-forms allow-downloads';",
+        "recordToolStartInTerminal(info);",
+        "recordToolResultInTerminal(info);",
+        "window.helixOS = {",
+        "openScriptWindow({filename:inferScriptFilename(block.lang)",
+        "termAutoPop:'helix.termAutoPop'",
+    ):
+        assert tok in js_part, f"Missing HELIX OS window token: {tok}"
+
+    # Custom app sandbox must NEVER include allow-same-origin
+    m_custom = re.search(r"function openCustomAppWindow\(opts\) \{.*?\n\}", js_part, re.S)
+    assert m_custom is not None
+    assert "allow-same-origin" not in m_custom.group(0)
+    assert "allow-scripts allow-forms allow-downloads" in m_custom.group(0)
+
+    # 3. Node execution proof of 3D primitives, OBJ/STL round-trip, describe3DMesh metrics, and safe evalMathExpr
+    node = shutil.which("node")
+    if node:
+        def grab(sig: str) -> str:
+            m = re.search(rf"function {sig}\([^)]*\) \{{.*?\n\}}", js_part, re.S)
+            assert m is not None, f"Could not extract {sig}"
+            return m.group(0)
+
+        harness = "\n".join([
+            "const assert = require('node:assert/strict');",
+            "function normalizeHex(v){const s=String(v||'').trim().replace(/^#/,'');return /^[0-9a-fA-F]{6}$/.test(s)?'#'+s.toLowerCase():'';}",
+            "function hexToRgb(h){const s=normalizeHex(h)||'#5c98f8';return [parseInt(s.slice(1,3),16),parseInt(s.slice(3,5),16),parseInt(s.slice(5,7),16)];}",
+            grab("hexToUnitRgb"),
+            grab("buildPrimitiveMesh"),
+            grab("parseObjMesh"),
+            grab("parseStlMesh"),
+            grab("transformMesh"),
+            grab("composePartsMesh"),
+            grab("describe3DMesh"),
+            grab("serializeMeshToObj"),
+            grab("evalMathExpr"),
+            """
+const box = buildPrimitiveMesh('box', '#4f86f7');
+const dBox = describe3DMesh(box, {name:'unit-box'});
+assert.equal(dBox.vertices, 8);
+assert.equal(dBox.faces, 12);
+assert.equal(dBox.watertight, true);
+assert.equal(dBox.manifold, true);
+assert.equal(dBox.symmetry.x, true);
+assert.equal(dBox.symmetry.y, true);
+assert.equal(dBox.symmetry.z, true);
+const obj = serializeMeshToObj(box, 'unit-box');
+const reObj = parseObjMesh(obj);
+assert.equal(reObj.vertCount, 8);
+assert.equal(reObj.faceCount, 12);
+
+const stlAscii = 'solid tri\\nfacet normal 0 0 1\\nouter loop\\nvertex 0 0 0\\nvertex 1 0 0\\nvertex 0 1 0\\nendloop\\nendfacet\\nendsolid tri\\n';
+const stl = parseStlMesh(stlAscii);
+assert.equal(stl.vertCount, 3);
+assert.equal(stl.faceCount, 1);
+
+const comp = composePartsMesh([{name:'base', primitive:'box', scale:1}, {name:'top', primitive:'cone', translate:[0,1,0]}]);
+assert.deepEqual(comp.parts, ['base', 'top']);
+assert.ok(comp.faceCount > 20);
+
+assert.ok(Math.abs(evalMathExpr('sin(pi / 2) + 2^3', 0) - 9) < 1e-9);
+assert.ok(Math.abs(evalMathExpr('2 * x^2 - 3 * x + 1', 4) - 21) < 1e-9);
+assert.ok(Number.isNaN(evalMathExpr('window.alert(1)', 0)));
+"""
+        ])
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+    # 4. All forensic audit #75 P0/P1/P2 fixes verified in source
+    for tok in (
+        "function authHeaders()",
+        "url:objText ? undefined : item.uri",
+        "source:'library',readOnly:true",
+        "if (item.readOnly)",
+        "state.modalPanel = p;",
+        "p.close = () => (p.winId ? closeDesktopWindow(p.winId) : closePanel());",
+        "p.close();",
+        "openPanel(state.identity ? 'Settings' : 'Account',tab || '');",
+        "show(tabs.some(tab => tab.dataset.tab === initialTab) ? initialTab : 'chat');",
+        "metrics.requests_api_chat_stream",
+        "let libReqSeq = 0;",
+        "if (features.media_ingest && mediaFiles.length)",
+        "MAX_BATCH_FILES = 4",
+        "deriveCustomThemeVars(readCustomColors(),theme)",
+        "if (existed && !opts.preserveOnReuse && typeof win.onClose === 'function')",
+    ):
+        assert tok in js_part, f"Missing forensic audit #75 JS fix: {tok}"
+    assert "#sideTab{position:absolute;left:286px;top:50%;z-index:20;" in html_part
+    assert "left:clamp(6px,342px,calc(100% - 396px))" in html_part
+    assert "env(safe-area-inset-top)" in html_part
+    assert ".os-3d-bar select,.os-audio-bar select,.os-plot-bar select{min-height:36px;height:36px;line-height:34px;font-size:16px}" in html_part
+    assert ".os-files-body>*{min-width:0;max-width:100%}" in html_part
+    assert ".os-files-area{min-width:0;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}" in html_part
+    assert "if (!state.identity || state.stale) {\n      renderTree();" in js_part
+    assert "if (narrow.matches || mainWin.mode === 'max') panel.style.zIndex = '';\n  else panel.style.zIndex = '210';" in js_part

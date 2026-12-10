@@ -66,7 +66,10 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "learner_artifacts", "mersenne", "self_improve", "coding_bench",
               "comfyui", "generate_image", "generate_video", "generate_music",
               "generate_3d", "speak", "omni_generate", "self_inspect",
-              "self_edit_env")
+              "self_edit_env", "build_window_app", "list_window_apps",
+              "create_tool", "run_custom_tool", "manage_env", "3d_model",
+              "open_script_window", "open_terminal_window",
+              "open_workspace_window")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -333,6 +336,16 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
     from .self_awareness import SelfEnvEditTool, SelfInspectTool
     schemas.append(SelfInspectTool.schema(use_harness_name=True))
     schemas.append(SelfEnvEditTool.schema(use_harness_name=True))
+    try:
+        from .agent_app_builder import get_app_and_tool_builder_schemas
+        schemas.extend(
+            get_app_and_tool_builder_schemas(
+                state_dir=state_dir,
+                include_custom_tools=False,
+            )
+        )
+    except Exception:  # noqa: BLE001 - optional window/app builder schemas
+        pass
     if state_dir is not None:
         try:
             from .extensions import tools as declared_tools
@@ -1392,6 +1405,18 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 base_url=eff_base,
                 actor=actor_session or "agent",
             )(safe_args)
+        if short in (
+            "build_window_app", "list_window_apps", "create_tool",
+            "run_custom_tool", "manage_env", "3d_model",
+            "open_script_window", "open_terminal_window",
+            "open_workspace_window",
+        ):
+            from .agent_app_builder import dispatch_builder_tool
+            return dispatch_builder_tool(
+                name,
+                arguments,
+                state_dir,
+            )
         return {"error": "unhandled harness tool"}
     except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError) as exc:
         return {"error": str(exc)[:200]}

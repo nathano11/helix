@@ -30,7 +30,7 @@ MAX_PREVIEW_CHARS = 2400
 MAX_ARGUMENT_CHARS = 32000
 MAX_MEDIA_ITEMS = 6
 MAX_MEDIA_URI_CHARS = 12_000_000
-LOOP_SECONDS = 600
+LOOP_SECONDS = None  # Unlimited tool/thinking loop duration; user can stop anytime via Stop button
 MEMBER_MATH_TIMEOUT_MS = 30_000
 OPERATOR_MATH_TIMEOUT_MS = 120_000
 
@@ -63,7 +63,8 @@ MEMBER_KINDS = frozenset({
     "tool_policy_summary", "tool_list", "skill_list", "skill_get",
     "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts",
     "generate_image", "generate_video", "generate_music", "generate_3d", "speak",
-    "omni_generate", "self_inspect"})
+    "omni_generate", "self_inspect", "list_window_apps", "3d_model",
+    "open_script_window", "open_terminal_window", "open_workspace_window"})
 
 # Harness kinds a member may call only with these sub-operations.
 MEMBER_SUBS = {
@@ -546,6 +547,11 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                     and isinstance(verification, dict) and verification.get("passed") is True
                     and verification.get("independent") is True)
     clean_result, media_items = extract_and_strip_media(result) if ok else (result, [])
+    window_event = None
+    if ok and isinstance(result, dict):
+        we = result.get("window_event")
+        if isinstance(we, dict) and we.get("schema") == "helix.window_event.v1":
+            window_event = we
     _record(state_dir, prompt, name_text, refused=refused, ok=ok, verified=verified,
             elapsed_ms=elapsed_ms, role=role, user=user, chat_id=chat_id)
     outcome = {"id": call_id, "name": name_text, "arguments": arguments, "ok": ok,
@@ -553,6 +559,8 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                "elapsed_ms": elapsed_ms}
     if media_items:
         outcome["media"] = media_items
+    if window_event is not None:
+        outcome["window_event"] = window_event
     return outcome
 
 

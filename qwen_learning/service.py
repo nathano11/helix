@@ -1845,7 +1845,7 @@ class ServiceApp:
         return raw.rstrip("/")
 
     def _proxy_omni_gateway(self, method: str, path: str, *, payload: dict | None = None,
-                            state_dir=None, timeout: float = 120.0) -> dict:
+                            state_dir=None, timeout: float | None = None) -> dict:
         gw_url = self._omni_gateway_url(state_dir)
         if not gw_url:
             raise RuntimeError("omni_gateway_url is not configured")
@@ -1857,7 +1857,8 @@ class ServiceApp:
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         req = Request(f"{gw_url}{path}", data=body, headers=hdrs, method=method)
         opener = build_opener(ProxyHandler({}))
-        with opener.open(req, timeout=float(timeout)) as resp:
+        cm = opener.open(req) if timeout is None else opener.open(req, timeout=float(timeout))
+        with cm as resp:
             return json.loads(resp.read().decode("utf-8") or "{}")
 
     def _get_omni_orchestrator(self):
@@ -1888,11 +1889,19 @@ class ServiceApp:
         usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
         tokens = usage.get("completion_tokens") if isinstance(usage.get("completion_tokens"), int) else max(1, len(reply) // 4)
         elapsed = float(result.get("elapsed_seconds") or 0.001)
+        omni_timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
+        omni_tps = None
+        if type(omni_timings.get("predicted_per_second")) in (int, float) and float(omni_timings["predicted_per_second"]) > 0:
+            omni_tps = float(omni_timings["predicted_per_second"])
+        elif type(result.get("tokens_per_second")) in (int, float) and float(result["tokens_per_second"]) > 0:
+            omni_tps = float(result["tokens_per_second"])
+        else:
+            omni_tps = tokens / max(elapsed, 1e-6)
         stats = {
             "tokens": tokens,
             "chars": len(reply),
             "elapsed_seconds": round(elapsed, 3),
-            "tokens_per_second": round(tokens / max(elapsed, 1e-6), 2),
+            "tokens_per_second": round(omni_tps, 2),
             "stream_used": False,
             "finish_reason": "stop",
             "chat_id": result.get("chat_id"),
@@ -2727,8 +2736,12 @@ class ServiceApp:
                     if cancel.cancelled:
                         return  # stopped: the model is not asked again
                     rounds += 1
+                    timed_out = (
+                        chat_tools.LOOP_SECONDS is not None
+                        and (time.perf_counter() - started > chat_tools.LOOP_SECONDS)
+                    )
                     final = (rounds > plan.get("rounds", 1) or calls >= chat_tools.MAX_CALLS_PER_TURN
-                             or time.perf_counter() - started > chat_tools.LOOP_SECONDS)
+                             or timed_out)
                     events.put(("round", rounds))
                     text, pending, finish = [], None, None
                     for event in model_round(transcript, max_tokens, final):
@@ -2835,11 +2848,14 @@ class ServiceApp:
             nonlocal round_first, round_last, round_timed
             close_thinking()
             seconds = round_last - round_first if round_first is not None else 0.0
-            if seconds <= 0 and round_timed:
+            span_from_stream = seconds > 0
+            if not span_from_stream and round_timed:
                 seconds = round_timed
             if seconds > 0:
                 generation_seconds += seconds
-                rated_tokens += round_tokens
+                # Stream span round_first..round_last covers (round_tokens - 1)
+                # inter-token intervals; non-streamed round_timed covers all tokens.
+                rated_tokens += max(1, round_tokens - 1) if (span_from_stream and round_tokens > 1) else round_tokens
             completion_tokens += round_tokens
             round_tokens = 0
             round_first = round_last = round_timed = None
@@ -2903,6 +2919,23 @@ class ServiceApp:
                     }
                     if value.get("media"):
                         tool_payload["media"] = value["media"]
+                    win_evt = value.get("window_event")
+                    if not isinstance(win_evt, dict) and value.get("name") == "harness_exec":
+                        try:
+                            from .agent_app_builder import build_terminal_window_event
+                            cmd_args = value.get("arguments") if isinstance(value.get("arguments"), dict) else {}
+                            win_evt = build_terminal_window_event(
+                                command=str(cmd_args.get("command") or ""),
+                                tool_name="harness_exec",
+                                output=str(value.get("preview") or ""),
+                                exit_code=0 if value.get("ok") else 1,
+                                duration_ms=float(value.get("elapsed_ms") or 0.0),
+                                auto_pop=True,
+                            )
+                        except Exception:  # noqa: BLE001
+                            win_evt = None
+                    if isinstance(win_evt, dict):
+                        tool_payload["window_event"] = win_evt
                     yield format_sse(event="tool_result", data=json.dumps(tool_payload))
                 elif kind == "model":
                     event = value
@@ -2984,7 +3017,12 @@ class ServiceApp:
                     # cannot be interrupted. The busy lock stays held until it
                     # has finished, so the next request never runs beside it.
                     # The wait is bounded by the tool loop's own limit.
-                    worker.join(timeout=chat_tools.LOOP_SECONDS + self.CHAT_DRAIN_MARGIN_SECONDS)
+                    drain_timeout = (
+                        self.CHAT_DRAIN_MARGIN_SECONDS
+                        if chat_tools.LOOP_SECONDS is None
+                        else chat_tools.LOOP_SECONDS + self.CHAT_DRAIN_MARGIN_SECONDS
+                    )
+                    worker.join(timeout=drain_timeout)
             finally:
                 try:
                     if leased:
@@ -3044,6 +3082,9 @@ class ServiceApp:
             # them, tool calls included; a round with no measured time is
             # left out of both.
             rate = (rated_tokens if rated_tokens > 1 else tokens) / generation_seconds
+        elif first_token is not None and tokens > 1:
+            decode_elapsed = max(time.perf_counter() - first_token, 1e-6)
+            rate = (tokens - 1) / decode_elapsed
         effective_ctx = slot_tokens or resolved_max_ctx or None
         stats = {
             "tokens": tokens, "chars": total_chars,
@@ -3902,6 +3943,7 @@ class ServiceApp:
                 ttl = 5.0 if tokens > 0 else 2.0
                 if now - ts < ttl:
                     return tokens, info
+        from urllib.error import HTTPError
         from urllib.request import ProxyHandler, Request, build_opener
         opener = build_opener(ProxyHandler({}))
         tokens = 0
@@ -3928,6 +3970,8 @@ class ServiceApp:
                     elif "max_context_tokens" not in summary:
                         summary["max_context_tokens"] = found
                     break
+            except HTTPError:
+                continue  # endpoint missing (e.g. 404 on /health); try /props & /v1/models
             except Exception:  # noqa: BLE001
                 if probe_path == "/health":
                     break  # unreachable upstream: skip follow-up probes
@@ -5385,6 +5429,10 @@ def make_handler(app):
             close the connection when the generator ends or the client
             leaves. Broken pipes never become errors."""
             try:
+                try:
+                    self.connection.settimeout(None)
+                except (OSError, AttributeError):
+                    pass
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "no-store")

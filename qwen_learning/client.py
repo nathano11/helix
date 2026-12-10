@@ -181,7 +181,7 @@ class NoRedirect(HTTPRedirectHandler):
 class LocalClient:
     supports_cancel = True  # chat(cancel=...) can be cut off from another thread
 
-    def __init__(self, base_url="http://127.0.0.1:8091", model="qwen4-35b-a3b", timeout=120):
+    def __init__(self, base_url="http://127.0.0.1:8091", model="qwen4-35b-a3b", timeout=None):
         url = urlsplit(base_url)
         if url.scheme != "http" or url.hostname not in {"127.0.0.1", "::1", "localhost"}:
             raise ValueError("Use a local HTTP model endpoint")
@@ -195,9 +195,11 @@ class LocalClient:
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     def _completion_timeout(self, payload):
+        if self.timeout is None:
+            return None
         timeout = self.timeout
         if type(payload.get("max_tokens")) is int:
-            timeout = max(timeout, min(900, 45 + payload["max_tokens"] / 60))
+            timeout = max(timeout, 45 + payload["max_tokens"] / 60)
         return timeout
 
     def open_chat_completion(self, payload):

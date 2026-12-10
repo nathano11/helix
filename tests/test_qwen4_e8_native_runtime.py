@@ -3373,3 +3373,385 @@ def test_wave35b_eagle_hidden_draft_lossless_parity_and_online_distill_real_qwen
         rt_off.unload()
         rt_eagle.unload()
 
+
+def test_wave37_idle_scheduler_prefetch_kv_pager_ptx_receipts_and_lut2(tmp_path: Path) -> None:
+    """Verify Wave 37G zero-overlap lease, Wave 37A fail-closed `.hlxb` receipts, Wave 37D pager, & Wave 37F LUT2."""
+    import json
+    import torch
+    from qwen_learning.hlx_evolutionary_ptx_superopt import (
+        CandidateEvaluation,
+        PTXScheduleGenome,
+        SUPEROPT_KERNELS,
+        SiliconReceiptStore,
+        SiliconScheduleReceipt,
+        resolve_silicon_spec,
+    )
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        _load_verified_ptx_superopt_receipts,
+    )
+
+    # 1. Wave 37A: Mint a genuine SHA-256+CRC32 signed `.hlxb` receipt AND a tampered sibling
+    ptx_dir = tmp_path / "ptx_superopt"
+    silicon = resolve_silicon_spec("sm_120a")
+    kernel_name = str(SUPEROPT_KERNELS[0])
+    win_genome = PTXScheduleGenome.baseline_for_kernel(kernel_name)
+    base_eval = CandidateEvaluation(
+        genome=win_genome,
+        compiled_ok=True,
+        zero_spill=True,
+        accuracy_ok=True,
+        valid=True,
+        latency_us=12.0,
+        bandwidth_gbps=620.0,
+        max_abs_err=1e-6,
+        registers=48,
+        smem_bytes=0,
+        lmem_bytes=0,
+        stack_frame_bytes=0,
+        spill_store_bytes=0,
+        spill_load_bytes=0,
+        ptx_sha256="a" * 64,
+        cubin_sha256="b" * 64,
+        ptxas_version="12.8",
+    )
+    win_eval = CandidateEvaluation(
+        genome=win_genome,
+        compiled_ok=True,
+        zero_spill=True,
+        accuracy_ok=True,
+        valid=True,
+        latency_us=9.5,
+        bandwidth_gbps=780.0,
+        max_abs_err=1e-6,
+        registers=44,
+        smem_bytes=0,
+        lmem_bytes=0,
+        stack_frame_bytes=0,
+        spill_store_bytes=0,
+        spill_load_bytes=0,
+        ptx_sha256="c" * 64,
+        cubin_sha256="d" * 64,
+        ptxas_version="12.8",
+    )
+    rec = SiliconScheduleReceipt.build(
+        silicon=silicon,
+        kernel_name=kernel_name,
+        problem_shape={"M": 1, "N": 2048, "K": 2048},
+        winning_eval=win_eval,
+        baseline_eval=base_eval,
+        evaluations_used=12,
+        rejected_count=2,
+        benchmark_mode="analytical",
+    )
+    store = SiliconReceiptStore(ptx_dir)
+    saved_path = store.save(rec)
+    assert saved_path.is_file()
+    # Write a tampered `.hlxb` right beside it to verify fail-closed rejection
+    tampered_bytes = bytearray(saved_path.read_bytes())
+    tampered_bytes[-1] ^= 0xFF
+    (saved_path.parent / "tampered_receipt.hlxb").write_bytes(bytes(tampered_bytes))
+
+    ptx_info = _load_verified_ptx_superopt_receipts(
+        torch.device("cpu"), {"arch": "sm_120a"}, ptx_dir
+    )
+    assert ptx_info["enabled"] is True
+    assert ptx_info["receipts_loaded"] == 1
+    assert ptx_info["receipts_rejected"] == 1
+    assert kernel_name in ptx_info["kernels"]
+    assert ptx_info["kernels"][kernel_name]["zero_spill"] is True
+
+    # 2. Construct runtime on CPU with Wave 37A + 37D + 37F + 37G explicitly enabled
+    class _DummyCfg:
+        hidden_size = 64
+        vocab_size = 96
+        num_hidden_layers = 2
+        num_experts = 4
+        num_experts_per_tok = 2
+        layer_types = ["linear_attention", "indexed_attention"]
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt = Qwen4E8NativeRuntime(
+        model=None,
+        text_config=_DummyCfg(),
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        enable_prefix_cache=False,
+        state_dir=tmp_path,
+        idle_scheduler="on",
+        kv_pager="on",
+        ptx_superopt_dir=ptx_dir,
+        cold_lut2="on",
+    )
+    try:
+        # Wave 37G: Foreground lease strictly blocks background execution with 0 overlap violations!
+        sched = rt._ensure_idle_scheduler()
+        assert sched is not None
+        with rt.acquire_foreground_lease("chat"):
+            itel_busy = rt.idle_scheduler_telemetry()
+            assert itel_busy["enabled"] is True
+            assert itel_busy["foreground_active"] >= 1
+            assert itel_busy["foreground_overlap_violations"] == 0
+            skip_res = sched.run_once(temp_c=55.0)
+            assert skip_res is None or bool(getattr(skip_res, "executed", False)) is False
+        itel_idle = rt.idle_scheduler_telemetry()
+        assert itel_idle["foreground_active"] == 0
+        assert itel_idle["foreground_overlap_violations"] == 0
+
+        # Wave 37D: LearnedFractalKVPager initializes with strict CUDAGraph pointer invariance
+        pager = rt._ensure_kv_pager()
+        assert pager is not None
+        pager.ingest_page(0, bytes(pager.config.page_payload_bytes), virtual_token_start=0, salience_score=0.9, place_in_hot=True)
+        pager.access_page(0, attention_mass=0.8, auto_prefetch=True)
+        kp_tel = rt.kv_pager_telemetry()
+        assert kp_tel["enabled"] is True
+        assert kp_tel["pointer_invariant"] is True
+
+        # Wave 37F: BlackwellLUTTensorCoreEngine CPU parity verified at 2.0625 bpw
+        lut2_tel = rt.cold_lut2_telemetry()
+        assert lut2_tel["enabled"] is True
+        assert lut2_tel["bpw"] == pytest.approx(2.0625, abs=0.05)
+        assert lut2_tel["verified_max_abs_err"] is not None
+        assert float(lut2_tel["verified_max_abs_err"]) <= 1e-4
+
+        # Wave 37A: Receipt telemetry excludes private `_artifacts` and is JSON-serializable
+        ptx_tel = rt.ptx_superopt_telemetry()
+        assert ptx_tel["enabled"] is True
+        assert ptx_tel["receipts_loaded"] == 1
+        assert ptx_tel["receipts_rejected"] == 1
+        assert "_artifacts" not in ptx_tel
+
+        # All 6 Wave 37 telemetry dicts present & cleanly JSON-serializable in kernel_telemetry()
+        ktel = rt.kernel_telemetry()
+        for k_w37 in (
+            "idle_scheduler",
+            "cascade_bandit",
+            "expert_prefetcher",
+            "kv_pager",
+            "ptx_superopt",
+            "cold_lut2",
+        ):
+            assert k_w37 in ktel, f"Missing Wave 37 key {k_w37!r} in kernel_telemetry()"
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt.unload()
+    assert rt._idle_scheduler is None
+    assert rt._kv_pager is None
+    assert rt._cold_lut2_engine is None
+
+
+def test_wave37_cascade_bandit_and_expert_prefetch_exact_parity_real_qwen4(tmp_path: Path) -> None:
+    """Prove 100.0% bit-exact parity (0.000% IQ loss) with Wave 37B+37D+37E+37G ALL active on real `Qwen4MoeForCausalLM`."""
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(202637)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        enable_prefix_cache=False,
+    )
+    rt_w37 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="on",
+        cascade_bandit="on",
+        expert_prefetch="on",
+        kv_pager="on",
+        idle_scheduler="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        prompt = [5, 11, 17, 23, 5, 11, 17, 23, 29, 31, 37, 41]
+
+        # A. Greedy (T == 0.0, rep_pen == 1.0): 100.0% bit-exact parity!
+        res_off = rt_off.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        res_w37 = rt_w37.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        assert len(res_off.token_ids) == 24
+        assert res_w37.token_ids == res_off.token_ids, (
+            f"Wave 37 greedy parity mismatch!\noff={res_off.token_ids}\nw37={res_w37.token_ids}"
+        )
+
+        # B. Greedy WITH repetition_penalty == 1.18: 100.0% bit-exact parity!
+        res_off_rp = rt_off.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.18, eos_token_ids=(), seed=2026)
+        res_w37_rp = rt_w37.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.18, eos_token_ids=(), seed=2026)
+        assert res_w37_rp.token_ids == res_off_rp.token_ids
+
+        # C. Stochastic (T == 0.7, top_p == 0.95, top_k == 10, same seed): 100.0% bit-exact parity!
+        res_off_st = rt_off.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, eos_token_ids=(), seed=777
+        )
+        res_w37_st = rt_w37.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, eos_token_ids=(), seed=777
+        )
+        assert res_w37_st.token_ids == res_off_st.token_ids
+
+        # D. Verify Wave 37E Cascade Bandit operated & automatically bypassed cold EAGLE!
+        cb_tel = res_w37_st.cascade_bandit
+        assert cb_tel["enabled"] is True
+        assert cb_tel["initialized"] is True
+        assert int(cb_tel.get("total_steps", 0)) >= 1
+        arm_pulls = cb_tel.get("arm_pulls") or {}
+        if isinstance(arm_pulls, dict):
+            for arm_name, pulls in arm_pulls.items():
+                if "eagle" in str(arm_name).lower():
+                    assert int(pulls) == 0, f"Cold EAGLE arm {arm_name!r} should have 0 pulls before warm-up!"
+
+        # E. Verify Wave 37B Expert Prefetcher observed routing within <= 2 MiB budget & 0.0 MoE drift!
+        ep_tel = rt_w37.expert_prefetcher_telemetry()
+        assert ep_tel["enabled"] is True
+        assert ep_tel["initialized"] is True
+        assert ep_tel["hooks_installed"] >= 2
+        assert ep_tel["routing_log_len"] >= 1
+        assert int(ep_tel.get("memory_bytes", 0)) <= 2 * 1024 * 1024
+
+        # F. Verify Wave 37D KV Pager preserved CUDAGraph pointer invariance
+        kp_tel = rt_w37.kv_pager_telemetry()
+        assert kp_tel["enabled"] is True
+        assert kp_tel["pointer_invariant"] is True
+
+        # G. Verify Wave 37G IdleGPUSelfDistillScheduler registered jobs & runs cleanly when idle (0 foreground overlaps!)
+        sched = rt_w37._idle_scheduler
+        assert sched is not None
+        itel = rt_w37.idle_scheduler_telemetry()
+        assert itel["enabled"] is True
+        assert itel["foreground_overlap_violations"] == 0
+        jobs_reg = set(itel.get("jobs_registered") or [])
+        assert "eagle_shadow_distill" in jobs_reg
+        assert "cascade_bandit_replay" in jobs_reg
+        assert "expert_prefetch_adapt" in jobs_reg
+
+        # Immediately after foreground inference, 15s idle cooldown blocks background rounds (`None`)!
+        assert sched.run_once(temp_c=55.0, force_job="expert_prefetch_adapt") is None
+
+        # Pause daemon loop before manual deterministic `run_once` calls so Windows ledger writes never race
+        sched.stop(timeout=2.0)
+        sched._stop_event.clear()
+
+        # Simulate elapsed idle window (> 15s silence) and verify zero-contention background rounds + ledger!
+        sched.gate._last_foreground_end_ts -= 30.0
+        r_pf = sched.run_once(temp_c=55.0, force_job="expert_prefetch_adapt")
+        assert r_pf is not None
+        assert r_pf.job_name == "expert_prefetch_adapt"
+        assert r_pf.status in ("promoted", "rolled_back", "skipped")
+        assert rt_w37.idle_scheduler_telemetry()["foreground_overlap_violations"] == 0
+
+        r_eg = sched.run_once(temp_c=55.0, force_job="eagle_shadow_distill")
+        assert r_eg is not None
+        assert r_eg.job_name == "eagle_shadow_distill"
+        assert r_eg.status in ("promoted", "rolled_back", "skipped")
+        assert rt_w37.idle_scheduler_telemetry()["foreground_overlap_violations"] == 0
+
+        r_cb = sched.run_once(temp_c=55.0, force_job="cascade_bandit_replay")
+        assert r_cb is not None
+        assert r_cb.job_name == "cascade_bandit_replay"
+        assert r_cb.status in ("promoted", "rolled_back", "skipped")
+        assert rt_w37.idle_scheduler_telemetry()["foreground_overlap_violations"] == 0
+
+        # Verify atomic policy save, tamper-evident ledger integrity, & post-idle 100.0% bit-exact parity!
+        from qwen_learning.idle_gpu_self_distill_scheduler import verify_ledger_integrity
+
+        assert rt_w37._cascade_speculator is not None
+        rt_w37._cascade_speculator.save_policy(tmp_path)
+        assert (tmp_path / "cascade_bandit").is_dir()
+        assert (tmp_path / "idle_optimizer_ledger.json").is_file()
+        l_ver = verify_ledger_integrity(tmp_path)
+        assert l_ver["ok"] is True
+
+        res_w37_post = rt_w37.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, eos_token_ids=(), seed=2026)
+        assert res_w37_post.token_ids == res_off.token_ids
+    finally:
+        rt_off.unload()
+        rt_w37.unload()
+
+

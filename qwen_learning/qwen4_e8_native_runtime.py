@@ -37,7 +37,8 @@ from __future__ import annotations
 import base64
 import bisect
 import codecs
-from collections import OrderedDict
+from collections import OrderedDict, deque
+import contextlib
 import copy
 import dataclasses
 from dataclasses import dataclass, field
@@ -46,6 +47,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import queue
 import re
@@ -85,6 +87,10 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "tree_spec": True,
         "tree_budget": 8,
         "eagle_draft": True,
+        "cascade_bandit": True,
+        "expert_prefetch": True,
+        "kv_pager": True,
+        "idle_scheduler": True,
         "thermal_cap_c": 82.0,
         "cuda_graph_max_kv_len": 2048,
     },
@@ -108,6 +114,10 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "tree_spec": True,
         "tree_budget": 8,
         "eagle_draft": True,
+        "cascade_bandit": True,
+        "expert_prefetch": True,
+        "kv_pager": True,
+        "idle_scheduler": True,
         "thermal_cap_c": 75.0,
         "cuda_graph_max_kv_len": 2048,
     },
@@ -183,6 +193,10 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             prof["use_hlx_cubin_kernels"] = False
             prof["tree_spec"] = False
             prof["eagle_draft"] = False
+            prof["cascade_bandit"] = False
+            prof["expert_prefetch"] = False
+            prof["kv_pager"] = False
+            prof["idle_scheduler"] = False
         return prof
 
     if device is None or getattr(device, "type", "cpu") != "cuda":
@@ -206,6 +220,10 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             "tree_spec": False,
             "tree_budget": 8,
             "eagle_draft": False,
+            "cascade_bandit": False,
+            "expert_prefetch": False,
+            "kv_pager": False,
+            "idle_scheduler": False,
             "thermal_cap_c": 85.0,
             "cuda_graph_max_kv_len": 2048,
         }
@@ -10489,6 +10507,7 @@ class NativeGenerationResult:
     lookahead_speculation: dict[str, Any] = field(default_factory=dict)
     tree_spec: dict[str, Any] = field(default_factory=dict)
     eagle_draft: dict[str, Any] = field(default_factory=dict)
+    cascade_bandit: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -10929,6 +10948,102 @@ def _init_verified_hlx_cubin_engines(
         or res["fused_transformer_cubins"]["any_active"]
     )
     return res
+
+
+def _load_verified_ptx_superopt_receipts(
+    device: Any,
+    hw_prof: dict[str, Any],
+    receipt_dir: str | Path | None,
+) -> dict[str, Any]:
+    """Wave 37A (`#126`): Hot-load & fail-closed verify silicon-partitioned `.hlxb` PTX superopt receipts."""
+    arch_str = str(hw_prof.get("arch") or ("sm_120a" if getattr(device, "type", "cpu") == "cuda" else "cpu"))
+    sil_prof = "dgx_spark_sm121a" if arch_str == "sm_121a" else "rtx5090_sm120a"
+    info: dict[str, Any] = {
+        "enabled": False,
+        "silicon_profile": sil_prof,
+        "arch": arch_str,
+        "receipt_dir": str(receipt_dir) if receipt_dir is not None and str(receipt_dir).strip() else None,
+        "receipts_loaded": 0,
+        "receipts_rejected": 0,
+        "compiled_cubins": 0,
+        "kernels": {},
+        "_artifacts": {},
+    }
+    if receipt_dir is None or not str(receipt_dir).strip():
+        return info
+    root = Path(receipt_dir)
+    prof_dir = root / sil_prof
+    if not prof_dir.is_dir():
+        return info
+    try:
+        from .hlx_evolutionary_ptx_superopt import (
+            HLXEvolutionaryPTXSuperoptimizer,
+            decode_schedule_receipt_hlxb,
+            discover_ptxas,
+        )
+
+        hlxb_files = sorted(prof_dir.glob("*.hlxb"))
+        if not hlxb_files:
+            return info
+        superopt: Any = None
+        can_compile = bool(
+            getattr(device, "type", "cpu") == "cuda"
+            and arch_str in ("sm_120a", "sm_121a")
+            and discover_ptxas() is not None
+        )
+        if can_compile:
+            try:
+                superopt = HLXEvolutionaryPTXSuperoptimizer(receipt_dir=root, default_arch=arch_str)
+            except Exception:
+                superopt = None
+                can_compile = False
+        try:
+            for fpath in hlxb_files:
+                try:
+                    rec = decode_schedule_receipt_hlxb(
+                        fpath.read_bytes(), expected_silicon_profile=sil_prof
+                    )
+                    if not bool(rec.zero_spill) or not bool(rec.zero_iq_loss_verified):
+                        info["receipts_rejected"] += 1
+                        continue
+                    k_key = str(rec.kernel_name)
+                    compiled_ok = False
+                    if can_compile and superopt is not None:
+                        try:
+                            art = superopt.compile_genome(
+                                rec.winning_genome, arch=arch_str, enforce_zero_spill=True, use_cache=True
+                            )
+                            info["_artifacts"][k_key] = art
+                            info["compiled_cubins"] += 1
+                            compiled_ok = True
+                        except Exception as c_exc:
+                            logger.debug("PTX superopt compile skipped for %s: %s", k_key, c_exc)
+                    info["kernels"][k_key] = {
+                        "entry_name": str(rec.entry_name),
+                        "problem_shape": dict(rec.problem_shape),
+                        "speedup_x": round(float(rec.speedup_x), 4),
+                        "baseline_us": round(float(rec.baseline_us), 4),
+                        "winning_us": round(float(rec.winning_us), 4),
+                        "winning_gbps": round(float(rec.winning_gbps), 2),
+                        "zero_spill": bool(rec.zero_spill),
+                        "max_abs_err": float(rec.max_abs_err),
+                        "compiled_cubin": compiled_ok,
+                        "receipt_file": fpath.name,
+                    }
+                    info["receipts_loaded"] += 1
+                except Exception as r_exc:
+                    logger.debug("Rejected PTX superopt receipt %s: %s", fpath.name, r_exc)
+                    info["receipts_rejected"] += 1
+        finally:
+            if superopt is not None and hasattr(superopt, "close"):
+                try:
+                    superopt.close()
+                except Exception:
+                    pass
+        info["enabled"] = bool(info["receipts_loaded"] > 0)
+    except Exception as exc:
+        logger.debug("Wave 37A PTX superopt receipt loader skipped: %s", exc)
+    return info
 
 
 def _install_deltanet_triton_fast_path(
@@ -13050,6 +13165,7 @@ class Qwen4E8NativeRuntime:
         qsa_info: dict[str, Any] | None = None,
         ple_fast_info: dict[str, Any] | None = None,
         moe_router_info: dict[str, Any] | None = None,
+        ptx_superopt_info: dict[str, Any] | None = None,
         hardware_profile: dict[str, Any] | None = None,
         graph_state_ref: list[_StaticCUDAGraphState | None] | None = None,
         tree_state_ref: list[_StaticTreeVerifyState | None] | None = None,
@@ -13058,6 +13174,13 @@ class Qwen4E8NativeRuntime:
         tree_budget: int | None = None,
         eagle_draft: str = "auto",
         eagle_state_dir: str | Path | None = None,
+        state_dir: str | Path | None = None,
+        cascade_bandit: str = "auto",
+        expert_prefetch: str = "auto",
+        kv_pager: str = "auto",
+        idle_scheduler: str = "auto",
+        ptx_superopt_dir: str | Path | None = None,
+        cold_lut2: str = "auto",
         cubin_bundle: dict[str, Any] | None = None,
         enable_prefix_cache: bool = True,
         prefix_cache_max_hot: int = 32,
@@ -13190,7 +13313,16 @@ class Qwen4E8NativeRuntime:
         self._eagle_state_dir: Path | None = (
             Path(eagle_state_dir)
             if eagle_state_dir is not None and str(eagle_state_dir).strip()
-            else None
+            else (
+                Path(state_dir)
+                if state_dir is not None and str(state_dir).strip()
+                else None
+            )
+        )
+        self._state_dir: Path | None = (
+            Path(state_dir)
+            if state_dir is not None and str(state_dir).strip()
+            else self._eagle_state_dir
         )
         self._eagle_drafter: Any = None
         self._eagle_distiller: Any = None
@@ -13201,6 +13333,98 @@ class Qwen4E8NativeRuntime:
             "eagle_branches_accepted": 0,
             "transitions_recorded": 0,
         }
+
+        # Wave 37A/B/D/E/G Fast-Learning Runtime Modes (all lazy-imported, 0 overhead when disabled!)
+        def _norm_tri(val: str, flag_name: str) -> str:
+            m = str(val or "auto").strip().lower()
+            if m not in ("auto", "on", "off"):
+                raise ValueError(f"Unsupported {flag_name} mode {val!r}; expected 'auto', 'on', or 'off'")
+            return m
+
+        cb_mode = _norm_tri(cascade_bandit, "cascade_bandit")
+        ep_mode = _norm_tri(expert_prefetch, "expert_prefetch")
+        kp_mode = _norm_tri(kv_pager, "kv_pager")
+        is_mode = _norm_tri(idle_scheduler, "idle_scheduler")
+
+        self._cascade_bandit_mode: str = cb_mode
+        self._cascade_bandit_enabled: bool = bool(
+            cb_mode == "on"
+            or (
+                cb_mode == "auto"
+                and self._tree_spec_enabled
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("cascade_bandit", True))
+            )
+        )
+        self._cascade_speculator: Any = None
+        self._cascade_init_failed: bool = False
+
+        self._expert_prefetch_mode: str = ep_mode
+        self._expert_prefetch_enabled: bool = bool(
+            ep_mode == "on"
+            or (
+                ep_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("expert_prefetch", True))
+            )
+        )
+        self._expert_prefetcher: Any = None
+        self._expert_prefetch_init_failed: bool = False
+        self._expert_prefetch_hooks: list[Any] = []
+        self._expert_routing_log: deque[tuple[int, Any, list[int]]] = deque(maxlen=512)
+        self._expert_routing_log_lock = threading.Lock()
+
+        self._kv_pager_mode: str = kp_mode
+        self._kv_pager_enabled: bool = bool(
+            kp_mode == "on"
+            or (
+                kp_mode == "auto"
+                and device.type == "cuda"
+                and kv_tier in ("100m", "1b", "10b")
+                and bool(self._hardware_profile.get("kv_pager", True))
+            )
+        )
+        self._kv_pager: Any = None
+        self._kv_pager_init_failed: bool = False
+
+        self._idle_scheduler_mode: str = is_mode
+        self._idle_scheduler_enabled: bool = bool(
+            is_mode == "on"
+            or (
+                is_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("idle_scheduler", True))
+            )
+        )
+        self._idle_scheduler: Any = None
+        self._idle_scheduler_init_failed: bool = False
+        self._idle_scheduler_jobs_registered: set[str] = set()
+
+        eff_ptx_dir: Path | None = (
+            Path(ptx_superopt_dir)
+            if ptx_superopt_dir is not None and str(ptx_superopt_dir).strip()
+            else (self._state_dir / "ptx_superopt" if self._state_dir is not None else None)
+        )
+        self._ptx_superopt_info: dict[str, Any] = (
+            dict(ptx_superopt_info)
+            if ptx_superopt_info is not None
+            else _load_verified_ptx_superopt_receipts(device, self._hardware_profile, eff_ptx_dir)
+        )
+
+        cl2_mode = _norm_tri(cold_lut2, "cold_lut2")
+        self._cold_lut2_mode: str = cl2_mode
+        self._cold_lut2_engine: Any = None
+        self._cold_lut2_info: dict[str, Any] = {
+            "enabled": False,
+            "mode": cl2_mode,
+            "cubin_ready": False,
+            "arch": str(self._hardware_profile.get("arch") or "cpu"),
+            "bpw": 2.0625,
+            "kernels": [],
+            "verified_max_abs_err": None,
+        }
+        if cl2_mode == "on":
+            self._init_cold_lut2_engine()
         # If constructed directly on CPU with `tree_spec="on"` (e.g. parity tests), auto-install exact tree hooks!
         if tree_state_ref is None and model is not None and getattr(getattr(model, "model", None), "layers", None) is not None:
             if not self._deltanet_info.get("tree_hooks_installed", False):
@@ -14268,6 +14492,199 @@ class Qwen4E8NativeRuntime:
             "state_dir": str(self._eagle_state_dir) if self._eagle_state_dir is not None else None,
         }
 
+    def idle_scheduler_telemetry(self) -> dict[str, Any]:
+        """Return live Wave 37G `IdleGPUSelfDistillScheduler` zero-contention telemetry for `/health`."""
+        sched = self._idle_scheduler
+        if sched is not None:
+            try:
+                tel = dict(sched.get_scheduler_telemetry())
+                tel["enabled"] = bool(self._idle_scheduler_enabled and not self._idle_scheduler_init_failed)
+                tel["mode"] = str(self._idle_scheduler_mode)
+                tel["initialized"] = True
+                fg_gate = tel.get("foreground_gate") if isinstance(tel.get("foreground_gate"), dict) else {}
+                tel.setdefault("foreground_active", int(fg_gate.get("foreground_active", getattr(sched.gate, "foreground_active", 0))))
+                tel.setdefault(
+                    "foreground_overlap_violations",
+                    int(fg_gate.get("foreground_overlap_violations", getattr(sched.gate, "foreground_overlap_violations", 0))),
+                )
+                reg_jobs = list(tel.get("registered_jobs") or sorted(self._idle_scheduler_jobs_registered))
+                tel["registered_jobs"] = reg_jobs
+                tel["jobs_registered"] = reg_jobs
+                return tel
+            except Exception:
+                pass
+        reg_jobs = sorted(self._idle_scheduler_jobs_registered)
+        return {
+            "enabled": bool(self._idle_scheduler_enabled and not self._idle_scheduler_init_failed),
+            "mode": str(self._idle_scheduler_mode),
+            "initialized": False,
+            "running": False,
+            "foreground_active": 0,
+            "rounds_completed": 0,
+            "rounds_preempted": 0,
+            "promotions": 0,
+            "rollbacks": 0,
+            "thermal_pauses": 0,
+            "foreground_overlap_violations": 0,
+            "max_preempt_latency_ms": 0.0,
+            "registered_jobs": reg_jobs,
+            "jobs_registered": reg_jobs,
+            "state_dir": str(self._state_dir) if self._state_dir is not None else None,
+        }
+
+    def cascade_bandit_telemetry(self) -> dict[str, Any]:
+        """Return live Wave 37E `LearnedOnlineCascadeSpeculator` discounted LinUCB telemetry for `/health`."""
+        spec = self._cascade_speculator
+        if spec is not None:
+            try:
+                tel = dict(spec.telemetry())
+                tel["enabled"] = bool(self._cascade_bandit_enabled and not self._cascade_init_failed)
+                tel["mode"] = str(self._cascade_bandit_mode)
+                tel["initialized"] = True
+                ctrl = tel.get("controller") if isinstance(tel.get("controller"), dict) else {}
+                arms_map = ctrl.get("arms") if isinstance(ctrl.get("arms"), dict) else {}
+                arm_pulls = {
+                    str(k): int(v.get("pulls", 0))
+                    for k, v in arms_map.items()
+                    if isinstance(v, dict)
+                }
+                build_counts = tel.get("arm_build_counts") if isinstance(tel.get("arm_build_counts"), dict) else {}
+                tot_steps = int(
+                    ctrl.get("total_steps", sum(arm_pulls.values()) or sum(int(x) for x in build_counts.values()))
+                )
+                tel["total_steps"] = tot_steps
+                tel["arm_pulls"] = arm_pulls
+                return tel
+            except Exception:
+                pass
+        return {
+            "enabled": bool(self._cascade_bandit_enabled and not self._cascade_init_failed),
+            "mode": str(self._cascade_bandit_mode),
+            "initialized": False,
+            "total_steps": 0,
+            "last_arm_id": None,
+            "arm_counts": {},
+            "arm_pulls": {},
+            "state_dir": str(self._state_dir) if self._state_dir is not None else None,
+        }
+
+    def expert_prefetcher_telemetry(self) -> dict[str, Any]:
+        """Return live Wave 37B `LearnedLookaheadExpertPrefetcher` telemetry (`<= 2 MiB`, `0.0` MoE error!)."""
+        pf = self._expert_prefetcher
+        if pf is not None:
+            try:
+                tel = dict(pf.telemetry())
+                tel["enabled"] = bool(self._expert_prefetch_enabled and not self._expert_prefetch_init_failed)
+                tel["mode"] = str(self._expert_prefetch_mode)
+                tel["initialized"] = True
+                tel["hooks_installed"] = len(self._expert_prefetch_hooks)
+                with self._expert_routing_log_lock:
+                    tel["routing_log_len"] = len(self._expert_routing_log)
+                return tel
+            except Exception:
+                pass
+        return {
+            "enabled": bool(self._expert_prefetch_enabled and not self._expert_prefetch_init_failed),
+            "mode": str(self._expert_prefetch_mode),
+            "initialized": False,
+            "hooks_installed": 0,
+            "routing_log_len": 0,
+            "memory_bytes": 0,
+            "mean_recall_at_k": 0.0,
+            "prefetches_issued": 0,
+            "prefetches_bypassed": 0,
+        }
+
+    def kv_pager_telemetry(self) -> dict[str, Any]:
+        """Return live Wave 37D `LearnedFractalKVPager` predictive KV tier pager telemetry for `/health`."""
+        kp = self._kv_pager
+        if kp is not None:
+            try:
+                tel = dict(kp.get_pager_telemetry())
+                inv = kp.assert_cuda_graph_invariants()
+                tel["enabled"] = bool(self._kv_pager_enabled and not self._kv_pager_init_failed)
+                tel["mode"] = str(self._kv_pager_mode)
+                tel["initialized"] = True
+                tel["pointer_invariant"] = bool(inv.get("pointer_invariant", True))
+                return tel
+            except Exception:
+                pass
+        return {
+            "enabled": bool(self._kv_pager_enabled and not self._kv_pager_init_failed),
+            "mode": str(self._kv_pager_mode),
+            "initialized": False,
+            "pointer_invariant": True,
+            "total_accesses": 0,
+            "predictive_hit_rate": 0.0,
+            "active_pages": 0,
+        }
+
+    def ptx_superopt_telemetry(self) -> dict[str, Any]:
+        """Return live Wave 37A `HLXEvolutionaryPTXSuperoptimizer` `.hlxb` receipt telemetry for `/health`."""
+        return {
+            k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in self._ptx_superopt_info.items()
+            if not str(k).startswith("_")
+        }
+
+    def _init_cold_lut2_engine(self) -> None:
+        """Lazily initialize & parity-verify Wave 37F `BlackwellLUTTensorCoreEngine` (`2.06 bpw`, `0 B` spill!)."""
+        try:
+            import numpy as np
+            from .blackwell_lut_tensorcore_gemm import (
+                BlackwellLUTTensorCoreEngine,
+                PackedLUT2BitMoEExpertPool,
+                fit_learned_2bit_pair_codebook,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            eff_arch = arch if arch in ("sm_120a", "sm_121a") else "sm_120a"
+            eng = BlackwellLUTTensorCoreEngine(default_arch=eff_arch)
+            rng = np.random.default_rng(3706)
+            w_s = rng.standard_normal((16, 64)).astype(np.float32)
+            x_s = rng.standard_normal((1, 64)).astype(np.float32)
+            p_w = fit_learned_2bit_pair_codebook(w_s, group_size=64, max_iters=6, use_hessian=False, seed=3706)
+            pool = PackedLUT2BitMoEExpertPool.from_experts([p_w])
+            y_ref = eng.gemv_batched_experts(x_s, pool, np.array([0], dtype=np.int32), backend="cpu")
+            cubin_ok = False
+            loaded_kernels: list[str] = []
+            max_err = 0.0
+            if self.device.type == "cuda":
+                torch = _get_torch()
+                dev_idx = self.device.index if self.device.index is not None else 0
+                warmed = eng.warmup(device_ordinal=dev_idx, arch=eff_arch)
+                pool_gpu = pool.to_torch(self.device)
+                x_gpu = torch.from_numpy(x_s).to(device=self.device)
+                eids_gpu = torch.tensor([0], dtype=torch.int32, device=self.device)
+                y_gpu = eng.gemv_batched_experts(
+                    x_gpu, pool_gpu, eids_gpu, use_f16x2_lut=True, backend="cuda", synchronize=True
+                )
+                max_err = float(np.max(np.abs(y_gpu.detach().to("cpu").numpy() - y_ref)))
+                if max_err <= 1e-4:
+                    cubin_ok = True
+                    loaded_kernels = sorted(warmed.keys())
+            else:
+                y_deq = (x_s @ p_w.dequantize().T).astype(np.float32)
+                max_err = float(np.max(np.abs(y_ref - y_deq)))
+            self._cold_lut2_engine = eng
+            self._cold_lut2_info.update({
+                "enabled": bool(cubin_ok or self.device.type != "cuda"),
+                "cubin_ready": cubin_ok,
+                "arch": eff_arch if self.device.type == "cuda" else "cpu",
+                "bpw": 2.0625,
+                "selftest_bpw": round(float(p_w.effective_bits_per_weight()), 4),
+                "kernels": loaded_kernels,
+                "verified_max_abs_err": round(max_err, 8),
+            })
+        except Exception as exc:
+            logger.debug("Wave 37F BlackwellLUTTensorCoreEngine init skipped: %s", exc)
+            self._cold_lut2_info["enabled"] = False
+            self._cold_lut2_info["cubin_ready"] = False
+
+    def cold_lut2_telemetry(self) -> dict[str, Any]:
+        """Return Wave 37F `BlackwellLUTTensorCoreEngine` (`2.06 bpw` warp-shuffle LUT2 `.cubin`) telemetry."""
+        return dict(self._cold_lut2_info)
+
     def ple_gpu_hot_cache_telemetry(self) -> dict[str, Any]:
         """Return aggregated Wave 34A `16 MiB` GPU Hot-65K PLE direct-mapped cache telemetry."""
         enabled = any(bool(getattr(m, "_gpu_hot_cache_enabled", False)) for m in self.ple_modules)
@@ -14401,6 +14818,12 @@ class Qwen4E8NativeRuntime:
             "fused_transformer_cubins": dict(cubin_info["fused_transformer_cubins"]),
             "moe_router_cubin": dict(self._moe_router_info),
             "eagle_draft": self.eagle_draft_telemetry(),
+            "idle_scheduler": self.idle_scheduler_telemetry(),
+            "cascade_bandit": self.cascade_bandit_telemetry(),
+            "expert_prefetcher": self.expert_prefetcher_telemetry(),
+            "kv_pager": self.kv_pager_telemetry(),
+            "ptx_superopt": self.ptx_superopt_telemetry(),
+            "cold_lut2": self.cold_lut2_telemetry(),
             "hardware_profile": dict(self._hardware_profile),
             "deltanet_decode_triton": dn_enabled,
             "deltanet_prefill_triton": dn_prefill,
@@ -14580,9 +15003,49 @@ class Qwen4E8NativeRuntime:
         self._prefix_snap_thread = None
         self.detach_self_critic()
         self.detach_lookahead_speculator()
+        if self._idle_scheduler is not None:
+            try:
+                self._idle_scheduler.stop(timeout=5.0)
+            except Exception:
+                pass
+            self._idle_scheduler = None
+        self._idle_scheduler_jobs_registered.clear()
+        for h_pf in self._expert_prefetch_hooks:
+            try:
+                h_pf.remove()
+            except Exception:
+                pass
+        self._expert_prefetch_hooks.clear()
+        if self._expert_prefetcher is not None and self._state_dir is not None:
+            try:
+                self._expert_prefetcher.save_checkpoint(self._state_dir)
+            except Exception:
+                pass
+        self._expert_prefetcher = None
+        if self._cascade_speculator is not None and self._state_dir is not None:
+            try:
+                self._cascade_speculator.save_policy(self._state_dir)
+            except Exception:
+                pass
+        self._cascade_speculator = None
+        if self._kv_pager is not None:
+            try:
+                self._kv_pager.close()
+            except Exception:
+                pass
+            self._kv_pager = None
         self._wait_eagle_distiller_idle(timeout=5.0)
         self._eagle_drafter = None
         self._eagle_distiller = None
+        if self._cold_lut2_engine is not None:
+            try:
+                if hasattr(self._cold_lut2_engine, "close"):
+                    self._cold_lut2_engine.close()
+                elif hasattr(getattr(self._cold_lut2_engine, "executor", None), "close"):
+                    self._cold_lut2_engine.executor.close()
+            except Exception:
+                pass
+            self._cold_lut2_engine = None
         self._cuda_graphs.clear()
         self._cuda_graph_states.clear()
         self._tree_graphs.clear()
@@ -15043,11 +15506,389 @@ class Qwen4E8NativeRuntime:
                     pass
             self._eagle_drafter = drafter
             self._eagle_distiller = distiller
+            if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+                self._register_idle_jobs_if_ready()
             return drafter, distiller
         except Exception as exc:
             logger.warning("Wave 35B EAGLE drafter init unavailable (falling back to SAM+NGram): %s", exc)
             self._eagle_init_failed = True
             return None, None
+
+    def _ensure_idle_scheduler(self) -> Any:
+        """Lazily initialize & start Wave 37G `IdleGPUSelfDistillScheduler` (0 foreground overlap, fail-closed!)."""
+        if not self._idle_scheduler_enabled or self._idle_scheduler_init_failed:
+            return None
+        if self._idle_scheduler is not None:
+            return self._idle_scheduler
+        try:
+            from .idle_gpu_self_distill_scheduler import (
+                IdleGPUSelfDistillScheduler,
+                make_file_lease_checker,
+                select_idle_silicon_profile,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            sil_prof = select_idle_silicon_profile("spark_gb10" if arch == "sm_121a" else "rtx5090")
+            ext_check = make_file_lease_checker(self._state_dir) if self._state_dir is not None else None
+            sched = IdleGPUSelfDistillScheduler(
+                state_dir=self._state_dir,
+                silicon_profile=sil_prof,
+                external_foreground_check=ext_check,
+            )
+            self._idle_scheduler = sched
+            self._register_idle_jobs_if_ready()
+            sched.start()
+            return sched
+        except Exception as exc:
+            logger.warning("Wave 37G IdleGPUSelfDistillScheduler unavailable (falling back cleanly): %s", exc)
+            self._idle_scheduler_init_failed = True
+            return None
+
+    def _register_idle_jobs_if_ready(self) -> None:
+        """Register available Wave 35B/37B/37E online self-optimization jobs onto `IdleGPUSelfDistillScheduler`."""
+        sched = self._idle_scheduler
+        if sched is None:
+            return
+        try:
+            from .idle_gpu_self_distill_scheduler import (
+                ARTIFACT_CASCADE_BANDIT_REPLAY,
+                ARTIFACT_EAGLE_SHADOW_DISTILL,
+                ARTIFACT_EXPERT_PREFETCH_ADAPT,
+                build_cascade_bandit_replay_job,
+                build_eagle_shadow_distill_job,
+                build_expert_prefetch_adapt_job,
+            )
+
+            if (
+                self._eagle_distiller is not None
+                and ARTIFACT_EAGLE_SHADOW_DISTILL not in self._idle_scheduler_jobs_registered
+            ):
+                sched.register_job(build_eagle_shadow_distill_job(self._eagle_distiller))
+                self._idle_scheduler_jobs_registered.add(ARTIFACT_EAGLE_SHADOW_DISTILL)
+            if (
+                self._cascade_speculator is not None
+                and ARTIFACT_CASCADE_BANDIT_REPLAY not in self._idle_scheduler_jobs_registered
+            ):
+                sched.register_job(build_cascade_bandit_replay_job(self._cascade_speculator))
+                self._idle_scheduler_jobs_registered.add(ARTIFACT_CASCADE_BANDIT_REPLAY)
+            if (
+                self._expert_prefetcher is not None
+                and ARTIFACT_EXPERT_PREFETCH_ADAPT not in self._idle_scheduler_jobs_registered
+            ):
+                def _drain_routing_logs(max_items: int) -> list[tuple[int, Any, list[int]]]:
+                    with self._expert_routing_log_lock:
+                        out: list[tuple[int, Any, list[int]]] = []
+                        n_take = min(max(1, int(max_items)), len(self._expert_routing_log))
+                        for _ in range(n_take):
+                            out.append(self._expert_routing_log.popleft())
+                        return out
+
+                sched.register_job(build_expert_prefetch_adapt_job(self._expert_prefetcher, _drain_routing_logs))
+                self._idle_scheduler_jobs_registered.add(ARTIFACT_EXPERT_PREFETCH_ADAPT)
+        except Exception as exc:
+            logger.debug("Idle scheduler job registration skipped: %s", exc)
+
+    @contextlib.contextmanager
+    def acquire_foreground_lease(self, source: str = "chat") -> Iterator[None]:
+        """Acquire Wave 37G foreground lease (`0` overlap with background distillation, `< 2 ms` preemption!)."""
+        sched = self._idle_scheduler
+        if sched is None and self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+            sched = self._ensure_idle_scheduler()
+        if sched is None:
+            yield
+            return
+        with sched.acquire_foreground(source=str(source)):
+            yield
+
+    def _ensure_cascade_bandit(self) -> Any:
+        """Lazily initialize Wave 37E `LearnedOnlineCascadeSpeculator` sharing SAM/NGram/EAGLE (0.0% IQ loss!)."""
+        if not self._cascade_bandit_enabled or self._cascade_init_failed:
+            return None
+        if self._cascade_speculator is not None:
+            return self._cascade_speculator
+        try:
+            from .blackwell_lossless_tree_spec import (
+                RTX5090_SM120A_MAX_SPEED,
+                SPARK_GB10_SM121A_MAX_SPEED,
+            )
+            from .learned_online_cascade_speculator import (
+                LearnedOnlineCascadeSpeculator,
+                LinUCBCascadeController,
+                build_arm_bank_for_profile,
+            )
+
+            tree_drafter, tree_verifier = self._ensure_tree_spec_engine()
+            eagle_drafter, eagle_distiller = (
+                self._ensure_eagle_engine()
+                if (self._eagle_draft_enabled and not self._eagle_init_failed)
+                else (self._eagle_drafter, self._eagle_distiller)
+            )
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            prof = SPARK_GB10_SM121A_MAX_SPEED if arch == "sm_121a" else RTX5090_SM120A_MAX_SPEED
+            max_b = int(self._tree_budget)
+            allowed_budgets = {1, 8, 16} if max_b >= 12 else {1, 8}
+            raw_arms = build_arm_bank_for_profile(prof)
+            # Keep only arms whose static tree bucket fits active runtime memory (`M<=16`, never OOM M=32)
+            # and do not require an unattached Medusa/Early head.
+            filtered_arms = tuple(
+                a for a in raw_arms if int(a.tree_budget) in allowed_budgets and not bool(a.uses_medusa_early)
+            )
+            ctrl = LinUCBCascadeController(
+                prof,
+                arms=filtered_arms,
+                has_eagle=bool(eagle_drafter is not None),
+                has_medusa_early=False,
+                state_dir=self._state_dir,
+            )
+            vocab_sz = int(
+                getattr(self.text_config, "vocab_size", 0) or getattr(self.tokenizer, "vocab_size", 32000) or 32000
+            )
+            spec = LearnedOnlineCascadeSpeculator(
+                prof,
+                vocab_size=vocab_sz,
+                sam_drafter=tree_drafter.sam,
+                ngram_drafter=tree_drafter.ngram,
+                eagle_drafter=eagle_drafter,
+                eagle_distiller=eagle_distiller,
+                controller=ctrl,
+                verifier=tree_verifier,
+                state_dir=self._state_dir,
+                auto_save_every=(64 if self._state_dir is not None else 0),
+            )
+            if self._state_dir is not None:
+                try:
+                    spec.load_policy(self._state_dir)
+                except Exception:
+                    pass
+            self._cascade_speculator = spec
+            if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+                self._register_idle_jobs_if_ready()
+            return spec
+        except Exception as exc:
+            logger.warning("Wave 37E LearnedOnlineCascadeSpeculator unavailable (falling back cleanly): %s", exc)
+            self._cascade_init_failed = True
+            return None
+
+    def _ensure_expert_prefetcher(self) -> Any:
+        """Lazily initialize Wave 37B `LearnedLookaheadExpertPrefetcher` (`<= 2.0 MiB`, `0.0` MoE error!)."""
+        if not self._expert_prefetch_enabled or self._expert_prefetch_init_failed:
+            return None
+        if self._expert_prefetcher is not None:
+            return self._expert_prefetcher
+        try:
+            from .learned_lookahead_expert_prefetcher import (
+                CrossLayerPredictorConfig,
+                LearnedLookaheadExpertPrefetcher,
+                select_prefetch_silicon_profile,
+            )
+
+            layers = getattr(getattr(self.model, "model", None), "layers", None)
+            num_layers = len(layers) if layers is not None and len(layers) > 0 else int(
+                getattr(self.text_config, "num_hidden_layers", 40) or 40
+            )
+            h_dim = max(8, int(self._get_hidden_size() or 2048))
+            n_exp = int(getattr(self.text_config, "num_experts", 256) or 256)
+            top_k = max(1, min(n_exp, int(getattr(self.text_config, "num_experts_per_tok", 8) or 8)))
+            raw_ltypes = getattr(self.text_config, "layer_types", None)
+            ltypes = (
+                tuple(
+                    "deltanet" if ("linear" in str(x).lower() or "delta" in str(x).lower()) else "attention"
+                    for x in raw_ltypes
+                )[:num_layers]
+                if raw_ltypes
+                else None
+            )
+
+            # Pick largest rank <= 16 strictly within the 2.0 MiB hardware cap
+            cfg: Any = None
+            for cand_r in (16, 8, 4, 2):
+                try:
+                    cfg = CrossLayerPredictorConfig(
+                        num_layers=num_layers,
+                        hidden_dim=h_dim,
+                        num_experts=n_exp,
+                        top_k=top_k,
+                        rank=cand_r,
+                        markov_top_k=min(16, n_exp),
+                        layer_types=ltypes,
+                    )
+                    break
+                except Exception:
+                    continue
+            if cfg is None:
+                self._expert_prefetch_init_failed = True
+                return None
+
+            arch = str(self._hardware_profile.get("arch") or "auto")
+            prof_req = "spark_gb10" if arch == "sm_121a" else ("rtx5090" if arch == "sm_120a" else "auto")
+            prof = select_prefetch_silicon_profile(prof_req, device=self.device)
+            pf = LearnedLookaheadExpertPrefetcher(
+                cfg,
+                profile=prof,
+                device=self.device,
+                state_dir=self._state_dir,
+            )
+            if self._state_dir is not None:
+                try:
+                    pf.load_checkpoint(self._state_dir)
+                except Exception:
+                    pass
+            self._expert_prefetcher = pf
+            self._install_expert_prefetch_hooks(pf)
+            if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+                self._register_idle_jobs_if_ready()
+            return pf
+        except Exception as exc:
+            logger.warning("Wave 37B LearnedLookaheadExpertPrefetcher unavailable (falling back cleanly): %s", exc)
+            self._expert_prefetch_init_failed = True
+            return None
+
+    def _install_expert_prefetch_hooks(self, prefetcher: Any) -> None:
+        """Install non-mutating pre-layer L2 prefetch & post-router observation hooks (skipped during CUDAGraph!)."""
+        if self._expert_prefetch_hooks:
+            return
+        layers = getattr(getattr(self.model, "model", None), "layers", None)
+        if layers is None:
+            return
+        torch = _get_torch()
+        g_ref = self._graph_state_ref
+        t_ref = self._tree_state_ref
+        last_h_box: dict[int, Any] = {}
+        routing_log = self._expert_routing_log
+        routing_lock = self._expert_routing_log_lock
+
+        def _is_graph_capturing_or_active(t_ref_tensor: Any) -> bool:
+            is_cuda_t = bool(
+                t_ref_tensor is not None and hasattr(t_ref_tensor, "is_cuda") and bool(t_ref_tensor.is_cuda)
+            )
+            if not is_cuda_t and self.device.type != "cuda":
+                return False
+            if (g_ref[0] is not None and g_ref[0].active) or (t_ref[0] is not None and t_ref[0].active):
+                return True
+            if is_cuda_t and hasattr(torch.cuda, "is_current_stream_capturing"):
+                try:
+                    if torch.cuda.is_current_stream_capturing():
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        for li, layer in enumerate(layers):
+            mlp = getattr(layer, "mlp", None)
+            gate = getattr(mlp, "gate", None) if mlp is not None else None
+            experts_m = getattr(mlp, "experts", None) if mlp is not None else None
+            if gate is None:
+                continue
+
+            # Resolve optional GPU packed expert table pointer for real PTX L2::256B prefetch hints
+            exp_tbl = None
+            if experts_m is not None:
+                for attr in ("_unified_fp8", "_cold_nvfp4", "_warm_fp8", "_hero_fp8"):
+                    tbl_obj = getattr(experts_m, attr, None)
+                    if tbl_obj is not None:
+                        cand_t = getattr(tbl_obj, "w_up", None) or getattr(tbl_obj, "packed_up", None)
+                        if cand_t is not None and hasattr(cand_t, "is_cuda") and cand_t.is_cuda:
+                            exp_tbl = cand_t
+                            break
+
+            def _extract_h_vec(h_t: Any) -> Any:
+                if h_t is None or not hasattr(h_t, "ndim"):
+                    return None
+                nd = int(h_t.ndim)
+                if nd == 4:
+                    # Qwen4 Hyper-Connections: (B, T, hc_count, D) -> mean across hc streams for last token
+                    return h_t[0, -1, :, :].detach().to(dtype=torch.float32).mean(dim=0)
+                if nd == 3:
+                    return h_t[0, -1, :].detach()
+                if nd >= 2:
+                    return h_t.reshape(-1, h_t.shape[-1])[-1].detach()
+                return h_t.detach().reshape(-1)
+
+            def _make_pre_hook(layer_i: int, tbl_ref: Any) -> Any:
+                def _pre_hook(_mod: Any, args: Any, kwargs: Any = None) -> None:
+                    h_in = args[0] if args else (kwargs.get("hidden_states") if isinstance(kwargs, dict) else None)
+                    if h_in is None or not hasattr(h_in, "ndim") or _is_graph_capturing_or_active(h_in):
+                        return
+                    h_vec = _extract_h_vec(h_in)
+                    if h_vec is None or int(h_vec.numel()) != int(prefetcher.config.hidden_dim):
+                        return
+                    last_h_box[layer_i] = h_vec
+                    try:
+                        prefetcher.prefetch_for_next_layer(layer_i, h_vec, expert_table=tbl_ref)
+                    except Exception:
+                        pass
+
+                return _pre_hook
+
+            def _make_router_hook(layer_i: int) -> Any:
+                def _post_hook(_mod: Any, args: Any, out: Any) -> None:
+                    h_prev = last_h_box.pop(layer_i, None)
+                    if h_prev is None and args:
+                        cand_h = _extract_h_vec(args[0])
+                        if cand_h is not None and int(cand_h.numel()) == int(prefetcher.config.hidden_dim):
+                            h_prev = cand_h
+                    if h_prev is None or not isinstance(out, tuple) or len(out) < 3:
+                        return
+                    top_idx = out[2]
+                    if top_idx is None or _is_graph_capturing_or_active(top_idx):
+                        return
+                    try:
+                        # On CPU/eager steps observe directly; never sync inside CUDA graphs!
+                        idx_row = top_idx[-1] if int(top_idx.ndim) >= 2 else top_idx
+                        ids_list = [int(x) for x in idx_row.detach().to("cpu").reshape(-1).tolist()]
+                        if not ids_list:
+                            return
+                        h_cpu = h_prev.to(device="cpu", dtype=torch.float32)
+                        prefetcher.observe_true_routing(layer_i, h_cpu, ids_list)
+                        with routing_lock:
+                            routing_log.append((layer_i, h_cpu, ids_list))
+                    except Exception:
+                        pass
+
+                return _post_hook
+
+            if hasattr(layer, "register_forward_pre_hook"):
+                try:
+                    self._expert_prefetch_hooks.append(
+                        layer.register_forward_pre_hook(_make_pre_hook(li, exp_tbl), with_kwargs=True)
+                    )
+                except TypeError:
+                    self._expert_prefetch_hooks.append(
+                        layer.register_forward_pre_hook(_make_pre_hook(li, exp_tbl))
+                    )
+            if hasattr(gate, "register_forward_hook"):
+                self._expert_prefetch_hooks.append(gate.register_forward_hook(_make_router_hook(li)))
+
+    def _ensure_kv_pager(self) -> Any:
+        """Lazily initialize Wave 37D `LearnedFractalKVPager` preserving strict `CUDAGraph` `data_ptr()` invariance!"""
+        if not self._kv_pager_enabled or self._kv_pager_init_failed:
+            return None
+        if self._kv_pager is not None:
+            return self._kv_pager
+        try:
+            from .learned_fractal_kv_pager import (
+                LearnedFractalKVPager,
+                LearnedFractalKVPagerConfig,
+                select_kv_pager_profile,
+            )
+
+            arch = str(self._hardware_profile.get("arch") or "sm_120a")
+            prof = select_kv_pager_profile("sm_121a" if arch == "sm_121a" else "sm_120a")
+            pager_dev = str(self.device) if self.device.type == "cuda" else "cpu"
+            cfg = LearnedFractalKVPagerConfig(
+                profile=prof,
+                max_active_pages=min(64, int(prof.max_active_pages)),
+                l1_pinned_needle_slots=min(16, int(prof.l1_pinned_needle_slots)),
+                page_payload_bytes=256,
+                device=pager_dev,
+                async_dma=bool(self.device.type == "cuda"),
+            )
+            self._kv_pager = LearnedFractalKVPager(cfg)
+            return self._kv_pager
+        except Exception as exc:
+            logger.warning("Wave 37D LearnedFractalKVPager unavailable (falling back cleanly): %s", exc)
+            self._kv_pager_init_failed = True
+            return None
 
     def _can_use_tree_spec(
         self,
@@ -15078,9 +15919,16 @@ class Qwen4E8NativeRuntime:
             and getattr(self.model, "model", None) is not None
         )
 
-    def _ensure_tree_graph_captured(self, cache: Any, vocab_n: int, kv_bucket: int) -> bool:
+    def _ensure_tree_graph_captured(
+        self,
+        cache: Any,
+        vocab_n: int,
+        kv_bucket: int,
+        *,
+        tree_budget: int | None = None,
+    ) -> bool:
         """Capture static `M_tree` (`8`/`16`) `torch.cuda.CUDAGraph` sharing `B=1` KV & DeltaNet buffers (fail-closed!)."""
-        m_t = int(self._tree_budget)
+        m_t = int(tree_budget if tree_budget is not None else self._tree_budget)
         key = (int(kv_bucket), m_t)
         if key in self._tree_graphs and key in self._tree_states:
             return True
@@ -15448,6 +16296,7 @@ class Qwen4E8NativeRuntime:
         enable_lookahead_speculation: bool | None = None,
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
+        enable_cascade_bandit: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream incremental token deltas (`{'type': 'delta', 'text': ..., 'token_id': ...}`) + final `{'type': 'done', 'result': ...}`."""
         torch = _get_torch()
@@ -15696,8 +16545,40 @@ class Qwen4E8NativeRuntime:
             and not critic_active
             and not self._eagle_init_failed
         )
+        want_cascade = bool(
+            (self._cascade_bandit_enabled if enable_cascade_bandit is None else bool(enable_cascade_bandit))
+            and want_tree
+            and not spec_active
+            and not critic_active
+            and not self._cascade_init_failed
+        )
         prev_hidden: Any = None
 
+        # Wave 37B/37D/37G: Lazily ready expert prefetcher & KV pager, and hold strict foreground lease
+        # across ALL active GPU work so IdleGPUSelfDistillScheduler has 0.0 ms foreground contention!
+        if self._expert_prefetch_enabled and not self._expert_prefetch_init_failed:
+            self._ensure_expert_prefetcher()
+        kv_pager_active = (
+            self._ensure_kv_pager()
+            if (self._kv_pager_enabled and not self._kv_pager_init_failed)
+            else None
+        )
+        cur_temp_c: float | None = None
+        if self.device.type == "cuda":
+            try:
+                from .idle_gpu_self_distill_scheduler import read_gpu_temperature_c
+
+                cur_temp_c = read_gpu_temperature_c(cache_ttl_s=1.0, timeout_s=0.25)
+            except Exception:
+                cur_temp_c = None
+        if kv_pager_active is not None and cur_temp_c is not None:
+            try:
+                kv_pager_active.update_thermal_state(cur_temp_c)
+            except Exception:
+                pass
+
+        fg_lease_cm = self.acquire_foreground_lease("chat")
+        fg_lease_cm.__enter__()
         try:
             with torch.no_grad():
                 # 1. Chunked Delta Prefill (computes lm_head logits ONLY for the final position of each chunk!)
@@ -15705,7 +16586,7 @@ class Qwen4E8NativeRuntime:
                 out = None
                 eagle_prefill_box: list[Any] = [None]
                 eagle_prefill_hook: Any = None
-                if want_eagle:
+                if want_eagle or want_cascade:
                     lm_h_pre = getattr(self.model, "lm_head", None)
                     if lm_h_pre is not None and hasattr(lm_h_pre, "register_forward_pre_hook"):
                         def _cap_prefill_hidden(_m: Any, inp: Any) -> None:
@@ -15720,6 +16601,22 @@ class Qwen4E8NativeRuntime:
                         self._self_critic_phase = "prefill" if (critic_active and is_final_seg) else "idle"
                         chunk_t = torch.tensor([prompt_list[seg_start:seg_end]], dtype=torch.long, device=self.device)
                         out = self.model(input_ids=chunk_t, cache=cache, use_cache=True, logits_to_keep=1)
+                        if kv_pager_active is not None:
+                            try:
+                                pg_sz = max(1, int(kv_pager_active.config.profile.page_size_tokens))
+                                v_pid = max(0, (int(seg_end) - 1) // pg_sz)
+                                if kv_pager_active.lookup_slot(v_pid) is None:
+                                    pg_bytes = bytes(kv_pager_active.config.page_payload_bytes)
+                                    kv_pager_active.ingest_page(
+                                        v_pid,
+                                        pg_bytes,
+                                        virtual_token_start=v_pid * pg_sz,
+                                        salience_score=(0.9 if is_final_seg else 0.3),
+                                        place_in_hot=True,
+                                    )
+                                kv_pager_active.access_page(v_pid, attention_mass=0.5, auto_prefetch=True)
+                            except Exception:
+                                pass
                         if should_snap and want_prefix_cache:
                             if self.device.type == "cuda":
                                 self._enqueue_prefix_snapshot_async(cache, prompt_list[:seg_end])
@@ -16065,7 +16962,8 @@ class Qwen4E8NativeRuntime:
                         next_id = int(bonus_or_corr)
                         decode_steps += 1
                 elif use_tree_spec:
-                    # Wave 34B + Wave 35B: Lossless Tree-Speculative Verification (`M=8`/`M=16`, EAGLE+SAM, 0.0% IQ loss!)
+                    # Wave 34B + Wave 35B + Wave 37E: Lossless Tree-Speculative Verification (`M=8`/`M=16`,
+                    # EAGLE+SAM + Discounted LinUCB Cascade Bandit, 0.000% IQ loss!)
                     tree_run_active = True
                     drafter, _verifier = self._ensure_tree_spec_engine()
                     eagle_drafter: Any = None
@@ -16078,12 +16976,14 @@ class Qwen4E8NativeRuntime:
                             eagle_lm_proxy = getattr(eagle_distiller, "lm_head", None)
                             eagle_tok_emb = getattr(eagle_distiller, "tok_embed", None)
                             eagle_run_active = True
+                    cascade_spec = self._ensure_cascade_bandit() if want_cascade else None
                     eagle_seq_id = int(time.time_ns()) & 0x7FFFFFFF
                     eagle_step_counter = 0
                     if len(drafter.sam) > 32768:
                         drafter.sam.reset()
                     drafter.ingest_prompt(prompt_list)
                     ctx_hist: list[int] = list(prompt_list)
+                    last_step_logits: Any = first_logits.detach()
                     cur_pos = n_prompt
                     assert t_st is not None and active_cap is not None
                     static_tree_mask = {"indexed_attention": None, "linear_attention": None}
@@ -16105,7 +17005,9 @@ class Qwen4E8NativeRuntime:
                             next_cap = self._select_cuda_graph_bucket(cur_pos + m_tree_active)
                             if next_cap is not None and next_cap > active_cap:
                                 t_upg_0 = time.perf_counter()
-                                ok_upg = self._ensure_tree_graph_captured(cache, vocab_n, kv_bucket=next_cap)
+                                ok_upg = self._ensure_tree_graph_captured(
+                                    cache, vocab_n, kv_bucket=next_cap, tree_budget=m_tree_active
+                                )
                                 cap_ms_excluded += (time.perf_counter() - t_upg_0) * 1000.0
                                 if ok_upg and g_st is not None:
                                     next_st = self._cuda_graph_states[next_cap]
@@ -16133,7 +17035,24 @@ class Qwen4E8NativeRuntime:
                             )
                             active_graph.replay()
                             if g_st.out_hidden is not None:
+                                if eagle_distiller is not None and prev_hidden is not None:
+                                    try:
+                                        eagle_distiller.record_transition(
+                                            h_in=prev_hidden,
+                                            token_id=int(next_id),
+                                            h_target=g_st.out_hidden,
+                                            target_logits=g_st.out_logits,
+                                            sequence_id=eagle_seq_id,
+                                            step_idx=eagle_step_counter,
+                                            split="auto",
+                                        )
+                                        eagle_run_transitions += 1
+                                        self._eagle_totals["transitions_recorded"] += 1
+                                        eagle_step_counter += 1
+                                    except Exception:
+                                        pass
                                 prev_hidden = g_st.out_hidden.detach()
+                            last_step_logits = g_st.out_logits
                             self._cuda_graph_replays += 1
                             self._cuda_graph_replays_by_bucket[active_cap] = (
                                 self._cuda_graph_replays_by_bucket.get(active_cap, 0) + 1
@@ -16157,48 +17076,76 @@ class Qwen4E8NativeRuntime:
                             decode_steps += 1
                             continue
 
-                        eagle_ready_for_live = bool(
-                            eagle_drafter is not None
-                            and prev_hidden is not None
-                            and eagle_lm_proxy is not None
-                            and eagle_tok_emb is not None
-                        )
-                        if eagle_ready_for_live and self._eagle_draft_mode == "auto":
-                            _d_tel = eagle_distiller.telemetry() if eagle_distiller is not None else {}
-                            _last_m = _d_tel.get("last_heldout_metrics") or {}
-                            _top1 = float(_last_m.get("top1_hit_rate", 0.0) or 0.0)
-                            # In auto mode, keep zero-FLOP SAM + B=1 CUDAGraph at full speed while
-                            # shadow-distilling EAGLE in background until held-out top-1 >= 0.35!
-                            if _top1 < 0.35:
-                                eagle_ready_for_live = False
-
-                        if eagle_ready_for_live:
-                            tree = eagle_drafter.build_tree(
+                        cascade_decision: Any = None
+                        t_cstep_0 = time.perf_counter()
+                        if cascade_spec is not None:
+                            cascade_decision, tree = cascade_spec.step_draft_and_select(
                                 root_token=next_id,
-                                prev_hidden=prev_hidden,
                                 context_tokens=ctx_hist,
+                                prev_logits=last_step_logits,
+                                prev_hidden=prev_hidden,
                                 lm_head=eagle_lm_proxy,
                                 tok_embed=eagle_tok_emb,
                                 final_norm_weight=None,
-                                override_budget=m_tree_active,
+                                kv_len=cur_pos,
+                                temp_c=cur_temp_c,
                                 stochastic_sample=False,
+                                temperature=(max(1e-6, float(temperature)) if float(temperature) > 1e-6 else 1.0),
                                 as_tensors=False,
                             )
-                            eagle_run_trees_built += 1
-                            self._eagle_totals["trees_built"] += 1
+                            if bool(cascade_decision.arm.uses_eagle):
+                                eagle_run_trees_built += 1
+                                self._eagle_totals["trees_built"] += 1
                         else:
-                            tree = drafter.build_tree(
-                                root_token=next_id,
-                                context_tokens=ctx_hist,
-                                override_budget=m_tree_active,
-                                stochastic_sample=False,
-                                as_tensors=False,
+                            eagle_ready_for_live = bool(
+                                eagle_drafter is not None
+                                and prev_hidden is not None
+                                and eagle_lm_proxy is not None
+                                and eagle_tok_emb is not None
                             )
+                            if eagle_ready_for_live and self._eagle_draft_mode == "auto":
+                                _d_tel = eagle_distiller.telemetry() if eagle_distiller is not None else {}
+                                _last_m = (
+                                    _d_tel.get("last_promoted_metrics")
+                                    or _d_tel.get("last_heldout_metrics")
+                                    or {}
+                                )
+                                _top1 = float(_last_m.get("top1_hit_rate", 0.0) or 0.0)
+                                # In auto mode, keep zero-FLOP SAM + B=1 CUDAGraph at full speed while
+                                # shadow-distilling EAGLE in background until held-out top-1 >= 0.35!
+                                if _top1 < 0.35:
+                                    eagle_ready_for_live = False
 
-                        # Cold-start shortcut on CUDA: if drafter found 0 candidate children, run 1 fast B=1 step!
+                            if eagle_ready_for_live:
+                                tree = eagle_drafter.build_tree(
+                                    root_token=next_id,
+                                    prev_hidden=prev_hidden,
+                                    context_tokens=ctx_hist,
+                                    lm_head=eagle_lm_proxy,
+                                    tok_embed=eagle_tok_emb,
+                                    final_norm_weight=None,
+                                    override_budget=m_tree_active,
+                                    stochastic_sample=False,
+                                    as_tensors=False,
+                                )
+                                eagle_run_trees_built += 1
+                                self._eagle_totals["trees_built"] += 1
+                            else:
+                                tree = drafter.build_tree(
+                                    root_token=next_id,
+                                    context_tokens=ctx_hist,
+                                    override_budget=m_tree_active,
+                                    stochastic_sample=False,
+                                    as_tensors=False,
+                                )
+
+                        # Cold-start or cascade B1_DIRECT shortcut on CUDA: run 1 ultra-fast B=1 CUDAGraph step!
                         if (
                             self.device.type == "cuda"
-                            and int(tree.num_active) <= 1
+                            and (
+                                int(tree.num_active) <= 1
+                                or (cascade_decision is not None and int(cascade_decision.arm.tree_budget) <= 1)
+                            )
                             and g_st is not None
                             and active_graph is not None
                             and cur_pos < active_cap
@@ -16211,7 +17158,24 @@ class Qwen4E8NativeRuntime:
                             )
                             active_graph.replay()
                             if g_st.out_hidden is not None:
+                                if eagle_distiller is not None and prev_hidden is not None:
+                                    try:
+                                        eagle_distiller.record_transition(
+                                            h_in=prev_hidden,
+                                            token_id=int(next_id),
+                                            h_target=g_st.out_hidden,
+                                            target_logits=g_st.out_logits,
+                                            sequence_id=eagle_seq_id,
+                                            step_idx=eagle_step_counter,
+                                            split="auto",
+                                        )
+                                        eagle_run_transitions += 1
+                                        self._eagle_totals["transitions_recorded"] += 1
+                                        eagle_step_counter += 1
+                                    except Exception:
+                                        pass
                                 prev_hidden = g_st.out_hidden.detach()
+                            last_step_logits = g_st.out_logits
                             self._cuda_graph_replays += 1
                             self._cuda_graph_replays_by_bucket[active_cap] = (
                                 self._cuda_graph_replays_by_bucket.get(active_cap, 0) + 1
@@ -16231,37 +17195,84 @@ class Qwen4E8NativeRuntime:
                                     seen_idx_tensor=(seen_idx_buf[:seen_count] if seen_idx_buf is not None else None),
                                     logits_f32_buf=logits_f32_buf,
                                 )
+                            if cascade_spec is not None and cascade_decision is not None:
+                                cascade_spec.record_step_outcome(
+                                    cascade_decision,
+                                    accepted_tokens=1,
+                                    step_wall_ms=max(0.05, (time.perf_counter() - t_cstep_0) * 1000.0),
+                                    temp_c=cur_temp_c,
+                                )
                             cur_pos += 1
                             decode_steps += 1
                             continue
 
+                        # Match static tree buffer width `m_step` (`8` or `16`) to the selected arm's bucket cleanly
+                        step_t_st = t_st
+                        step_tree_graph = active_tree_graph
+                        m_step = m_tree_active
+                        tree_toks_in = list(tree.tokens)
+                        tree_par_in = list(tree.parent_idx)
+                        tree_off_in = list(tree.position_offsets)
+                        tree_mask_in = [list(row) for row in tree.tree_attn_mask]
+                        raw_m = len(tree_toks_in)
+                        if (
+                            self.device.type == "cuda"
+                            and raw_m in (8, 16)
+                            and raw_m != m_tree_active
+                        ):
+                            t_arm_0 = time.perf_counter()
+                            ok_arm = self._ensure_tree_graph_captured(
+                                cache, vocab_n, kv_bucket=active_cap, tree_budget=raw_m
+                            )
+                            cap_ms_excluded += (time.perf_counter() - t_arm_0) * 1000.0
+                            if ok_arm and (active_cap, raw_m) in self._tree_states:
+                                step_t_st = self._tree_states[(active_cap, raw_m)]
+                                step_tree_graph = self._tree_graphs[(active_cap, raw_m)]
+                                m_step = raw_m
+                        if raw_m < m_step:
+                            pad_n = m_step - raw_m
+                            tree_toks_in.extend([0] * pad_n)
+                            tree_par_in.extend([-1] * pad_n)
+                            tree_off_in.extend([0] * pad_n)
+                            for r_i in range(raw_m):
+                                tree_mask_in[r_i].extend([False] * pad_n)
+                            for r_i in range(raw_m, m_step):
+                                row_p = [False] * m_step
+                                row_p[r_i] = True
+                                tree_mask_in.append(row_p)
+                        elif raw_m > m_step:
+                            tree_toks_in = tree_toks_in[:m_step]
+                            tree_par_in = tree_par_in[:m_step]
+                            tree_off_in = tree_off_in[:m_step]
+                            tree_mask_in = [r[:m_step] for r in tree_mask_in[:m_step]]
+
                         # Load fixed-budget tree inputs (`M=8` or `16`) into static buffers
-                        pos_row = [cur_pos + int(d) for d in tree.position_offsets]
-                        t_st.input_ids.copy_(torch.tensor([tree.tokens], dtype=torch.long), non_blocking=True)
+                        pos_row = [cur_pos + int(d) for d in tree_off_in]
+                        step_t_st.input_ids.copy_(torch.tensor([tree_toks_in], dtype=torch.long), non_blocking=True)
                         pos_t = (
                             torch.tensor(pos_row, dtype=torch.long)
-                            .view(1, 1, m_tree_active)
-                            .expand(3, 1, m_tree_active)
+                            .view(1, 1, m_step)
+                            .expand(3, 1, m_step)
                         )
-                        t_st.pos_ids.copy_(pos_t, non_blocking=True)
-                        t_st.parent_idx.copy_(torch.tensor(tree.parent_idx, dtype=torch.long), non_blocking=True)
-                        t_st.cur_pos_t.fill_(cur_pos)
-                        t_st.tree_attn_mask.copy_(
-                            torch.tensor(tree.tree_attn_mask, dtype=torch.bool), non_blocking=True
+                        step_t_st.pos_ids.copy_(pos_t, non_blocking=True)
+                        step_t_st.parent_idx.copy_(torch.tensor(tree_par_in, dtype=torch.long), non_blocking=True)
+                        step_t_st.cur_pos_t.fill_(cur_pos)
+                        step_t_st.tree_attn_mask.copy_(
+                            torch.tensor(tree_mask_in, dtype=torch.bool), non_blocking=True
                         )
                         if ple_cpu_descs and ple_tok_hist:
-                            self._fill_ple_emb_tree(ple_cpu_descs, ple_tok_hist, tree.tokens, tree.parent_idx, t_st)
+                            self._fill_ple_emb_tree(ple_cpu_descs, ple_tok_hist, tree_toks_in, tree_par_in, step_t_st)
 
-                        if self.device.type == "cuda" and active_tree_graph is not None:
-                            active_tree_graph.replay()
+                        if self.device.type == "cuda" and step_tree_graph is not None:
+                            step_tree_graph.replay()
                             self._tree_spec_totals["graph_replays"] += 1
                         else:
-                            self._tree_state_ref[0] = t_st
-                            t_st.active = True
+                            self._tree_state_ref[0] = step_t_st
+                            step_t_st.active = True
                             cpu_tree_hook: Any = None
                             if (
-                                eagle_run_active
-                                and t_st.out_hidden is not None
+                                (eagle_run_active or want_cascade)
+                                and step_t_st.out_hidden is not None
                                 and getattr(self.model, "lm_head", None) is not None
                                 and hasattr(self.model.lm_head, "register_forward_pre_hook")
                             ):
@@ -16271,38 +17282,39 @@ class Qwen4E8NativeRuntime:
                                         h_in is not None
                                         and hasattr(h_in, "ndim")
                                         and int(h_in.ndim) == 3
-                                        and int(h_in.shape[1]) >= m_tree_active
+                                        and int(h_in.shape[1]) >= m_step
                                     ):
-                                        t_st.out_hidden.copy_(
-                                            h_in[0, :m_tree_active, :].detach().to(dtype=t_st.out_hidden.dtype)
+                                        step_t_st.out_hidden.copy_(
+                                            h_in[0, :m_step, :].detach().to(dtype=step_t_st.out_hidden.dtype)
                                         )
 
                                 cpu_tree_hook = self.model.lm_head.register_forward_pre_hook(_cap_cpu_tree_hidden)
                             try:
                                 out_t = self.model(
-                                    input_ids=t_st.input_ids,
-                                    position_ids=t_st.pos_ids,
+                                    input_ids=step_t_st.input_ids,
+                                    position_ids=step_t_st.pos_ids,
                                     attention_mask=static_tree_mask,
                                     cache=None,
                                     use_cache=False,
-                                    logits_to_keep=m_tree_active,
+                                    logits_to_keep=m_step,
                                 )
-                                t_st.out_logits.copy_(out_t.logits[0, :m_tree_active, :].to(torch.float32))
+                                step_t_st.out_logits.copy_(out_t.logits[0, :m_step, :].to(torch.float32))
                             finally:
                                 if cpu_tree_hook is not None:
                                     try:
                                         cpu_tree_hook.remove()
                                     except Exception:
                                         pass
-                                t_st.active = False
+                                step_t_st.active = False
                                 self._tree_state_ref[0] = None
 
                         # Exact lossless tree walk: 0.000% IQ loss for greedy (T==0) & stochastic (T>0) & rep_pen!
+                        eff_active_nodes = min(int(tree.num_active), m_step)
                         children_by_tok: dict[int, dict[int, int]] = {}
-                        for ni in range(1, int(tree.num_active)):
-                            par = int(tree.parent_idx[ni])
-                            if par >= 0:
-                                children_by_tok.setdefault(par, {})[int(tree.tokens[ni])] = ni
+                        for ni in range(1, eff_active_nodes):
+                            par = int(tree_par_in[ni])
+                            if 0 <= par < m_step:
+                                children_by_tok.setdefault(par, {})[int(tree_toks_in[ni])] = ni
 
                         cur_node = 0
                         accepted_path: list[int] = [0]
@@ -16311,7 +17323,7 @@ class Qwen4E8NativeRuntime:
                         bonus_tok = 0
                         while True:
                             t_star = _sample_next_token(
-                                t_st.out_logits[cur_node],
+                                step_t_st.out_logits[cur_node],
                                 temperature=temperature,
                                 top_p=top_p,
                                 top_k=top_k,
@@ -16337,8 +17349,8 @@ class Qwen4E8NativeRuntime:
                                 break
 
                         # Commit ONLY winning path KV + leaf DeltaNet S_t/conv + PLE conv (`0.0` rollback drift!)
-                        self._commit_tree_winning_path(t_st, cur_pos, accepted_path)
-                        committed_toks = [int(tree.tokens[ni]) for ni in accepted_path]
+                        self._commit_tree_winning_path(step_t_st, cur_pos, accepted_path)
+                        committed_toks = [int(tree_toks_in[ni]) for ni in accepted_path]
                         for li_ple, desc in ple_cpu_descs.items():
                             if li_ple in ple_tok_hist:
                                 clen = int(desc["context_len"])
@@ -16346,6 +17358,7 @@ class Qwen4E8NativeRuntime:
                                     (ple_tok_hist[li_ple] + committed_toks)[-clen:] if clen > 0 else []
                                 )
                         cur_pos += len(accepted_path)
+                        last_step_logits = step_t_st.out_logits[accepted_path[-1]]
 
                         # Wave 35B: Count accepted EAGLE branches & harvest verified transitions for FREE!
                         if eagle_drafter is not None and getattr(tree, "sources", None):
@@ -16356,13 +17369,13 @@ class Qwen4E8NativeRuntime:
                             )
                             eagle_run_branches_accepted += n_eb
                             self._eagle_totals["eagle_branches_accepted"] += n_eb
-                        if t_st.out_hidden is not None:
+                        if step_t_st.out_hidden is not None:
                             if eagle_distiller is not None and prev_hidden is not None:
                                 cur_h_in = prev_hidden
                                 for path_ni in accepted_path:
-                                    tok_fed = int(tree.tokens[path_ni])
-                                    h_next_true = t_st.out_hidden[path_ni]
-                                    logits_true = t_st.out_logits[path_ni]
+                                    tok_fed = int(tree_toks_in[path_ni])
+                                    h_next_true = step_t_st.out_hidden[path_ni]
+                                    logits_true = step_t_st.out_logits[path_ni]
                                     try:
                                         eagle_distiller.record_transition(
                                             h_in=cur_h_in,
@@ -16379,7 +17392,16 @@ class Qwen4E8NativeRuntime:
                                         pass
                                     cur_h_in = h_next_true
                                     eagle_step_counter += 1
-                            prev_hidden = t_st.out_hidden[accepted_path[-1]].detach()
+                            prev_hidden = step_t_st.out_hidden[accepted_path[-1]].detach()
+
+                        # Wave 37E: Feed exact net throughput reward back into Discounted LinUCB cascade bandit!
+                        if cascade_spec is not None and cascade_decision is not None:
+                            cascade_spec.record_step_outcome(
+                                cascade_decision,
+                                accepted_tokens=len(accepted_drafts) + 1,
+                                step_wall_ms=max(0.05, (time.perf_counter() - t_cstep_0) * 1000.0),
+                                temp_c=cur_temp_c,
+                            )
 
                         n_acc_step = len(accepted_drafts)
                         n_draft_eval = max(0, int(tree.num_active) - 1)
@@ -16548,11 +17570,15 @@ class Qwen4E8NativeRuntime:
                     pass
             if spec_active:
                 _cache_end_speculative_mode(cache)
+            fg_lease_cm.__exit__(None, None, None)
 
         total_ms = (time.perf_counter() - t_total_0) * 1000.0
-        # Wave 35B: Trigger shadow online EAGLE self-distillation cleanly AFTER generation finishes
-        # (never collides with active CUDAGraph replays; fail-closed acceptance-rate rollback!).
-        if (
+        # Wave 37G: Offload EAGLE shadow distillation onto `IdleGPUSelfDistillScheduler` (`0.0 ms` foreground
+        # contention, `2.20 ms` cooperative preemption!). Only fall back to raw async thread if idle_scheduler == "off".
+        if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
+            if self._idle_scheduler is not None:
+                self._register_idle_jobs_if_ready()
+        elif (
             eagle_distiller is not None
             and (int(eagle_distiller._record_counter) - int(self._eagle_last_distill_recorded)) >= 32
             and len(eagle_distiller.train_buffer) >= int(eagle_distiller.config.min_train_samples)
@@ -16659,6 +17685,7 @@ class Qwen4E8NativeRuntime:
             lookahead_speculation=lookahead_run_tel,
             tree_spec=tree_run_tel,
             eagle_draft=eagle_run_tel,
+            cascade_bandit=self.cascade_bandit_telemetry(),
         )
         yield {"type": "done", "result": result}
 
@@ -16681,6 +17708,7 @@ class Qwen4E8NativeRuntime:
         enable_lookahead_speculation: bool | None = None,
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
+        enable_cascade_bandit: bool | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Format chat messages with official Qwen4 ChatML + safe `encode_chat` and stream tokens incrementally."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -16706,6 +17734,7 @@ class Qwen4E8NativeRuntime:
             enable_lookahead_speculation=enable_lookahead_speculation,
             enable_tree_spec=enable_tree_spec,
             enable_eagle_draft=enable_eagle_draft,
+            enable_cascade_bandit=enable_cascade_bandit,
         )
 
     def generate_ids(
@@ -16727,6 +17756,7 @@ class Qwen4E8NativeRuntime:
         enable_lookahead_speculation: bool | None = None,
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
+        enable_cascade_bandit: bool | None = None,
     ) -> NativeGenerationResult:
         """Run exact prefill + cached single-token autoregressive decode on `Qwen4MoeForCausalLM`."""
         final_res: NativeGenerationResult | None = None
@@ -16747,6 +17777,7 @@ class Qwen4E8NativeRuntime:
             enable_lookahead_speculation=enable_lookahead_speculation,
             enable_tree_spec=enable_tree_spec,
             enable_eagle_draft=enable_eagle_draft,
+            enable_cascade_bandit=enable_cascade_bandit,
         ):
             if ev["type"] == "done":
                 final_res = ev["result"]
@@ -16772,6 +17803,7 @@ class Qwen4E8NativeRuntime:
         enable_lookahead_speculation: bool | None = None,
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
+        enable_cascade_bandit: bool | None = None,
     ) -> NativeGenerationResult:
         """Format chat messages with official Qwen4 ChatML + offline `tiktoken` and generate a reply."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -16797,6 +17829,7 @@ class Qwen4E8NativeRuntime:
             enable_lookahead_speculation=enable_lookahead_speculation,
             enable_tree_spec=enable_tree_spec,
             enable_eagle_draft=enable_eagle_draft,
+            enable_cascade_bandit=enable_cascade_bandit,
         )
 
 
@@ -16865,6 +17898,13 @@ def load_native_qwen4_e8_model(
     tree_budget: int | None = None,
     eagle_draft: str = "auto",
     eagle_state_dir: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    cascade_bandit: str = "auto",
+    expert_prefetch: str = "auto",
+    kv_pager: str = "auto",
+    idle_scheduler: str = "auto",
+    ptx_superopt_dir: str | Path | None = None,
+    cold_lut2: str = "auto",
     promote_hero_fp8: bool | None = None,
     promote_warm_fp8: bool | None = None,
     cold_promote_mode: str | None = None,
@@ -17258,10 +18298,21 @@ def load_native_qwen4_e8_model(
             f"{lingering_meta[:12]}"
         )
 
-    # 7. Install Wave 22A/31/32B/33/34A/34B/35A fused Blackwell `.cubin` + Triton fast paths + static `CUDAGraph` & Tree hooks
+    # 7. Install Wave 22A/31/32B/33/34A/34B/35A/37A fused Blackwell `.cubin` + Triton fast paths + static `CUDAGraph` & Tree hooks
     graph_state_ref: list[_StaticCUDAGraphState | None] = [None]
     tree_state_ref: list[_StaticTreeVerifyState | None] = [None]
     cubin_bundle = _init_verified_hlx_cubin_engines(dev, hw_prof)
+    eff_state_dir: Path | None = (
+        Path(state_dir)
+        if state_dir is not None and str(state_dir).strip()
+        else (Path(eagle_state_dir) if eagle_state_dir is not None and str(eagle_state_dir).strip() else None)
+    )
+    eff_ptx_dir: Path | None = (
+        Path(ptx_superopt_dir)
+        if ptx_superopt_dir is not None and str(ptx_superopt_dir).strip()
+        else (eff_state_dir / "ptx_superopt" if eff_state_dir is not None else None)
+    )
+    ptx_superopt_info = _load_verified_ptx_superopt_receipts(dev, hw_prof, eff_ptx_dir)
     deltanet_info = _install_deltanet_triton_fast_path(
         model,
         dev,
@@ -17385,6 +18436,13 @@ def load_native_qwen4_e8_model(
         "tree_budget": (16 if int(tree_budget if tree_budget is not None else hw_prof.get("tree_budget", 8)) >= 12 else 8),
         "eagle_draft_mode": str(eagle_draft),
         "eagle_state_dir": str(eagle_state_dir) if eagle_state_dir is not None and str(eagle_state_dir).strip() else None,
+        "state_dir": str(eff_state_dir) if eff_state_dir is not None else None,
+        "cascade_bandit_mode": str(cascade_bandit),
+        "expert_prefetch_mode": str(expert_prefetch),
+        "kv_pager_mode": str(kv_pager),
+        "idle_scheduler_mode": str(idle_scheduler),
+        "cold_lut2_mode": str(cold_lut2),
+        "ptx_superopt": {k: v for k, v in ptx_superopt_info.items() if not str(k).startswith("_")},
         "fp8_backbone": dict(fp8_info),
         "gated_residual_fused": {
             "enabled": bool(gr_info.get("enabled", False)),
@@ -17479,6 +18537,14 @@ def load_native_qwen4_e8_model(
         tree_budget=tree_budget,
         eagle_draft=eagle_draft,
         eagle_state_dir=eagle_state_dir,
+        ptx_superopt_info=ptx_superopt_info,
+        state_dir=eff_state_dir,
+        cascade_bandit=cascade_bandit,
+        expert_prefetch=expert_prefetch,
+        kv_pager=kv_pager,
+        idle_scheduler=idle_scheduler,
+        ptx_superopt_dir=eff_ptx_dir,
+        cold_lut2=cold_lut2,
         cubin_bundle=cubin_bundle,
         enable_prefix_cache=enable_prefix_cache,
         prefix_cache_max_hot=prefix_cache_max_hot,

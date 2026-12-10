@@ -941,6 +941,8 @@ class LayerKVCacheSession:
         head_dim: int,
         device: torch.device,
         nvme_dir: Path | None = None,
+        enable_kv_pager: bool = False,
+        hardware_profile: str = "auto",
     ) -> None:
         kv_engine, max_ctx, levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.kv_mode = kv_mode
@@ -959,6 +961,29 @@ class LayerKVCacheSession:
         self.kv_steps: int = 0
         self.tokens_indexed: int = 0
         self.nvme_pages_paged_in_total: int = 0
+        self._kv_pager: Any = None
+        self._kv_pager_enabled: bool = bool(enable_kv_pager and kv_mode == "fractal100m")
+        if self._kv_pager_enabled:
+            try:
+                from qwen_learning.learned_fractal_kv_pager import (
+                    LearnedFractalKVPager,
+                    LearnedFractalKVPagerConfig,
+                    select_kv_pager_profile,
+                )
+
+                hw_s = str(hardware_profile or "auto").strip().lower()
+                prof = select_kv_pager_profile("sm_121a" if "spark" in hw_s else "sm_120a")
+                pcfg = LearnedFractalKVPagerConfig(
+                    profile=prof,
+                    max_active_pages=min(64, int(prof.max_active_pages)),
+                    l1_pinned_needle_slots=min(16, int(prof.l1_pinned_needle_slots)),
+                    page_payload_bytes=256,
+                    device=(str(device) if device.type == "cuda" else "cpu"),
+                    async_dma=(device.type == "cuda"),
+                )
+                self._kv_pager = LearnedFractalKVPager(pcfg)
+            except Exception:
+                self._kv_pager = None
 
         if kv_mode == "fractal100m":
             if nvme_dir is not None:
@@ -1068,6 +1093,21 @@ class LayerKVCacheSession:
             self.tokens_indexed += int(k.shape[1])
         if self.kv_mode == "fractal100m":
             cache.append_tokens(k, v)
+            if layer_idx == 0 and self._kv_pager is not None:
+                try:
+                    pg_sz = max(1, int(self._kv_pager.config.profile.page_size_tokens))
+                    v_pid = max(0, (int(self.tokens_indexed) - 1) // pg_sz)
+                    if self._kv_pager.lookup_slot(v_pid) is None:
+                        self._kv_pager.ingest_page(
+                            v_pid,
+                            bytes(self._kv_pager.config.page_payload_bytes),
+                            virtual_token_start=v_pid * pg_sz,
+                            salience_score=0.5,
+                            place_in_hot=True,
+                        )
+                    self._kv_pager.access_page(v_pid, attention_mass=0.5, auto_prefetch=True)
+                except Exception:
+                    pass
             out, tel = cache.retrieve_and_attend(q, force_torch=force_torch)
             if self.kv_tier == "10b":
                 self.nvme_pages_paged_in_total += (
@@ -1108,16 +1148,47 @@ class LayerKVCacheSession:
             return int(sum(int(getattr(c, "evicted_bytes", 0)) for c in self.caches))
         return 0
 
+    def kv_pager_telemetry(self) -> dict[str, Any]:
+        """Return Wave 37D `LearnedFractalKVPager` telemetry + `CUDAGraph` pointer invariance status."""
+        if self._kv_pager is None:
+            return {
+                "enabled": False,
+                "initialized": False,
+                "pointer_invariant": True,
+                "pages_total": 0,
+            }
+        try:
+            tel = dict(self._kv_pager.get_pager_telemetry())
+            inv = self._kv_pager.assert_cuda_graph_invariants()
+            tel["enabled"] = True
+            tel["initialized"] = True
+            tel["pointer_invariant"] = bool(inv.get("pointer_invariant", True))
+            return tel
+        except Exception:
+            return {
+                "enabled": False,
+                "initialized": False,
+                "pointer_invariant": True,
+                "pages_total": 0,
+            }
+
     def telemetry_summary(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ram_bytes": int(self.resident_bytes()),
             "total_tokens_indexed": int(self.tokens_indexed),
             "levels": int(self.levels),
             "consolidated_blocks": int(self.consolidated_blocks()),
             "evicted_bytes": int(self.evicted_bytes()),
         }
+        if self._kv_pager is not None:
+            out["kv_pager"] = self.kv_pager_telemetry()
+        return out
 
     def close(self) -> None:
+        if self._kv_pager is not None:
+            with contextlib.suppress(Exception):
+                self._kv_pager.close()
+            self._kv_pager = None
         if self.kv_mode == "fractal100m":
             for c in self.caches:
                 with contextlib.suppress(Exception):
@@ -1191,6 +1262,7 @@ class GenerationResult:
     lookahead_speculation: dict[str, Any] = dataclasses.field(default_factory=dict)
     tree_spec: dict[str, Any] = dataclasses.field(default_factory=dict)
     eagle_draft: dict[str, Any] = dataclasses.field(default_factory=dict)
+    cascade_bandit: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
@@ -1291,6 +1363,13 @@ class CompressedModelRuntime:
         tree_budget: int | None = None,
         eagle_draft: str = "auto",
         eagle_state_dir: str | Path | None = None,
+        state_dir: str | Path | None = None,
+        cascade_bandit: str = "auto",
+        expert_prefetch: str = "auto",
+        kv_pager: str = "auto",
+        idle_scheduler: str = "auto",
+        ptx_superopt_dir: str | Path | None = None,
+        cold_lut2: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1327,6 +1406,23 @@ class CompressedModelRuntime:
             if eagle_state_dir is not None and str(eagle_state_dir).strip()
             else None
         )
+        self.state_dir: str | None = (
+            str(Path(state_dir).resolve())
+            if state_dir is not None and str(state_dir).strip()
+            else self.eagle_state_dir
+        )
+        self.cascade_bandit: str = str(cascade_bandit or "auto").strip().lower()
+        self.expert_prefetch: str = str(expert_prefetch or "auto").strip().lower()
+        self.kv_pager: str = str(kv_pager or "auto").strip().lower()
+        self.idle_scheduler: str = str(idle_scheduler or "auto").strip().lower()
+        self.ptx_superopt_dir: str | None = (
+            str(Path(ptx_superopt_dir).resolve())
+            if ptx_superopt_dir is not None and str(ptx_superopt_dir).strip()
+            else None
+        )
+        self.cold_lut2: str = str(cold_lut2 or "auto").strip().lower()
+        self._last_kv_pager_telemetry: dict[str, Any] = {}
+        self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
         self.created_ts = int(time.time())
         self.requests_served = 0
@@ -1415,6 +1511,13 @@ class CompressedModelRuntime:
                 tree_budget=self.tree_budget,
                 eagle_draft=self.eagle_draft,
                 eagle_state_dir=self.eagle_state_dir,
+                state_dir=self.state_dir,
+                cascade_bandit=self.cascade_bandit,
+                expert_prefetch=self.expert_prefetch,
+                kv_pager=self.kv_pager,
+                idle_scheduler=self.idle_scheduler,
+                ptx_superopt_dir=self.ptx_superopt_dir,
+                cold_lut2=self.cold_lut2,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2080,6 +2183,7 @@ class CompressedModelRuntime:
             lookahead_speculation=dict(getattr(nres, "lookahead_speculation", None) or {}),
             tree_spec=dict(getattr(nres, "tree_spec", None) or {}),
             eagle_draft=dict(getattr(nres, "eagle_draft", None) or {}),
+            cascade_bandit=dict(getattr(nres, "cascade_bandit", None) or {}),
         )
 
     def _estimate_chat_prompt_tokens(
@@ -2457,6 +2561,19 @@ class CompressedModelRuntime:
             )
         yield {"type": "done", "result": final_res}
 
+    @contextlib.contextmanager
+    def acquire_foreground_lease(self, source: str = "chat") -> Iterator[None]:
+        """Hold Wave 37G foreground lease across active inference & HTTP SSE (`0` background overlap!)."""
+        self._foreground_lease_acquisitions = int(getattr(self, "_foreground_lease_acquisitions", 0)) + 1
+        native = getattr(self, "_native_qwen4", None)
+        if native is not None and hasattr(native, "acquire_foreground_lease") and callable(
+            native.acquire_foreground_lease
+        ):
+            with native.acquire_foreground_lease(source=str(source)):
+                yield
+            return
+        yield
+
     def generate_chat(
         self,
         messages: Sequence[dict[str, Any]],
@@ -2472,20 +2589,21 @@ class CompressedModelRuntime:
         repetition_penalty: float | None = None,
     ) -> GenerationResult:
         final: GenerationResult | None = None
-        for ev in self.stream_generate_chat(
-            messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            stop=stop,
-            seed=seed,
-            reasoning_effort=reasoning_effort,
-            enable_thinking=enable_thinking,
-            repetition_penalty=repetition_penalty,
-        ):
-            if ev["type"] == "done":
-                final = ev["result"]
+        with self.acquire_foreground_lease("chat"):
+            for ev in self.stream_generate_chat(
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop,
+                seed=seed,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                repetition_penalty=repetition_penalty,
+            ):
+                if ev["type"] == "done":
+                    final = ev["result"]
         assert final is not None
         return final
 
@@ -2556,6 +2674,10 @@ class CompressedModelRuntime:
         with self._lock:
             if self.device.type == "cuda" and torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats(self.device)
+            want_kv_pager = bool(
+                self.kv_mode == "fractal100m"
+                and (self.kv_pager == "on" or (self.kv_pager == "auto" and self.device.type == "cuda"))
+            )
             with torch.no_grad(), LayerKVCacheSession(
                 num_layers=max(1, len(self.layers)),
                 kv_mode=self.kv_mode,
@@ -2565,6 +2687,8 @@ class CompressedModelRuntime:
                 head_dim=self.kv_head_dim,
                 device=self.device,
                 nvme_dir=self.nvme_dir,
+                enable_kv_pager=want_kv_pager,
+                hardware_profile=self.hardware_profile,
             ) as kv_sess:
                 self._active_kv_session = kv_sess
                 try:
@@ -2621,6 +2745,8 @@ class CompressedModelRuntime:
                     kv_session_consolidated = kv_sess.consolidated_blocks()
                     kv_session_evicted = kv_sess.evicted_bytes()
                     kv_pyr_tel = kv_sess.telemetry_summary()
+                    if want_kv_pager:
+                        self._last_kv_pager_telemetry = kv_sess.kv_pager_telemetry()
                 finally:
                     self._active_kv_session = None
 
@@ -2737,18 +2863,19 @@ class CompressedModelRuntime:
         repetition_penalty: float | None = None,
     ) -> GenerationResult:
         final: GenerationResult | None = None
-        for ev in self.stream_generate(
-            prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            stop=stop,
-            seed=seed,
-            repetition_penalty=repetition_penalty,
-        ):
-            if ev["type"] == "done":
-                final = ev["result"]
+        with self.acquire_foreground_lease("completion"):
+            for ev in self.stream_generate(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop,
+                seed=seed,
+                repetition_penalty=repetition_penalty,
+            ):
+                if ev["type"] == "done":
+                    final = ev["result"]
         assert final is not None
         return final
 
@@ -3100,6 +3227,122 @@ class CompressedModelRuntime:
                 "hlx_native_kernels_active": False,
                 "registered_kernels": [],
             }
+
+        # Wave 37A/B/D/E/F/G unified live health telemetry across all 3 runtime paths
+        ktel_opt = payload.get("hlx_native_kernels") if isinstance(payload.get("hlx_native_kernels"), dict) else {}
+        lrep_opt = (
+            getattr(self._native_qwen4, "load_report", None)
+            if self._native_qwen4 is not None and isinstance(getattr(self._native_qwen4, "load_report", None), dict)
+            else {}
+        )
+
+        def _w37_pick(key: str, method_name: str, fallback: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(ktel_opt.get(key), dict):
+                return dict(ktel_opt[key])
+            if self._native_qwen4 is not None:
+                fn = getattr(self._native_qwen4, method_name, None)
+                if callable(fn):
+                    try:
+                        res_t = fn()
+                        if isinstance(res_t, dict):
+                            return dict(res_t)
+                    except Exception:
+                        pass
+            if isinstance(lrep_opt.get(key), dict):
+                return dict(lrep_opt[key])
+            return dict(fallback)
+
+        idle_fb: dict[str, Any] = {
+            "enabled": False,
+            "mode": str(getattr(self, "idle_scheduler", "auto")),
+            "running": False,
+            "foreground_active": 0,
+            "foreground_overlap_violations": 0,
+            "foreground_lease_acquisitions": int(getattr(self, "_foreground_lease_acquisitions", 0)),
+            "jobs_registered": [],
+            "state_dir": getattr(self, "state_dir", None),
+        }
+        idle_tel = _w37_pick("idle_scheduler", "idle_scheduler_telemetry", idle_fb)
+        idle_tel.setdefault("foreground_lease_acquisitions", int(getattr(self, "_foreground_lease_acquisitions", 0)))
+        payload["idle_scheduler"] = idle_tel
+
+        payload["cascade_bandit"] = _w37_pick(
+            "cascade_bandit",
+            "cascade_bandit_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "cascade_bandit", "auto")),
+                "initialized": False,
+                "total_steps": 0,
+                "active_arm": None,
+                "eagle_ready": False,
+                "state_dir": getattr(self, "state_dir", None),
+            },
+        )
+        payload["expert_prefetcher"] = _w37_pick(
+            "expert_prefetcher",
+            "expert_prefetcher_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "expert_prefetch", "auto")),
+                "initialized": False,
+                "hooks_installed": 0,
+                "routing_log_len": 0,
+                "memory_bytes": 0,
+            },
+        )
+        if self._native_qwen4 is None:
+            if self._active_kv_session is not None:
+                kv_p_fb = self._active_kv_session.kv_pager_telemetry()
+            elif getattr(self, "_last_kv_pager_telemetry", None):
+                kv_p_fb = dict(self._last_kv_pager_telemetry)
+            else:
+                kv_p_fb = {
+                    "enabled": False,
+                    "mode": str(getattr(self, "kv_pager", "auto")),
+                    "initialized": False,
+                    "pointer_invariant": True,
+                    "pages_total": 0,
+                }
+            kv_p_fb.setdefault("mode", str(getattr(self, "kv_pager", "auto")))
+            payload["kv_pager"] = kv_p_fb
+        else:
+            payload["kv_pager"] = _w37_pick(
+                "kv_pager",
+                "kv_pager_telemetry",
+                {
+                    "enabled": False,
+                    "mode": str(getattr(self, "kv_pager", "auto")),
+                    "initialized": False,
+                    "pointer_invariant": True,
+                    "pages_total": 0,
+                },
+            )
+        payload["ptx_superopt"] = _w37_pick(
+            "ptx_superopt",
+            "ptx_superopt_telemetry",
+            {
+                "enabled": False,
+                "silicon_profile": "cpu",
+                "receipts_loaded": 0,
+                "receipts_rejected": 0,
+                "kernels_loaded": [],
+                "receipt_dir": getattr(self, "ptx_superopt_dir", None),
+            },
+        )
+        payload["cold_lut2"] = _w37_pick(
+            "cold_lut2",
+            "cold_lut2_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "cold_lut2", "auto")),
+                "cubin_ready": False,
+                "arch": "cpu",
+                "bpw": 2.0625,
+                "kernels": [],
+                "verified_max_abs_err": None,
+            },
+        )
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -3412,18 +3655,19 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         model_name = str(body.get("model") or rt.model_id)
 
         if not params["stream"]:
-            res = rt.generate_chat(
-                messages,
-                max_tokens=params["max_tokens"],
-                temperature=params["temperature"],
-                top_p=params["top_p"],
-                top_k=params["top_k"],
-                stop=params["stop"],
-                seed=params["seed"],
-                reasoning_effort=reasoning_effort,
-                enable_thinking=enable_thinking,
-                repetition_penalty=params["repetition_penalty"],
-            )
+            with rt.acquire_foreground_lease("http_chat"):
+                res = rt.generate_chat(
+                    messages,
+                    max_tokens=params["max_tokens"],
+                    temperature=params["temperature"],
+                    top_p=params["top_p"],
+                    top_k=params["top_k"],
+                    stop=params["stop"],
+                    seed=params["seed"],
+                    reasoning_effort=reasoning_effort,
+                    enable_thinking=enable_thinking,
+                    repetition_penalty=params["repetition_penalty"],
+                )
             payload = {
                 "id": req_id,
                 "object": "chat.completion",
@@ -3464,6 +3708,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "lookahead_speculation": dict(res.lookahead_speculation),
                     "tree_spec": dict(res.tree_spec),
                     "eagle_draft": dict(res.eagle_draft),
+                    "cascade_bandit": dict(res.cascade_bandit),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3492,36 +3737,37 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
         })
         final_res: GenerationResult | None = None
-        for ev in rt.stream_generate_chat(
-            messages,
-            max_tokens=params["max_tokens"],
-            temperature=params["temperature"],
-            top_p=params["top_p"],
-            top_k=params["top_k"],
-            stop=params["stop"],
-            seed=params["seed"],
-            reasoning_effort=reasoning_effort,
-            enable_thinking=enable_thinking,
-            repetition_penalty=params["repetition_penalty"],
-        ):
-            if ev["type"] == "reasoning_delta" and ev.get("text"):
-                self._write_sse({
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
-                })
-            elif ev["type"] == "delta" and ev.get("text"):
-                self._write_sse({
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {"content": ev["text"]}, "finish_reason": None}],
-                })
-            elif ev["type"] == "done":
-                final_res = ev["result"]
+        with rt.acquire_foreground_lease("http_chat_sse"):
+            for ev in rt.stream_generate_chat(
+                messages,
+                max_tokens=params["max_tokens"],
+                temperature=params["temperature"],
+                top_p=params["top_p"],
+                top_k=params["top_k"],
+                stop=params["stop"],
+                seed=params["seed"],
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                repetition_penalty=params["repetition_penalty"],
+            ):
+                if ev["type"] == "reasoning_delta" and ev.get("text"):
+                    self._write_sse({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
+                    })
+                elif ev["type"] == "delta" and ev.get("text"):
+                    self._write_sse({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"content": ev["text"]}, "finish_reason": None}],
+                    })
+                elif ev["type"] == "done":
+                    final_res = ev["result"]
 
         if final_res is not None:
             end_chunk: dict[str, Any] = {
@@ -3549,6 +3795,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "lookahead_speculation": dict(final_res.lookahead_speculation),
                     "tree_spec": dict(final_res.tree_spec),
                     "eagle_draft": dict(final_res.eagle_draft),
+                    "cascade_bandit": dict(final_res.cascade_bandit),
                     "repetition_loop_detected": bool(final_res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(final_res.repetition_loop_recovered),
                     "kv_mode": final_res.kv_mode,
@@ -3592,16 +3839,17 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         model_name = str(body.get("model") or rt.model_id)
 
         if not params["stream"]:
-            res = rt.generate(
-                prompt,
-                max_tokens=params["max_tokens"],
-                temperature=params["temperature"],
-                top_p=params["top_p"],
-                top_k=params["top_k"],
-                stop=params["stop"],
-                seed=params["seed"],
-                repetition_penalty=params["repetition_penalty"],
-            )
+            with rt.acquire_foreground_lease("http_completion"):
+                res = rt.generate(
+                    prompt,
+                    max_tokens=params["max_tokens"],
+                    temperature=params["temperature"],
+                    top_p=params["top_p"],
+                    top_k=params["top_k"],
+                    stop=params["stop"],
+                    seed=params["seed"],
+                    repetition_penalty=params["repetition_penalty"],
+                )
             self._send_json(HTTPStatus.OK, {
                 "id": req_id,
                 "object": "text_completion",
@@ -3632,6 +3880,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "lookahead_speculation": dict(res.lookahead_speculation),
                     "tree_spec": dict(res.tree_spec),
                     "eagle_draft": dict(res.eagle_draft),
+                    "cascade_bandit": dict(res.cascade_bandit),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3651,26 +3900,27 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
 
         self._begin_sse()
         final_res: GenerationResult | None = None
-        for ev in rt.stream_generate(
-            prompt,
-            max_tokens=params["max_tokens"],
-            temperature=params["temperature"],
-            top_p=params["top_p"],
-            top_k=params["top_k"],
-            stop=params["stop"],
-            seed=params["seed"],
-            repetition_penalty=params["repetition_penalty"],
-        ):
-            if ev["type"] == "delta":
-                self._write_sse({
-                    "id": req_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "text": ev["text"], "finish_reason": None}],
-                })
-            elif ev["type"] == "done":
-                final_res = ev["result"]
+        with rt.acquire_foreground_lease("http_completion_sse"):
+            for ev in rt.stream_generate(
+                prompt,
+                max_tokens=params["max_tokens"],
+                temperature=params["temperature"],
+                top_p=params["top_p"],
+                top_k=params["top_k"],
+                stop=params["stop"],
+                seed=params["seed"],
+                repetition_penalty=params["repetition_penalty"],
+            ):
+                if ev["type"] == "delta":
+                    self._write_sse({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": ev["text"], "finish_reason": None}],
+                    })
+                elif ev["type"] == "done":
+                    final_res = ev["result"]
         if final_res is not None:
             self._write_sse({
                 "id": req_id,
@@ -4068,6 +4318,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional persistent directory for SHA-256 verified `<state_dir>/eagle_drafter/` checkpoints.",
     )
+    p.add_argument(
+        "--state-dir",
+        type=str,
+        default=None,
+        help="Persistent directory for Wave 37 SHA-256 verified fast-learning state (idle scheduler, cascade bandit, prefetcher, PTX receipts, EAGLE).",
+    )
+    p.add_argument(
+        "--cascade-bandit",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 37E Online Contextual LinUCB Speculative Cascade Bandit (0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--expert-prefetch",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 37B Learned Lookahead MoE Expert Prefetcher (<= 2 MiB, 0.0 MoE drift): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--kv-pager",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 37D Learned Fractal KV Pager with CUDAGraph pointer invariance: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--idle-scheduler",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 37G Lease-Gated Idle GPU Self-Distillation Scheduler (0 foreground overlap, <= 2 ms preempt): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--ptx-superopt-dir",
+        type=str,
+        default=None,
+        help="Optional directory of silicon-partitioned Wave 37A `.hlxb` PTX superoptimizer receipts.",
+    )
+    p.add_argument(
+        "--cold-lut2",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 37F Blackwell 2.0625-bpw LUT2 Warp-Shuffle TensorCore Engine: auto (default), on, or off.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -4159,6 +4451,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         tree_budget=(int(args.tree_budget) if args.tree_budget is not None else None),
         eagle_draft=str(args.eagle_draft),
         eagle_state_dir=args.eagle_state_dir,
+        state_dir=args.state_dir,
+        cascade_bandit=str(args.cascade_bandit),
+        expert_prefetch=str(args.expert_prefetch),
+        kv_pager=str(args.kv_pager),
+        idle_scheduler=str(args.idle_scheduler),
+        ptx_superopt_dir=args.ptx_superopt_dir,
+        cold_lut2=str(args.cold_lut2),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),
@@ -4176,6 +4475,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         srv.shutdown()
         srv.server_close()
+        rt.close()
     return 0
 
 

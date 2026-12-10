@@ -2080,3 +2080,236 @@ def test_19_wave35_fused_cubins_and_eagle_draft_cli_health_telemetry() -> None:
         srv.server_close()
         th.join(timeout=5)
 
+
+def test_20_wave37_cli_flags_foreground_lease_kv_pager_and_health_telemetry(tmp_path: Path) -> None:
+    """Verify Wave 37 CLI flags, `LayerKVCacheSession` KV pager, foreground leases, `/health`, & SSE telemetry."""
+    import contextlib
+
+    # 1. All 7 Wave 37 CLI flags defaults & explicit overrides
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.state_dir is None
+    assert a_def.cascade_bandit == "auto"
+    assert a_def.expert_prefetch == "auto"
+    assert a_def.kv_pager == "auto"
+    assert a_def.idle_scheduler == "auto"
+    assert a_def.ptx_superopt_dir is None
+    assert a_def.cold_lut2 == "auto"
+
+    a_on = parser.parse_args([
+        "--state-dir", str(tmp_path / "state"),
+        "--cascade-bandit", "on",
+        "--expert-prefetch", "on",
+        "--kv-pager", "on",
+        "--idle-scheduler", "on",
+        "--ptx-superopt-dir", str(tmp_path / "ptx"),
+        "--cold-lut2", "on",
+    ])
+    assert a_on.state_dir == str(tmp_path / "state")
+    assert a_on.cascade_bandit == "on"
+    assert a_on.expert_prefetch == "on"
+    assert a_on.kv_pager == "on"
+    assert a_on.idle_scheduler == "on"
+    assert a_on.ptx_superopt_dir == str(tmp_path / "ptx")
+    assert a_on.cold_lut2 == "on"
+
+    a_off = parser.parse_args([
+        "--cascade-bandit", "off",
+        "--expert-prefetch", "off",
+        "--kv-pager", "off",
+        "--idle-scheduler", "off",
+        "--cold-lut2", "off",
+    ])
+    assert a_off.cascade_bandit == "off"
+    assert a_off.expert_prefetch == "off"
+    assert a_off.kv_pager == "off"
+    assert a_off.idle_scheduler == "off"
+    assert a_off.cold_lut2 == "off"
+
+    # 2. Wave 37D `LayerKVCacheSession` + `LearnedFractalKVPager` integration on CPU (pointer invariant!)
+    with s5.LayerKVCacheSession(
+        num_layers=1,
+        kv_mode="fractal100m",
+        kv_tier="100m",
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=32,
+        device=torch.device("cpu"),
+        nvme_dir=tmp_path / "nvme_w37",
+        enable_kv_pager=True,
+        hardware_profile="rtx5090-max-speed",
+    ) as sess:
+        q = torch.randn((2, 32), dtype=torch.float32)
+        k = torch.randn((2, 4, 32), dtype=torch.float32)
+        v = torch.randn((2, 4, 32), dtype=torch.float32)
+        out, _ = sess.append_and_attend(0, q, k, v, force_torch=True)
+        assert out.shape == (2, 32)
+        ptel = sess.kv_pager_telemetry()
+        assert ptel["enabled"] is True
+        assert ptel["pointer_invariant"] is True
+        tsum = sess.telemetry_summary()
+        assert "kv_pager" in tsum and tsum["kv_pager"]["enabled"] is True
+    assert sess._kv_pager is None
+
+    # 3. Live HTTP `/health` + `/v1/chat/completions` (non-SSE & SSE) + `/v1/completions` foreground leasing!
+    lease_state = {"enters": 0, "exits": 0, "active": 0, "max_active": 0}
+
+    class _MockWave37Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        @contextlib.contextmanager
+        def acquire_foreground_lease(self, source: str = "chat") -> Any:
+            lease_state["enters"] += 1
+            lease_state["active"] += 1
+            lease_state["max_active"] = max(lease_state["max_active"], lease_state["active"])
+            try:
+                yield
+            finally:
+                lease_state["active"] -= 1
+                lease_state["exits"] += 1
+
+        def idle_scheduler_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "running": True,
+                "foreground_active": lease_state["active"],
+                "foreground_overlap_violations": 0,
+                "jobs_registered": ["eagle_shadow_distill", "cascade_bandit_replay", "expert_prefetch_adapt"],
+            }
+
+        def cascade_bandit_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "total_steps": 14,
+                "active_arm": "sam_only_m8",
+                "eagle_ready": False,
+            }
+
+        def expert_prefetcher_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "hooks_installed": 80,
+                "routing_log_len": 32,
+                "memory_bytes": 1_850_000,
+            }
+
+        def kv_pager_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "pointer_invariant": True,
+                "pages_total": 12,
+            }
+
+        def ptx_superopt_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "silicon_profile": "rtx5090_sm120a",
+                "receipts_loaded": 2,
+                "receipts_rejected": 0,
+                "kernels_loaded": ["fp8_splitk_gemv", "hc_4stream_rmsnorm"],
+            }
+
+        def cold_lut2_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "cubin_ready": True,
+                "arch": "sm_120a",
+                "bpw": 2.0625,
+                "kernels": ["lut2_gemv"],
+                "verified_max_abs_err": 1.2e-5,
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "idle_scheduler": self.idle_scheduler_telemetry(),
+                "cascade_bandit": self.cascade_bandit_telemetry(),
+                "expert_prefetcher": self.expert_prefetcher_telemetry(),
+                "kv_pager": self.kv_pager_telemetry(),
+                "ptx_superopt": self.ptx_superopt_telemetry(),
+                "cold_lut2": self.cold_lut2_telemetry(),
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            assert lease_state["active"] >= 1, "Foreground lease MUST be held during active chat inference!"
+            yield {"type": "delta", "text": "Wave ", "token_id": 71}
+            yield {"type": "delta", "text": "37!", "token_id": 72}
+            res = _MockNativeResult("Wave 37!", [71, 72], prompt_tokens=48)
+            res.cascade_bandit = self.cascade_bandit_telemetry()
+            yield {"type": "done", "result": res}
+
+        def stream_generate_ids(self, prompt_ids: Any, **kwargs: Any) -> Any:
+            assert lease_state["active"] >= 1, "Foreground lease MUST be held during active completion inference!"
+            yield {"type": "delta", "text": "Done.", "token_id": 73}
+            res = _MockNativeResult("Done.", [73], prompt_tokens=12)
+            res.cascade_bandit = self.cascade_bandit_telemetry()
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave37Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["idle_scheduler"]["enabled"] is True
+        assert health["idle_scheduler"]["foreground_overlap_violations"] == 0
+        assert health["cascade_bandit"]["enabled"] is True
+        assert health["cascade_bandit"]["total_steps"] == 14
+        assert health["expert_prefetcher"]["enabled"] is True
+        assert health["expert_prefetcher"]["memory_bytes"] <= 2 * 1024 * 1024
+        assert health["kv_pager"]["enabled"] is True
+        assert health["kv_pager"]["pointer_invariant"] is True
+        assert health["ptx_superopt"]["enabled"] is True
+        assert health["ptx_superopt"]["receipts_loaded"] == 2
+        assert health["cold_lut2"]["enabled"] is True
+        assert health["cold_lut2"]["bpw"] == pytest.approx(2.0625)
+
+        req_chat = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Test Wave 37"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req_chat)
+        assert st_c == 200
+        assert resp["helix_telemetry"]["cascade_bandit"]["enabled"] is True
+        assert resp["helix_telemetry"]["cascade_bandit"]["active_arm"] == "sam_only_m8"
+        assert lease_state["active"] == 0
+
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(req_chat, stream=True),
+        )
+        assert saw_done is True and sse_c == "Wave 37!"
+        assert sse_tel is not None
+        assert sse_tel["cascade_bandit"]["enabled"] is True
+        assert lease_state["active"] == 0
+
+        st_cmp, _, resp_cmp = _http_json(
+            f"{base}/v1/completions",
+            method="POST",
+            payload={"model": rt.model_id, "prompt": "Hello", "max_tokens": 8, "temperature": 0.0},
+        )
+        assert st_cmp == 200
+        assert resp_cmp["helix_telemetry"]["cascade_bandit"]["enabled"] is True
+        assert lease_state["active"] == 0
+        assert lease_state["enters"] >= 3 and lease_state["enters"] == lease_state["exits"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+

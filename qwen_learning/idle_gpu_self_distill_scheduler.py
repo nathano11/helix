@@ -83,6 +83,10 @@ __all__ = [
     "LEDGER_FILENAME",
     "DEFAULT_MIN_IDLE_SECONDS",
     "DEFAULT_MAX_ROUND_MS",
+    "DEFAULT_MIN_COOLDOWN_SECONDS",
+    "DEFAULT_REPLAY_COOLDOWN_SECONDS",
+    "DEFAULT_NOOP_DAMPEN_BASE",
+    "DEFAULT_STARVATION_BONUS_PER_ROUND",
     "RTX5090_THERMAL_CAP_C",
     "RTX5090_THERMAL_RESUME_C",
     "SPARK_THERMAL_CAP_C",
@@ -128,6 +132,10 @@ LEDGER_FILENAME: str = "idle_optimizer_ledger.json"
 
 DEFAULT_MIN_IDLE_SECONDS: float = 3.0
 DEFAULT_MAX_ROUND_MS: float = 150.0
+DEFAULT_MIN_COOLDOWN_SECONDS: float = 0.5
+DEFAULT_REPLAY_COOLDOWN_SECONDS: float = 2.0
+DEFAULT_NOOP_DAMPEN_BASE: float = 0.25
+DEFAULT_STARVATION_BONUS_PER_ROUND: float = 0.5
 
 RTX5090_THERMAL_CAP_C: float = 78.0
 RTX5090_THERMAL_RESUME_C: float = 74.0
@@ -1132,6 +1140,8 @@ class SelfOptJob:
     higher_is_better: bool = True
     metric_key: str = ""
     cooldown_seconds: float = 0.0
+    min_cooldown_seconds: float | None = None
+    data_watermark_fn: Callable[[], Any] | None = None
     enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -1174,6 +1184,11 @@ class SelfOptJob:
         if cd < 0.0:
             raise ValueError(f"cooldown_seconds must be >= 0, got {cd}")
         self.cooldown_seconds = cd
+        if self.min_cooldown_seconds is not None:
+            mcd = _require_finite(self.min_cooldown_seconds, "min_cooldown_seconds")
+            if mcd < 0.0:
+                raise ValueError(f"min_cooldown_seconds must be >= 0, got {mcd}")
+            self.min_cooldown_seconds = mcd
         if not self.metric_key:
             self.metric_key = _DEFAULT_METRIC_KEY_BY_ARTIFACT.get(self.name, f"{self.name}_metric")
 
@@ -1193,18 +1208,28 @@ class JobPriorityScore:
     consecutive_rollbacks: int
     current_metric: float | None
     reason: str
+    unpulled: bool = False
+    consecutive_noops: int = 0
+    noop_dampen_mult: float = 1.0
+    starvation_mult: float = 1.0
+    rounds_waiting: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "job_name": self.job_name,
             "category": self.category,
             "ready": bool(self.ready),
+            "unpulled": bool(self.unpulled),
             "expected_gain": round(float(self.expected_gain), 6),
             "cost_ms": round(float(self.cost_ms), 4),
             "gain_per_gpu_sec": round(float(self.gain_per_gpu_sec), 6),
             "ucb_score": round(float(self.ucb_score), 6),
             "effective_pulls": round(float(self.effective_pulls), 4),
             "consecutive_rollbacks": int(self.consecutive_rollbacks),
+            "consecutive_noops": int(self.consecutive_noops),
+            "noop_dampen_mult": round(float(self.noop_dampen_mult), 6),
+            "starvation_mult": round(float(self.starvation_mult), 4),
+            "rounds_waiting": int(self.rounds_waiting),
             "current_metric": (
                 None if self.current_metric is None else round(float(self.current_metric), 6)
             ),
@@ -1223,20 +1248,31 @@ class _BanditJobState:
     rollbacks: int = 0
     preemptions: int = 0
     consecutive_rollbacks: int = 0
+    consecutive_noops: int = 0
     current_metric: float | None = None
     last_run_ts: float = -1e18
+    last_dispatch_seq: int = 0
+    last_observed_watermark: Any = None
+    has_observed_watermark: bool = False
 
 
 class BanditUtilityScheduler:
     """Discounted UCB1-per-GPU-second priority scheduler across HELIX online learners.
 
-    Ranks every ready artifact by:
-        utility_per_gpu_sec = (expected_gain / max(0.5, cost_ms)) * 1000.0
-        score = saturation_factor * rollback_backoff * (utility_per_gpu_sec + c_ucb * explore)
-
-    So whichever artifact currently delivers the highest marginal `tok/s` or IQ gain
-    per GPU-second wins the idle GPU window, while saturated or repeatedly regressing
-    learners yield cleanly to higher-leverage artifacts.
+    Anti-starvation guarantees:
+      1. **Strict unpulled exploration**: any ready job with `total_rounds == 0`
+         always runs BEFORE re-running already-pulled jobs (true UCB `inf`
+         exploration, ordered by `expected_gain / max(cost_ms, 1.0)`).
+      2. **Per-job `min_cooldown_seconds`**: prevents fast 2 ms CPU replay jobs
+         from monopolizing idle windows ahead of slower high-impact GPU jobs.
+      3. **Exponential no-op dampening (`0.25 ** consecutive_noops`)**: rounds
+         with `metric_delta == 0.0` / unchanged state exponentially decay their
+         effective gain, resetting immediately when new data arrives or another
+         job executes.
+      4. **Mild round-robin starvation bonus**: waiting jobs accumulate a linear
+         priority boost (`1.0 + starvation_bonus_per_round * rounds_waiting`) so
+         a 40 ms GPU job (`eagle_shadow_distill`) never starves behind a 2 ms
+         CPU job (`cascade_bandit_replay`).
     """
 
     def __init__(
@@ -1244,6 +1280,10 @@ class BanditUtilityScheduler:
         *,
         discount: float = 0.88,
         ucb_coeff: float = 0.15,
+        default_min_cooldown_seconds: float = DEFAULT_MIN_COOLDOWN_SECONDS,
+        noop_dampen_base: float = DEFAULT_NOOP_DAMPEN_BASE,
+        starvation_bonus_per_round: float = DEFAULT_STARVATION_BONUS_PER_ROUND,
+        explore_unpulled_first: bool = True,
         clock: Callable[[], float] | None = None,
     ) -> None:
         disc = _require_finite(discount, "discount")
@@ -1252,18 +1292,33 @@ class BanditUtilityScheduler:
         ucb = _require_finite(ucb_coeff, "ucb_coeff")
         if ucb < 0.0:
             raise ValueError(f"ucb_coeff must be >= 0.0, got {ucb}")
+        dmc = _require_finite(default_min_cooldown_seconds, "default_min_cooldown_seconds")
+        if dmc < 0.0:
+            raise ValueError(f"default_min_cooldown_seconds must be >= 0.0, got {dmc}")
+        ndb = _require_finite(noop_dampen_base, "noop_dampen_base")
+        if not (0.0 < ndb <= 1.0):
+            raise ValueError(f"noop_dampen_base must be in (0.0, 1.0], got {ndb}")
+        sbr = _require_finite(starvation_bonus_per_round, "starvation_bonus_per_round")
+        if sbr < 0.0:
+            raise ValueError(f"starvation_bonus_per_round must be >= 0.0, got {sbr}")
         self.discount = disc
         self.ucb_coeff = ucb
+        self.default_min_cooldown_seconds = dmc
+        self.noop_dampen_base = ndb
+        self.starvation_bonus_per_round = sbr
+        self.explore_unpulled_first = bool(explore_unpulled_first)
         self._clock = time.perf_counter if clock is None else clock
         self._lock = threading.Lock()
         self._states: dict[str, _BanditJobState] = {}
+        self._global_dispatch_seq: int = 0
 
     def register(self, job: SelfOptJob) -> None:
         with self._lock:
             self._states[job.name] = _BanditJobState(
                 job=job,
                 ema_gain=float(job.prior_expected_gain),
-                ema_cost_ms=max(0.5, float(job.prior_cost_ms)),
+                ema_cost_ms=max(1.0, float(job.prior_cost_ms)),
+                last_dispatch_seq=self._global_dispatch_seq,
             )
 
     def unregister(self, name: str) -> bool:
@@ -1279,22 +1334,50 @@ class BanditUtilityScheduler:
         with self._lock:
             return tuple(self._states.keys())
 
+    def _effective_cooldown_seconds(self, job: SelfOptJob) -> float:
+        base_cd = (
+            self.default_min_cooldown_seconds
+            if job.min_cooldown_seconds is None
+            else float(job.min_cooldown_seconds)
+        )
+        return max(float(job.cooldown_seconds), base_cd)
+
+    def _poll_data_watermark_locked(self, st: _BanditJobState) -> None:
+        wm_fn = st.job.data_watermark_fn
+        if wm_fn is None:
+            return
+        try:
+            cur_wm = wm_fn()
+        except Exception:
+            return
+        if not st.has_observed_watermark:
+            st.last_observed_watermark = cur_wm
+            st.has_observed_watermark = True
+        elif cur_wm != st.last_observed_watermark:
+            # New data arrived -> immediately clear no-op dampening & rollback backoff!
+            st.last_observed_watermark = cur_wm
+            st.consecutive_noops = 0
+            st.consecutive_rollbacks = 0
+
     def _is_ready(self, st: _BanditJobState, now: float) -> tuple[bool, str]:
         job = st.job
         if not job.enabled:
             return False, "disabled"
-        if job.cooldown_seconds > 0.0 and (now - st.last_run_ts) < job.cooldown_seconds:
-            return False, "cooldown"
+        self._poll_data_watermark_locked(st)
         if job.ready_fn is not None:
             try:
                 if not bool(job.ready_fn()):
-                    return False, "not_ready"
+                    reason = getattr(job.ready_fn, "last_reason", None) or "not_ready"
+                    return False, str(reason)
             except Exception as exc:
                 return False, f"ready_check_error:{type(exc).__name__}"
+        eff_cd = self._effective_cooldown_seconds(job)
+        if eff_cd > 0.0 and (now - st.last_run_ts) < eff_cd:
+            return False, "cooldown"
         return True, "ready"
 
     def rank_jobs(self) -> list[JobPriorityScore]:
-        """Return all registered jobs ranked descending by UCB marginal utility per GPU-sec."""
+        """Return all registered jobs ranked descending by anti-starvation UCB utility."""
         now = float(self._clock())
         with self._lock:
             total_pulls = sum(st.effective_pulls for st in self._states.values())
@@ -1302,9 +1385,11 @@ class BanditUtilityScheduler:
             scored: list[JobPriorityScore] = []
             for st in self._states.values():
                 ready, reason = self._is_ready(st, now)
-                cost = max(0.5, float(st.ema_cost_ms))
-                gain = max(0.0, float(st.ema_gain))
-                gain_per_sec = (gain / cost) * 1000.0
+                unpulled = st.total_rounds == 0
+                cost = max(1.0, float(st.ema_cost_ms))
+                noop_dampen = self.noop_dampen_base ** min(st.consecutive_noops, 8)
+                eff_gain = max(0.0, float(st.ema_gain)) * noop_dampen
+                gain_per_sec = (eff_gain / cost) * 1000.0
 
                 # Smoothly taper priority once target metric (e.g. eagle_top1 >= 0.55) is achieved
                 sat_mult = 1.0
@@ -1315,15 +1400,21 @@ class BanditUtilityScheduler:
                         sat_mult = 0.25
 
                 backoff = 0.5 ** min(st.consecutive_rollbacks, 4)
+                rounds_waiting = (
+                    max(0, self._global_dispatch_seq - st.last_dispatch_seq)
+                    if st.total_rounds > 0
+                    else 0
+                )
+                starvation_mult = 1.0 + self.starvation_bonus_per_round * float(rounds_waiting)
                 explore = self.ucb_coeff * math.sqrt(log_term / (1.0 + st.effective_pulls))
-                ucb = sat_mult * backoff * (gain_per_sec + explore)
+                ucb = sat_mult * backoff * starvation_mult * (gain_per_sec + explore)
 
                 scored.append(
                     JobPriorityScore(
                         job_name=st.job.name,
                         category=st.job.category,
                         ready=ready,
-                        expected_gain=gain,
+                        expected_gain=eff_gain,
                         cost_ms=cost,
                         gain_per_gpu_sec=gain_per_sec,
                         ucb_score=ucb,
@@ -1331,14 +1422,28 @@ class BanditUtilityScheduler:
                         consecutive_rollbacks=st.consecutive_rollbacks,
                         current_metric=st.current_metric,
                         reason=reason,
+                        unpulled=unpulled,
+                        consecutive_noops=st.consecutive_noops,
+                        noop_dampen_mult=noop_dampen,
+                        starvation_mult=starvation_mult,
+                        rounds_waiting=rounds_waiting,
                     )
                 )
 
-        scored.sort(key=lambda s: (1 if s.ready else 0, s.ucb_score, s.gain_per_gpu_sec, s.job_name), reverse=True)
+        scored.sort(
+            key=lambda s: (
+                1 if s.ready else 0,
+                1 if (s.ready and s.unpulled and self.explore_unpulled_first) else 0,
+                s.gain_per_gpu_sec if s.unpulled else s.ucb_score,
+                s.gain_per_gpu_sec,
+                s.job_name,
+            ),
+            reverse=True,
+        )
         return scored
 
     def select_next_job(self, *, force_job: str | None = None) -> SelfOptJob | None:
-        """Select the highest utility-per-GPU-second ready job (or `force_job` if specified)."""
+        """Select the highest priority ready job (unpulled first, then anti-starvation UCB)."""
         if force_job is not None:
             now = float(self._clock())
             with self._lock:
@@ -1355,44 +1460,79 @@ class BanditUtilityScheduler:
         return None
 
     def observe(self, outcome: SelfOptRoundOutcome) -> None:
-        """Update discounted utility/cost estimates from a completed round receipt."""
+        """Update discounted utility/cost estimates and anti-starvation state from a receipt."""
         now = float(self._clock())
         with self._lock:
             st = self._states.get(outcome.job_name)
             if st is None:
                 return
 
-            if outcome.preempted or outcome.status in ("preempted", "thermal_paused", "skipped"):
+            if outcome.preempted or outcome.status in ("preempted", "thermal_paused"):
                 if outcome.preempted:
                     st.preemptions += 1
                 return
 
+            if outcome.status == "skipped":
+                # Skipped / empty-batch job enters cooldown & no-op dampening so it never spins!
+                st.last_run_ts = now
+                st.consecutive_noops += 1
+                return
+
+            self._global_dispatch_seq += 1
             st.last_run_ts = now
+            st.last_dispatch_seq = self._global_dispatch_seq
             st.total_rounds += 1
-            obs_cost = max(0.5, float(outcome.elapsed_ms))
+            obs_cost = max(1.0, float(outcome.elapsed_ms))
             alpha = 1.0 - self.discount
 
             # Discounted moving average adapts swiftly to non-stationary learning curves
             st.effective_pulls = self.discount * st.effective_pulls + 1.0
             st.ema_cost_ms = (1.0 - alpha) * st.ema_cost_ms + alpha * obs_cost
 
+            # Detect zero-delta / unchanged-state no-op rounds for exponential dampening
+            state_unchanged = (
+                (not outcome.state_digest_before)
+                or (not outcome.state_digest_after)
+                or (outcome.state_digest_before == outcome.state_digest_after)
+            )
+            is_noop = (abs(float(outcome.metric_delta)) <= 1e-12) and state_unchanged
+
             if outcome.promoted:
                 obs_gain = max(0.0, float(outcome.estimated_utility_gain))
                 st.ema_gain = (1.0 - alpha) * st.ema_gain + alpha * obs_gain
                 st.promotions += 1
                 st.consecutive_rollbacks = 0
+                if is_noop:
+                    st.consecutive_noops += 1
+                else:
+                    st.consecutive_noops = 0
                 if outcome.candidate_metric is not None and math.isfinite(outcome.candidate_metric):
                     st.current_metric = float(outcome.candidate_metric)
             else:
                 st.ema_gain = (1.0 - alpha) * st.ema_gain
                 st.rollbacks += 1
                 st.consecutive_rollbacks += 1
+                if is_noop:
+                    st.consecutive_noops += 1
                 if (
                     st.current_metric is None
                     and outcome.baseline_metric is not None
                     and math.isfinite(outcome.baseline_metric)
                 ):
                     st.current_metric = float(outcome.baseline_metric)
+
+            # Another job just ran -> reset no-op dampening on all other jobs!
+            for other_name, other_st in self._states.items():
+                if other_name != outcome.job_name and other_st.consecutive_noops > 0:
+                    other_st.consecutive_noops = 0
+
+            # Refresh this job's observed watermark after execution
+            if st.job.data_watermark_fn is not None:
+                try:
+                    st.last_observed_watermark = st.job.data_watermark_fn()
+                    st.has_observed_watermark = True
+                except Exception:
+                    pass
 
     def telemetry(self) -> dict[str, Any]:
         ranked = self.rank_jobs()
@@ -1409,6 +1549,7 @@ class BanditUtilityScheduler:
                         "promotions": st.promotions,
                         "rollbacks": st.rollbacks,
                         "preemptions": st.preemptions,
+                        "min_cooldown_seconds": self._effective_cooldown_seconds(st.job),
                         "metric_key": st.job.metric_key,
                         "target_metric": st.job.target_metric,
                     }
@@ -1800,6 +1941,7 @@ def build_eagle_shadow_distill_job(
     max_micro_steps: int = 8,
     prior_expected_gain: float = 2.5,
     prior_cost_ms: float = 40.0,
+    min_cooldown_seconds: float = DEFAULT_MIN_COOLDOWN_SECONDS,
 ) -> SelfOptJob:
     """Wrap Wave 35B `OnlineEagleDistiller` with `< 2 ms` micro-step cooperative preemption.
 
@@ -1811,13 +1953,29 @@ def build_eagle_shadow_distill_job(
     """
 
     def _is_ready() -> bool:
+        _is_ready.last_reason = "ready"  # type: ignore[attr-defined]
         if hasattr(distiller, "train_buffer") and hasattr(distiller, "val_buffer") and hasattr(distiller, "config"):
             min_tr = int(getattr(distiller.config, "min_train_samples", 1))
             min_va = int(getattr(distiller.config, "min_val_samples", 1))
-            return len(distiller.train_buffer) >= min_tr and len(distiller.val_buffer) >= min_va
+            ok = len(distiller.train_buffer) >= min_tr and len(distiller.val_buffer) >= min_va
+            if not ok:
+                _is_ready.last_reason = "insufficient_samples"  # type: ignore[attr-defined]
+            return ok
         if hasattr(distiller, "is_ready"):
-            return bool(distiller.is_ready())
+            ok = bool(distiller.is_ready())
+            if not ok:
+                _is_ready.last_reason = "not_ready"  # type: ignore[attr-defined]
+            return ok
         return True
+
+    def _data_watermark() -> Any:
+        if hasattr(distiller, "train_buffer") and hasattr(distiller, "val_buffer"):
+            return (
+                len(distiller.train_buffer),
+                len(distiller.val_buffer),
+                int(getattr(distiller, "_record_counter", 0)),
+            )
+        return None
 
     def _run_round(ctx: MicroStepContext) -> SelfOptRoundOutcome:
         t0 = time.perf_counter()
@@ -2161,12 +2319,14 @@ def build_eagle_shadow_distill_job(
         target_metric=float(target_top1),
         metric_key="eagle_top1",
         higher_is_better=True,
+        min_cooldown_seconds=min_cooldown_seconds,
+        data_watermark_fn=_data_watermark,
     )
 
 
 def build_expert_prefetch_adapt_job(
     prefetcher: Any,
-    routing_log_source: Callable[[int], Sequence[Any]],
+    routing_log_source: Callable[[int], Sequence[Any]] | Sequence[Any],
     eval_fn: Callable[[Any], float] | None = None,
     *,
     batch_size: int = 8,
@@ -2175,8 +2335,85 @@ def build_expert_prefetch_adapt_job(
     prior_expected_gain: float = 1.8,
     prior_cost_ms: float = 20.0,
     target_recall: float = 0.88,
+    min_cooldown_seconds: float = DEFAULT_REPLAY_COOLDOWN_SECONDS,
+    watermark_fn: Callable[[], Any] | None = None,
 ) -> SelfOptJob:
-    """Build a bounded, preemptible cross-layer MoE expert prefetcher adaptation job."""
+    """Build a bounded, preemptible cross-layer MoE expert prefetcher adaptation job.
+
+    Tracks a new-data watermark so the job reports `ready=False`
+    (`reason="no_new_receipts"`) when zero new routing samples have arrived since
+    the previous adaptation round.
+    """
+    wm_state: dict[str, Any] = {
+        "has_replayed": False,
+        "last_replayed_wm": None,
+        "last_batch_digest": "",
+        "last_batch_was_partial": False,
+        "last_obs_after_run": None,
+        "awaiting_new_data": False,
+    }
+
+    def _read_prefetcher_obs() -> int | None:
+        raw = getattr(prefetcher, "_total_observations", None)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if hasattr(prefetcher, "telemetry"):
+            try:
+                tel = prefetcher.telemetry()
+                if isinstance(tel, Mapping) and isinstance(tel.get("total_observations"), int):
+                    return int(tel["total_observations"])
+            except Exception:
+                pass
+        return None
+
+    def _read_watermark() -> Any:
+        if watermark_fn is not None:
+            return watermark_fn()
+        if not callable(routing_log_source) and hasattr(routing_log_source, "__len__"):
+            n = len(routing_log_source)
+            if n == 0:
+                return ("empty", 0, "")
+            return ("seq", n, _digest_state(routing_log_source[-1]))
+        return None
+
+    def _data_watermark() -> Any:
+        wm = _read_watermark()
+        if wm is not None:
+            return wm
+        obs = _read_prefetcher_obs()
+        if obs is not None:
+            return ("obs", obs)
+        return None
+
+    def _is_ready() -> bool:
+        _is_ready.last_reason = "ready"  # type: ignore[attr-defined]
+        cur_wm = _read_watermark()
+        if cur_wm is not None:
+            if isinstance(cur_wm, tuple) and cur_wm and cur_wm[0] == "empty":
+                _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+                return False
+            if wm_state["has_replayed"] and cur_wm == wm_state["last_replayed_wm"]:
+                _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+                return False
+            return True
+
+        obs = _read_prefetcher_obs()
+        if wm_state["awaiting_new_data"]:
+            if obs is not None and obs != wm_state["last_obs_after_run"]:
+                wm_state["awaiting_new_data"] = False
+                return True
+            _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+            return False
+
+        if (
+            wm_state["has_replayed"]
+            and wm_state["last_batch_was_partial"]
+            and obs is not None
+            and obs == wm_state["last_obs_after_run"]
+        ):
+            _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+            return False
+        return True
 
     def _snapshot() -> Any:
         if hasattr(prefetcher, "snapshot_state"):
@@ -2227,8 +2464,9 @@ def build_expert_prefetch_adapt_job(
                 reason="preempted_before_start",
             )
 
-        logs = list(routing_log_source(max(1, int(batch_size) * int(max_batches))))
-        if not logs:
+        max_req = max(1, int(batch_size) * int(max_batches))
+        cur_wm = _read_watermark()
+        if wm_state["has_replayed"] and cur_wm is not None and cur_wm == wm_state["last_replayed_wm"]:
             return SelfOptRoundOutcome(
                 job_name=ARTIFACT_EXPERT_PREFETCH_ADAPT,
                 status="skipped",
@@ -2241,7 +2479,52 @@ def build_expert_prefetch_adapt_job(
                 estimated_utility_gain=0.0,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 micro_steps_completed=0,
-                reason="no_routing_logs",
+                reason="no_new_receipts",
+            )
+
+        if callable(routing_log_source):
+            logs = list(routing_log_source(max_req))
+        else:
+            logs = list(routing_log_source)[-max_req:]
+
+        if not logs:
+            wm_state["awaiting_new_data"] = True
+            wm_state["last_obs_after_run"] = _read_prefetcher_obs()
+            if cur_wm is not None:
+                wm_state["last_replayed_wm"] = cur_wm
+                wm_state["has_replayed"] = True
+            return SelfOptRoundOutcome(
+                job_name=ARTIFACT_EXPERT_PREFETCH_ADAPT,
+                status="skipped",
+                promoted=False,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="no_new_receipts",
+            )
+
+        batch_digest = _digest_state(logs)
+        if wm_state["has_replayed"] and cur_wm is None and batch_digest == wm_state["last_batch_digest"]:
+            wm_state["awaiting_new_data"] = True
+            wm_state["last_obs_after_run"] = _read_prefetcher_obs()
+            return SelfOptRoundOutcome(
+                job_name=ARTIFACT_EXPERT_PREFETCH_ADAPT,
+                status="skipped",
+                promoted=False,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="no_new_receipts",
             )
 
         snap = _snapshot()
@@ -2330,8 +2613,17 @@ def build_expert_prefetch_adapt_job(
             )
 
         cand_recall = _eval(prefetcher)
+        wm_state["last_batch_digest"] = batch_digest
+        wm_state["last_batch_was_partial"] = len(logs) < max_req
+        wm_state["last_obs_after_run"] = _read_prefetcher_obs()
+        if cur_wm is not None:
+            wm_state["last_replayed_wm"] = cur_wm
+        wm_state["has_replayed"] = True
+        wm_state["awaiting_new_data"] = False
+
         if not math.isfinite(cand_recall) or cand_recall <= base_recall + 1e-6:
             _restore(snap)
+            wm_state["last_obs_after_run"] = _read_prefetcher_obs()
             return SelfOptRoundOutcome(
                 job_name=ARTIFACT_EXPERT_PREFETCH_ADAPT,
                 status="rolled_back",
@@ -2374,6 +2666,7 @@ def build_expert_prefetch_adapt_job(
         name=ARTIFACT_EXPERT_PREFETCH_ADAPT,
         category="speed",
         run_round=_run_round,
+        ready_fn=_is_ready,
         max_round_ms=min(DEFAULT_MAX_ROUND_MS, float(max_round_ms)),
         max_micro_steps=max(1, int(max_batches)),
         prior_expected_gain=prior_expected_gain,
@@ -2381,12 +2674,14 @@ def build_expert_prefetch_adapt_job(
         target_metric=float(target_recall),
         metric_key="prefetch_recall",
         higher_is_better=True,
+        min_cooldown_seconds=min_cooldown_seconds,
+        data_watermark_fn=_data_watermark,
     )
 
 
 def build_cascade_bandit_replay_job(
     speculator: Any,
-    receipt_source: Callable[[int], Sequence[Any]] | None = None,
+    receipt_source: Callable[[int], Sequence[Any]] | Sequence[Any] | None = None,
     eval_fn: Callable[[Any], float] | None = None,
     *,
     batch_size: int = 16,
@@ -2394,12 +2689,82 @@ def build_cascade_bandit_replay_job(
     max_round_ms: float = DEFAULT_MAX_ROUND_MS,
     prior_expected_gain: float = 1.5,
     prior_cost_ms: float = 15.0,
+    min_cooldown_seconds: float = DEFAULT_REPLAY_COOLDOWN_SECONDS,
+    watermark_fn: Callable[[], Any] | None = None,
 ) -> SelfOptJob:
     """Build a bounded, preemptible contextual cascade bandit receipt-replay job.
 
     Supports BOTH external `receipt_source` streams and Wave 37E
     `LearnedOnlineCascadeSpeculator.replay_receipts(max_receipts=...)` directly.
+    Tracks the last-replayed receipt watermark so the job reports `ready=False`
+    (`reason="no_new_receipts"`) whenever zero new receipts arrived since the
+    previous replay!
     """
+    wm_state: dict[str, Any] = {
+        "has_replayed": False,
+        "last_replayed_wm": None,
+        "last_batch_digest": "",
+        "duplicate_blocked": False,
+    }
+
+    def _read_watermark() -> Any:
+        if watermark_fn is not None:
+            return watermark_fn()
+        if receipt_source is None:
+            ctrl = getattr(speculator, "controller", speculator)
+            total_steps = getattr(ctrl, "total_steps", None)
+            buf = getattr(ctrl, "_receipts", None)
+            if buf is not None:
+                n = len(buf)
+                if n == 0:
+                    return ("empty", int(total_steps) if isinstance(total_steps, int) else 0, 0, "")
+                last_rec = buf[-1]
+                last_sig = getattr(last_rec, "step_idx", None)
+                if last_sig is None:
+                    last_sig = _digest_state(last_rec)
+                return (
+                    "ctrl",
+                    int(total_steps) if isinstance(total_steps, int) else n,
+                    n,
+                    str(last_sig),
+                )
+            if hasattr(speculator, "telemetry"):
+                try:
+                    tel = speculator.telemetry()
+                    if isinstance(tel, Mapping):
+                        ct = tel.get("controller", tel)
+                        if isinstance(ct, Mapping) and ("total_steps" in ct or "window_receipts" in ct):
+                            ts = int(ct.get("total_steps", 0))
+                            wr = int(ct.get("window_receipts", ts))
+                            if wr <= 0:
+                                return ("empty", ts, 0, "")
+                            return ("tel", ts, wr, "")
+                except Exception:
+                    pass
+            return None
+        if not callable(receipt_source) and hasattr(receipt_source, "__len__"):
+            n = len(receipt_source)
+            if n == 0:
+                return ("empty", 0, "")
+            return ("seq", n, _digest_state(receipt_source[-1]))
+        return None
+
+    def _is_ready() -> bool:
+        _is_ready.last_reason = "ready"  # type: ignore[attr-defined]
+        cur_wm = _read_watermark()
+        if cur_wm is not None:
+            if isinstance(cur_wm, tuple) and cur_wm and cur_wm[0] == "empty":
+                _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+                return False
+            if wm_state["has_replayed"] and cur_wm == wm_state["last_replayed_wm"]:
+                _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+                return False
+            wm_state["duplicate_blocked"] = False
+            return True
+        if wm_state["duplicate_blocked"]:
+            _is_ready.last_reason = "no_new_receipts"  # type: ignore[attr-defined]
+            return False
+        return True
 
     def _snapshot() -> Any:
         if hasattr(speculator, "snapshot_state"):
@@ -2447,6 +2812,25 @@ def build_cascade_bandit_replay_job(
                 reason="preempted_before_start",
             )
 
+        cur_wm = _read_watermark()
+        if wm_state["has_replayed"] and cur_wm is not None and cur_wm == wm_state["last_replayed_wm"]:
+            return SelfOptRoundOutcome(
+                job_name=ARTIFACT_CASCADE_BANDIT_REPLAY,
+                status="skipped",
+                promoted=False,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="no_new_receipts",
+            )
+
+        max_req = max(1, int(batch_size) * int(max_batches))
+
         # Native Wave 37E LearnedOnlineCascadeSpeculator / LinUCBCascadeController replay path
         if receipt_source is None and hasattr(speculator, "replay_receipts"):
             base_gain = _eval()
@@ -2466,10 +2850,13 @@ def build_cascade_bandit_replay_job(
                     reason="preempted_before_replay",
                     artifact_metrics={"bandit_tps_gain": base_gain},
                 )
-            res = speculator.replay_receipts(max_receipts=max(1, int(batch_size) * int(max_batches)))
+            res = speculator.replay_receipts(max_receipts=max_req)
             ctx.micro_steps_completed = 1
             replayed = int(res.get("replayed", 0)) if isinstance(res, Mapping) else 0
             updated = bool(res.get("updated", False)) if isinstance(res, Mapping) else False
+            if cur_wm is not None:
+                wm_state["last_replayed_wm"] = cur_wm
+                wm_state["has_replayed"] = True
             if replayed <= 0 or not updated:
                 return SelfOptRoundOutcome(
                     job_name=ARTIFACT_CASCADE_BANDIT_REPLAY,
@@ -2483,7 +2870,7 @@ def build_cascade_bandit_replay_job(
                     estimated_utility_gain=0.0,
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     micro_steps_completed=1,
-                    reason="no_speculation_receipts",
+                    reason="no_new_receipts",
                     artifact_metrics={"bandit_tps_gain": base_gain},
                 )
             cand_gain = _eval()
@@ -2506,8 +2893,19 @@ def build_cascade_bandit_replay_job(
                 artifact_metrics={"bandit_tps_gain": eff_metric, "receipts_replayed": replayed},
             )
 
-        receipts = list(receipt_source(max(1, int(batch_size) * int(max_batches)))) if receipt_source else []
+        if receipt_source is None:
+            receipts: list[Any] = []
+        elif callable(receipt_source):
+            receipts = list(receipt_source(max_req))
+        else:
+            receipts = list(receipt_source)[-max_req:]
+
         if not receipts:
+            if cur_wm is not None:
+                wm_state["last_replayed_wm"] = cur_wm
+                wm_state["has_replayed"] = True
+            else:
+                wm_state["duplicate_blocked"] = True
             return SelfOptRoundOutcome(
                 job_name=ARTIFACT_CASCADE_BANDIT_REPLAY,
                 status="skipped",
@@ -2520,7 +2918,25 @@ def build_cascade_bandit_replay_job(
                 estimated_utility_gain=0.0,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                 micro_steps_completed=0,
-                reason="no_speculation_receipts",
+                reason="no_new_receipts",
+            )
+
+        batch_digest = _digest_state(receipts)
+        if wm_state["has_replayed"] and cur_wm is None and batch_digest == wm_state["last_batch_digest"]:
+            wm_state["duplicate_blocked"] = True
+            return SelfOptRoundOutcome(
+                job_name=ARTIFACT_CASCADE_BANDIT_REPLAY,
+                status="skipped",
+                promoted=False,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="no_new_receipts",
             )
 
         snap = _snapshot()
@@ -2589,6 +3005,11 @@ def build_cascade_bandit_replay_job(
             ctx.micro_steps_completed = steps_done
 
         cand_gain = _eval()
+        wm_state["last_batch_digest"] = batch_digest
+        if cur_wm is not None:
+            wm_state["last_replayed_wm"] = cur_wm
+        wm_state["has_replayed"] = True
+        wm_state["duplicate_blocked"] = False
         if not math.isfinite(cand_gain) or cand_gain <= base_gain + 1e-6:
             _restore(snap)
             return SelfOptRoundOutcome(
@@ -2633,12 +3054,15 @@ def build_cascade_bandit_replay_job(
         name=ARTIFACT_CASCADE_BANDIT_REPLAY,
         category="speed",
         run_round=_run_round,
+        ready_fn=_is_ready,
         max_round_ms=min(DEFAULT_MAX_ROUND_MS, float(max_round_ms)),
         max_micro_steps=max(1, int(max_batches)),
         prior_expected_gain=prior_expected_gain,
         prior_cost_ms=prior_cost_ms,
         metric_key="bandit_tps_gain",
         higher_is_better=True,
+        min_cooldown_seconds=min_cooldown_seconds,
+        data_watermark_fn=_read_watermark,
     )
 
 
@@ -2649,6 +3073,7 @@ def build_nullspace_sleep_consolidate_job(
     max_round_ms: float = DEFAULT_MAX_ROUND_MS,
     prior_expected_gain: float = 1.2,
     prior_cost_ms: float = 90.0,
+    min_cooldown_seconds: float = DEFAULT_MIN_COOLDOWN_SECONDS,
 ) -> SelfOptJob:
     """Build a bounded, preemptible Wave 31C zero-forgetting nullspace consolidation job."""
 
@@ -2756,6 +3181,7 @@ def build_nullspace_sleep_consolidate_job(
         prior_cost_ms=prior_cost_ms,
         metric_key="nullspace_iq_gain",
         higher_is_better=True,
+        min_cooldown_seconds=min_cooldown_seconds,
     )
 
 
@@ -2851,6 +3277,10 @@ class IdleGPUSelfDistillScheduler:
         inter_round_pause_s: float = 0.005,
         bandit_discount: float = 0.88,
         bandit_ucb_coeff: float = 0.15,
+        min_cooldown_seconds: float | None = None,
+        noop_dampen_base: float = DEFAULT_NOOP_DAMPEN_BASE,
+        starvation_bonus_per_round: float = DEFAULT_STARVATION_BONUS_PER_ROUND,
+        explore_unpulled_first: bool = True,
         persist_on_preempt: bool = False,
     ) -> None:
         if isinstance(silicon_profile, IdleSiliconProfile):
@@ -2902,9 +3332,18 @@ class IdleGPUSelfDistillScheduler:
             temp_provider=temp_provider,
             fail_closed_on_missing_temp=fail_closed_on_missing_temp,
         )
+        eff_min_cooldown = (
+            DEFAULT_MIN_COOLDOWN_SECONDS
+            if min_cooldown_seconds is None
+            else _require_finite(min_cooldown_seconds, "min_cooldown_seconds")
+        )
         self.priority_queue = BanditUtilityScheduler(
             discount=bandit_discount,
             ucb_coeff=bandit_ucb_coeff,
+            default_min_cooldown_seconds=eff_min_cooldown,
+            noop_dampen_base=noop_dampen_base,
+            starvation_bonus_per_round=starvation_bonus_per_round,
+            explore_unpulled_first=explore_unpulled_first,
             clock=self._clock,
         )
         self.ledger = IdleOptimizerLedger(

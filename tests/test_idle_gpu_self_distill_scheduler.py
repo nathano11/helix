@@ -44,7 +44,9 @@ from qwen_learning.idle_gpu_self_distill_scheduler import (
     ARTIFACT_NULLSPACE_SLEEP_CONSOLIDATE,
     BUILTIN_ARTIFACT_NAMES,
     DEFAULT_MAX_ROUND_MS,
+    DEFAULT_MIN_COOLDOWN_SECONDS,
     DEFAULT_MIN_IDLE_SECONDS,
+    DEFAULT_REPLAY_COOLDOWN_SECONDS,
     LEDGER_FILENAME,
     LEDGER_SCHEMA,
     RTX5090_IDLE_PROFILE,
@@ -308,6 +310,7 @@ class TestZeroForegroundContentionStress(unittest.TestCase):
             state_dir=root,
             silicon_profile="rtx5090",
             min_idle_seconds=0.004,
+            min_cooldown_seconds=0.0,
             max_round_budget_ms=50.0,
             poll_interval_s=0.001,
             inter_round_pause_s=0.0005,
@@ -480,6 +483,7 @@ class TestThermalSafetyGate(unittest.TestCase):
             state_dir=root,
             silicon_profile="spark",
             min_idle_seconds=3.0,
+            min_cooldown_seconds=0.0,
             temp_provider=lambda: current_temp["c"],
             clock=clock,
         )
@@ -621,6 +625,7 @@ class TestBanditUtilityScheduler(unittest.TestCase):
         clock = _FakeClock(100.0)
         scheduler = IdleGPUSelfDistillScheduler(
             min_idle_seconds=0.0,
+            min_cooldown_seconds=0.0,
             clock=clock,
             bandit_ucb_coeff=0.0,  # Pure marginal expected_gain / cost_ms ordering
         )
@@ -804,6 +809,7 @@ class TestFailClosedRollbackAndLedger(unittest.TestCase):
             state_dir=root,
             silicon_profile="rtx5090",
             min_idle_seconds=3.0,
+            min_cooldown_seconds=0.0,
             clock=clock,
         )
         clock.advance(10.0)
@@ -1013,6 +1019,7 @@ class TestBuiltinLearnerAdapters(unittest.TestCase):
             build_nullspace_sleep_consolidate_job(
                 consolidator,
                 trace_source=lambda: {"x_new": [1.0], "y_new": [0.0], "domain_name": "math_win"},
+                min_cooldown_seconds=0.0,
             )
         )
 
@@ -1147,6 +1154,7 @@ class TestBuiltinLearnerAdapters(unittest.TestCase):
 
         # Run bounded idle micro-rounds until EAGLE improves past 0.55+ held-out top-1!
         for _ in range(12):
+            clock.advance(1.0)
             scheduler.run_once()
             tel = scheduler.get_scheduler_telemetry()
             if tel["eagle_top1"] is not None and tel["eagle_top1"] >= 0.55:
@@ -1167,6 +1175,460 @@ class TestBuiltinLearnerAdapters(unittest.TestCase):
         live_after = drafter.block.clone_state_dict_cpu()
         for k in live_before:
             self.assertTrue(torch.equal(live_before[k], live_after[k]))
+
+
+# =============================================================================
+# 8. Anti-Starvation, Unpulled Exploration, Cooldowns & New-Data Watermarks
+# =============================================================================
+
+
+class TestAntiStarvationAndWatermarks(unittest.TestCase):
+    def test_unpulled_exploration_tries_all_zero_round_ready_jobs_first(self) -> None:
+        clock = _FakeClock(100.0)
+        scheduler = IdleGPUSelfDistillScheduler(
+            min_idle_seconds=0.0,
+            min_cooldown_seconds=0.0,
+            clock=clock,
+            bandit_ucb_coeff=0.0,
+        )
+        run_order: list[str] = []
+
+        def _make_job(name: str, gain: float, cost_ms: float) -> SelfOptJob:
+            counter = {"v": 0.1}
+
+            def _run(ctx: MicroStepContext) -> SelfOptRoundOutcome:
+                run_order.append(name)
+                b = counter["v"]
+                counter["v"] = b + 0.1
+                return SelfOptRoundOutcome(
+                    job_name=name,
+                    status="promoted",
+                    promoted=True,
+                    rolled_back=False,
+                    preempted=False,
+                    baseline_metric=b,
+                    candidate_metric=counter["v"],
+                    metric_delta=0.1,
+                    estimated_utility_gain=gain,
+                    elapsed_ms=cost_ms,
+                    micro_steps_completed=1,
+                    reason="promoted",
+                )
+
+            return SelfOptJob(
+                name=name,
+                run_round=_run,
+                prior_expected_gain=gain,
+                prior_cost_ms=cost_ms,
+            )
+
+        # Even though fast_cpu has 250x higher utility/gpu-sec than slow_gpu,
+        # all ready unpulled arms (total_rounds == 0) MUST run before re-pulling!
+        scheduler.register_job(_make_job("fast_cpu", gain=5.0, cost_ms=2.0))     # 2500 / s
+        scheduler.register_job(_make_job("mid_prefetch", gain=2.0, cost_ms=20.0)) # 100 / s
+        scheduler.register_job(_make_job("slow_gpu", gain=1.0, cost_ms=40.0))    # 25 / s
+
+        for _ in range(3):
+            out = scheduler.run_once()
+            self.assertIsNotNone(out)
+
+        self.assertEqual(run_order, ["fast_cpu", "mid_prefetch", "slow_gpu"])
+
+    def test_exponential_noop_dampening_and_reset_on_new_data_or_other_job(self) -> None:
+        clock = _FakeClock(100.0)
+        q = BanditUtilityScheduler(
+            ucb_coeff=0.0,
+            default_min_cooldown_seconds=0.0,
+            noop_dampen_base=0.25,
+            clock=clock,
+        )
+        wm = {"count": 10}
+        q.register(
+            SelfOptJob(
+                name="noop_job",
+                run_round=lambda ctx: {},
+                prior_expected_gain=4.0,
+                prior_cost_ms=10.0,
+                data_watermark_fn=lambda: wm["count"],
+            )
+        )
+        q.register(
+            SelfOptJob(
+                name="other_job",
+                run_round=lambda ctx: {},
+                prior_expected_gain=1.0,
+                prior_cost_ms=20.0,
+            )
+        )
+
+        # 3 consecutive zero-delta no-ops -> dampen = 0.25, 0.0625, 0.015625
+        for expected_n, expected_mult in ((1, 0.25), (2, 0.0625), (3, 0.015625)):
+            q.observe(
+                SelfOptRoundOutcome(
+                    job_name="noop_job",
+                    status="promoted",
+                    promoted=True,
+                    rolled_back=False,
+                    preempted=False,
+                    baseline_metric=None,
+                    candidate_metric=100.0,
+                    metric_delta=0.0,
+                    estimated_utility_gain=4.0,
+                    elapsed_ms=2.0,
+                    micro_steps_completed=1,
+                    reason="unchanged_replay",
+                )
+            )
+            row = next(r for r in q.rank_jobs() if r.job_name == "noop_job")
+            self.assertEqual(row.consecutive_noops, expected_n)
+            self.assertAlmostEqual(row.noop_dampen_mult, expected_mult, places=6)
+
+        # New data arrives (watermark changes) -> immediate reset!
+        wm["count"] = 11
+        row_after_data = next(r for r in q.rank_jobs() if r.job_name == "noop_job")
+        self.assertEqual(row_after_data.consecutive_noops, 0)
+        self.assertAlmostEqual(row_after_data.noop_dampen_mult, 1.0, places=6)
+
+        # Trigger 2 no-ops again, then run other_job -> immediate reset!
+        for _ in range(2):
+            q.observe(
+                SelfOptRoundOutcome(
+                    job_name="noop_job",
+                    status="promoted",
+                    promoted=True,
+                    rolled_back=False,
+                    preempted=False,
+                    baseline_metric=None,
+                    candidate_metric=100.0,
+                    metric_delta=0.0,
+                    estimated_utility_gain=4.0,
+                    elapsed_ms=2.0,
+                    micro_steps_completed=1,
+                    reason="unchanged_replay",
+                )
+            )
+        self.assertEqual(next(r for r in q.rank_jobs() if r.job_name == "noop_job").consecutive_noops, 2)
+
+        q.observe(
+            SelfOptRoundOutcome(
+                job_name="other_job",
+                status="promoted",
+                promoted=True,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=0.2,
+                candidate_metric=0.3,
+                metric_delta=0.1,
+                estimated_utility_gain=2.0,
+                elapsed_ms=40.0,
+                micro_steps_completed=1,
+                reason="improved",
+            )
+        )
+        row_after_other = next(r for r in q.rank_jobs() if r.job_name == "noop_job")
+        self.assertEqual(row_after_other.consecutive_noops, 0)
+        self.assertAlmostEqual(row_after_other.noop_dampen_mult, 1.0, places=6)
+
+    def test_round_robin_starvation_bonus_and_per_job_cooldown(self) -> None:
+        clock = _FakeClock(500.0)
+        scheduler = IdleGPUSelfDistillScheduler(
+            min_idle_seconds=0.0,
+            min_cooldown_seconds=0.0,
+            clock=clock,
+            bandit_ucb_coeff=0.0,
+            starvation_bonus_per_round=0.5,
+        )
+        counts = {"fast_2ms": 0, "gpu_40ms": 0}
+
+        def _make_const_job(name: str, gain: float, cost_ms: float) -> SelfOptJob:
+            metric = {"v": 1.0}
+
+            def _run(ctx: MicroStepContext) -> SelfOptRoundOutcome:
+                counts[name] += 1
+                b = metric["v"]
+                metric["v"] = b + 0.05
+                return SelfOptRoundOutcome(
+                    job_name=name,
+                    status="promoted",
+                    promoted=True,
+                    rolled_back=False,
+                    preempted=False,
+                    baseline_metric=b,
+                    candidate_metric=metric["v"],
+                    metric_delta=0.05,
+                    estimated_utility_gain=gain,
+                    elapsed_ms=cost_ms,
+                    micro_steps_completed=1,
+                    reason="promoted",
+                )
+
+            return SelfOptJob(
+                name=name,
+                run_round=_run,
+                prior_expected_gain=gain,
+                prior_cost_ms=cost_ms,
+            )
+
+        # fast_2ms has 4x higher raw utility/gpu-sec than gpu_40ms, yet starvation bonus
+        # ensures gpu_40ms STILL gets multiple turns across 20 rounds (never starved!)
+        scheduler.register_job(_make_const_job("fast_2ms", gain=0.5, cost_ms=2.0))   # 250 / s
+        scheduler.register_job(_make_const_job("gpu_40ms", gain=2.5, cost_ms=40.0))  # 62.5 / s
+
+        for _ in range(20):
+            self.assertIsNotNone(scheduler.run_once())
+
+        self.assertGreaterEqual(counts["gpu_40ms"], 3)
+        self.assertGreaterEqual(counts["fast_2ms"], 3)
+
+        # Verify default cooldown (0.5s CPU / 2.0s replay) blocks immediate repeat and releases after cooldown
+        clock2 = _FakeClock(1000.0)
+        sched2 = IdleGPUSelfDistillScheduler(min_idle_seconds=0.0, clock=clock2)
+        sched2.register_job(
+            SelfOptJob(
+                name="default_cd_job",
+                run_round=lambda ctx: SelfOptRoundOutcome(
+                    job_name="default_cd_job",
+                    status="promoted",
+                    promoted=True,
+                    rolled_back=False,
+                    preempted=False,
+                    baseline_metric=0.1,
+                    candidate_metric=0.2,
+                    metric_delta=0.1,
+                    estimated_utility_gain=1.0,
+                    elapsed_ms=5.0,
+                    micro_steps_completed=1,
+                    reason="ok",
+                ),
+            )
+        )
+        self.assertIsNotNone(sched2.run_once())
+        # Immediately on 0.5s default cooldown!
+        ranked_cd = sched2.priority_queue.rank_jobs()
+        self.assertFalse(ranked_cd[0].ready)
+        self.assertEqual(ranked_cd[0].reason, "cooldown")
+        self.assertIsNone(sched2.run_once())
+        clock2.advance(DEFAULT_MIN_COOLDOWN_SECONDS + 0.01)
+        self.assertTrue(sched2.priority_queue.rank_jobs()[0].ready)
+        self.assertIsNotNone(sched2.run_once())
+
+    def test_anti_starvation_static_256_receipt_bandit_plus_prefetch_and_real_eagle(self) -> None:
+        """Reproduces the exact live RTX 5090 `:8000` 23-second idle window scenario!
+
+        Registers all 3 online learners with production defaults:
+          - `cascade_bandit_replay` (~2 ms CPU replay, static 256-receipt Wave 37E buffer)
+          - `expert_prefetch_adapt` (~20 ms prefetcher with draining routing log queue)
+          - `eagle_shadow_distill` (~40 ms real Wave 35B `OnlineEagleDistiller`)
+
+        Proves:
+          1. `cascade_bandit_replay` runs ONLY ONCE on the static 256-receipt buffer
+             (NOT 1,000x!) and reports `ready=False, reason="no_new_receipts"`.
+          2. `expert_prefetch_adapt` runs ONCE to drain the routing logs and then
+             reports `ready=False, reason="no_new_receipts"`.
+          3. `eagle_shadow_distill` executes cleanly across the idle window and
+             raises `eagle_top1` strictly above baseline (`>= 0.55+`).
+          4. Adding 1 new receipt / routing sample immediately wakes the watermarked
+             jobs for exactly one fresh round!
+        """
+        from collections import deque as _deque
+        import torch  # noqa: PLC0415
+        from qwen_learning.blackwell_eagle_hidden_drafter import (  # noqa: PLC0415
+            BlackwellEagleHiddenDrafter,
+            DistillationConfig,
+            EagleDraftBlock,
+            EagleDraftConfig,
+            OnlineEagleDistiller,
+            RTX5090_EAGLE_PROFILE,
+        )
+        from qwen_learning.blackwell_lossless_tree_spec import RTX5090_SM120A_MAX_SPEED  # noqa: PLC0415
+        from qwen_learning.learned_online_cascade_speculator import (  # noqa: PLC0415
+            CascadeContext,
+            LinUCBCascadeController,
+        )
+
+        torch.manual_seed(3750)
+        root = tempfile.mkdtemp(prefix="helix-idle-antistarve-")
+        self.addCleanup(shutil.rmtree, root, True)
+
+        # 1) Real Wave 37E LinUCBCascadeController with 256 static receipts (exact `:8000` setup!)
+        bandit = LinUCBCascadeController(profile=RTX5090_SM120A_MAX_SPEED)
+        ctx_vec = CascadeContext(
+            entropy_norm=0.35,
+            top1_margin=0.60,
+            sam_match_len=6,
+            rolling_alpha=4.5,
+            eagle_heldout_top1=0.42,
+            prompt_modality="code",
+            kv_len=512,
+            temp_c=64.0,
+        )
+        for _ in range(256):
+            dec = bandit.select_arm(ctx_vec)
+            bandit.update(dec, ctx_vec, accepted_tokens=4, step_wall_ms=30.0)
+        self.assertEqual(bandit.total_steps, 256)
+        self.assertEqual(len(bandit.recent_receipts()), 256)
+
+        # 2) Realistic prefetcher with draining routing log deque (like qwen4_e8_native_runtime.py)
+        class _LiveLikePrefetcher:
+            def __init__(self) -> None:
+                self._total_observations = 100
+                self.recall = 0.50
+                self.adapt_calls = 0
+
+            def snapshot_state(self) -> dict[str, Any]:
+                return {"recall": self.recall, "obs": self._total_observations}
+
+            def restore_state(self, snap: dict[str, Any]) -> None:
+                self.recall = float(snap["recall"])
+                self._total_observations = int(snap["obs"])
+
+            def observe_true_routing(self, layer_idx: int, h_prev: Any, topk_ids: Any) -> None:
+                self._total_observations += 1
+                self.adapt_calls += 1
+                self.recall = min(0.95, self.recall + 0.02)
+
+            def evaluate_recall(self) -> float:
+                return self.recall
+
+        prefetcher = _LiveLikePrefetcher()
+        routing_log: _deque[tuple[int, list[float], list[int]]] = _deque(
+            [(i % 4, [0.1, 0.2], [1, 2, 3]) for i in range(12)],
+            maxlen=512,
+        )
+
+        def _drain_routing_logs(max_items: int) -> list[tuple[int, list[float], list[int]]]:
+            out: list[tuple[int, list[float], list[int]]] = []
+            for _ in range(min(max_items, len(routing_log))):
+                out.append(routing_log.popleft())
+            return out
+
+        # 3) Real Wave 35B OnlineEagleDistiller with train + val verified transitions ready
+        hidden_size = 32
+        vocab_size = 48
+        tok_embed = torch.randn(vocab_size, hidden_size) * 0.5
+        lm_head = torch.randn(vocab_size, hidden_size) * 0.8
+        cfg = EagleDraftConfig(
+            hidden_size=hidden_size,
+            fuse_rank=16,
+            mixer_dim=32,
+            num_heads=4,
+            ffn_dim=48,
+            mixer_type="gated_deltanet",
+        )
+        block = EagleDraftBlock(cfg, device="cpu", dtype=torch.float32)
+        drafter = BlackwellEagleHiddenDrafter(block=block, profile=RTX5090_EAGLE_PROFILE)
+        distiller = OnlineEagleDistiller(
+            drafter=drafter,
+            tok_embed=tok_embed,
+            lm_head=lm_head,
+            config=DistillationConfig(
+                min_train_samples=16,
+                min_val_samples=8,
+                batch_size=16,
+                steps_per_round=12,
+                lr=1.5e-2,
+                unroll_steps=1,
+                topk=8,
+                auto_save_on_promote=False,
+            ),
+            state_dir=root,
+            seed=3750,
+        )
+        W_h = torch.eye(hidden_size) * 0.65 + torch.randn(hidden_size, hidden_size) * 0.12
+        W_e = torch.randn(hidden_size, hidden_size) * 0.25
+        with torch.no_grad():
+            for split, n_seq in (("train", 8), ("val", 3)):
+                for s_idx in range(n_seq):
+                    h_seq = [torch.randn(hidden_size) * 0.5]
+                    tok_seq: list[int] = []
+                    logit_seq: list[torch.Tensor] = []
+                    for t_idx in range(8):
+                        tok_id = (s_idx * 7 + t_idx * 3) % vocab_size
+                        h_next = h_seq[-1] @ W_h.T + tok_embed[tok_id] @ W_e.T
+                        h_seq.append(h_next)
+                        tok_seq.append(tok_id)
+                        logit_seq.append(h_next @ lm_head.T)
+                    distiller.record_verified_trajectory(
+                        h_seq,
+                        tok_seq,
+                        logit_seq,
+                        sequence_id=200 * (0 if split == "train" else 1) + s_idx,
+                        split=split,
+                    )
+
+        baseline_eagle_top1 = distiller.evaluate_held_out().top1_hit_rate
+
+        # Register ALL 3 jobs using EXACT production defaults (no cooldown overrides!)
+        clock = _FakeClock(1000.0)
+        scheduler = IdleGPUSelfDistillScheduler(
+            state_dir=root,
+            silicon_profile="rtx5090",
+            min_idle_seconds=3.0,
+            clock=clock,
+        )
+        cascade_job = build_cascade_bandit_replay_job(bandit)
+        prefetch_job = build_expert_prefetch_adapt_job(prefetcher, _drain_routing_logs)
+        eagle_job = build_eagle_shadow_distill_job(distiller, max_micro_steps=16)
+
+        self.assertEqual(cascade_job.min_cooldown_seconds, DEFAULT_REPLAY_COOLDOWN_SECONDS)
+        self.assertEqual(prefetch_job.min_cooldown_seconds, DEFAULT_REPLAY_COOLDOWN_SECONDS)
+        self.assertEqual(eagle_job.min_cooldown_seconds, DEFAULT_MIN_COOLDOWN_SECONDS)
+
+        scheduler.register_job(eagle_job)
+        scheduler.register_job(cascade_job)
+        scheduler.register_job(prefetch_job)
+
+        # Simulate a 23-second idle window after user finishes reading (ticks every 0.6s)!
+        clock.advance(3.5)
+        for _ in range(32):
+            scheduler.run_once()
+            clock.advance(0.6)
+
+        tel = scheduler.get_scheduler_telemetry()
+        jobs_tel = tel["jobs"]
+
+        # 1) cascade_bandit_replay ran EXACTLY ONCE on the 256 static receipts (NOT 1,476x!)
+        self.assertEqual(jobs_tel[ARTIFACT_CASCADE_BANDIT_REPLAY]["total_rounds"], 1)
+        self.assertFalse(jobs_tel[ARTIFACT_CASCADE_BANDIT_REPLAY]["ready"])
+        self.assertEqual(jobs_tel[ARTIFACT_CASCADE_BANDIT_REPLAY]["reason"], "no_new_receipts")
+
+        # 2) expert_prefetch_adapt ran ONCE to drain the 12 queued routing logs, then quiet!
+        self.assertEqual(jobs_tel[ARTIFACT_EXPERT_PREFETCH_ADAPT]["total_rounds"], 1)
+        self.assertFalse(jobs_tel[ARTIFACT_EXPERT_PREFETCH_ADAPT]["ready"])
+        self.assertEqual(jobs_tel[ARTIFACT_EXPERT_PREFETCH_ADAPT]["reason"], "no_new_receipts")
+        self.assertEqual(len(routing_log), 0)
+        self.assertGreater(tel["prefetch_recall"], 0.70)
+
+        # 3) eagle_shadow_distill was NEVER starved and lifted eagle_top1 >= 0.55+!
+        self.assertGreaterEqual(jobs_tel[ARTIFACT_EAGLE_SHADOW_DISTILL]["total_rounds"], 5)
+        self.assertGreater(jobs_tel[ARTIFACT_EAGLE_SHADOW_DISTILL]["promotions"], 0)
+        self.assertIsNotNone(tel["eagle_top1"])
+        self.assertGreater(tel["eagle_top1"], baseline_eagle_top1)
+        self.assertGreaterEqual(tel["eagle_top1"], 0.55)
+
+        # 4) New chat turn adds 1 new receipt & 4 new routing observations -> BOTH wake cleanly!
+        dec = bandit.select_arm(ctx_vec)
+        bandit.update(dec, ctx_vec, accepted_tokens=5, step_wall_ms=28.0)
+        self.assertEqual(bandit.total_steps, 257)
+        prefetcher._total_observations += 4
+        for j in range(4):
+            routing_log.append((j, [0.3, 0.4], [4, 5, 6]))
+
+        clock.advance(DEFAULT_REPLAY_COOLDOWN_SECONDS + 0.5)
+        ranked_after_new = {r.job_name: r for r in scheduler.priority_queue.rank_jobs()}
+        self.assertTrue(ranked_after_new[ARTIFACT_CASCADE_BANDIT_REPLAY].ready)
+        self.assertTrue(ranked_after_new[ARTIFACT_EXPERT_PREFETCH_ADAPT].ready)
+
+        # Forced replay runs ONCE on the 257th receipt, then immediately returns to no_new_receipts!
+        out_new_bandit = scheduler.run_once(force_job=ARTIFACT_CASCADE_BANDIT_REPLAY)
+        self.assertIsNotNone(out_new_bandit)
+        assert out_new_bandit is not None
+        self.assertTrue(out_new_bandit.promoted)
+        tel_final = scheduler.get_scheduler_telemetry()
+        self.assertEqual(tel_final["jobs"][ARTIFACT_CASCADE_BANDIT_REPLAY]["total_rounds"], 2)
+        self.assertFalse(tel_final["jobs"][ARTIFACT_CASCADE_BANDIT_REPLAY]["ready"])
+        self.assertEqual(tel_final["jobs"][ARTIFACT_CASCADE_BANDIT_REPLAY]["reason"], "no_new_receipts")
+        self.assertTrue(scheduler.verify_ledger()["ok"])
 
 
 if __name__ == "__main__":

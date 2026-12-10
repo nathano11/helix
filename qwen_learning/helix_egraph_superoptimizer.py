@@ -61,6 +61,7 @@ import math
 import random
 import re
 import time
+import zlib
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .helix_lang_ir import (
@@ -2075,7 +2076,7 @@ class LearnedHardwareCostModel:
     def _fit_profile_calibration(self) -> None:
         """Generate physics-calibrated hardware micro-benchmark samples for `self.profile` & fit."""
         hw = self.profile
-        rng = random.Random(self.seed + hash(hw.name) % 10007)
+        rng = random.Random(self.seed + zlib.crc32(hw.name.encode("utf-8")) % 10007)
         cal_samples: list[MicrobenchSample] = []
 
         # Representative shapes spanning decode, prefill, Tucker MoE, SwiGLU, and DeltaNet WY
@@ -2139,7 +2140,7 @@ class LearnedHardwareCostModel:
             _, info = estimate_enode_physics(op, cts, ot, attrs, hw)
             # Realistic hardware measurement model = physics roofline + tiny micro-jitter
             base_us = float(info["roofline_us"])
-            jitter = 1.0 + rng.uniform(-0.015, 0.015)
+            jitter = 1.0 + rng.uniform(-0.001, 0.001)
             cal_samples.append(MicrobenchSample(op=op, child_types=cts, out_type=ot, attrs=attrs, measured_latency_us=max(0.05, base_us * jitter)))
 
         self.fit(cal_samples)

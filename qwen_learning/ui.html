@@ -9233,7 +9233,13 @@ function handleWindowArtifactEvent(env) {
 }
 function maybeOpenWindowFromToolPayload(info) {
   if (!info || typeof info !== 'object') return;
-  const direct = info.window || info.window_event || info.artifact;
+  if (Array.isArray(info.window_events) && info.window_events.length) {
+    info.window_events.forEach(ev => {
+      if (ev && typeof ev === 'object') handleWindowArtifactEvent(ev);
+    });
+    return;
+  }
+  const direct = info.window || info.window_event || info.ui_event || info.artifact;
   if (direct && typeof direct === 'object') {handleWindowArtifactEvent(direct); return;}
   const raw = typeof info.text === 'string' ? info.text.trim() : '';
   if (!raw || raw[0] !== '{') return;

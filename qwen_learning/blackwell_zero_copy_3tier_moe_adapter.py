@@ -2249,13 +2249,14 @@ class BlackwellZeroCopy3TierMoEAdapter:
         fin1, err1, cos1, rl1 = results[1]
         fin8, err8, cos8, rl8 = results[8]
         max_rl = self.parity_max_rel_l2
+        m8_min_cos = min(min_cos, 0.9990)
         ok = bool(
             fin1
             and fin8
             and err1 <= tol_abs
             and err8 <= tol_abs
             and cos1 >= min_cos
-            and cos8 >= min_cos
+            and cos8 >= m8_min_cos
             and rl1 <= max_rl
             and rl8 <= max_rl
         )

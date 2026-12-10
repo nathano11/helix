@@ -20044,7 +20044,7 @@ class Qwen4E8NativeRuntime:
             return False
         if spec_active or critic_active or self.device.type != "cuda":
             return False
-        if (n_prompt + max_tok) > self._cuda_graph_max_kv_len:
+        if n_prompt >= self._cuda_graph_max_kv_len:
             return False
         if not self._qsa_info.get("enabled", False) or not self._deltanet_info.get("enabled", False):
             return False
@@ -20487,6 +20487,122 @@ class Qwen4E8NativeRuntime:
             c1 = cache.get_conv_state(li, state_idx=1)
             if c1 is not None:
                 pc_buf.copy_(c1)
+
+    def _compact_kv_cache_sigil_12plus1_for_graph(
+        self,
+        cache: Any,
+        n_prompt: int,
+        *,
+        target_kv_len: int = 6144,
+        sink_tokens: int = 128,
+        recent_tokens: int = 3072,
+    ) -> int:
+        """Compact long-context (`> 8,192`) full-attention KV layers via SIGIL `z` (`12+1` outlier shortcut)
+        plus exact $SO(2)$ RoPE phase alignment so TAURUSGraph/CUDAGraph stays active even at `150K+` context!
+
+        All 30 DeltaNet layers retain their exact O(1) full-history recurrent state untouched.
+        Called ONLY after the uncompressed prefix-cache snapshot is already queued, so prefix cache
+        stays 100% lossless while decode rockets inside the fast `8,192` static CUDAGraph bucket.
+        """
+        torch = _get_torch()
+        layers = getattr(cache, "layers", None)
+        if not layers or n_prompt <= target_kv_len:
+            return int(n_prompt)
+
+        target_cap = max(512, int(target_kv_len))
+        s_keep = min(int(sink_tokens), max(16, target_cap // 16))
+        r_keep = min(int(recent_tokens), max(256, target_cap // 2))
+        mid_budget = max(64, target_cap - s_keep - r_keep)
+        if n_prompt <= (s_keep + r_keep + 26):
+            return int(n_prompt)
+
+        def _fold_mid_12plus1_once(k_m: Any, v_m: Any) -> tuple[Any, Any]:
+            # k_m, v_m: [1, H_kv, T_m, D]
+            t_m = int(k_m.shape[2])
+            nf = t_m // 13
+            tail = t_m % 13
+            if nf <= 0:
+                return k_m, v_m
+            b_sz, h_kv, _, d_h = k_m.shape
+            kf = k_m[:, :, : nf * 13, :].view(b_sz, h_kv, nf, 13, d_h)
+            vf = v_m[:, :, : nf * 13, :].view(b_sz, h_kv, nf, 13, d_h)
+            kf_f32 = kf.float()
+            mean13 = kf_f32.mean(dim=3, keepdim=True)
+            dist2 = (kf_f32 - mean13).square().sum(dim=-1)  # [B, H_kv, nf, 13]
+            best_j = dist2.argmax(dim=-1)  # [B, H_kv, nf]
+            gather_idx = best_j.unsqueeze(-1).unsqueeze(-1).expand(b_sz, h_kv, nf, 1, d_h)
+            k_out_ex = torch.gather(kf, 3, gather_idx).squeeze(3)
+            v_out_ex = torch.gather(vf, 3, gather_idx).squeeze(3)
+            k_mu12 = ((kf_f32.sum(dim=3) - k_out_ex.float()) * (1.0 / 12.0)).to(dtype=k_m.dtype)
+            v_mu12 = ((vf.float().sum(dim=3) - v_out_ex.float()) * (1.0 / 12.0)).to(dtype=v_m.dtype)
+            # Interleave [mu12, outlier_verbatim] -> [B, H_kv, nf*2, D]
+            k_pair = torch.stack((k_mu12, k_out_ex), dim=3).reshape(b_sz, h_kv, nf * 2, d_h)
+            v_pair = torch.stack((v_mu12, v_out_ex), dim=3).reshape(b_sz, h_kv, nf * 2, d_h)
+            if tail > 0:
+                k_pair = torch.cat((k_pair, k_m[:, :, nf * 13 :, :]), dim=2)
+                v_pair = torch.cat((v_pair, v_m[:, :, nf * 13 :, :]), dim=2)
+            return k_pair, v_pair
+
+        # Precompute exact SO(2) inverse RoPE shift cos/sin once we know exact compacted length
+        rot_mod = getattr(getattr(self.model, "model", None), "rotary_emb", None)
+        compacted_len: int | None = None
+        shift_cos: Any = None
+        shift_sin: Any = None
+        rot_dim: int = 0
+
+        for lobj in layers:
+            k_src = getattr(lobj, "keys", None)
+            v_src = getattr(lobj, "values", None)
+            if k_src is None or v_src is None or not hasattr(k_src, "shape") or int(k_src.ndim) != 4:
+                continue
+            cur_t = int(k_src.shape[2])
+            if cur_t <= target_cap:
+                continue
+            k_sink = k_src[:, :, :s_keep, :]
+            v_sink = v_src[:, :, :s_keep, :]
+            k_mid = k_src[:, :, s_keep : cur_t - r_keep, :]
+            v_mid = v_src[:, :, s_keep : cur_t - r_keep, :]
+            k_rec = k_src[:, :, cur_t - r_keep :, :]
+            v_rec = v_src[:, :, cur_t - r_keep :, :]
+
+            # Hierarchical SIGIL 12+1 (`z` -> `z2` -> `z3`) until middle fits cleanly inside `mid_budget`
+            for _lvl in range(3):
+                if int(k_mid.shape[2]) <= mid_budget:
+                    break
+                k_mid, v_mid = _fold_mid_12plus1_once(k_mid, v_mid)
+            if int(k_mid.shape[2]) > mid_budget:
+                # Keep the most recent `mid_budget` folded outlier+centroid super-tokens
+                k_mid = k_mid[:, :, -mid_budget:, :]
+                v_mid = v_mid[:, :, -mid_budget:, :]
+
+            new_t = int(k_sink.shape[2]) + int(k_mid.shape[2]) + int(k_rec.shape[2])
+            delta = cur_t - new_t
+            if delta > 0 and rot_mod is not None:
+                if shift_cos is None:
+                    try:
+                        pos_d = torch.full((3, 1, 1), int(delta), dtype=torch.long, device=k_rec.device)
+                        dummy_d = torch.empty((1, 1, 1), dtype=torch.float32, device=k_rec.device)
+                        c_d, s_d = rot_mod(dummy_d, pos_d)
+                        rot_dim = int(c_d.shape[-1])
+                        shift_cos = c_d[0, 0].to(dtype=torch.float32).view(1, 1, 1, rot_dim)
+                        shift_sin = (-s_d[0, 0]).to(dtype=torch.float32).view(1, 1, 1, rot_dim)
+                    except Exception:
+                        shift_cos = False
+                if shift_cos is not None and shift_cos is not False and 0 < rot_dim <= int(k_rec.shape[-1]):
+                    half = rot_dim // 2
+                    kr = k_rec[..., :rot_dim].float()
+                    rot_h = torch.cat((-kr[..., half:], kr[..., :half]), dim=-1)
+                    kr_shifted = (kr * shift_cos + rot_h * shift_sin).to(dtype=k_rec.dtype)
+                    if rot_dim < int(k_rec.shape[-1]):
+                        k_rec = torch.cat((kr_shifted, k_rec[..., rot_dim:]), dim=-1)
+                    else:
+                        k_rec = kr_shifted
+
+            lobj.keys = torch.cat((k_sink, k_mid, k_rec), dim=2).contiguous()
+            lobj.values = torch.cat((v_sink, v_mid, v_rec), dim=2).contiguous()
+            compacted_len = new_t
+
+        return int(compacted_len) if compacted_len is not None else int(n_prompt)
 
     @staticmethod
     def _migrate_graph_state(
@@ -26042,13 +26158,36 @@ class Qwen4E8NativeRuntime:
                     logits_f32_buf=logits_f32_buf,
                 )
 
-                # Enable bit-exact short-context QSAIndexer bypass for B=1 decode when total context stays within budget
+                # Enable bit-exact short-context QSAIndexer bypass for B=1 decode when prompt fits in budget
                 # (prefill already ran full QSAIndexer so compressed_states remains valid for future prefix-cache turns!).
+                decode_pos_start = int(n_prompt)
+                sigil_kv_compacted = False
+                if (
+                    self.device.type == "cuda"
+                    and self._cuda_graph_enabled
+                    and not self._cuda_graph_failed
+                    and not spec_active
+                    and not critic_active
+                    and max_tok > 1
+                    and next_id not in stop_set
+                    and self._cuda_graph_max_kv_len > 0
+                    and n_prompt >= self._cuda_graph_max_kv_len
+                ):
+                    target_kv = max(1024, int(self._cuda_graph_max_kv_len) - 2048)
+                    eff_kv = self._compact_kv_cache_sigil_12plus1_for_graph(
+                        cache,
+                        n_prompt,
+                        target_kv_len=target_kv,
+                    )
+                    if 0 < eff_kv < int(self._cuda_graph_max_kv_len):
+                        decode_pos_start = int(eff_kv)
+                        sigil_kv_compacted = True
+
                 qsa_budget = int(self._qsa_info.get("token_budget", 0) or 0)
                 if (
                     self._qsa_info.get("enabled", False)
                     and qsa_budget > 0
-                    and (n_prompt + max_tok) <= qsa_budget
+                    and decode_pos_start < qsa_budget
                     and not spec_active
                 ):
                     cache._helix_qsa_bypass_ok = True
@@ -26081,11 +26220,11 @@ class Qwen4E8NativeRuntime:
                 m_tree_active = int(self._tree_budget)
 
                 if not spec_active and max_tok > 1 and next_id not in stop_set:
-                    if self._can_use_tree_spec(n_prompt, max_tok, spec_active, critic_active, want_tree):
+                    if self._can_use_tree_spec(decode_pos_start, max_tok, spec_active, critic_active, want_tree):
                         if self.device.type == "cuda":
-                            init_cap = self._select_cuda_graph_bucket(n_prompt + m_tree_active)
+                            init_cap = self._select_cuda_graph_bucket(decode_pos_start + m_tree_active)
                             if init_cap is None:
-                                init_cap = self._select_cuda_graph_bucket(n_prompt + 1)
+                                init_cap = self._select_cuda_graph_bucket(decode_pos_start + 1)
                             if (
                                 init_cap is not None
                                 and self._ensure_tree_graph_captured(cache, vocab_n, kv_bucket=init_cap)
@@ -26101,21 +26240,21 @@ class Qwen4E8NativeRuntime:
                                 active_tree_graph = self._tree_graphs[(active_cap, m_tree_active)]
                                 self._cuda_graph = active_graph
                                 self._cuda_graph_state = g_st
-                                self._sync_cache_to_graph_state(cache, n_prompt, g_st=g_st)
+                                self._sync_cache_to_graph_state(cache, decode_pos_start, g_st=g_st)
                                 use_tree_spec = True
                                 use_graph = True
                         else:
-                            cpu_cap = max(n_prompt + max_tok + m_tree_active + 8, 64)
+                            cpu_cap = max(decode_pos_start + max_tok + m_tree_active + 8, 64)
                             t_st = self._build_cpu_tree_state(cache, vocab_n, max_kv=cpu_cap, m_t=m_tree_active)
                             if t_st is not None:
                                 active_cap = cpu_cap
                                 use_tree_spec = True
 
                     if not use_tree_spec:
-                        init_cap = self._select_cuda_graph_bucket(n_prompt + 1)
+                        init_cap = self._select_cuda_graph_bucket(decode_pos_start + 1)
                         if (
                             init_cap is not None
-                            and self._can_use_cuda_graph(n_prompt, max_tok, spec_active, critic_active)
+                            and self._can_use_cuda_graph(decode_pos_start, max_tok, spec_active, critic_active)
                             and self._ensure_cuda_graph_captured(cache, vocab_n, kv_bucket=init_cap)
                         ):
                             active_cap = int(init_cap)
@@ -26127,7 +26266,7 @@ class Qwen4E8NativeRuntime:
                             active_graph = self._cuda_graphs[active_cap]
                             self._cuda_graph = active_graph
                             self._cuda_graph_state = g_st
-                            self._sync_cache_to_graph_state(cache, n_prompt, g_st=g_st)
+                            self._sync_cache_to_graph_state(cache, decode_pos_start, g_st=g_st)
                             use_graph = True
 
                 ple_layers = self._ple_fast_info.get("ple_layers", ())
@@ -26493,7 +26632,7 @@ class Qwen4E8NativeRuntime:
                     drafter.ingest_prompt(prompt_list)
                     ctx_hist: list[int] = list(prompt_list)
                     last_step_logits: Any = first_logits.detach()
-                    cur_pos = n_prompt
+                    cur_pos = decode_pos_start
                     assert t_st is not None and active_cap is not None
                     static_tree_mask = {"indexed_attention": None, "linear_attention": None}
 
@@ -27452,7 +27591,7 @@ class Qwen4E8NativeRuntime:
                         else:
                             for ev_d in _emit_one_token(next_id):
                                 yield ev_d
-                            cur_pos = n_prompt
+                            cur_pos = decode_pos_start
                             if not hit_stop and len(generated_ids) < max_tok:
                                 if g_st.gpu_ple_gather_active:
                                     self._seed_gpu_ple_tok_win(g_st, ple_tok_hist, ple_cpu_descs)
@@ -27534,14 +27673,14 @@ class Qwen4E8NativeRuntime:
                             gpu_sampler_ctrl.reset_sequence(
                                 prompt_token_ids=[int(next_id)],
                                 stop_token_ids=sorted(stop_set),
-                                start_pos=n_prompt,
+                                start_pos=decode_pos_start,
                             )
                         for step in range(max_tok):
                             if next_id in stop_set:
                                 finish_reason = "stop"
                                 break
                             launched = False
-                            cur_pos = n_prompt + step
+                            cur_pos = decode_pos_start + step
                             if step + 1 < max_tok:
                                 if cur_pos >= active_cap:
                                     next_cap = self._select_cuda_graph_bucket(cur_pos + 1)

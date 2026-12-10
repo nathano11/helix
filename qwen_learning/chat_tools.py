@@ -65,6 +65,7 @@ MEMBER_KINDS = frozenset({
     "generate_image", "generate_video", "generate_music", "generate_3d", "speak",
     "omni_generate", "self_inspect", "list_window_apps", "3d_model",
     "open_script_window", "open_terminal_window", "open_workspace_window",
+    "screenshot_env",
     "library_list", "library_create_section", "library_write_book", "library_recall"})
 
 # Harness kinds a member may call only with these sub-operations.
@@ -551,10 +552,21 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                     and verification.get("independent") is True)
     clean_result, media_items = extract_and_strip_media(result) if ok else (result, [])
     window_event = None
+    window_events = None
     if ok and isinstance(result, dict):
-        we = result.get("window_event")
-        if isinstance(we, dict) and we.get("schema") == "helix.window_event.v1":
+        we = result.get("window_event") or result.get("ui_event")
+        if isinstance(we, dict) and str(we.get("schema") or "").startswith("helix."):
             window_event = we
+        wes = result.get("window_events")
+        if isinstance(wes, list):
+            valid_wes = [
+                item for item in wes
+                if isinstance(item, dict) and str(item.get("schema") or "").startswith("helix.")
+            ]
+            if valid_wes:
+                window_events = valid_wes
+                if window_event is None:
+                    window_event = valid_wes[0]
     _record(state_dir, prompt, name_text, refused=refused, ok=ok, verified=verified,
             elapsed_ms=elapsed_ms, role=role, user=user, chat_id=chat_id)
     outcome = {"id": call_id, "name": name_text, "arguments": arguments, "ok": ok,
@@ -564,6 +576,8 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
         outcome["media"] = media_items
     if window_event is not None:
         outcome["window_event"] = window_event
+    if window_events is not None:
+        outcome["window_events"] = window_events
     return outcome
 
 

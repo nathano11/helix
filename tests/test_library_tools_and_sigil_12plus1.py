@@ -371,3 +371,75 @@ def test_taurus_sigil_12plus1_engine_cpu_or_live_gpu() -> None:
             assert kv_rec.spill_bytes == 0
     finally:
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Dual Build+Code Windows, Env Screenshot Tool, & 150K z2 Convo Fold
+# ---------------------------------------------------------------------------
+
+def test_build_window_app_emits_dual_live_app_and_code_windows(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    outcome = chat_tools.run_tool_call(
+        {
+            "id": "app1",
+            "type": "function",
+            "function": {
+                "name": "harness_build_window_app",
+                "arguments": json.dumps({
+                    "action": "create",
+                    "app_id": "live_counter",
+                    "title": "Live Counter",
+                    "html": "<button id='btn'>0</button>",
+                    "css": "#btn { padding: 8px; }",
+                    "js": "document.getElementById('btn').onclick = e => e.target.textContent++;",
+                }),
+            },
+        },
+        role="operator",
+        state_dir=state_dir,
+    )
+    assert outcome["ok"] is True
+    assert isinstance(outcome.get("window_event"), dict)
+    assert outcome["window_event"]["kind"] == "window_app"
+    wevs = outcome.get("window_events")
+    assert isinstance(wevs, list) and len(wevs) == 2
+    assert wevs[0]["kind"] == "window_app"
+    assert wevs[1]["kind"] == "script_popup"
+    assert "Live Counter" in wevs[1]["title"]
+    assert "document.getElementById('btn')" in wevs[1]["code"]
+
+
+def test_screenshot_env_tool_registered_and_guards_non_loopback(tmp_path: Path) -> None:
+    assert "screenshot_env" in SAFE_KINDS
+    assert "screenshot_env" in chat_tools.MEMBER_KINDS
+    names = {s["function"]["name"] for s in harness_tools_schema()}
+    assert "harness_screenshot_env" in names
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    refused = execute_harness_tool(
+        "harness_screenshot_env",
+        {"target": "url", "url": "https://example.com/"},
+        state_dir=state_dir,
+        memory=None,
+    )
+    assert refused["ok"] is False
+    assert "loopback" in refused["error"].lower()
+
+
+def test_conversation_z2_hierarchical_fold_for_huge_history() -> None:
+    sys_msg = {"role": "system", "content": "You are HELIX."}
+    # Simulate a giant 180-turn (~60K token) convo -> Level-2 `z2` folds it dramatically!
+    msgs = [sys_msg]
+    for i in range(180):
+        body = f"Verbose telemetry line {i}: steady operating window nominal across nodes. " * 22
+        if i == 77:
+            body = "UNIQUE_Z2_OUTLIER_8842: thermal circuit trips at 91.4C on GPU-0."
+        msgs.append({"role": "user" if i % 2 == 0 else "assistant", "content": body})
+    folded, info = fold_conversation_12plus1(msgs)
+    assert info["folded"] is True
+    assert info["compression_ratio"] >= 8.0
+    assert "42.25x (z2)" in folded[1]["content"]
+    assert folded[-4:] == msgs[-4:]
+

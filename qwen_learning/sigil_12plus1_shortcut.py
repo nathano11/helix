@@ -973,7 +973,8 @@ def fold_conversation_12plus1(
 
     body = msgs[body_start:]
     orig_body_tokens = sum(_est_tokens_str(_msg_text(m)) for m in body if isinstance(m, dict))
-    if len(body) < max(min_messages, keep_recent + 2) or orig_body_tokens < min_history_tokens:
+    giant_few_turns = (len(body) >= 3 and orig_body_tokens >= 12_000)
+    if not giant_few_turns and (len(body) < max(min_messages, keep_recent + 2) or orig_body_tokens < min_history_tokens):
         return msgs, {
             "folded": False,
             "reason": "below_threshold",
@@ -984,8 +985,9 @@ def fold_conversation_12plus1(
             "outliers_preserved": 0,
         }
 
-    older = body[:-keep_recent]
-    recent = body[-keep_recent:]
+    eff_keep = keep_recent if len(body) > keep_recent + 1 else max(1, min(2, len(body) - 1))
+    older = body[:-eff_keep]
+    recent = body[-eff_keep:]
     # Do not disturb structured multimodal or tool-call messages if any exist inside `older`
     if any(
         isinstance(m, dict) and (isinstance(m.get("content"), list) or m.get("tool_calls") or m.get("role") == "tool")
@@ -1043,9 +1045,26 @@ def fold_conversation_12plus1(
             f"  13th outlier ({out_role}): {out_text}"
         )
 
+    # Level-2 hierarchical SIGIL `z2` (`42.25x`) when 1-level folding still exceeds 5,500 tokens (e.g., 150K convo!)
+    hier_levels = 1
+    if len(frame_blocks) >= FRAME_SIZE and sum(_est_tokens_str(b) for b in frame_blocks) > 5500:
+        n_super = len(frame_blocks) // FRAME_SIZE
+        super_blocks: list[str] = []
+        for sf_idx in range(n_super):
+            grp = frame_blocks[sf_idx * FRAME_SIZE : (sf_idx + 1) * FRAME_SIZE]
+            sj, s_terms = _pick_12plus1_outlier_index(grp)
+            s_kw = ", ".join(s_terms[:6]) if s_terms else "archived history"
+            super_blocks.append(
+                f"[SIGIL z2 Super-Frame #{sf_idx + 1} · 169 units (12 frames folded: {s_kw}) | 13th outlier frame kept verbatim]\n"
+                f"{grp[sj]}"
+            )
+        frame_blocks = super_blocks + frame_blocks[n_super * FRAME_SIZE :]
+        hier_levels = 2
+
     remainder_units = units[n_frames * FRAME_SIZE :]
+    ratio_tag = "42.25x (z2)" if hier_levels == 2 else "6.5x (z)"
     folded_text = (
-        "[SIGIL 12+1 CONVERSATION SHORTCUT — earlier turns compressed 6.5x while preserving high-surprise outliers verbatim]\n"
+        f"[SIGIL 12+1 CONVERSATION SHORTCUT — earlier turns compressed {ratio_tag} while preserving high-surprise outliers verbatim]\n"
         + "\n".join(frame_blocks)
     )
     if remainder_units:

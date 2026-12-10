@@ -69,7 +69,7 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "self_edit_env", "build_window_app", "list_window_apps",
               "create_tool", "run_custom_tool", "manage_env", "3d_model",
               "open_script_window", "open_terminal_window",
-              "open_workspace_window",
+              "open_workspace_window", "screenshot_env",
               "library_list", "library_create_section",
               "library_write_book", "library_recall")
 
@@ -1869,7 +1869,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             "build_window_app", "list_window_apps", "create_tool",
             "run_custom_tool", "manage_env", "3d_model",
             "open_script_window", "open_terminal_window",
-            "open_workspace_window",
+            "open_workspace_window", "screenshot_env",
         ):
             from .agent_app_builder import dispatch_builder_tool
             return dispatch_builder_tool(

@@ -2977,6 +2977,9 @@ class ServiceApp:
                             win_evt = None
                     if isinstance(win_evt, dict):
                         tool_payload["window_event"] = win_evt
+                    win_evts = value.get("window_events")
+                    if isinstance(win_evts, list) and win_evts:
+                        tool_payload["window_events"] = win_evts
                     yield format_sse(event="tool_result", data=json.dumps(tool_payload))
                 elif kind == "model":
                     event = value

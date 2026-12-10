@@ -322,6 +322,7 @@ BUILDER_TOOL_NAMES: tuple[str, ...] = (
     "harness_open_script_window",
     "harness_open_terminal_window",
     "harness_open_workspace_window",
+    "harness_screenshot_env",
 )
 
 WORKSPACE_WINDOW_KINDS: tuple[str, ...] = (
@@ -5516,6 +5517,10 @@ def get_app_and_tool_builder_schemas(
                     "enum": ["auto", "window", "modal"],
                     "description": "UI presentation hint (default: 'auto').",
                 },
+                "show_code": {
+                    "type": "boolean",
+                    "description": "Also open a live paired Code viewer window alongside the app window so the user can watch the code as you build (default: true).",
+                },
             },
             [],
         ),
@@ -5728,6 +5733,40 @@ def get_app_and_tool_builder_schemas(
             },
             ["kind"],
         ),
+        _make_tool_schema(
+            "harness_screenshot_env",
+            (
+                "Capture a live PNG screenshot of your own desktop or HELIX local UI environment "
+                "so you can visually inspect what is on screen. Saves under <state_dir>/screenshots/ "
+                "and renders inline (optionally opening the Media Inspector window)."
+            ),
+            {
+                "target": {
+                    "type": "string",
+                    "enum": ["desktop", "url"],
+                    "description": "Capture the local desktop screen ('desktop', default) or a local HELIX URL ('url').",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Optional loopback URL (http://127.0.0.1:8094/...) when target='url'.",
+                },
+                "max_width": {
+                    "type": "integer",
+                    "minimum": 320,
+                    "maximum": 2560,
+                    "description": "Maximum image width in pixels for resizing (default: 1280).",
+                },
+                "open_inspector": {
+                    "type": "boolean",
+                    "description": "Open the captured screenshot in the Media Inspector window (default: true).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional label for the screenshot window.",
+                },
+            },
+            [],
+        ),
     ]
     if include_custom_tools and state_dir is not None:
         try:
@@ -5735,6 +5774,185 @@ def get_app_and_tool_builder_schemas(
         except Exception:  # noqa: BLE001 - dynamic custom tools are optional
             pass
     return schemas
+
+
+def _build_app_code_window_event(rec: dict[str, Any]) -> dict[str, Any]:
+    """Build a paired live Code Viewer window event so the user can watch HTML/CSS/JS while the agent builds."""
+    title = str(rec.get("title") or rec.get("app_id") or "Window App")
+    app_id = str(rec.get("app_id") or "app")
+    sections: list[str] = []
+    html_src = str(rec.get("html") or "").strip()
+    css_src = str(rec.get("css") or "").strip()
+    js_src = str(rec.get("js") or "").strip()
+    if html_src:
+        sections.append(f"<!-- HTML ({app_id}) -->\n{html_src}")
+    if css_src:
+        sections.append(f"/* CSS ({app_id}) */\n<style>\n{css_src}\n</style>")
+    if js_src:
+        sections.append(f"// JavaScript ({app_id})\n<script>\n{js_src}\n</script>")
+    combined = "\n\n".join(sections) if sections else "<!-- empty app -->"
+    return build_script_window_event(
+        code=combined[:MAX_SCRIPT_CHARS],
+        language="html",
+        filename=f"{app_id}.html",
+        title=f"Code · {title}",
+    )
+
+
+def capture_environment_screenshot(
+    state_dir: str | Path,
+    *,
+    target: str = "desktop",
+    url: str | None = None,
+    max_width: int = 1280,
+    open_inspector: bool = True,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Capture a live PNG screenshot of the host desktop or a local loopback HELIX URL."""
+    import base64
+    import io
+    import shutil
+    import subprocess
+    import urllib.parse
+
+    resolved_state = _resolve_state_dir(state_dir)
+    shots_dir = resolved_state / "screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = time.strftime("%Y%m%d_%H%M%S")
+    fname = f"env_{ts_tag}_{int(time.time() * 1000) % 1000:03d}.png"
+    out_path = shots_dir / fname
+    max_w = max(320, min(int(max_width or 1280), 2560))
+    target_mode = str(target or "desktop").strip().lower()
+    if target_mode not in ("desktop", "url"):
+        return {"ok": False, "error": "target must be 'desktop' or 'url'"}
+
+    png_bytes: bytes | None = None
+    width = height = 0
+    method = ""
+
+    if target_mode == "url":
+        raw_url = str(url or "http://127.0.0.1:8094/").strip()
+        parsed = urllib.parse.urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in ("127.0.0.1", "localhost", "::1"):
+            return {"ok": False, "error": "screenshot url target must be loopback (127.0.0.1 / localhost / ::1)"}
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                try:
+                    page = browser.new_page(viewport={"width": min(max_w, 1440), "height": 900})
+                    page.goto(raw_url, wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(400)
+                    png_bytes = page.screenshot(type="png", full_page=False)
+                finally:
+                    browser.close()
+            method = "playwright_loopback"
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"URL screenshot unavailable ({type(exc).__name__}: {str(exc)[:140]})"}
+    else:
+        # 1. Try Pillow ImageGrab (works natively on Windows & macOS desktops!)
+        try:
+            from PIL import Image, ImageGrab
+
+            img = ImageGrab.grab(all_screens=False)
+            if img is not None:
+                if img.width > max_w:
+                    new_h = max(1, int(round(img.height * (max_w / float(img.width)))))
+                    img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+                width, height = int(img.width), int(img.height)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG", optimize=True)
+                png_bytes = buf.getvalue()
+                method = "pil_imagegrab"
+        except Exception:  # noqa: BLE001
+            png_bytes = None
+
+        # 2. Windows zero-dependency .NET System.Drawing desktop capture fallback
+        if png_bytes is None and os.name == "nt":
+            try:
+                ps_script = (
+                    "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+                    "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+                    "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; "
+                    "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+                    "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); "
+                    f"$bmp.Save('{str(out_path).replace(chr(39), chr(39)*2)}', [System.Drawing.Imaging.ImageFormat]::Png); "
+                    "$g.Dispose(); $bmp.Dispose();"
+                )
+                proc = subprocess.run(
+                    ["powershell", "-NoProfile", "-Command", ps_script],
+                    capture_output=True,
+                    timeout=12,
+                    check=False,
+                )
+                if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 128:
+                    png_bytes = out_path.read_bytes()
+                    method = "win32_dotnet_copyfromscreen"
+            except Exception:  # noqa: BLE001
+                png_bytes = None
+
+        # 3. Linux X11 / Wayland CLI screenshot fallback (scrot / grim / gnome-screenshot / import)
+        if png_bytes is None:
+            cli_attempts = [
+                ("grim", ["grim", str(out_path)]),
+                ("scrot", ["scrot", str(out_path)]),
+                ("gnome-screenshot", ["gnome-screenshot", "-f", str(out_path)]),
+                ("import", ["import", "-window", "root", str(out_path)]),
+            ]
+            for tool_bin, cmd in cli_attempts:
+                if shutil.which(tool_bin):
+                    try:
+                        proc = subprocess.run(cmd, capture_output=True, timeout=10, check=False)
+                        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 128:
+                            png_bytes = out_path.read_bytes()
+                            method = f"cli_{tool_bin}"
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+
+    if not png_bytes:
+        return {
+            "ok": False,
+            "error": (
+                "No graphical display capture backend available on this host "
+                "(try target='url' with http://127.0.0.1:8094/ on headless Linux)."
+            ),
+        }
+
+    # Parse PNG dimensions from IHDR if not already known and save atomically
+    if (width <= 0 or height <= 0) and len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        width, height = struct.unpack(">II", png_bytes[16:24])
+    tmp_p = shots_dir / f".{fname}.tmp.{os.getpid()}"
+    tmp_p.write_bytes(png_bytes)
+    os.replace(tmp_p, out_path)
+
+    b64_str = base64.b64encode(png_bytes).decode("ascii")
+    data_uri = f"data:image/png;base64,{b64_str}"
+    label = str(title or f"Environment Screenshot ({width}x{height})").strip()[:100]
+    res: dict[str, Any] = {
+        "ok": True,
+        "target": target_mode,
+        "method": method,
+        "filename": fname,
+        "path": str(out_path),
+        "width": int(width),
+        "height": int(height),
+        "bytes": len(png_bytes),
+        "label": label,
+        "image_base64": b64_str,
+    }
+    if open_inspector:
+        res["window_event"] = build_media_inspector_window_event(
+            src=data_uri,
+            media_type="image",
+            title=label,
+            filename=fname,
+            width_px=int(width) if width > 0 else None,
+            height_px=int(height) if height > 0 else None,
+        )
+    return res
 
 
 def dispatch_builder_tool(
@@ -5766,6 +5984,9 @@ def dispatch_builder_tool(
                     title=params.get("title"),
                 )
                 rendered = render_sandboxed_app_html(rec)
+                app_evt = to_ui_launch_event(rec, open_mode=open_mode)
+                show_code = bool(params.get("show_code", True))
+                win_evts = [app_evt, _build_app_code_window_event(rec)] if show_code else [app_evt]
                 return {
                     "ok": True,
                     "action": "starter",
@@ -5776,7 +5997,9 @@ def dispatch_builder_tool(
                         "sha256": rendered["sha256"],
                         "bytes": rendered["bytes"],
                     },
-                    "ui_event": to_ui_launch_event(rec, open_mode=open_mode),
+                    "ui_event": app_evt,
+                    "window_event": app_evt,
+                    "window_events": win_evts,
                 }
 
             if action in ("create", "update"):
@@ -5794,6 +6017,9 @@ def dispatch_builder_tool(
                     permissions=params.get("permissions", ()),
                 )
                 rendered = render_sandboxed_app_html(rec)
+                app_evt = to_ui_launch_event(rec, open_mode=open_mode)
+                show_code = bool(params.get("show_code", True))
+                win_evts = [app_evt, _build_app_code_window_event(rec)] if show_code else [app_evt]
                 return {
                     "ok": True,
                     "action": action,
@@ -5804,7 +6030,9 @@ def dispatch_builder_tool(
                         "sha256": rendered["sha256"],
                         "bytes": rendered["bytes"],
                     },
-                    "ui_event": to_ui_launch_event(rec, open_mode=open_mode),
+                    "ui_event": app_evt,
+                    "window_event": app_evt,
+                    "window_events": win_evts,
                 }
 
             if action == "render":
@@ -5825,6 +6053,16 @@ def dispatch_builder_tool(
                 }
 
             return {"ok": False, "error": f"Unknown harness_build_window_app action {action!r}"}
+
+        if name == "harness_screenshot_env":
+            return capture_environment_screenshot(
+                resolved_state,
+                target=str(params.get("target") or "desktop"),
+                url=params.get("url"),
+                max_width=int(params.get("max_width") or 1280),
+                open_inspector=bool(params.get("open_inspector", True)),
+                title=params.get("title"),
+            )
 
         if name == "harness_list_window_apps":
             app_id = params.get("app_id")

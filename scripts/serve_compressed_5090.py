@@ -4450,6 +4450,8 @@ def _build_timings_payload(res: GenerationResult) -> dict[str, Any]:
         "predicted_n": int(res.completion_tokens),
         "predicted_ms": round(pred_ms, 2),
         "prompt_n": int(res.prompt_tokens),
+        "cache_n": int(getattr(res, "prefix_cache_hit_tokens", 0) or 0),
+        "prompt_delta_n": int(getattr(res, "prefix_delta_tokens", int(res.prompt_tokens)) or 0),
         "prompt_ms": round(prompt_ms, 2),
         "prompt_per_second": round(prompt_tps, 2),
         "prefill_tok_per_s": round(prompt_tps, 2),

@@ -617,3 +617,528 @@ def test_5_iq_hq_dry_run_budget_qwen4_35b_and_hygiene_invariants(
     ):
         raw = (repo_root / rel).read_bytes()
         assert b"\r" not in raw, f"CRLF detected in {rel}"
+
+
+def _shard_tensor_payload_bytes(shard_path: Path) -> int:
+    """Return exact raw tensor payload byte count inside a `.safetensors` shard."""
+    total = 0
+    with safe_open(str(shard_path), framework="pt", device="cpu") as sf:
+        for k in sf.keys():
+            t = sf.get_tensor(k)
+            total += int(t.numel() * t.element_size())
+    return total
+
+
+def _make_semantic_embed_moe_checkpoint(
+    model_dir: Path,
+    *,
+    e_cnt: int = 8,
+    d_model: int = 128,
+    h_inter: int = 64,
+    seed: int = 3040,
+) -> dict[str, Any]:
+    """Build a realistic MoE checkpoint whose `embed_tokens.weight` spans a low-rank LLM semantic subspace."""
+    built = _make_qwen4_like_moe_checkpoint(
+        model_dir,
+        n_layers=1,
+        e_cnt=e_cnt,
+        d_model=d_model,
+        h_inter=h_inter,
+        w_mean_scale=0.015,
+        shared_core_scale=0.35,
+        delta_scale=0.06,
+        include_ple=False,
+        seed=seed,
+    )
+    shard = model_dir / "model.safetensors"
+    with safe_open(str(shard), framework="pt", device="cpu") as sf:
+        tensors = {k: sf.get_tensor(k).clone() for k in sf.keys()}
+    ge = torch.Generator(device="cpu").manual_seed(seed + 1)
+    basis = torch.randn((24, d_model), generator=ge) / (24 ** 0.5)
+    tensors["model.embed_tokens.weight"] = (
+        (torch.randn((128, 24), generator=ge) @ basis * 0.05)
+        + torch.randn((128, d_model), generator=ge) * 0.005
+    ).to(torch.bfloat16).contiguous()
+    save_file(tensors, str(shard))
+    built["semantic_basis"] = basis
+    return built
+
+
+def test_6_wave30c_voronoi_heal_zero_extra_bytes_oos_improvement_and_all_modes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 30C: Prove `--voronoi-heal` cuts held-out OOS MSE & lifts OOS cosine at +0 B across zero_byte/kfac/mezo."""
+    import subprocess
+    import sys
+
+    # A. Lazy import check: importing `scripts.stream_compress_hf_model` must NOT eagerly import the Voronoi healer!
+    repo_root = Path(__file__).resolve().parents[1]
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from scripts import stream_compress_hf_model as scm; "
+                "assert 'qwen_learning.lattice_voronoi_kl_healer' not in sys.modules; "
+                "assert scm.VORONOI_HEAL_MODES == ('zero_byte', 'mezo', 'kfac')"
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+    # B. End-to-end CLI `--iq-hq --voronoi-heal` vs unhealed `--iq-hq` using checkpoint's own semantic embeddings!
+    src = tmp_path / "src_voronoi"
+    built = _make_semantic_embed_moe_checkpoint(src, e_cnt=8, d_model=128, h_inter=64, seed=3040)
+
+    dst_base = tmp_path / "dst_base"
+    rc_base = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_base),
+        "--iq-hq",
+        "--top-m-hero", "0",
+        "--top-m-warm", "2",
+        "--warm-tower-rank", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--min-warm-cosine", "0.75",
+        "--min-cold-cosine", "0.75",
+        "--min-layer-output-cosine", "0.75",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_base == 0
+    m_base = json.loads(capsys.readouterr().out)
+    assert m_base["voronoi_heal_enabled"] is False
+    assert m_base["voronoi_flips_accepted"] == 0
+    assert m_base["voronoi_extra_bytes"] == 0
+
+    dst_vh = tmp_path / "dst_voronoi_cli"
+    rc_vh = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_vh),
+        "--iq-hq",
+        "--voronoi-heal",
+        "--voronoi-heal-passes", "2",
+        "--voronoi-heal-mode", "zero_byte",
+        "--top-m-hero", "0",
+        "--top-m-warm", "2",
+        "--warm-tower-rank", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--min-warm-cosine", "0.75",
+        "--min-cold-cosine", "0.75",
+        "--min-layer-output-cosine", "0.75",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_vh == 0
+    m_vh = json.loads(capsys.readouterr().out)
+
+    # Verify manifest schema, strictly held-out OOS improvement, and EXACT 0 extra storage bytes!
+    assert m_vh["voronoi_heal_enabled"] is True
+    assert m_vh["voronoi_heal_mode"] == "zero_byte"
+    assert m_vh["voronoi_heal_passes"] == 2
+    assert m_vh["voronoi_flips_accepted"] > 0
+    assert m_vh["voronoi_layers_rolled_back"] == 0
+    assert m_vh["voronoi_extra_bytes"] == 0
+    assert m_vh["voronoi_oos_mse_before"] is not None and m_vh["voronoi_oos_mse_after"] is not None
+    assert m_vh["voronoi_oos_cos_before"] is not None and m_vh["voronoi_oos_cos_after"] is not None
+    assert m_vh["voronoi_oos_mse_after"] < m_vh["voronoi_oos_mse_before"] * 0.98
+    assert m_vh["voronoi_oos_cos_after"] > m_vh["voronoi_oos_cos_before"] + 0.001
+    assert m_vh["packed_bytes"] == m_base["packed_bytes"]
+    assert _shard_tensor_payload_bytes(dst_vh / "model-00001-of-00002.safetensors") == _shard_tensor_payload_bytes(
+        dst_base / "model-00001-of-00002.safetensors"
+    )
+    assert scm.verify_compressed_checkpoint(dst_vh)["ok"] is True
+    assert verify_checkpoint_compression_gate(m_vh)["passed"] is True
+
+    # C. Verify `kfac` and zero-autograd `mezo` modes on `e8_2bit` + `e8_1p6bit` with explicit `calibration_activations`
+    g = torch.Generator(device="cpu").manual_seed(3031)
+    basis = built["semantic_basis"]
+    x_all = torch.randn((320, 24), generator=g) @ basis + torch.randn((320, 128), generator=g) * 0.12
+
+    m_kfac = scm.compress_hf_model_streaming(
+        src, tmp_path / "dst_kfac",
+        warm_codec="e8_2bit", cold_codec="e8_1p6bit", stack_shared_basis=True,
+        top_m_hero=0, top_m_warm=2, warm_tower_rank=0, cold_shared_rank=4,
+        calibration_activations=x_all,
+        voronoi_heal=True, voronoi_heal_passes=2, voronoi_heal_mode="kfac",
+        min_warm_cosine=0.70, min_cold_cosine=0.70, min_layer_output_cosine=0.70,
+        verbose=False,
+    )
+    assert m_kfac["voronoi_heal_enabled"] is True
+    assert m_kfac["voronoi_heal_mode"] == "kfac"
+    assert m_kfac["voronoi_flips_accepted"] > 0
+    assert m_kfac["voronoi_extra_bytes"] == 0
+    assert m_kfac["voronoi_oos_mse_after"] < m_kfac["voronoi_oos_mse_before"]
+    assert m_kfac["voronoi_oos_cos_after"] > m_kfac["voronoi_oos_cos_before"]
+
+    m_mezo = scm.compress_hf_model_streaming(
+        src, tmp_path / "dst_mezo",
+        warm_codec="e8_2bit", cold_codec="e8_2bit", stack_shared_basis=True,
+        top_m_hero=0, top_m_warm=2, warm_tower_rank=0, cold_shared_rank=4,
+        calibration_activations=x_all,
+        voronoi_heal=True, voronoi_heal_passes=2, voronoi_heal_mode="mezo",
+        min_warm_cosine=0.70, min_cold_cosine=0.70, min_layer_output_cosine=0.70,
+        verbose=False,
+    )
+    assert m_mezo["voronoi_heal_enabled"] is True
+    assert m_mezo["voronoi_heal_mode"] == "mezo"
+    assert m_mezo["voronoi_extra_bytes"] == 0
+    assert m_mezo["voronoi_oos_mse_after"] <= m_mezo["voronoi_oos_mse_before"]
+    assert m_mezo["voronoi_oos_cos_after"] >= m_mezo["voronoi_oos_cos_before"]
+
+    # D. `--resume` blocks switching `--voronoi-heal` mode fail-closed!
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src, dst_vh,
+            iq_hq=True, voronoi_heal=False,
+            top_m_hero=0, top_m_warm=2, warm_tower_rank=0, cold_shared_rank=4,
+            cal_tokens=256, heldout_eval_tokens=64,
+            min_warm_cosine=0.75, min_cold_cosine=0.75, min_layer_output_cosine=0.75,
+            resume=True, verbose=False,
+        )
+
+
+def test_7_wave30c_voronoi_heal_fail_closed_adversarial_rollback_and_native_runtime_interop(
+    tmp_path: Path,
+) -> None:
+    """Wave 30C: Prove atomic rollback on poisoned/adversarial targets & bit-clean `qwen4_e8_native_runtime` execution."""
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4CompressedE8Experts
+
+    src = tmp_path / "src_adv"
+    built = _make_semantic_embed_moe_checkpoint(src, e_cnt=8, d_model=128, h_inter=64, seed=3050)
+    g = torch.Generator(device="cpu").manual_seed(3051)
+    basis = built["semantic_basis"]
+    x_all = torch.randn((320, 24), generator=g) @ basis + torch.randn((320, 128), generator=g) * 0.12
+
+    common_kw: dict[str, Any] = {
+        "warm_codec": "e8_2bit",
+        "cold_codec": "e8_2bit",
+        "stack_shared_basis": True,
+        "top_m_hero": 0,
+        "top_m_warm": 2,
+        "warm_tower_rank": 0,
+        "cold_shared_rank": 4,
+        "calibration_activations": x_all,
+        "min_warm_cosine": 0.70,
+        "min_cold_cosine": 0.70,
+        "min_layer_output_cosine": 0.70,
+        "verbose": False,
+    }
+
+    # 1. Clean unhealed baseline & clean Voronoi-healed checkpoint
+    dst_base = tmp_path / "dst_base"
+    m_base = scm.compress_hf_model_streaming(src, dst_base, voronoi_heal=False, **common_kw)
+
+    dst_healed = tmp_path / "dst_healed"
+    m_healed = scm.compress_hf_model_streaming(
+        src, dst_healed, voronoi_heal=True, voronoi_heal_passes=2, voronoi_heal_mode="zero_byte", **common_kw,
+    )
+    assert m_healed["voronoi_flips_accepted"] > 0
+    assert m_healed["voronoi_layers_rolled_back"] == 0
+    assert m_healed["voronoi_extra_bytes"] == 0
+    assert m_healed["voronoi_oos_mse_after"] < m_healed["voronoi_oos_mse_before"]
+    assert m_healed["voronoi_oos_cos_after"] > m_healed["voronoi_oos_cos_before"]
+
+    # 2. Fail-closed adversarial rollback tests:
+    #    (a) Sign-flipped validation targets, (b) NaN validation targets, (c) Sign-flipped train targets
+    poison_cases = [
+        ("poison_val_neg", {"voronoi_val_target_transform": lambda _x, y: -y}),
+        ("poison_val_nan", {"voronoi_val_target_transform": lambda _x, y: torch.full_like(y, float("nan"))}),
+        ("poison_train_neg", {"voronoi_train_target_transform": lambda _x, y: -y}),
+    ]
+    base_shard = dst_base / "model-00001-of-00002.safetensors"
+    with safe_open(str(base_shard), framework="pt", device="cpu") as sf_base:
+        base_code_tensors = {
+            k: sf_base.get_tensor(k).clone() for k in sf_base.keys() if "packed_codes" in k or "row_scales" in k
+        }
+    assert len(base_code_tensors) > 0
+
+    for label, poison_kw in poison_cases:
+        dst_p = tmp_path / f"dst_{label}"
+        mp = scm.compress_hf_model_streaming(
+            src, dst_p,
+            voronoi_heal=True, voronoi_heal_passes=2, voronoi_heal_mode="zero_byte",
+            **common_kw,
+            **poison_kw,
+        )
+        assert mp["voronoi_heal_enabled"] is True, label
+        assert mp["voronoi_flips_accepted"] == 0, f"{label} should reject all poisoned flips"
+        assert mp["voronoi_layers_rolled_back"] == 1, label
+        assert mp["voronoi_extra_bytes"] == 0, label
+        assert mp["voronoi_oos_mse_after"] == mp["voronoi_oos_mse_before"], label
+        assert mp["voronoi_oos_cos_after"] == mp["voronoi_oos_cos_before"], label
+        assert mp["layers"][0]["voronoi_rollback_reason"] != "", label
+
+        # Verify BIT-IDENTICAL packed_codes & row_scales rollback vs unhealed baseline shard!
+        with safe_open(str(dst_p / "model-00001-of-00002.safetensors"), framework="pt", device="cpu") as sf_p:
+            for tk, t_base in base_code_tensors.items():
+                assert torch.equal(sf_p.get_tensor(tk), t_base), f"{label} did not atomically restore {tk}"
+
+    # 3. Verify healed shard actually mutated E8 codes (not a no-op) and loads/executes bit-cleanly in native runtime!
+    healed_shard = dst_healed / "model-00001-of-00002.safetensors"
+    assert _shard_tensor_payload_bytes(healed_shard) == _shard_tensor_payload_bytes(base_shard)
+    changed_code_tensors = 0
+    with safe_open(str(healed_shard), framework="pt", device="cpu") as sf_h:
+        for tk, t_base in base_code_tensors.items():
+            if "packed_codes" in tk and not torch.equal(sf_h.get_tensor(tk), t_base):
+                changed_code_tensors += 1
+    assert changed_code_tensors > 0, "expected Voronoi flips to actually update discrete E8 packed_codes"
+
+    rel_base, _, _ = scm.load_compressed_layer_from_shard(base_shard)
+    rel_healed, _, _ = scm.load_compressed_layer_from_shard(healed_shard)
+    rt_base = Qwen4CompressedE8Experts(
+        rel_base, hidden_act="silu", device="cpu", compute_dtype=torch.float32, force_torch=True,
+    )
+    rt_healed = Qwen4CompressedE8Experts(
+        rel_healed, hidden_act="silu", device="cpu", compute_dtype=torch.float32, force_torch=True,
+    )
+
+    # Evaluate both runtime modules on brand-new unseen OOS tokens from the same manifold!
+    g_oos = torch.Generator(device="cpu").manual_seed(90909)
+    x_oos = torch.randn((48, 24), generator=g_oos) @ basis + torch.randn((48, 128), generator=g_oos) * 0.12
+    ref0 = built["layer_refs"][0]
+    probs = F.softmax(F.linear(x_oos, ref0["router_gate"].float()), dim=-1)
+    sv, si = torch.topk(probs, k=4, dim=-1, sorted=True)
+    sw = sv / sv.sum(dim=-1, keepdim=True)
+    y_dense = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_oos, si, sw, ref0["experts_up"], ref0["experts_down"], experts_gate=ref0["experts_gate"],
+    )
+
+    y_rt_base = rt_base(x_oos, si, sw)
+    y_rt_healed = rt_healed(x_oos, si, sw)
+    y_layer_healed, _ = rel_healed.forward_moe(x_oos, router=None, top_k=4)
+
+    assert torch.isfinite(y_rt_healed).all()
+    assert float((y_rt_healed - y_layer_healed).abs().max().item()) < 1e-5
+
+    mse_rt_base = float((y_rt_base - y_dense).pow(2).mean().item())
+    mse_rt_healed = float((y_rt_healed - y_dense).pow(2).mean().item())
+    cos_rt_base = _cosine_flat(y_rt_base, y_dense)
+    cos_rt_healed = _cosine_flat(y_rt_healed, y_dense)
+    assert mse_rt_healed < mse_rt_base, f"expected native runtime OOS MSE drop: {mse_rt_base:.6f} -> {mse_rt_healed:.6f}"
+    assert cos_rt_healed > cos_rt_base, f"expected native runtime OOS cos lift: {cos_rt_base:.6f} -> {cos_rt_healed:.6f}"
+    assert m_base["packed_bytes"] == m_healed["packed_bytes"]
+
+
+def _make_permuted_moe_checkpoint_with_ple(
+    model_dir: Path,
+    *,
+    e_cnt: int = 10,
+    d_model: int = 128,
+    h_inter: int = 64,
+    seed: int = 3101,
+) -> dict[str, Any]:
+    """Build a realistic MoE checkpoint whose experts share permuted latent neurons + semantic embeddings + PLE."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    cfg = {
+        "model_type": "qwen3_moe",
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "num_hidden_layers": 1,
+        "hidden_size": d_model,
+        "intermediate_size": h_inter,
+        "moe_intermediate_size": h_inter,
+        "num_experts": e_cnt,
+        "num_experts_per_tok": 4,
+        "vocab_size": 128,
+        "first_k_dense_replace": 0,
+    }
+    (model_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    basis = torch.randn((24, d_model), generator=g) / (24 ** 0.5)
+    embed_w = (
+        (torch.randn((128, 24), generator=g) @ basis * 0.05)
+        + torch.randn((128, d_model), generator=g) * 0.005
+    ).to(torch.bfloat16).contiguous()
+
+    # Latent expert template + small per-expert specialization, then independently permuted per expert!
+    tpl_g = torch.randn((h_inter, d_model), generator=g) * 0.08
+    tpl_u = torch.randn((h_inter, d_model), generator=g) * 0.08
+    tpl_d = torch.randn((d_model, h_inter), generator=g) * 0.08
+    w_gt_list, w_up_list, w_dn_list = [], [], []
+    for _ in range(e_cnt):
+        perm = torch.randperm(h_inter, generator=g)
+        wg = (tpl_g + torch.randn((h_inter, d_model), generator=g) * 0.015).index_select(0, perm).to(torch.bfloat16)
+        wu = (tpl_u + torch.randn((h_inter, d_model), generator=g) * 0.015).index_select(0, perm).to(torch.bfloat16)
+        wd = (tpl_d + torch.randn((d_model, h_inter), generator=g) * 0.015).index_select(1, perm).to(torch.bfloat16)
+        w_gt_list.append(wg)
+        w_up_list.append(wu)
+        w_dn_list.append(wd)
+
+    w_gt = torch.stack(w_gt_list, dim=0).contiguous()
+    w_up = torch.stack(w_up_list, dim=0).contiguous()
+    w_dn = torch.stack(w_dn_list, dim=0).contiguous()
+    rg = (torch.randn((e_cnt, d_model), generator=g) * 0.15).to(torch.bfloat16).contiguous()
+
+    tensors: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": embed_w,
+        "model.norm.weight": torch.ones((d_model,), dtype=torch.bfloat16),
+        "model.language_model.ple_embeddings.ngram_embeddings.0.weight": (
+            torch.randn((1024, 128), generator=g) * 0.03
+        ).to(torch.bfloat16).contiguous(),
+        "model.language_model.ple_embeddings.ngram_embeddings.1.weight": (
+            torch.randn((1024, 128), generator=g) * 0.03
+        ).to(torch.bfloat16).contiguous(),
+        "model.layers.0.input_layernorm.weight": torch.ones((d_model,), dtype=torch.bfloat16),
+        "model.layers.0.mlp.gate.weight": rg,
+        "model.layers.0.mlp.experts.gate_up_proj": torch.cat((w_gt, w_up), dim=1).contiguous(),
+        "model.layers.0.mlp.experts.down_proj": w_dn,
+    }
+    save_file(tensors, str(model_dir / "model.safetensors"))
+    return {
+        "config": cfg,
+        "semantic_basis": basis,
+        "router_gate": rg,
+        "experts_up": w_up,
+        "experts_gate": w_gt,
+        "experts_down": w_dn,
+    }
+
+
+def test_8_wave31a_ot_align_plus_iq_hq_voronoi_heal_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 31A + 30C: Prove `--iq-hq --ot-align --voronoi-heal` (lazy, +0 B, 0 ops) crushes OOS error end-to-end."""
+    import subprocess
+    import sys
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4CompressedE8Experts
+
+    # A. Strictly lazy import verification for BOTH Wave 31A OT aligner & Wave 29B Voronoi healer!
+    repo_root = Path(__file__).resolve().parents[1]
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from scripts import stream_compress_hf_model as scm; "
+                "assert 'qwen_learning.optimal_transport_expert_aligner' not in sys.modules; "
+                "assert 'qwen_learning.lattice_voronoi_kl_healer' not in sys.modules; "
+                "assert scm.OT_ALIGN_METHODS == ('auto', 'hungarian', 'sinkhorn')"
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+    src = tmp_path / "src_ot_perm"
+    built = _make_permuted_moe_checkpoint_with_ple(src, e_cnt=10, d_model=128, h_inter=64, seed=3101)
+
+    # B. Unaligned baseline (`--iq-hq --no-ot-align`): proves `--no-ot-align` cleanly overrides `--iq-hq` default!
+    dst_no_ot = tmp_path / "dst_no_ot"
+    rc_no = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_no_ot),
+        "--iq-hq",
+        "--no-ot-align",
+        "--top-m-hero", "0",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--min-cold-cosine", "0.80",
+        "--min-layer-output-cosine", "0.80",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_no == 0
+    m_no = json.loads(capsys.readouterr().out)
+    assert m_no["ot_align_enabled"] is False
+    assert m_no["ot_align_layers_aligned"] == 0
+    assert m_no["ot_align_extra_bytes"] == 0
+    assert m_no["ot_align_extra_runtime_ops"] == 0
+
+    # C. Full triple stack via CLI: `--iq-hq --ot-align --voronoi-heal` (also verifying `--iq-hq` defaults ot_align=True!)
+    dst_full = tmp_path / "dst_iqhq_ot_voronoi"
+    rc_full = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_full),
+        "--iq-hq",
+        "--voronoi-heal",
+        "--voronoi-heal-passes", "2",
+        "--voronoi-heal-mode", "zero_byte",
+        "--top-m-hero", "0",
+        "--top-m-warm", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--device", "cpu",
+        "--json",
+    ])
+    assert rc_full == 0
+    m_full = json.loads(capsys.readouterr().out)
+
+    # Verify ALL 4 systems active, 0 extra bytes, 0 extra runtime ops, huge variance & OOS cosine jump!
+    assert m_full["iq_hq"] is True
+    assert m_full["ot_align_enabled"] is True
+    assert m_full["ot_align_layers_aligned"] == 1
+    assert m_full["ot_align_mean_variance_reduction_pct"] >= 60.0
+    assert m_full["ot_align_extra_bytes"] == 0
+    assert m_full["ot_align_extra_runtime_ops"] == 0
+    assert m_full["voronoi_heal_enabled"] is True
+    assert m_full["voronoi_extra_bytes"] == 0
+    assert m_full["error_feedback_cascade"] is True
+    assert m_full["ple_format"] == "ple_e8_2bit"
+    assert m_full["ple_min_cosine_observed"] is not None and m_full["ple_min_cosine_observed"] >= 0.94
+
+    # Strictly identical tensor bytes on disk (`+0 B` storage for BOTH OT alignment & Voronoi healing!)
+    assert m_full["packed_bytes"] == m_no["packed_bytes"]
+    assert _shard_tensor_payload_bytes(dst_full / "model-00001-of-00002.safetensors") == _shard_tensor_payload_bytes(
+        dst_no_ot / "model-00001-of-00002.safetensors"
+    )
+    assert m_full["min_layer_output_cosine"] >= 0.96
+    assert m_full["min_layer_output_cosine"] > m_no["min_layer_output_cosine"] + 0.05
+    assert scm.verify_compressed_checkpoint(dst_full)["ok"] is True
+    assert verify_checkpoint_compression_gate(m_full)["passed"] is True
+
+    # D. Independent native runtime execution against ORIGINAL UNPERMUTED BF16 reference weights!
+    rel_no, _, _ = scm.load_compressed_layer_from_shard(dst_no_ot / "model-00001-of-00002.safetensors")
+    rel_full, _, _ = scm.load_compressed_layer_from_shard(dst_full / "model-00001-of-00002.safetensors")
+    rt_no = Qwen4CompressedE8Experts(
+        rel_no, hidden_act="silu", device="cpu", compute_dtype=torch.float32, force_torch=True,
+    )
+    rt_full = Qwen4CompressedE8Experts(
+        rel_full, hidden_act="silu", device="cpu", compute_dtype=torch.float32, force_torch=True,
+    )
+
+    g_oos = torch.Generator(device="cpu").manual_seed(31313)
+    x_oos = torch.randn((48, 24), generator=g_oos) @ built["semantic_basis"] + torch.randn((48, 128), generator=g_oos) * 0.12
+    probs = F.softmax(F.linear(x_oos, built["router_gate"].float()), dim=-1)
+    sv, si = torch.topk(probs, k=4, dim=-1, sorted=True)
+    sw = sv / sv.sum(dim=-1, keepdim=True)
+    y_ref = EntropyAdaptiveMoERouter.execute_dense_moe(
+        x_oos, si, sw, built["experts_up"], built["experts_down"], experts_gate=built["experts_gate"],
+    )
+    y_no = rt_no(x_oos, si, sw)
+    y_full = rt_full(x_oos, si, sw)
+    y_full_lyr, _ = rel_full.forward_moe(x_oos, router=None, top_k=4)
+
+    assert torch.isfinite(y_full).all()
+    assert float((y_full - y_full_lyr).abs().max().item()) < 1e-5
+    mse_no = float((y_no - y_ref).pow(2).mean().item())
+    mse_full = float((y_full - y_ref).pow(2).mean().item())
+    cos_no = _cosine_flat(y_no, y_ref)
+    cos_full = _cosine_flat(y_full, y_ref)
+    assert mse_full < mse_no * 0.25, f"expected >=4x OOS MSE collapse: {mse_no:.6f} -> {mse_full:.6f}"
+    assert cos_full >= 0.97 and cos_full > cos_no + 0.05
+
+    # E. `--resume` blocks `--ot-align` <-> `--no-ot-align` config drift fail-closed!
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src, dst_full,
+            iq_hq=True, ot_align=False, voronoi_heal=True, voronoi_heal_passes=2, voronoi_heal_mode="zero_byte",
+            top_m_hero=0, top_m_warm=0, cold_shared_rank=4, cal_tokens=256, heldout_eval_tokens=64,
+            resume=True, verbose=False,
+        )

@@ -466,7 +466,7 @@ def test_mezo_zeroth_order_monotonic_kl_reduction_zero_autograd() -> None:
         stage2_config=NaturalGradientHealConfig(
             optimizer="mezo",
             rank=4,
-            steps=45,
+            steps=60,
             mezo_probes_per_step=8,
             mezo_layerwise=True,
             eval_every=5,
@@ -482,7 +482,7 @@ def test_mezo_zeroth_order_monotonic_kl_reduction_zero_autograd() -> None:
     assert cert.stage2_summary.monotonic_train_kl is True
     # Explicitly verify train_kl_history is strictly non-increasing at every single step
     hist = cert.stage2_summary.train_kl_history
-    assert len(hist) == 46
+    assert len(hist) == 61
     assert all(hist[i + 1] <= hist[i] + 1e-12 for i in range(len(hist) - 1))
     assert hist[-1] < hist[0]
 

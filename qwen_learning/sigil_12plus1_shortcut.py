@@ -146,7 +146,7 @@ def emit_ptx_sigil_12plus1_fold_f32(arch: str = ARCH_RTX5090) -> str:
     d_regs = ", ".join(f"%d{j}" for j in range(FRAME_SIZE))
     v_regs = ", ".join(f"%v{j}" for j in range(FRAME_SIZE))
 
-    return f"""// SIGIL z (`12+1` Outlier Shortcut) — Zero-Torch Blackwell PTX ({arch})
+    return f"""// SIGIL z (12+1 Outlier Shortcut) - Zero-Torch Blackwell PTX ({arch})
 .version {ptx_ver}
 .target {arch}
 .address_size 64
@@ -323,7 +323,7 @@ def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
     d_regs = ", ".join(f"%d{j}" for j in range(FRAME_SIZE))
     v_regs = ", ".join(f"%v{j}" for j in range(FRAME_SIZE))
 
-    return f"""// SIGIL zw (Joint KV `12+1` Outlier Shortcut) — Zero-Torch Blackwell PTX ({arch})
+    return f"""// SIGIL zw (Joint KV 12+1 Outlier Shortcut) - Zero-Torch Blackwell PTX ({arch})
 .version {ptx_ver}
 .target {arch}
 .address_size 64
@@ -610,7 +610,7 @@ class TaurusSigil12Plus1Engine:
         )
         self.fold_compile_stats = {
             "registers": int(st.registers),
-            "spill_bytes": int(st.spill_stores + st.spill_loads),
+            "spill_bytes": int(st.spill_stores_bytes + st.spill_loads_bytes),
         }
         self._modules["fold"] = self.rt.driver.load_cubin(cubin, "taurus_sigil_12plus1_fold_f32")
 
@@ -628,7 +628,7 @@ class TaurusSigil12Plus1Engine:
         )
         self.kv_compile_stats = {
             "registers": int(st.registers),
-            "spill_bytes": int(st.spill_stores + st.spill_loads),
+            "spill_bytes": int(st.spill_stores_bytes + st.spill_loads_bytes),
         }
         self._modules["kv"] = self.rt.driver.load_cubin(cubin, "taurus_sigil_12plus1_kv_fold_f32")
 
@@ -663,8 +663,11 @@ class TaurusSigil12Plus1Engine:
             drv = self.rt.driver
             _, fn = self._modules["fold"]
             alloc_in = self.rt.arena.alloc_uva if use_uva else self.rt.arena.alloc_vram
+            out_bytes = n_frames * 2 * dim * 4
+            alloc_out = self.rt.arena.alloc_uva if (use_uva and out_bytes > 12 * 1024 * 1024) else self.rt.arena.alloc_vram
+            bump_before = int(getattr(self.rt.arena, "_vram_offset", 0))
             x_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=cur[: n_frames * FRAME_SIZE])
-            out_v = self.rt.arena.alloc_vram((n_frames * 2, dim), "fp32")
+            out_v = alloc_out((n_frames * 2, dim), "fp32")
             out_idx = self.rt.arena.alloc_vram((n_frames,), "u32")
             out_res = self.rt.arena.alloc_vram((n_frames,), "fp32")
             out_bias = self.rt.arena.alloc_vram((n_frames * 2,), "fp32")
@@ -704,8 +707,7 @@ class TaurusSigil12Plus1Engine:
                 "compression_ratio": round(float(t_len) / float(max(1, vecs_full.shape[0])), 4),
             }
             cur = vecs_full
-            for t in (x_t, out_v, out_idx, out_res, out_bias):
-                self.rt.arena.free(t)
+            self.rt.arena.reset_bump(bump_before)
 
         out_t = int(last_out["vectors"].shape[0]) if last_out else orig_t
         tps = (float(orig_t) / max(1e-9, total_us / 1e6)) if total_us > 0.0 else 0.0
@@ -764,10 +766,13 @@ class TaurusSigil12Plus1Engine:
         drv = self.rt.driver
         _, fn = self._modules["kv"]
         alloc_in = self.rt.arena.alloc_uva if use_uva else self.rt.arena.alloc_vram
+        out_bytes = n_frames * 2 * dim * 4 * 2
+        alloc_out = self.rt.arena.alloc_uva if (use_uva and out_bytes > 12 * 1024 * 1024) else self.rt.arena.alloc_vram
+        bump_before = int(getattr(self.rt.arena, "_vram_offset", 0))
         k_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=ka[: n_frames * FRAME_SIZE])
         v_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=va[: n_frames * FRAME_SIZE])
-        ok_t = self.rt.arena.alloc_vram((n_frames * 2, dim), "fp32")
-        ov_t = self.rt.arena.alloc_vram((n_frames * 2, dim), "fp32")
+        ok_t = alloc_out((n_frames * 2, dim), "fp32")
+        ov_t = alloc_out((n_frames * 2, dim), "fp32")
         idx_t = self.rt.arena.alloc_vram((n_frames,), "u32")
         bias_t = self.rt.arena.alloc_vram((n_frames * 2,), "fp32")
 
@@ -796,8 +801,7 @@ class TaurusSigil12Plus1Engine:
             ov_np = np.concatenate([ov_np, va[n_frames * FRAME_SIZE :]], axis=0)
             bias_np = np.concatenate([bias_np, np.zeros((tail_n,), dtype=np.float32)], axis=0)
 
-        for t in (k_t, v_t, ok_t, ov_t, idx_t, bias_t):
-            self.rt.arena.free(t)
+        self.rt.arena.reset_bump(bump_before)
 
         out_t = int(ok_np.shape[0])
         return {

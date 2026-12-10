@@ -1478,13 +1478,15 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
             "-c",
             (
                 "import sys; from scripts import stream_compress_hf_model as scm; "
-                "assert scm.VERSION == '2.7.1'; "
+                "assert scm.VERSION == '2.7.2'; "
                 "assert 'qwen_learning.blackwell_turbo_voronoi_healer' not in sys.modules; "
                 "assert 'qwen_learning.blackwell_speed_codesign_compressor' not in sys.modules; "
                 "assert 'qwen_learning.blackwell_turbo_e8_codec' not in sys.modules; "
                 "assert 'qwen_learning.optimal_transport_expert_aligner' not in sys.modules; "
                 "assert 'qwen_learning.lattice_voronoi_kl_healer' not in sys.modules; "
                 "p = scm._build_arg_parser(); "
+                "help_txt = p.format_help(); "
+                "assert '--voronoi-batch-size' in help_txt and '--turbo-codec' in help_txt and '100%' in help_txt; "
                 "assert p.parse_args([]).turbo_voronoi is None; "
                 "assert p.parse_args(['--turbo-voronoi']).turbo_voronoi is True; "
                 "assert p.parse_args(['--no-turbo-voronoi']).turbo_voronoi is False; "
@@ -1539,7 +1541,7 @@ def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
     assert "extra_bytes=0" in out_tv, out_tv
 
     m_tv = json.loads((dst_tv / "helix_compression_manifest.json").read_text(encoding="utf-8"))
-    assert m_tv["version"] == "2.7.1"
+    assert m_tv["version"] == "2.7.2"
     assert m_tv["voronoi_heal_enabled"] is True
     assert m_tv["voronoi_turbo_enabled"] is True
     assert m_tv["voronoi_turbo_used"] is True
@@ -1920,7 +1922,7 @@ def test_13_wave37c_v271_memory_safe_voronoi_batch_sizing(
     assert "batch_size=2 block_chunk=16" in out_cap, out_cap
 
     m_cap = json.loads((dst_cap / "helix_compression_manifest.json").read_text(encoding="utf-8"))
-    assert m_cap["version"] == "2.7.1"
+    assert m_cap["version"] == "2.7.2"
     assert m_cap["voronoi_turbo_used"] is True
     assert m_cap["voronoi_flips_accepted"] > 0
     assert m_cap["voronoi_extra_bytes"] == 0
@@ -1955,4 +1957,32 @@ def test_13_wave37c_v271_memory_safe_voronoi_batch_sizing(
     assert m_auto["layers"][0]["voronoi_batch_size_used"] == 32
     assert m_auto["layers"][0]["voronoi_block_chunk_used"] == 32
     assert scm.verify_compressed_checkpoint(dst_auto)["ok"] is True
+
+
+def test_14_cli_arg_parser_format_help_v272() -> None:
+    """v2.7.2 regression test: `_build_arg_parser().format_help()` & `--help` succeed with zero unescaped `%`."""
+    import subprocess
+    import sys
+
+    parser = scm._build_arg_parser()
+    help_text = " ".join(parser.format_help().split())
+    assert "--turbo-codec" in help_text
+    assert "100% bit-exact checkpoint compatibility" in help_text
+    assert "--voronoi-batch-size" in help_text
+    assert "--voronoi-block-chunk" in help_text
+    assert "--speed-codesign" in help_text
+
+    repo_root = Path(__file__).resolve().parents[1]
+    res = subprocess.run(
+        [sys.executable, "-B", "scripts/stream_compress_hf_model.py", "--help"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    stdout_norm = " ".join(res.stdout.split())
+    assert "--voronoi-batch-size" in stdout_norm
+    assert "100% bit-exact checkpoint compatibility" in stdout_norm
+
 

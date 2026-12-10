@@ -123,7 +123,7 @@ from qwen_learning.vocab_ple_compressor import (
 
 MANIFEST_SCHEMA = "helix.stream_compress_hf_model.v1"
 INDEX_FORMAT = "helix.adaptive_moe_hybrid.v1"
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 
 SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
 PLE_CODECS: tuple[str, ...] = ("auto", "ple_e8_tans", "ple_e8_2bit")
@@ -9571,7 +9571,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Enable (`--turbo-codec`, default) or disable (`--no-turbo-codec`) Wave 35C "
             "`BlackwellTurboE8Codec` batched GPU/CPU E8 Voronoi + Blocked Block-8 LDLQ + 32-way tANS "
-            "(20x-50x faster Cold compression, 100% bit-exact checkpoint compatibility)."
+            "(20x-50x faster Cold compression, 100%% bit-exact checkpoint compatibility)."
         ),
     )
     p.add_argument(

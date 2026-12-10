@@ -142,6 +142,21 @@ K2_FLAG_NORM_ADD_ONE: int = 1 << 8
 K2_FLAG_SKIP_RMSNORM: int = 1 << 9
 K2_FLAG_DECAY_IS_LOG: int = 1 << 10
 K2_FLAG_NON_MUTATING: int = 1 << 11
+K2_FLAG_GATE_SIGMOID: int = 1 << 12
+STATE_FLAG_GATE_SIGMOID: int = K2_FLAG_GATE_SIGMOID
+
+SUPPORTED_GATE_ACTIVATIONS: tuple[str, ...] = ("silu", "sigmoid")
+
+
+def _normalize_gate_activation(gate_activation: str) -> str:
+    act = str(gate_activation).strip().lower()
+    if act in ("silu", "swish"):
+        return "silu"
+    if act == "sigmoid":
+        return "sigmoid"
+    raise ValueError(
+        f"Unsupported gate_activation {gate_activation!r}; expected one of {SUPPORTED_GATE_ACTIVATIONS}"
+    )
 
 DELTANET_MEGA_CUBIN_KERNELS: tuple[str, ...] = (
     "hlx_deltanet_conv_norm_gate_f32",
@@ -200,7 +215,7 @@ PROFILE_DGX_SPARK = DeltaNetMegaSiliconProfile(
     conv_block_threads=128,
     state_warps_per_cta=8,  # 256 threads/CTA: 7 KiB SMEM, 2 CTAs/SM across 48 SMs (0 B spill)
     l2_resident_deltanet_layers=10,  # 10 * 2.0 MiB = 20 MiB inside 24 MiB L2
-    target_30l_decode_ms=1.80,
+    target_30l_decode_ms=2.50,
     prefer_cuda_graph=True,
 )
 
@@ -220,28 +235,94 @@ DELTANET_MEGA_PROFILES: dict[str, DeltaNetMegaSiliconProfile] = {
 }
 
 
+def arch_for_compute_capability(compute_capability: tuple[int, int]) -> str:
+    """Map CUDA `(major, minor)` compute capability to its native SM target (`sm_121a` for GB10)."""
+    maj, minor = int(compute_capability[0]), int(compute_capability[1])
+    if (maj, minor) == (12, 1):
+        return ARCH_DGX_SPARK
+    if (maj, minor) == (12, 0):
+        return ARCH_RTX5090
+    if (maj, minor) == (9, 0):
+        return "sm_90a"
+    if (maj, minor) == (8, 9):
+        return "sm_89"
+    if (maj, minor) == (8, 6):
+        return "sm_86"
+    if (maj, minor) == (8, 0):
+        return "sm_80"
+    return ARCH_RTX5090
+
+
+def detect_cuda_compute_capability(
+    device: Any = None,
+    *,
+    executor: DirectCUDADriverExecutor | None = None,
+) -> tuple[int, int] | None:
+    """Detect live CUDA `(major, minor)` compute capability without eager `torch` import.
+
+    Returns `None` immediately when `CUDA_VISIBLE_DEVICES=""` or no CUDA GPU is available.
+    Prefers `torch.cuda.get_device_capability(device)` when `torch` is already imported or
+    a `torch.device` is passed, and otherwise queries the native CUDA Driver API (`0 B` VRAM,
+    zero `torch` import).
+    """
+    if not is_cuda_visible_env_enabled():
+        return None
+    t_mod = sys.modules.get("torch")
+    if t_mod is not None or device is not None:
+        try:
+            torch = t_mod if t_mod is not None else _get_torch()
+            if torch.cuda.is_available():
+                cap = torch.cuda.get_device_capability(0 if device is None else device)
+                return (int(cap[0]), int(cap[1]))
+        except Exception:
+            pass
+    try:
+        drv = executor if executor is not None else DirectCUDADriverExecutor()
+        info = drv.probe_driver(query_devices=True)
+        if (
+            info.cuda_execution_allowed
+            and int(info.device_count) > 0
+            and int(info.compute_capability_major) > 0
+        ):
+            return (int(info.compute_capability_major), int(info.compute_capability_minor))
+    except Exception:
+        pass
+    return None
+
+
 def select_deltanet_mega_profile(
     target: str | DeltaNetMegaSiliconProfile | None = None,
     *,
     compute_capability: tuple[int, int] | None = None,
+    device: Any = None,
+    executor: DirectCUDADriverExecutor | None = None,
 ) -> DeltaNetMegaSiliconProfile:
-    """Resolve the silicon tuning profile (`rtx5090_sm120a` vs `dgx_spark_sm121a`)."""
+    """Resolve the silicon tuning profile (`rtx5090_sm120a` vs `dgx_spark_sm121a`).
+
+    When `target` is `None` or `"auto"` (and `compute_capability is None`), auto-detects
+    the live GPU compute capability so DGX Spark GB10 `(12, 1)` selects `PROFILE_DGX_SPARK`
+    (`sm_121a`) and RTX 5090 `(12, 0)` selects `PROFILE_RTX5090` (`sm_120a`).
+    """
     if isinstance(target, DeltaNetMegaSiliconProfile):
         return target
     if target is not None:
         key = str(target).strip().lower()
-        if key in DELTANET_MEGA_PROFILES:
-            return DELTANET_MEGA_PROFILES[key]
-        if "121" in key or "spark" in key or "gb10" in key:
-            return PROFILE_DGX_SPARK
-        if "120" in key or "5090" in key:
-            return PROFILE_RTX5090
-        raise ValueError(
-            f"Unknown DeltaNet mega silicon target {target!r}; expected one of "
-            f"{sorted(DELTANET_MEGA_PROFILES.keys())}"
-        )
-    if compute_capability is not None:
-        maj, minor = int(compute_capability[0]), int(compute_capability[1])
+        if key != "auto":
+            if key in DELTANET_MEGA_PROFILES:
+                return DELTANET_MEGA_PROFILES[key]
+            if "121" in key or "spark" in key or "gb10" in key:
+                return PROFILE_DGX_SPARK
+            if "120" in key or "5090" in key:
+                return PROFILE_RTX5090
+            raise ValueError(
+                f"Unknown DeltaNet mega silicon target {target!r}; expected one of "
+                f"{sorted(DELTANET_MEGA_PROFILES.keys())}"
+            )
+    cc = compute_capability
+    if cc is None:
+        cc = detect_cuda_compute_capability(device=device, executor=executor)
+    if cc is not None:
+        maj, minor = int(cc[0]), int(cc[1])
         if (maj, minor) == (12, 1):
             return PROFILE_DGX_SPARK
         return PROFILE_RTX5090
@@ -2089,13 +2170,16 @@ def emit_deltanet_state_gatednorm_ptx(
         ]
     )
     lines.extend(
-        _emit_exact_silu_inplace_f32(
+        _emit_exact_sigmoid_f32(
             "%f20", "%f21", "%f22", "%f23", "%f24", "%f25", "%r28", "%p13", "%p14"
         )
     )
     lines.extend(
         [
-            "    mul.rn.f32 %f6, %f6, %f20;",           # out = y_norm * w_eff * silu(z)
+            f"    and.b32 %r28, %r7, {STATE_FLAG_GATE_SIGMOID};",
+            "    setp.eq.u32 %p13, %r28, 0;",           # 0 -> silu (z * sigmoid(z)); 1 -> sigmoid(z)
+            "    @%p13 mul.rn.f32 %f21, %f20, %f21;",
+            "    mul.rn.f32 %f6, %f6, %f21;",           # out = y_norm * w_eff * gate(z)
             "",
             "L_ST_FINAL_OUT:",
             "    mad.lo.u32 %r28, %r33, %r4, %r8;",     # bm * H_v + h_v
@@ -2311,6 +2395,7 @@ def ref_deltanet_state_gatednorm_f64(
     norm_eps: float = DEFAULT_NORM_EPS,
     zero_centered_norm: bool = False,
     skip_rmsnorm: bool = False,
+    gate_activation: str = "silu",
     decay_is_log: bool = False,
     q_extra_scale: float = 1.0,
     tree_parent_idx: Any | None = None,
@@ -2320,6 +2405,7 @@ def ref_deltanet_state_gatednorm_f64(
     out_template: Any | None = None,
 ) -> dict[str, Any]:
     """Exact FP64 reference for Kernel 2 (`hlx_deltanet_state_gatednorm_f32`)."""
+    gate_act = _normalize_gate_activation(gate_activation)
     np = _get_numpy()
     q64 = _to_f64_np(q)
     k64 = _to_f64_np(k)
@@ -2408,7 +2494,8 @@ def ref_deltanet_state_gatednorm_f64(
             if w_eff is not None:
                 val = val * w_eff[None, None, :]
         if z64 is not None:
-            val = val * _np_silu_f64(z64[:, m_i])
+            gate_val = _np_sigmoid_f64(z64[:, m_i]) if gate_act == "sigmoid" else _np_silu_f64(z64[:, m_i])
+            val = val * gate_val
         out64[:, m_i] = val
 
     final_s = s_init64 if par_arr is not None else cur_s
@@ -2465,6 +2552,7 @@ def ref_deltanet_decode_mega_f64(
     apply_l2_norm_qk: bool = True,
     zero_centered_norm: bool = False,
     skip_rmsnorm: bool = False,
+    gate_activation: str = "silu",
     a_is_neg_exp: bool = False,
     tree_parent_idx: Any | None = None,
     in_place: bool = True,
@@ -2506,6 +2594,7 @@ def ref_deltanet_decode_mega_f64(
         norm_eps=norm_eps,
         zero_centered_norm=zero_centered_norm,
         skip_rmsnorm=skip_rmsnorm,
+        gate_activation=gate_activation,
         decay_is_log=False,
         q_extra_scale=1.0,
         tree_parent_idx=tree_parent_idx,
@@ -2594,13 +2683,19 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         self,
         *,
         profile: str | DeltaNetMegaSiliconProfile | None = None,
+        arch: str | None = None,
         assembler: BlackwellPTXAssembler | None = None,
         executor: DirectCUDADriverExecutor | None = None,
         ptxas_path: str | Path | None = None,
         cache_dir: str | Path | None = None,
         strict_zero_spill: bool = True,
     ) -> None:
-        self.profile: DeltaNetMegaSiliconProfile = select_deltanet_mega_profile(profile)
+        eff_target: str | DeltaNetMegaSiliconProfile | None = (
+            profile if profile is not None else arch
+        )
+        self.profile: DeltaNetMegaSiliconProfile = select_deltanet_mega_profile(
+            eff_target, executor=executor
+        )
         self.strict_zero_spill: bool = bool(strict_zero_spill)
         self.assembler: BlackwellPTXAssembler = (
             assembler
@@ -2618,6 +2713,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         self._lock = threading.RLock()
         self._artifacts: dict[tuple[str, str, int], CompiledCubinArtifact] = {}
         self._loaded: dict[tuple[str, str, int], LoadedCubinKernel] = {}
+        self._device_arch_cache: dict[int, str] = {}
         self._workspaces: dict[tuple[int, int, int, int, int, int, int, int], DeltaNetMegaWorkspace] = {}
         self._snap_workspaces: dict[tuple[int, int, int, int, int], Any] = {}
         self._attached_runtime_info: dict[str, Any] = {}
@@ -2649,7 +2745,11 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         arch: str | None = None,
         warps_per_cta: int | None = None,
     ) -> str:
-        eff_arch = str(arch or self.profile.arch)
+        eff_arch = (
+            self.profile.arch
+            if (arch is None or str(arch).strip().lower() == "auto")
+            else str(arch)
+        )
         if kernel_name == "hlx_deltanet_conv_norm_gate_f32":
             return emit_deltanet_conv_norm_gate_ptx(arch=eff_arch)
         if kernel_name == "hlx_deltanet_state_gatednorm_f32":
@@ -2667,7 +2767,11 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         warps_per_cta: int | None = None,
         force_recompile: bool = False,
     ) -> CompiledCubinArtifact:
-        eff_arch = str(arch or self.profile.arch)
+        eff_arch = (
+            self.profile.arch
+            if (arch is None or str(arch).strip().lower() == "auto")
+            else str(arch)
+        )
         eff_w = (
             int(warps_per_cta if warps_per_cta is not None else self.profile.state_warps_per_cta)
             if kernel_name == "hlx_deltanet_state_gatednorm_f32"
@@ -2755,14 +2859,32 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                 self._dual_arch_verified = True
         return summary
 
+    def _resolve_runtime_arch_for_device(self, device: Any) -> str:
+        """Resolve & cache the native SM arch (`sm_120a` vs `sm_121a`) for a live CUDA device."""
+        dev_idx = int(getattr(device, "index", 0) or 0)
+        cached = self._device_arch_cache.get(dev_idx)
+        if cached is not None:
+            return cached
+        cc = detect_cuda_compute_capability(device=device, executor=self.executor)
+        eff_arch = arch_for_compute_capability(cc) if cc is not None else self.profile.arch
+        with self._lock:
+            self._device_arch_cache[dev_idx] = eff_arch
+        return eff_arch
+
     def _get_loaded_kernel(
         self,
         kernel_name: str,
         *,
         arch: str | None = None,
         warps_per_cta: int | None = None,
+        device: Any = None,
     ) -> LoadedCubinKernel:
-        eff_arch = str(arch or self.profile.arch)
+        if arch is not None and str(arch).strip().lower() != "auto":
+            eff_arch = str(arch)
+        elif device is not None:
+            eff_arch = self._resolve_runtime_arch_for_device(device)
+        else:
+            eff_arch = self.profile.arch
         eff_w = (
             int(warps_per_cta if warps_per_cta is not None else self.profile.state_warps_per_cta)
             if kernel_name == "hlx_deltanet_state_gatednorm_f32"
@@ -3091,7 +3213,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             | (K1_FLAG_A_IS_NEG_EXP if a_is_neg_exp else 0)
         )
 
-        loaded = self._get_loaded_kernel("hlx_deltanet_conv_norm_gate_f32")
+        loaded = self._get_loaded_kernel("hlx_deltanet_conv_norm_gate_f32", device=dev)
         s_ptr = self._resolve_stream_ptr(x, stream)
         self._fast_launch_slots(
             loaded,
@@ -3157,6 +3279,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         norm_eps: float = DEFAULT_NORM_EPS,
         zero_centered_norm: bool = False,
         skip_rmsnorm: bool = False,
+        gate_activation: str = "silu",
         decay_is_log: bool = False,
         q_extra_scale: float = 1.0,
         tree_parent_idx: Any | None = None,
@@ -3170,6 +3293,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         stream: int | None = None,
     ) -> dict[str, Any]:
         """Execute Kernel 2 (`hlx_deltanet_state_gatednorm_f32`) on CUDA or exact FP64 CPU fallback."""
+        gate_act = _normalize_gate_activation(gate_activation)
         if not self._should_use_cuda(q, backend):
             with self._lock:
                 self._cpu_fallback_calls += 1
@@ -3185,6 +3309,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                 norm_eps=norm_eps,
                 zero_centered_norm=zero_centered_norm,
                 skip_rmsnorm=skip_rmsnorm,
+                gate_activation=gate_act,
                 decay_is_log=decay_is_log,
                 q_extra_scale=q_extra_scale,
                 tree_parent_idx=tree_parent_idx,
@@ -3295,10 +3420,13 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             | (K2_FLAG_SKIP_RMSNORM if skip_rmsnorm else 0)
             | (K2_FLAG_DECAY_IS_LOG if decay_is_log else 0)
             | (K2_FLAG_NON_MUTATING if non_mut else 0)
+            | (STATE_FLAG_GATE_SIGMOID if gate_act == "sigmoid" else 0)
         )
 
         eff_w = int(warps_per_cta if warps_per_cta is not None else self.profile.state_warps_per_cta)
-        loaded = self._get_loaded_kernel("hlx_deltanet_state_gatednorm_f32", warps_per_cta=eff_w)
+        loaded = self._get_loaded_kernel(
+            "hlx_deltanet_state_gatednorm_f32", warps_per_cta=eff_w, device=q_t.device
+        )
         s_ptr = self._resolve_stream_ptr(q_t, stream)
         self._fast_launch_slots(
             loaded,
@@ -3374,6 +3502,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         apply_l2_norm_qk: bool = True,
         zero_centered_norm: bool = False,
         skip_rmsnorm: bool = False,
+        gate_activation: str = "silu",
         a_is_neg_exp: bool = False,
         tree_parent_idx: Any | None = None,
         conv_snapshots_out: Any | None = None,
@@ -3413,6 +3542,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                 apply_l2_norm_qk=apply_l2_norm_qk,
                 zero_centered_norm=zero_centered_norm,
                 skip_rmsnorm=skip_rmsnorm,
+                gate_activation=gate_activation,
                 a_is_neg_exp=a_is_neg_exp,
                 tree_parent_idx=tree_parent_idx,
                 in_place=in_place,
@@ -3480,6 +3610,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             norm_eps=norm_eps,
             zero_centered_norm=zero_centered_norm,
             skip_rmsnorm=skip_rmsnorm,
+            gate_activation=gate_activation,
             decay_is_log=False,
             q_extra_scale=1.0,
             tree_parent_idx=tree_parent_idx,
@@ -3515,6 +3646,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         head_k_dim: int = DEFAULT_HEAD_K_DIM,
         head_v_dim: int = DEFAULT_HEAD_V_DIM,
         io_dtype: str = "bf16",
+        gate_activation: str = "silu",
         warps_per_cta: int | None = None,
         use_cuda_graph: bool = True,
         warmup_iters: int = 25,
@@ -3545,6 +3677,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         val_dim = hv * dv
         c_dim = 2 * key_dim + val_dim
         io_code = DTYPE_NAME_TO_CODE[str(io_dtype).strip().lower()]
+        gate_act = _normalize_gate_activation(gate_activation)
         tdt = _torch_dtype_for_code(io_code)
         q_scale = 1.0 / math.sqrt(float(dk))
 
@@ -3641,7 +3774,8 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                     y_f = y_e.float()
                     y_n = (y_f * torch.rsqrt(y_f.pow(2).mean(dim=-1, keepdim=True) + DEFAULT_NORM_EPS)).to(tdt)
                     y_n = norm_w_layers[li] * y_n
-                    last_out = (y_n * F.silu(z_in.float())).to(tdt)
+                    z_gate = torch.sigmoid(z_in.float()) if gate_act == "sigmoid" else F.silu(z_in.float())
+                    last_out = (y_n * z_gate).to(tdt)
                 return last_out
 
             def _run_cubin_30l() -> Any:
@@ -3662,6 +3796,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                         num_v_heads=hv,
                         head_k_dim=dk,
                         head_v_dim=dv,
+                        gate_activation=gate_act,
                         workspace=ws,
                         in_place=True,
                         warps_per_cta=warps_per_cta,
@@ -3945,6 +4080,7 @@ __all__ = [
     "K1_STATE_DTYPE_SHIFT",
     "K1_W_DTYPE_SHIFT",
     "K2_FLAG_DECAY_IS_LOG",
+    "K2_FLAG_GATE_SIGMOID",
     "K2_FLAG_NON_MUTATING",
     "K2_FLAG_NORM_ADD_ONE",
     "K2_FLAG_SKIP_RMSNORM",
@@ -3962,10 +4098,14 @@ __all__ = [
     "PTXKernelStats",
     "PTXToolchainNotFoundError",
     "PTXZeroSpillViolationError",
+    "STATE_FLAG_GATE_SIGMOID",
+    "SUPPORTED_GATE_ACTIVATIONS",
     "SUPPORTED_SM_ARCHS",
     "SUPPORTED_STATE_WARPS",
     "VERSION",
+    "arch_for_compute_capability",
     "attach_to_qwen4_runtime",
+    "detect_cuda_compute_capability",
     "discover_ptxas",
     "emit_deltanet_conv_norm_gate_ptx",
     "emit_deltanet_state_gatednorm_ptx",

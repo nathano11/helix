@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any
 
 import numpy as np
@@ -49,6 +50,7 @@ from qwen_learning.blackwell_fused_deltanet_decode_mega_cubin import (
     DELTANET_MEGA_CUBIN_KERNELS,
     PROFILE_DGX_SPARK,
     PROFILE_RTX5090,
+    STATE_FLAG_GATE_SIGMOID,
     BlackwellFusedDeltaNetDecodeMegaEngine,
     attach_to_qwen4_runtime,
     discover_ptxas,
@@ -80,6 +82,13 @@ def _has_live_blackwell_cuda() -> bool:
         return False
 
 
+def _live_blackwell_profile() -> Any:
+    import torch
+
+    cap = torch.cuda.get_device_capability(0)
+    return select_deltanet_mega_profile(compute_capability=(int(cap[0]), int(cap[1])))
+
+
 class _DummyQwen4Runtime:
     def __init__(self, *, arch: str = ARCH_RTX5090, device: str = "cuda:0") -> None:
         self.device = device
@@ -104,6 +113,7 @@ def _eager_qwen4_deltanet_step_torch(
     head_v_dim: int = DEFAULT_HEAD_V_DIM,
     conv_bias: Any | None = None,
     zero_centered_norm: bool = False,
+    gate_activation: str = "silu",
 ) -> tuple[Any, Any, Any]:
     """Exact eager PyTorch `Qwen4MoeTextGatedDeltaNet` math (causal_conv1d_update -> GatedRMSNorm)."""
     import torch
@@ -154,7 +164,8 @@ def _eager_qwen4_deltanet_step_torch(
     y_norm = (y_f * torch.rsqrt(y_f.pow(2).mean(dim=-1, keepdim=True) + DEFAULT_NORM_EPS)).to(tdt)
     w_eff = (1.0 + norm_weight) if zero_centered_norm else norm_weight
     y_norm = w_eff * y_norm
-    out = (y_norm * F.silu(z.float())).to(tdt)
+    z_gate = torch.sigmoid(z.float()) if gate_activation == "sigmoid" else F.silu(z.float())
+    out = (y_norm * z_gate).to(tdt)
     return out, cs, st
 
 
@@ -232,6 +243,20 @@ class TestHygieneAndProfiles(unittest.TestCase):
 
         r_m8 = estimate_deltanet_mega_roofline(m_tokens=8, profile=p5090)
         self.assertGreater(r_m8["hbm_reduction_x"], 20.0)
+
+        # Verify live CC auto-detection maps (12, 1) -> sm_121a GB10 & (12, 0) -> sm_120a 5090
+        with mock.patch.object(mod, "detect_cuda_compute_capability", return_value=(12, 1)):
+            self.assertEqual(select_deltanet_mega_profile(None), PROFILE_DGX_SPARK)
+            self.assertEqual(select_deltanet_mega_profile("auto"), PROFILE_DGX_SPARK)
+            eng_auto_gb10 = BlackwellFusedDeltaNetDecodeMegaEngine()
+            self.assertEqual(eng_auto_gb10.profile, PROFILE_DGX_SPARK)
+            self.assertEqual(eng_auto_gb10.profile.arch, ARCH_DGX_SPARK)
+        with mock.patch.object(mod, "detect_cuda_compute_capability", return_value=(12, 0)):
+            self.assertEqual(select_deltanet_mega_profile(None), PROFILE_RTX5090)
+            self.assertEqual(select_deltanet_mega_profile("auto"), PROFILE_RTX5090)
+            eng_auto_5090 = BlackwellFusedDeltaNetDecodeMegaEngine()
+            self.assertEqual(eng_auto_5090.profile, PROFILE_RTX5090)
+            self.assertEqual(eng_auto_5090.profile.arch, ARCH_RTX5090)
 
 
 # =============================================================================
@@ -471,6 +496,30 @@ class TestCPUReferenceAndRuntimeAttach(unittest.TestCase):
         q_norms = np.linalg.norm(res["q"], axis=-1)
         self.assertTrue(np.all(q_norms <= (1.0 / math.sqrt(128.0)) + 1e-5))
 
+        # Verify gate_activation="sigmoid" vs "silu" exact ratio (silu(z) / sigmoid(z) == z) & fail-closed
+        res_sig = ref_deltanet_decode_mega_f64(
+            x,
+            d["conv_state"].copy(),
+            d["conv_weight"],
+            d["a_raw"] * 25.0,
+            d["b_raw"] * 25.0,
+            d["a_log"],
+            d["dt_bias"],
+            d["recurrent_state"].copy(),
+            z=d["z"],
+            norm_weight=d["norm_weight"],
+            gate_activation="sigmoid",
+            in_place=False,
+        )
+        self.assertEqual(STATE_FLAG_GATE_SIGMOID, 1 << 12)
+        self.assertLessEqual(float(np.max(np.abs(res_sig["out"] * d["z"] - res["out"]))), 1e-5)
+        with self.assertRaises(ValueError):
+            ref_deltanet_decode_mega_f64(
+                x, d["conv_state"].copy(), d["conv_weight"], d["a_raw"], d["b_raw"],
+                d["a_log"], d["dt_bias"], d["recurrent_state"].copy(),
+                z=d["z"], norm_weight=d["norm_weight"], gate_activation="gelu", in_place=False,
+            )
+
     def test_08_runtime_attach_detach_and_health_telemetry(self) -> None:
         rt_5090 = _DummyQwen4Runtime(arch=ARCH_RTX5090, device="cuda:0")
         info1 = attach_to_qwen4_runtime(rt_5090, auto_compile=False)
@@ -538,7 +587,9 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
     def test_09_cuda_fp32_exact_parity_qwen4_and_outliers(self) -> None:
         import torch
 
-        eng = BlackwellFusedDeltaNetDecodeMegaEngine(profile=PROFILE_RTX5090)
+        live_prof = _live_blackwell_profile()
+        eng = BlackwellFusedDeltaNetDecodeMegaEngine()
+        self.assertEqual(eng.profile, live_prof)
         d = self._make_cuda_inputs(seed=4310, b=1, m=1, hk=16, hv=32, dk=128, dv=128, dtype_name="fp32")
 
         for warps in (16, 8):
@@ -703,11 +754,15 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
         self.assertLessEqual(float((ref_odd["out"] - got_odd["out"]).abs().max()), 1e-5)
         self.assertLessEqual(float((ref_odd["conv_state"] - got_odd["conv_state"]).abs().max()), 1e-6)
         self.assertLessEqual(float((ref_odd["recurrent_state"] - got_odd["recurrent_state"]).abs().max()), 1e-5)
+        self.assertTrue(len(eng._loaded) >= 2)
+        for (_, loaded_arch, _) in eng._loaded:
+            self.assertEqual(loaded_arch, live_prof.arch)
 
     def test_10_cuda_bf16_fp16_parity_and_m8_tree_verify(self) -> None:
         import torch
 
-        eng = BlackwellFusedDeltaNetDecodeMegaEngine(profile=PROFILE_RTX5090)
+        eng = BlackwellFusedDeltaNetDecodeMegaEngine()
+        self.assertEqual(eng.profile, _live_blackwell_profile())
 
         for dt_name in ("bf16", "fp16"):
             for m_tok in (1, 8):
@@ -788,7 +843,8 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
     def test_11_cuda_graph_capture_and_32_step_replay_invariance(self) -> None:
         import torch
 
-        eng = BlackwellFusedDeltaNetDecodeMegaEngine(profile=PROFILE_RTX5090)
+        eng = BlackwellFusedDeltaNetDecodeMegaEngine()
+        self.assertEqual(eng.profile, _live_blackwell_profile())
         dev = torch.device("cuda:0")
         d = self._make_cuda_inputs(seed=4340, b=1, m=1, dtype_name="fp32")
         ws = eng.get_workspace(
@@ -879,7 +935,9 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
         self.assertLessEqual(worst_graph_vs_f64, 1e-5)
 
     def test_12_live_rtx5090_30l_benchmark_under_0p6ms_and_512mb(self) -> None:
-        eng = BlackwellFusedDeltaNetDecodeMegaEngine(profile=PROFILE_RTX5090)
+        live_prof = _live_blackwell_profile()
+        eng = BlackwellFusedDeltaNetDecodeMegaEngine()
+        self.assertEqual(eng.profile, live_prof)
         bm = eng.benchmark_30l_vs_eager(
             num_layers=30,
             m_tokens=1,
@@ -890,8 +948,116 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
         )
         self.assertLess(bm["peak_vram_delta_mb"], 512.0)
         self.assertLessEqual(bm["max_diff_vs_eager"], 2e-2)
-        self.assertLess(bm["cubin_graph_30l_ms"], 0.60, f"30L CUDAGraph exceeded 0.6 ms: {bm}")
+        self.assertLess(
+            bm["cubin_graph_30l_ms"],
+            live_prof.target_30l_decode_ms,
+            f"30L CUDAGraph exceeded {live_prof.target_30l_decode_ms} ms on {live_prof.name}: {bm}",
+        )
         self.assertGreater(bm["speedup_cudagraph_x"], 15.0, f"Unexpectedly low speedup: {bm}")
+
+    def test_13_cuda_sigmoid_output_gate_qwen4_parity_m1_and_m8_tree(self) -> None:
+        import torch
+
+        live_prof = _live_blackwell_profile()
+        eng = BlackwellFusedDeltaNetDecodeMegaEngine()
+        self.assertEqual(eng.profile, live_prof)
+
+        # M=1 FP32 & BF16 parity vs FP64 ref and eager Qwen4MoeTextRMSNormGated(activation="sigmoid")
+        for dt_name, tol in (("fp32", 1e-5), ("bf16", 2e-2)):
+            for warps in (16, 8):
+                with self.subTest(dtype=dt_name, warps=warps):
+                    d = self._make_cuda_inputs(seed=4350 + warps, b=1, m=1, dtype_name=dt_name)
+                    ref = ref_deltanet_decode_mega_f64(
+                        d["mixed_qkv"],
+                        d["conv_state"].clone(),
+                        d["conv_weight"],
+                        d["a_raw"],
+                        d["b_raw"],
+                        d["a_log"],
+                        d["dt_bias"],
+                        d["recurrent_state"].clone(),
+                        z=d["z"],
+                        norm_weight=d["norm_weight"],
+                        gate_activation="sigmoid",
+                        in_place=True,
+                    )
+                    o_eager, _, _ = _eager_qwen4_deltanet_step_torch(
+                        d["mixed_qkv"],
+                        d["conv_state"],
+                        d["conv_weight"],
+                        d["a_raw"],
+                        d["b_raw"],
+                        d["a_log"],
+                        d["dt_bias"],
+                        d["recurrent_state"],
+                        d["z"],
+                        d["norm_weight"],
+                        gate_activation="sigmoid",
+                    )
+                    got = eng.decode_mega(
+                        d["mixed_qkv"],
+                        d["conv_state"].clone(),
+                        d["conv_weight"],
+                        d["a_raw"],
+                        d["b_raw"],
+                        d["a_log"],
+                        d["dt_bias"],
+                        d["recurrent_state"].clone(),
+                        z=d["z"],
+                        norm_weight=d["norm_weight"],
+                        gate_activation="sigmoid",
+                        in_place=True,
+                        warps_per_cta=warps,
+                        backend="cuda",
+                    )
+                    torch.cuda.synchronize()
+                    self.assertLessEqual(float((ref["out"].float() - got["out"].float()).abs().max()), tol)
+                    self.assertLessEqual(float((o_eager.float() - got["out"].float()).abs().max()), tol)
+                    self.assertLessEqual(float((ref["recurrent_state"] - got["recurrent_state"]).abs().max()), tol)
+
+        # M=8 Branching Tree-Verify non-mutating snapshot parity with gate_activation="sigmoid"
+        par = torch.tensor([-1, 0, 0, 1, 1, 2, 2, 3], dtype=torch.int32, device="cuda:0")
+        for dt_name, tol in (("fp32", 1e-5), ("bf16", 2e-2)):
+            with self.subTest(tree_dtype=dt_name):
+                d8 = self._make_cuda_inputs(seed=4360, b=1, m=8, dtype_name=dt_name)
+                cs_root = d8["conv_state"].clone()
+                st_root = d8["recurrent_state"].clone()
+                ref8 = ref_deltanet_decode_mega_f64(
+                    d8["mixed_qkv"],
+                    cs_root.clone(),
+                    d8["conv_weight"],
+                    d8["a_raw"],
+                    d8["b_raw"],
+                    d8["a_log"],
+                    d8["dt_bias"],
+                    st_root.clone(),
+                    z=d8["z"],
+                    norm_weight=d8["norm_weight"],
+                    gate_activation="sigmoid",
+                    tree_parent_idx=par,
+                    in_place=False,
+                )
+                got8 = eng.decode_mega(
+                    d8["mixed_qkv"],
+                    cs_root,
+                    d8["conv_weight"],
+                    d8["a_raw"],
+                    d8["b_raw"],
+                    d8["a_log"],
+                    d8["dt_bias"],
+                    st_root,
+                    z=d8["z"],
+                    norm_weight=d8["norm_weight"],
+                    gate_activation="sigmoid",
+                    tree_parent_idx=par,
+                    in_place=False,
+                    backend="cuda",
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(float((cs_root - d8["conv_state"]).abs().max()), 0.0)
+                self.assertEqual(float((st_root - d8["recurrent_state"]).abs().max()), 0.0)
+                self.assertLessEqual(float((ref8["out"].float() - got8["out"].float()).abs().max()), tol)
+                self.assertLessEqual(float((ref8["state_snapshots"] - got8["state_snapshots"]).abs().max()), tol)
 
 
 if __name__ == "__main__":

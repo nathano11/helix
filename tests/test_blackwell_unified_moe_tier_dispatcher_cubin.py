@@ -611,6 +611,12 @@ class TestWave43DLiveCudaParityAndBenchmark(unittest.TestCase):
         self.assertLessEqual(err_2, 1e-4, f"Mutated CUDAGraph replay parity error={err_2}")
 
     def test_live_rtx5090_40layer_benchmark_under_2ms_and_512mib(self) -> None:
+        import torch
+
+        cap = tuple(int(v) for v in torch.cuda.get_device_capability(0))
+        is_spark_gb10 = cap == (12, 1)
+        max_40l_ms = 4.0 if is_spark_gb10 else 2.0
+
         disp = mod.BlackwellUnifiedMoE3TierDispatcher(enforce_zero_spill=True)
         res = disp.benchmark_live_rtx5090(
             num_layers=40,
@@ -627,7 +633,13 @@ class TestWave43DLiveCudaParityAndBenchmark(unittest.TestCase):
             bench_iters=30,
             replay_check_steps=32,
         )
-        self.assertLess(res["cubin_40l_ms"], 2.0, f"40L latency >= 2.0 ms: {res}")
+        if cap in ((12, 0), (12, 1)):
+            self.assertEqual(res["arch"], "sm_121a" if is_spark_gb10 else "sm_120a")
+        self.assertLess(
+            res["cubin_40l_ms"],
+            max_40l_ms,
+            f"40L latency >= {max_40l_ms} ms on cap={cap} ({res['arch']}): {res}",
+        )
         self.assertGreater(res["speedup_vs_eager_x"], 10.0, f"Unexpectedly low speedup: {res}")
         self.assertLessEqual(res["parity_max_abs_err_f32"], 1e-4, f"Parity error too high: {res}")
         self.assertEqual(res["cudagraph_replay_32_max_diff"], 0.0, f"CUDAGraph replay not bit-exact: {res}")

@@ -667,10 +667,13 @@ class TestLiveRTX5090CUDA:
     def test_live_cubin_zero_spill_and_bit_parity(self) -> None:
         import torch
 
-        eng = sp.get_blackwell_e8_to_lut2_cubin_engine(default_arch="sm_120a")
-        warmed = eng.warmup(device_ordinal=0, arch="sm_120a")
+        cap = torch.cuda.get_device_capability(0)
+        native_arch = "sm_121a" if cap == (12, 1) else "sm_120a"
+        eng = sp.get_blackwell_e8_to_lut2_cubin_engine(default_arch=native_arch)
+        warmed = eng.warmup(device_ordinal=0, arch=native_arch)
         for kname in sp.SPEEDPACK_CUBIN_KERNELS:
             assert kname in warmed
+            assert warmed[kname]["arch"] == native_arch
             assert warmed[kname]["lmem_bytes"] == 0
             assert warmed[kname]["zero_spill"] is True
 
@@ -718,8 +721,13 @@ class TestLiveRTX5090CUDA:
         lm_w = rng.standard_normal((1024, 1024)).astype(np.float32) * 0.03
         ple_w = rng.standard_normal((512, 4, 128)).astype(np.float32) * 0.05
 
+        cap = torch.cuda.get_device_capability(0)
+        is_gb10 = cap == (12, 1)
+        profile_name = "dgx_spark_sm121a" if is_gb10 else "rtx5090_sm120a"
+        max_40l_compile_s = 240.0 if is_gb10 else 180.0
+
         compiler = sp.BlackwellIQHQSpeedPackCompiler(
-            profile="rtx5090_sm120a",
+            profile=profile_name,
             device="cuda",
             min_oos_cos=0.990,
             batch_size=16,
@@ -727,7 +735,7 @@ class TestLiveRTX5090CUDA:
         )
         res = compiler.compile_layer_bundles(
             [bundle],
-            tmp_path / "rtx5090_speedpack",
+            tmp_path / f"{profile_name}_speedpack",
             lm_head_weight=lm_w,
             lm_head_num_clusters=32,
             lm_head_subspace_rank=4,
@@ -742,6 +750,7 @@ class TestLiveRTX5090CUDA:
         assert res.verification.min_oos_cos >= 0.990
         assert res.verification.rmsnorm_max_abs_err <= 1e-5
         assert res.verification.dual_sha256_verified is True
-        assert res.projected_40l_compile_time_s < 180.0, (
-            f"Projected 40L compile time {res.projected_40l_compile_time_s:.2f}s >= 180s"
+        assert res.projected_40l_compile_time_s < max_40l_compile_s, (
+            f"Projected 40L compile time {res.projected_40l_compile_time_s:.2f}s "
+            f">= {max_40l_compile_s:.0f}s (profile={profile_name}, cap={cap})"
         )

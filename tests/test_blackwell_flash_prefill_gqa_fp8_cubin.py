@@ -9,9 +9,11 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
+from qwen_learning import blackwell_flash_prefill_gqa_fp8_cubin as _fp_mod
 from qwen_learning.blackwell_flash_prefill_gqa_fp8_cubin import (
     ARCH_DGX_SPARK,
     ARCH_RTX5090,
@@ -28,6 +30,7 @@ from qwen_learning.blackwell_flash_prefill_gqa_fp8_cubin import (
     BlackwellFlashPrefillGQA256Engine,
     attach_to_qwen4_runtime,
     bf16_mma_dynamic_smem_bytes,
+    detect_blackwell_arch,
     discover_ptxas,
     emit_flash_prefill_gqa256_causal_bf16_mma_ptx,
     emit_flash_prefill_gqa256_causal_fp32_exact_ptx,
@@ -145,6 +148,41 @@ class TestModuleHygieneAndProfiles(unittest.TestCase):
             bf16_mma_dynamic_smem_bytes(head_dim=256, tile_q=pspark.tile_q, tile_kv=pspark.tile_kv),
             100 * 1024,
         )
+
+        # Auto-detection: (12, 1) DGX Spark GB10 -> sm_121a; (12, 0) RTX 5090 -> sm_120a
+        class _FakeCuda:
+            def __init__(self, cap: tuple[int, int]) -> None:
+                self._cap = cap
+
+            def is_available(self) -> bool:
+                return True
+
+            def get_device_capability(self, dev=0) -> tuple[int, int]:
+                return self._cap
+
+        class _FakeTorch:
+            def __init__(self, cap: tuple[int, int]) -> None:
+                self.cuda = _FakeCuda(cap)
+
+        with mock.patch.object(_fp_mod, "is_cuda_visible_env_enabled", return_value=True):
+            with mock.patch.object(_fp_mod, "_get_torch", return_value=_FakeTorch((12, 1))):
+                self.assertEqual(detect_blackwell_arch("cuda:0"), ARCH_DGX_SPARK)
+                self.assertEqual(select_hardware_profile(None), PROFILE_DGX_SPARK)
+                self.assertEqual(select_hardware_profile("auto"), PROFILE_DGX_SPARK)
+                eng_gb10 = BlackwellFlashPrefillGQA256Engine()
+                self.assertEqual(eng_gb10.profile, PROFILE_DGX_SPARK)
+                self.assertEqual(eng_gb10._resolve_runtime_arch("cuda:0"), ARCH_DGX_SPARK)
+                # Even if constructed with 5090 profile, runtime arch for (12, 1) resolves to sm_121a!
+                eng_mixed = BlackwellFlashPrefillGQA256Engine(profile=PROFILE_RTX5090)
+                self.assertEqual(eng_mixed._resolve_runtime_arch("cuda:0"), ARCH_DGX_SPARK)
+
+            with mock.patch.object(_fp_mod, "_get_torch", return_value=_FakeTorch((12, 0))):
+                self.assertEqual(detect_blackwell_arch("cuda:0"), ARCH_RTX5090)
+                self.assertEqual(select_hardware_profile(None), PROFILE_RTX5090)
+                self.assertEqual(select_hardware_profile("auto"), PROFILE_RTX5090)
+                eng_5090 = BlackwellFlashPrefillGQA256Engine(arch="auto")
+                self.assertEqual(eng_5090.profile, PROFILE_RTX5090)
+                self.assertEqual(eng_5090._resolve_runtime_arch("cuda:0"), ARCH_RTX5090)
 
     def test_04_hbm_savings_model_proves_gqa8_and_zero_t2_workspace(self) -> None:
         m2048 = estimate_flash_prefill_hbm_savings(
@@ -392,11 +430,16 @@ class TestFP64ReferenceAndCPUFallback(unittest.TestCase):
 
 @unittest.skipUnless(_has_live_blackwell_cuda(), "Requires live Blackwell CUDA GPU (sm_120+)")
 class TestLiveBlackwellCUDAParityAndBenchmark(unittest.TestCase):
-    """Live RTX 5090 CUDA parity, 10B continuation, outliers, CUDAGraph, and SDPA benchmark."""
+    """Live Blackwell (`sm_120a` RTX 5090 / `sm_121a` DGX Spark GB10) CUDA parity, CUDAGraph, and SDPA benchmark."""
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.engine = BlackwellFlashPrefillGQA256Engine(profile=PROFILE_RTX5090, strict_zero_spill=True)
+        cls.detected_arch = detect_blackwell_arch("cuda:0")
+        cls.engine = BlackwellFlashPrefillGQA256Engine(profile="auto", strict_zero_spill=True)
+        assert cls.detected_arch in (ARCH_RTX5090, ARCH_DGX_SPARK), f"Unexpected arch: {cls.detected_arch}"
+        assert cls.engine.profile.arch == cls.detected_arch, (
+            f"Auto-selected profile arch {cls.engine.profile.arch} != detected {cls.detected_arch}"
+        )
 
     def test_11_parity_matrix_t_1_to_2048_and_past_0_to_4096_d256(self) -> None:
         import torch
@@ -662,11 +705,14 @@ class TestLiveBlackwellCUDAParityAndBenchmark(unittest.TestCase):
             warmup_iters=6,
             bench_iters=20,
         )
+        self.assertEqual(bm["profile"]["arch"], self.detected_arch)
         self.assertLess(bm["peak_cubin_vram_mb"], 512.0)
+        is_gb10 = self.detected_arch == ARCH_DGX_SPARK
         for row in bm["benchmarks"]:
             self.assertLessEqual(row["max_abs_diff_vs_math"], 2e-2)
-            self.assertGreater(row["speedup_vs_math_rep_x"], 2.0, f"Low speedup at T={row['T']}: {row}")
-            self.assertGreater(row["speedup_vs_default_gqa_x"], 2.0, f"Low GQA speedup at T={row['T']}: {row}")
+            min_speedup = 1.2 if (is_gb10 and row["T"] <= 256) else 2.0
+            self.assertGreater(row["speedup_vs_math_rep_x"], min_speedup, f"Low speedup at T={row['T']}: {row}")
+            self.assertGreater(row["speedup_vs_default_gqa_x"], min_speedup, f"Low GQA speedup at T={row['T']}: {row}")
             self.assertLess(row["cubin_peak_vram_mb"], 512.0)
         tel = self.engine.telemetry()
         self.assertGreater(tel["prefill_bf16_mma_launches"], 0)

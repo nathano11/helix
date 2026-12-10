@@ -479,6 +479,47 @@ L2_PINNING_SILICON_PROFILES: dict[str, L2PinningSiliconProfile] = {
 }
 
 
+def detect_cuda_arch(device: Any = None) -> str | None:
+    """Auto-detect native Blackwell SM arch from `torch.cuda.get_device_capability`.
+
+    Returns `'sm_121a'` for DGX Spark GB10 `(12, 1)`, `'sm_120a'` for RTX 5090 `(12, 0)`,
+    or `None` when CUDA is unavailable/disabled or `device` explicitly targets CPU.
+    """
+    if not is_cuda_visible_env_enabled():
+        return None
+    if device is not None:
+        dev_lo = str(device).strip().lower()
+        if dev_lo == "cpu" or dev_lo.startswith("cpu:"):
+            return None
+    try:
+        torch = _get_torch()
+        if not torch.cuda.is_available():
+            return None
+        if device is not None and ":" in str(device):
+            dev_idx = int(str(device).split(":", 1)[1])
+        else:
+            dev_idx = int(torch.cuda.current_device())
+        cc = tuple(int(v) for v in torch.cuda.get_device_capability(dev_idx))
+        if cc == (12, 1):
+            return ARCH_DGX_SPARK
+        if cc == (12, 0):
+            return ARCH_RTX5090
+        if cc == (9, 0):
+            return "sm_90a"
+        if cc == (8, 9):
+            return "sm_89"
+        if cc == (8, 6):
+            return "sm_86"
+        if cc == (8, 0):
+            return "sm_80"
+        name_lo = str(torch.cuda.get_device_name(dev_idx)).lower()
+        if "gb10" in name_lo or "spark" in name_lo:
+            return ARCH_DGX_SPARK
+        return ARCH_RTX5090
+    except Exception:
+        return None
+
+
 def select_l2_pinning_profile(
     requested: str | L2PinningSiliconProfile = "auto",
     *,
@@ -500,18 +541,9 @@ def select_l2_pinning_profile(
         if (int(compute_capability[0]), int(compute_capability[1])) == (12, 1):
             return DGX_SPARK_L2_PINNING_PROFILE
         return RTX5090_L2_PINNING_PROFILE
-    if device is not None and str(device).startswith("cuda") and is_cuda_visible_env_enabled():
-        try:
-            torch = _get_torch()
-            if torch.cuda.is_available():
-                dev_idx = int(str(device).split(":", 1)[1]) if ":" in str(device) else 0
-                props = torch.cuda.get_device_properties(dev_idx)
-                cc = (int(props.major), int(props.minor))
-                name_lo = str(props.name).lower()
-                if cc == (12, 1) or "gb10" in name_lo or "spark" in name_lo:
-                    return DGX_SPARK_L2_PINNING_PROFILE
-        except Exception:
-            pass
+    detected_arch = detect_cuda_arch(device=device)
+    if detected_arch == ARCH_DGX_SPARK:
+        return DGX_SPARK_L2_PINNING_PROFILE
     return RTX5090_L2_PINNING_PROFILE
 
 
@@ -1689,10 +1721,14 @@ class BlackwellL2PersistenceManager:
             actual = ctypes.c_size_t(hw_clamped)
             if fn_get is not None:
                 fn_get(ctypes.byref(actual), CU_LIMIT_PERSISTING_L2_CACHE_SIZE)
-            # If driver quantized slightly above our strict silicon cap, step down by 4 MiB slices
-            if int(actual.value) > self.profile.max_persist_window_bytes and hw_clamped > 0:
-                step_down = max(0, hw_clamped - (int(actual.value) - self.profile.max_persist_window_bytes))
-                fn_set(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(step_down))
+            # If driver quantized slightly above our strict silicon cap, step down cleanly
+            step_cur = hw_clamped
+            for _ in range(4):
+                if int(actual.value) <= self.profile.max_persist_window_bytes or step_cur <= 0:
+                    break
+                over = int(actual.value) - self.profile.max_persist_window_bytes
+                step_cur = max(0, step_cur - max(over, 1024 * 1024))
+                fn_set(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, ctypes.c_size_t(step_cur))
                 if fn_get is not None:
                     fn_get(ctypes.byref(actual), CU_LIMIT_PERSISTING_L2_CACHE_SIZE)
 
@@ -2870,12 +2906,15 @@ class BlackwellFastLearnExpertL2PinningEngine:
         assembler: BlackwellPTXAssembler | None = None,
         executor: DirectCUDADriverExecutor | None = None,
     ) -> None:
+        arch_norm = str(arch).strip().lower() if arch is not None else ""
+        arch_is_auto = arch_norm in ("", "auto")
+        prof_req = profile if profile != "auto" else ("auto" if arch_is_auto else arch_norm)
         resolved_profile = select_l2_pinning_profile(
-            profile if profile != "auto" else (arch or "auto"),
+            prof_req,
             device=device,
         )
         self.profile: L2PinningSiliconProfile = resolved_profile
-        self.arch: str = str(arch or resolved_profile.arch).strip().lower()
+        self.arch: str = resolved_profile.arch if arch_is_auto else arch_norm
         if self.arch not in _SUPPORTED_ARCH_SET:
             raise ValueError(f"Unsupported arch {self.arch!r}; expected one of {SUPPORTED_SM_ARCHS}")
         self.device: Any = device
@@ -2939,8 +2978,14 @@ class BlackwellFastLearnExpertL2PinningEngine:
     # -------------------------------------------------------------------------
     # Compilation & Zero-Spill `.cubin` Loading
     # -------------------------------------------------------------------------
+    def _resolve_arch_arg(self, arch: str | None) -> str:
+        if arch is None:
+            return self.arch
+        a = str(arch).strip().lower()
+        return self.arch if a in ("", "auto") else a
+
     def emit_ptx(self, kernel_name: str, *, arch: str | None = None) -> str:
-        eff_arch = str(arch or self.arch).strip().lower()
+        eff_arch = self._resolve_arch_arg(arch)
         if kernel_name == KERNEL_L2_PERSIST_PREFETCH:
             return emit_l2_persist_expert_prefetch_ptx(arch=eff_arch)
         if kernel_name == KERNEL_MARKOV_ZIPF_UPDATE_PREDICT:
@@ -2959,7 +3004,7 @@ class BlackwellFastLearnExpertL2PinningEngine:
         enforce_zero_spill: bool = True,
         use_cache: bool = True,
     ) -> CompiledCubinArtifact:
-        eff_arch = str(arch or self.arch).strip().lower()
+        eff_arch = self._resolve_arch_arg(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             if use_cache and key in self._artifacts:
@@ -2984,7 +3029,7 @@ class BlackwellFastLearnExpertL2PinningEngine:
         use_cache: bool = True,
     ) -> dict[str, CompiledCubinArtifact]:
         """Compile and `0 B` spill-verify all Wave 43G Blackwell `.cubin` kernels."""
-        eff_arch = str(arch or self.arch).strip().lower()
+        eff_arch = self._resolve_arch_arg(arch)
         return {
             name: self.compile_kernel(
                 name,
@@ -2996,7 +3041,7 @@ class BlackwellFastLearnExpertL2PinningEngine:
         }
 
     def _get_loaded_kernel(self, kernel_name: str, *, arch: str | None = None) -> LoadedCubinKernel:
-        eff_arch = str(arch or self.arch).strip().lower()
+        eff_arch = self._resolve_arch_arg(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             loaded = self._loaded.get(key)
@@ -3655,11 +3700,17 @@ class BlackwellFastLearnExpertL2PinningEngine:
             self.device = rt_dev
 
         hw_prof = getattr(runtime, "_hardware_profile", None) or {}
-        rt_arch = str(hw_prof.get("arch") or self.arch).strip().lower()
-        if rt_arch in _SUPPORTED_ARCH_SET:
-            self.arch = rt_arch
-            self.profile = select_l2_pinning_profile(rt_arch, device=rt_dev)
+        rt_arch_raw = str(hw_prof.get("arch") or "").strip().lower()
+        if rt_arch_raw in _SUPPORTED_ARCH_SET:
+            self.arch = rt_arch_raw
+            self.profile = select_l2_pinning_profile(rt_arch_raw, device=rt_dev)
             self.l2_manager.profile = self.profile
+        else:
+            detected = detect_cuda_arch(device=rt_dev)
+            if detected in _SUPPORTED_ARCH_SET:
+                self.arch = detected
+                self.profile = select_l2_pinning_profile(detected, device=rt_dev)
+                self.l2_manager.profile = self.profile
 
         text_cfg = getattr(runtime, "text_config", None)
         if text_cfg is not None:
@@ -3929,19 +3980,22 @@ def evaluate_markov_predictor_benchmark(
 
 def benchmark_blackwell_fastlearn_l2_pinning(
     *,
-    arch: str = ARCH_RTX5090,
+    arch: str | None = None,
     device: str = "cuda",
-    hot_slab_mib: int = 24,
-    cold_thrash_mib: int = 192,
+    hot_slab_mib: int | None = None,
+    cold_thrash_mib: int | None = None,
 ) -> dict[str, Any]:
-    """Run live RTX 5090 CUDA verification & empirical L2-vs-GDDR7 persistence benchmark (< 512 MiB VRAM).
+    """Run live Blackwell CUDA verification & empirical L2-vs-DRAM persistence benchmark (< 512 MiB VRAM).
+
+    Auto-detects `sm_121a` (`dgx_spark_sm121a`, `24 MiB` L2) vs `sm_120a` (`rtx5090_sm120a`,
+    `96 MiB` L2) when `arch` is `None` or `'auto'`.
 
     Verifies:
       1. `0 B` spill on BOTH `sm_120a` (PTX 8.7) and `sm_121a` (PTX 8.8) via real `ptxas -v`.
       2. `< 1.2 us` launch overhead for `hlx_l2_persist_expert_prefetch_u8` (`CUDAGraph`).
-      3. `< 5 us` GPU execution for `hlx_markov_zipf_update_predict_f32` + exact CPU parity.
-      4. Real RTX 5090 L2-hot vs L2-cold DRAM bandwidth AND L2 Persistence-Window survival speedup
-         after a `192 MiB` cold thrashing sweep (`2x` larger than the entire `96 MiB` L2!).
+      3. `< 5 us` GPU online update for `hlx_markov_zipf_update_predict_f32` + exact CPU parity.
+      4. Real L2-hot vs L2-cold DRAM bandwidth AND L2 Persistence-Window survival speedup
+         after a cold thrashing sweep (`>= 2x` larger than the entire L2 cache!).
       5. `100.000%` mathematically lossless MoE forward parity (`0.0` exact numerical diff).
       6. Online Markov + Zipf Top-8 / Top-16 hit rates and `< 15` step domain-shift recovery.
     """
@@ -3954,22 +4008,34 @@ def benchmark_blackwell_fastlearn_l2_pinning(
     torch.cuda.reset_peak_memory_stats()
     base_alloc = int(torch.cuda.memory_allocated())
 
-    # 1. Cross-compile all 3 kernels on BOTH sm_120a (RTX 5090) & sm_121a (DGX Spark)
-    with BlackwellFastLearnExpertL2PinningEngine(arch=arch, device=device) as engine:
+    arch_arg = None if (arch is None or str(arch).strip().lower() in ("", "auto")) else str(arch).strip().lower()
+    # 1. Cross-compile all 3 kernels on BOTH sm_120a (RTX 5090) & sm_121a (DGX Spark), execute on native arch
+    with BlackwellFastLearnExpertL2PinningEngine(arch=arch_arg, device=device) as engine:
+        eff_arch = engine.arch
+        eff_hot_mib = (
+            int(hot_slab_mib)
+            if hot_slab_mib is not None
+            else (8 if eff_arch in ("sm_121a", "sm_121") else 24)
+        )
+        eff_cold_mib = (
+            int(cold_thrash_mib)
+            if cold_thrash_mib is not None
+            else (64 if eff_arch in ("sm_121a", "sm_121") else 192)
+        )
         arts_5090 = engine.compile_all(arch=ARCH_RTX5090, enforce_zero_spill=True, use_cache=True)
         arts_spark = engine.compile_all(arch=ARCH_DGX_SPARK, enforce_zero_spill=True, use_cache=True)
 
         caps = engine.l2_manager.probe_capabilities(force_refresh=True)
-        k_pf = engine._get_loaded_kernel(KERNEL_L2_PERSIST_PREFETCH, arch=arch)
-        k_mk = engine._get_loaded_kernel(KERNEL_MARKOV_ZIPF_UPDATE_PREDICT, arch=arch)
-        k_bw = engine._get_loaded_kernel(KERNEL_L2_SLAB_BW_PROBE, arch=arch)
+        k_pf = engine._get_loaded_kernel(KERNEL_L2_PERSIST_PREFETCH, arch=eff_arch)
+        k_mk = engine._get_loaded_kernel(KERNEL_MARKOV_ZIPF_UPDATE_PREDICT, arch=eff_arch)
+        k_bw = engine._get_loaded_kernel(KERNEL_L2_SLAB_BW_PROBE, arch=eff_arch)
 
-        # 2. Allocate 24 MiB hot expert slabs (16 experts x 1.5 MiB) + 192 MiB cold thrash (< 260 MiB VRAM!)
+        # 2. Allocate silicon-sized hot expert slabs + >= 2x L2 cold thrash (< 280 MiB VRAM!)
         n_hot_experts = 16
-        slab_bytes = (int(hot_slab_mib) * 1024 * 1024) // n_hot_experts
+        slab_bytes = (eff_hot_mib * 1024 * 1024) // n_hot_experts
         hot_pool = torch.randint(0, 255, (n_hot_experts, slab_bytes), dtype=torch.uint8, device=device)
         cold_thrash = torch.randint(
-            0, 255, (int(cold_thrash_mib) * 1024 * 1024,), dtype=torch.uint8, device=device
+            0, 255, (eff_cold_mib * 1024 * 1024,), dtype=torch.uint8, device=device
         )
         sink_u32 = torch.zeros((1,), dtype=torch.int32, device=device)
         pred_ids_16 = torch.arange(n_hot_experts, dtype=torch.int32, device=device)
@@ -4215,9 +4281,11 @@ def benchmark_blackwell_fastlearn_l2_pinning(
             s_work = torch.cuda.Stream(device=device)
             sp = int(s_work.cuda_stream)
             if enable_pinning:
-                engine.l2_manager.configure_persisting_l2_size(
-                    min(engine.profile.max_persist_window_bytes, 36 * 1024 * 1024)
+                persist_req = min(
+                    engine.profile.max_persist_window_bytes,
+                    max(hot_pool.nbytes + 2 * 1024 * 1024, (engine.profile.max_persist_window_bytes * 3) // 4),
                 )
+                engine.l2_manager.configure_persisting_l2_size(persist_req)
                 engine.l2_manager.set_stream_access_policy_window(
                     sp,
                     int(hot_pool.data_ptr()),
@@ -4339,7 +4407,10 @@ def benchmark_blackwell_fastlearn_l2_pinning(
 
         return {
             "version": VERSION,
-            "arch": arch,
+            "arch": eff_arch,
+            "profile": engine.profile.name,
+            "hot_slab_mib": eff_hot_mib,
+            "cold_thrash_mib": eff_cold_mib,
             "device_name": str(torch.cuda.get_device_name(0)),
             "hardware_l2_capabilities": caps.to_dict(),
             "peak_vram_delta_mib": round(peak_delta_mib, 3),
@@ -4418,6 +4489,7 @@ __all__ = [
     "RTX5090_L2_PINNING_PROFILE",
     "DGX_SPARK_L2_PINNING_PROFILE",
     "L2_PINNING_SILICON_PROFILES",
+    "detect_cuda_arch",
     "select_l2_pinning_profile",
     "MarkovZipfConfig",
     "MarkovPredictionResult",

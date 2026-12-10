@@ -348,23 +348,73 @@ class PLEHot65KBurst8Profile:
         }
 
 
+def detect_runtime_arch(
+    device: Any = None,
+    *,
+    default: str = ARCH_RTX5090,
+    allow_import_torch: bool = False,
+) -> str:
+    """Auto-detect active CUDA device SM architecture (`(12, 1) -> sm_121a`, `(12, 0) -> sm_120a`).
+
+    Strictly lazy by default (`allow_import_torch=False` never eagerly imports `torch`).
+    """
+    if not is_cuda_visible_env_enabled():
+        return default
+    t_mod = _get_torch() if allow_import_torch else sys.modules.get("torch")
+    if t_mod is None:
+        return default
+    try:
+        if not bool(t_mod.cuda.is_available()):
+            return default
+        dev_arg = None
+        if device is not None:
+            dev_obj = t_mod.device(device)
+            if dev_obj.type != "cuda":
+                return default
+            dev_arg = dev_obj
+        maj, min_cc = t_mod.cuda.get_device_capability(dev_arg)
+        if (maj, min_cc) == (12, 1):
+            return ARCH_DGX_SPARK
+        if (maj, min_cc) == (12, 0):
+            return ARCH_RTX5090
+        if (maj, min_cc) == (9, 0):
+            return "sm_90a"
+        if (maj, min_cc) == (8, 9):
+            return "sm_89"
+        if (maj, min_cc) == (8, 6):
+            return "sm_86"
+        if (maj, min_cc) == (8, 0):
+            return "sm_80"
+    except Exception:
+        pass
+    return default
+
+
 def select_ple_burst8_profile(
-    arch_or_profile: str | PLEHot65KBurst8Profile = PROFILE_RTX5090,
+    arch_or_profile: str | PLEHot65KBurst8Profile | None = "auto",
     *,
     direct_size: int | None = None,
     promo_capacity: int | None = None,
     hot_vram_budget_mib: float | None = None,
     default_burst_k: int = DEFAULT_BURST_K,
     unified_zero_copy: bool | None = None,
+    device: Any = None,
 ) -> PLEHot65KBurst8Profile:
-    """Resolve explicit RTX 5090 (`sm_120a`, `<= 16 MiB` FP8) vs DGX Spark (`sm_121a`, unified zero-copy) profile."""
+    """Resolve RTX 5090 (`sm_120a`, `<= 16 MiB` FP8) vs DGX Spark (`sm_121a`, unified zero-copy) profile.
+
+    Passing `"auto"` or `None` auto-detects `(12, 1) -> dgx_spark_sm121a` vs `(12, 0) -> rtx5090_sm120a`.
+    """
     if isinstance(arch_or_profile, PLEHot65KBurst8Profile):
         base = arch_or_profile
         is_spark = base.arch in (ARCH_DGX_SPARK, "sm_121")
         eff_arch = base.arch
     else:
-        key = str(arch_or_profile).strip().lower()
-        if key in (PROFILE_DGX_SPARK, ARCH_DGX_SPARK, "sm_121", "dgx_spark", "spark", "spark_gb10", "gb10"):
+        key = "auto" if arch_or_profile is None else str(arch_or_profile).strip().lower()
+        if key == "auto":
+            detected = detect_runtime_arch(device=device, default=ARCH_RTX5090, allow_import_torch=False)
+            is_spark = detected in (ARCH_DGX_SPARK, "sm_121")
+            eff_arch = detected if detected in _SUPPORTED_ARCH_SET else ARCH_RTX5090
+        elif key in (PROFILE_DGX_SPARK, ARCH_DGX_SPARK, "sm_121", "dgx_spark", "spark", "spark_gb10", "gb10"):
             is_spark = True
             eff_arch = ARCH_DGX_SPARK
         elif key in (PROFILE_RTX5090, ARCH_RTX5090, "sm_120", "rtx5090", "5090"):
@@ -375,7 +425,7 @@ def select_ple_burst8_profile(
             eff_arch = key
         else:
             raise ValueError(
-                f"Unsupported profile/arch {arch_or_profile!r}; expected {PROFILE_RTX5090!r}, "
+                f"Unsupported profile/arch {arch_or_profile!r}; expected 'auto', {PROFILE_RTX5090!r}, "
                 f"{PROFILE_DGX_SPARK!r}, {ARCH_RTX5090!r}, or {ARCH_DGX_SPARK!r}"
             )
 
@@ -3907,14 +3957,20 @@ class BlackwellPLEHot65KBurst8Engine:
     def __init__(
         self,
         *,
-        profile: str | PLEHot65KBurst8Profile = PROFILE_RTX5090,
+        profile: str | PLEHot65KBurst8Profile | None = "auto",
+        arch: str | None = None,
         burst_k: int | None = None,
         assembler: BlackwellPTXAssembler | None = None,
         executor: DirectCUDADriverExecutor | None = None,
         cache_dir: str | Path | None = None,
     ) -> None:
+        eff_prof_arg = (
+            arch
+            if (arch is not None and (profile is None or (isinstance(profile, str) and profile.strip().lower() == "auto")))
+            else profile
+        )
         self.profile: PLEHot65KBurst8Profile = select_ple_burst8_profile(
-            profile,
+            eff_prof_arg,
             default_burst_k=burst_k if burst_k is not None else DEFAULT_BURST_K,
         )
         self.default_arch: str = self.profile.arch
@@ -3950,6 +4006,27 @@ class BlackwellPLEHot65KBurst8Engine:
     # -------------------------------------------------------------------------
     # PTX Compilation (`0 B` spill fail-closed) & Direct Driver Dispatch
     # -------------------------------------------------------------------------
+    def detect_runtime_arch(self, *, device: Any = None, allow_import_torch: bool = False) -> str:
+        """Detect live CUDA device SM architecture (`(12, 1) -> sm_121a`, `(12, 0) -> sm_120a`)."""
+        return detect_runtime_arch(
+            device=device,
+            default=self.default_arch,
+            allow_import_torch=allow_import_torch,
+        )
+
+    def _resolve_compile_arch(self, arch: str | None) -> str:
+        if arch is None:
+            return self.default_arch
+        eff = str(arch).strip().lower()
+        if eff == "auto":
+            return self.detect_runtime_arch(allow_import_torch=False)
+        return eff
+
+    def _resolve_live_load_arch(self, arch: str | None, *, device: Any = None) -> str:
+        if arch is None or str(arch).strip().lower() == "auto":
+            return self.detect_runtime_arch(device=device, allow_import_torch=True)
+        return str(arch).strip().lower()
+
     def compile_kernel(
         self,
         kernel_name: str,
@@ -3963,7 +4040,7 @@ class BlackwellPLEHot65KBurst8Engine:
             raise ValueError(
                 f"Unknown Wave 43C kernel {kernel_name!r}; expected one of {WAVE43C_CUBIN_KERNELS}"
             )
-        eff_arch = str(arch or self.default_arch).strip().lower()
+        eff_arch = self._resolve_compile_arch(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             if not force_recompile and key in self._compiled:
@@ -3988,7 +4065,7 @@ class BlackwellPLEHot65KBurst8Engine:
         force_recompile: bool = False,
     ) -> dict[str, CompiledCubinArtifact]:
         """Compile both Wave 43C zero-spill `.cubin` kernels for `arch`."""
-        eff_arch = str(arch or self.default_arch).strip().lower()
+        eff_arch = self._resolve_compile_arch(arch)
         return {
             k: self.compile_kernel(k, arch=eff_arch, force_recompile=force_recompile)
             for k in WAVE43C_CUBIN_KERNELS
@@ -3999,9 +4076,10 @@ class BlackwellPLEHot65KBurst8Engine:
         kernel_name: str,
         *,
         arch: str | None = None,
+        device: Any = None,
     ) -> LoadedCubinKernel:
-        """Compile (if needed) and load `.cubin` kernel into active CUDA Driver context."""
-        eff_arch = str(arch or self.default_arch).strip().lower()
+        """Compile (if needed) and load native `.cubin` kernel for the active GPU (`sm_120a` / `sm_121a`)."""
+        eff_arch = self._resolve_live_load_arch(arch, device=device)
         key = (kernel_name, eff_arch)
         with self._lock:
             if key in self._loaded:
@@ -4011,10 +4089,10 @@ class BlackwellPLEHot65KBurst8Engine:
             self._loaded[key] = loaded
             return loaded
 
-    def warmup(self, *, arch: str | None = None) -> dict[str, LoadedCubinKernel]:
-        """Pre-compile and load BOTH `.cubin` kernels before `CUDAGraph` capture!"""
-        eff_arch = str(arch or self.default_arch).strip().lower()
-        return {k: self.ensure_loaded(k, arch=eff_arch) for k in WAVE43C_CUBIN_KERNELS}
+    def warmup(self, *, arch: str | None = None, device: Any = None) -> dict[str, LoadedCubinKernel]:
+        """Pre-compile and load BOTH native `.cubin` kernels before `CUDAGraph` capture!"""
+        eff_arch = self._resolve_live_load_arch(arch, device=device)
+        return {k: self.ensure_loaded(k, arch=eff_arch, device=device) for k in WAVE43C_CUBIN_KERNELS}
 
     def _dispatch_cuda_kernel(
         self,
@@ -4288,7 +4366,7 @@ class BlackwellPLEHot65KBurst8Engine:
             flags |= GATHER_FLAG_VEC4_ALIGNED
 
         tick = int(step_tick) if step_tick is not None else tbl.next_tick()
-        loaded = self.ensure_loaded(PLE_DIRECT_GATHER_KERNEL_NAME)
+        loaded = self.ensure_loaded(PLE_DIRECT_GATHER_KERNEL_NAME, device=tok_t.device)
         args = (
             ctypes.c_uint64(int(tok_t.data_ptr())),
             ctypes.c_uint64(dvals_ptr),
@@ -4535,7 +4613,7 @@ class BlackwellPLEHot65KBurst8Engine:
             if stop_ids_dev is None
             else (int(stop_ids_dev.numel()) if num_stops is None else int(num_stops))
         )
-        loaded = self.ensure_loaded(BURST8_CONTROLLER_KERNEL_NAME)
+        loaded = self.ensure_loaded(BURST8_CONTROLLER_KERNEL_NAME, device=next_tok_dev.device)
         args = (
             ctypes.c_uint64(int(next_tok_dev.data_ptr())),
             ctypes.c_uint64(int(pos_dev.data_ptr()) if pos_dev is not None else 0),
@@ -4706,10 +4784,13 @@ class BlackwellPLEHot65KBurst8Engine:
         bind_telemetry_method: bool = True,
     ) -> dict[str, Any]:
         """Attach Wave 43C Hot-65K Pre-Warmer + Zero-Sync Burst-8 Controller to `Qwen4E8NativeRuntime`."""
+        rt_dev = getattr(runtime, "device", "cpu")
         hw_prof = getattr(runtime, "_hardware_profile", None) or {}
-        rt_arch = str(hw_prof.get("arch") or self.default_arch).strip().lower()
-        if rt_arch not in _SUPPORTED_ARCH_SET:
-            rt_arch = self.default_arch
+        rt_arch_raw = str(hw_prof.get("arch") or "").strip().lower()
+        if rt_arch_raw in _SUPPORTED_ARCH_SET:
+            rt_arch = rt_arch_raw
+        else:
+            rt_arch = self.detect_runtime_arch(device=rt_dev, allow_import_torch=False)
         eff_k = burst_k if burst_k is not None else self.profile.default_burst_k
         self.profile = select_ple_burst8_profile(
             rt_arch,
@@ -4718,8 +4799,6 @@ class BlackwellPLEHot65KBurst8Engine:
             default_burst_k=eff_k,
         )
         self.default_arch = self.profile.arch
-
-        rt_dev = getattr(runtime, "device", "cpu")
         text_cfg = getattr(runtime, "text_config", None)
         rt_vocab = int(getattr(text_cfg, "vocab_size", QWEN4_VOCAB_SIZE) or QWEN4_VOCAB_SIZE)
         rt_ple_dim = int(getattr(text_cfg, "ple_embed_dim", QWEN4_PLE_DIM) or QWEN4_PLE_DIM)
@@ -4856,7 +4935,7 @@ class BlackwellPLEHot65KBurst8Engine:
         if auto_warmup and is_cuda_visible_env_enabled():
             t_mod = sys.modules.get("torch")
             if t_mod is not None and t_mod.cuda.is_available():
-                warm_kernels = sorted(self.warmup(arch=self.default_arch).keys())
+                warm_kernels = sorted(self.warmup(device=rt_dev).keys())
 
         info = {
             "attached": True,
@@ -5117,6 +5196,7 @@ __all__ = [
     "select_ptx_version_for_arch",
     "validate_cubin_elf",
     "PLEHot65KBurst8Profile",
+    "detect_runtime_arch",
     "select_ple_burst8_profile",
     "ple_artifact_filename",
     "estimate_hot65k_vram_bytes",

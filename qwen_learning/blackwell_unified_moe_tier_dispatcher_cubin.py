@@ -497,7 +497,7 @@ def select_moe_3tier_profile(
     compute_capability: tuple[int, int] | None = None,
 ) -> UnifiedMoE3TierSiliconProfile:
     """Select the canonical RTX 5090 (`sm_120a`) or DGX Spark (`sm_121a`) 3-tier MoE profile."""
-    if arch is not None:
+    if arch is not None and str(arch).strip().lower() not in ("", "auto"):
         a = str(arch).strip().lower()
         if a in ("sm_120a", "sm_120"):
             return UnifiedMoE3TierSiliconProfile(
@@ -3793,13 +3793,23 @@ class BlackwellUnifiedMoE3TierDispatcher:
         self._last_speedup_x: float = 1.0
         self._attached_runtime_info: dict[str, Any] = {}
 
-    def _resolve_cuda_arch(self, arch: str | None = None) -> str:
-        if arch is not None:
+    def _resolve_cuda_arch(self, arch: str | None = None, *, device_ordinal: int = 0) -> str:
+        if arch is not None and str(arch).strip().lower() not in ("", "auto"):
             return str(arch).strip().lower()
-        if is_cuda_visible_env_enabled() and self.executor.is_cuda_execution_allowed():
-            info = self.executor.probe_driver(query_devices=True)
-            if info.compute_capability != (0, 0):
-                prof = select_moe_3tier_profile(compute_capability=info.compute_capability)
+        if is_cuda_visible_env_enabled():
+            cc: tuple[int, int] = (0, 0)
+            if self.executor.is_cuda_execution_allowed():
+                info = self.executor.probe_driver(query_devices=True)
+                cc = info.compute_capability
+            if cc == (0, 0):
+                t_mod = sys.modules.get("torch")
+                if t_mod is not None and t_mod.cuda.is_available():
+                    try:
+                        cc = tuple(int(v) for v in t_mod.cuda.get_device_capability(int(device_ordinal)))
+                    except Exception:
+                        cc = (0, 0)
+            if cc != (0, 0):
+                prof = select_moe_3tier_profile(compute_capability=cc)
                 self.profile = prof
                 self.default_arch = prof.arch
                 return prof.arch
@@ -3866,7 +3876,7 @@ class BlackwellUnifiedMoE3TierDispatcher:
         enable_pdl: bool | None = None,
         device_ordinal: int = 0,
     ) -> LoadedCubinKernel:
-        eff_arch = self._resolve_cuda_arch(arch)
+        eff_arch = self._resolve_cuda_arch(arch, device_ordinal=device_ordinal)
         eff_pdl = (
             bool(enable_pdl)
             if enable_pdl is not None
@@ -3891,7 +3901,12 @@ class BlackwellUnifiedMoE3TierDispatcher:
         device_ordinal: int = 0,
     ) -> dict[str, Any]:
         """Pre-compile (and optionally GPU-load) both Wave 43D `.cubin` kernels."""
-        eff_arch = str(arch or self.default_arch).strip().lower()
+        if load_to_gpu and (arch is None or str(arch).strip().lower() in ("", "auto")):
+            eff_arch = self._resolve_cuda_arch(arch, device_ordinal=device_ordinal)
+        else:
+            eff_arch = str(arch or self.default_arch).strip().lower()
+            if eff_arch in ("", "auto"):
+                eff_arch = self.default_arch
         arts = self.compile_all(arch=eff_arch, use_cache=True)
         loaded_ok = False
         if load_to_gpu and is_cuda_visible_env_enabled() and self.executor.is_cuda_execution_allowed():
@@ -4752,6 +4767,7 @@ class BlackwellUnifiedMoE3TierDispatcher:
 
         dev = torch.device(device)
         torch.cuda.set_device(dev)
+        self._resolve_cuda_arch(device_ordinal=int(dev.index or 0))
         torch.cuda.synchronize(dev)
         torch.cuda.reset_peak_memory_stats(dev)
         base_alloc = int(torch.cuda.memory_allocated(dev))

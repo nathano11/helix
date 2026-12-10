@@ -220,8 +220,9 @@ PROFILE_RTX5090 = FlashPrefillHardwareProfile(
 )
 
 # DGX Spark GB10 (sm_121a, 48 SMs, 273 GB/s LPDDR5X, 24 MiB L2):
-# Memory-bandwidth constrained (6.6x less BW than 5090): tile_q=16, tile_kv=32, warps=8
-# (128 query rows = 16 tok x 8 GQA heads per CTA -> 2x lower KV LPDDR5X traffic, 0 B spill!)
+# Memory-bandwidth constrained (6.6x less BW than 5090): tile_q=16, tile_kv=16, warps=8
+# (128 query rows = 16 tok x 8 GQA heads per CTA -> 2x lower KV LPDDR5X traffic, 218 regs with
+# 37-reg headroom below 255 on ptxas 12.9/13.0, 80 KiB SMEM, 0 B spill!)
 PROFILE_DGX_SPARK = FlashPrefillHardwareProfile(
     name="dgx_spark_sm121a",
     arch=ARCH_DGX_SPARK,
@@ -230,7 +231,7 @@ PROFILE_DGX_SPARK = FlashPrefillHardwareProfile(
     hbm_bandwidth_gb_s=273.0,
     l2_cache_mb=24.0,
     tile_q=16,
-    tile_kv=32,
+    tile_kv=16,
     warps=8,
     prefer_fp8_kv=True,
     fp8_kv_threshold_tokens=1024,
@@ -252,15 +253,56 @@ HARDWARE_PROFILES: dict[str, FlashPrefillHardwareProfile] = {
 }
 
 
+def detect_blackwell_arch(device: Any = None) -> str | None:
+    """Detect native Blackwell SM arch (`sm_121a` on GB10 `(12, 1)`, `sm_120a` on `(12, 0)`).
+
+    Strictly lazy: returns `None` without importing `torch` when `CUDA_VISIBLE_DEVICES` is disabled.
+    """
+    if not is_cuda_visible_env_enabled():
+        return None
+    try:
+        torch = _get_torch()
+        if not torch.cuda.is_available():
+            return None
+        dev = device
+        if _is_torch_tensor(dev):
+            if not getattr(dev, "is_cuda", False):
+                return None
+            dev = dev.device
+        elif isinstance(dev, str) and dev.strip().lower().startswith("cpu"):
+            return None
+        elif hasattr(dev, "type") and str(dev.type).lower() != "cuda":
+            return None
+        cap = torch.cuda.get_device_capability(dev) if dev is not None else torch.cuda.get_device_capability(0)
+        major, minor = int(cap[0]), int(cap[1])
+        if major == 12 and minor >= 1:
+            return ARCH_DGX_SPARK
+        if major >= 12:
+            return ARCH_RTX5090
+        return None
+    except Exception:
+        return None
+
+
 def select_hardware_profile(
     profile_or_arch: str | FlashPrefillHardwareProfile | None = None,
+    *,
+    device: Any = None,
 ) -> FlashPrefillHardwareProfile:
-    """Resolve an RTX 5090 (`sm_120a`) or DGX Spark (`sm_121a`) Flash-Prefill profile."""
+    """Resolve an RTX 5090 (`sm_120a`) or DGX Spark (`sm_121a`) Flash-Prefill profile.
+
+    When `profile_or_arch` is `None` or `"auto"`, auto-detects the live Blackwell GPU capability
+    (`(12, 1)` -> `PROFILE_DGX_SPARK`, `(12, 0)` -> `PROFILE_RTX5090`), falling back to
+    `PROFILE_RTX5090` on CPU-only hosts without eagerly importing `torch`.
+    """
     if isinstance(profile_or_arch, FlashPrefillHardwareProfile):
         return profile_or_arch
-    if profile_or_arch is None:
+    key = "" if profile_or_arch is None else str(profile_or_arch).strip().lower()
+    if key in ("", "auto", "detect"):
+        detected = detect_blackwell_arch(device=device)
+        if detected == ARCH_DGX_SPARK:
+            return PROFILE_DGX_SPARK
         return PROFILE_RTX5090
-    key = str(profile_or_arch).strip().lower()
     if key in HARDWARE_PROFILES:
         return HARDWARE_PROFILES[key]
     if "121" in key or "spark" in key or "gb10" in key:
@@ -3218,17 +3260,21 @@ class BlackwellFlashPrefillGQA256Engine:
         self,
         *,
         profile: FlashPrefillHardwareProfile | str | None = None,
+        arch: str | None = None,
+        device: Any = None,
         assembler: BlackwellPTXAssembler | None = None,
         executor: DirectCUDADriverExecutor | None = None,
         strict_zero_spill: bool = True,
     ) -> None:
-        self.profile: FlashPrefillHardwareProfile = select_hardware_profile(profile)
+        eff_spec = profile if profile is not None else arch
+        self.profile: FlashPrefillHardwareProfile = select_hardware_profile(eff_spec, device=device)
         self.strict_zero_spill: bool = bool(strict_zero_spill)
         self.assembler: BlackwellPTXAssembler = assembler or BlackwellPTXAssembler(
             default_arch=self.profile.arch
         )
         self._executor: DirectCUDADriverExecutor | None = executor
         self._lock = threading.RLock()
+        self._device_arch_cache: dict[int, str] = {}
         self._artifacts: dict[tuple[Any, ...], CompiledCubinArtifact] = {}
         self._loaded: dict[tuple[Any, ...], LoadedCubinKernel] = {}
         self._zero_spill_verified: bool = False
@@ -3275,6 +3321,32 @@ class BlackwellFlashPrefillGQA256Engine:
         torch = _get_torch()
         return int(torch.cuda.current_stream(tensor.device).cuda_stream)
 
+    def _resolve_runtime_arch(self, device_or_tensor: Any = None) -> str:
+        """Resolve native SM arch for live CUDA execution (cached per device index, CUDAGraph-safe)."""
+        if not is_cuda_visible_env_enabled():
+            return self.profile.arch
+        dev = device_or_tensor.device if _is_torch_tensor(device_or_tensor) else device_or_tensor
+        dev_idx = 0
+        if dev is not None:
+            if isinstance(dev, int):
+                dev_idx = int(dev)
+            elif isinstance(dev, str):
+                if ":" in dev:
+                    try:
+                        dev_idx = int(dev.split(":", 1)[1])
+                    except ValueError:
+                        dev_idx = 0
+            elif isinstance(getattr(dev, "index", None), int):
+                dev_idx = int(dev.index)
+        cached = self._device_arch_cache.get(dev_idx)
+        if cached is not None:
+            return cached
+        detected = detect_blackwell_arch(device=dev if dev is not None else dev_idx)
+        eff = detected or self.profile.arch
+        with self._lock:
+            self._device_arch_cache[dev_idx] = eff
+        return eff
+
     # -------------------------------------------------------------------------
     # Compilation & Zero-Spill Verification (`sm_120a` + `sm_121a`)
     # -------------------------------------------------------------------------
@@ -3291,8 +3363,12 @@ class BlackwellFlashPrefillGQA256Engine:
         ptx_version: str | None = None,
     ) -> CompiledCubinArtifact:
         """Assemble one Wave 43F kernel for `arch` with strict `0 B` spill verification."""
-        eff_arch = str(arch or self.profile.arch).strip().lower()
-        prof = select_hardware_profile(eff_arch) if arch is not None else self.profile
+        if arch is None or str(arch).strip().lower() in ("", "auto", "detect"):
+            eff_arch = self.profile.arch
+            prof = self.profile
+        else:
+            eff_arch = select_hardware_profile(arch).arch
+            prof = select_hardware_profile(eff_arch)
         if kernel_name == "hlx_flash_prefill_gqa256_causal_f32":
             d = _validate_head_dim(head_dim)
             prec = "bf16_mma" if str(precision).strip().lower() in ("bf16", "bf16_mma", "mma", "tc") else "fp32_exact"
@@ -3423,8 +3499,9 @@ class BlackwellFlashPrefillGQA256Engine:
         tile_q: int | None = None,
         tile_kv: int | None = None,
         warps: int | None = None,
+        device: Any = None,
     ) -> LoadedCubinKernel:
-        eff_arch = self.profile.arch
+        eff_arch = self._resolve_runtime_arch(device)
         if kernel_name == "hlx_flash_prefill_gqa256_causal_f32":
             d = _validate_head_dim(head_dim)
             prec = "bf16_mma" if str(precision).strip().lower() in ("bf16", "bf16_mma", "mma", "tc") else "fp32_exact"
@@ -3640,6 +3717,7 @@ class BlackwellFlashPrefillGQA256Engine:
                 tile_q=eff_tq,
                 tile_kv=eff_tkv,
                 warps=eff_w,
+                device=q.device,
             )
             grid_x = (t_q + eff_tq - 1) // eff_tq
             block_threads = eff_w * 32
@@ -3657,6 +3735,7 @@ class BlackwellFlashPrefillGQA256Engine:
                 head_dim=d,
                 precision="fp32_exact",
                 tile_kv=eff_tkv,
+                device=q.device,
             )
             grid_x = (t_q + FP32_EXACT_TILE_Q - 1) // FP32_EXACT_TILE_Q
             block_threads = FP32_EXACT_THREADS
@@ -3954,7 +4033,7 @@ class BlackwellFlashPrefillGQA256Engine:
             | (K2_FLAG_POS_PER_BATCH if pos_per_b else 0)
         )
 
-        loaded = self._get_loaded_kernel("hlx_prefill_qknorm_rope_fp8kv_f32")
+        loaded = self._get_loaded_kernel("hlx_prefill_qknorm_rope_fp8kv_f32", device=q_in.device)
         args = [
             ctypes.c_uint64(int(q_in.data_ptr())),
             ctypes.c_uint64(int(k_in.data_ptr())),
@@ -4537,7 +4616,11 @@ def attach_to_qwen4_runtime(
 ) -> dict[str, Any]:
     """Instantiate a silicon-matched `BlackwellFlashPrefillGQA256Engine` and attach to `runtime`."""
     hw_prof = getattr(runtime, "_hardware_profile", None) or {}
-    eff_prof = select_hardware_profile(profile if profile is not None else hw_prof.get("arch"))
+    rt_dev = getattr(runtime, "device", None)
+    eff_prof = select_hardware_profile(
+        profile if profile is not None else hw_prof.get("arch"),
+        device=rt_dev,
+    )
     engine = BlackwellFlashPrefillGQA256Engine(profile=eff_prof, strict_zero_spill=strict_zero_spill)
     return engine.attach_to_qwen4_runtime(
         runtime,
@@ -4613,6 +4696,7 @@ __all__ = [
     "VERSION",
     "attach_to_qwen4_runtime",
     "bf16_mma_dynamic_smem_bytes",
+    "detect_blackwell_arch",
     "discover_ptxas",
     "emit_flash_prefill_gqa256_causal_bf16_mma_ptx",
     "emit_flash_prefill_gqa256_causal_fp32_exact_ptx",

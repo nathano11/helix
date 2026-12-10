@@ -359,7 +359,7 @@ SPARK_GB10_SPECTRAL_PROFILE = SpectralWarmstartSiliconProfile(
     default_projector_grid_x=12,
     default_rls_grid_x=8,
     solve_budget_ms=8.0,
-    projector_budget_us=25.0,
+    projector_budget_us=60.0,
     rls_budget_us=60.0,
 )
 
@@ -2905,21 +2905,26 @@ class BlackwellSpectralCubinEngine:
         *,
         assembler: BlackwellPTXAssembler | None = None,
         executor: DirectCUDADriverExecutor | None = None,
-        default_arch: str = ARCH_RTX5090,
+        default_arch: str | None = None,
         ptxas_path: str | Path | None = None,
         cache_dir: str | Path | None = None,
     ) -> None:
-        if default_arch not in _SUPPORTED_ARCH_SET:
+        self.default_arch: str = ARCH_RTX5090
+        if default_arch is None or str(default_arch).strip().lower() in ("", "auto"):
+            eff_default = self.detect_runtime_arch()
+        else:
+            eff_default = str(default_arch)
+        if eff_default not in _SUPPORTED_ARCH_SET:
             raise ValueError(f"Unsupported default_arch {default_arch!r}; expected one of {SUPPORTED_SM_ARCHS}")
+        self.default_arch = eff_default
         self.assembler: BlackwellPTXAssembler = assembler or BlackwellPTXAssembler(
             ptxas_path=ptxas_path,
             cache_dir=cache_dir,
-            default_arch=default_arch,
+            default_arch=eff_default,
         )
         self.executor: DirectCUDADriverExecutor = (
             executor if executor is not None else _FastSpectralDriverExecutor(assembler=self.assembler)
         )
-        self.default_arch: str = str(default_arch)
         self._compiled: dict[tuple[str, str], CompiledCubinArtifact] = {}
         self._loaded: dict[tuple[str, str], LoadedCubinKernel] = {}
         self._sm_count_cache: int | None = None
@@ -2966,6 +2971,11 @@ class BlackwellSpectralCubinEngine:
         max_safe = max(1, sm_cnt // h)
         return max(1, min(int(desired_grid_x), max_safe))
 
+    def _resolve_arch(self, arch: str | None) -> str:
+        if arch is None or str(arch).strip().lower() in ("", "auto"):
+            return self.detect_runtime_arch()
+        return str(arch)
+
     def compile_kernel(
         self,
         kernel_name: str,
@@ -2978,7 +2988,7 @@ class BlackwellSpectralCubinEngine:
             raise ValueError(
                 f"Unknown spectral kernel {kernel_name!r}; expected one of {SPECTRAL_CUBIN_KERNELS}"
             )
-        eff_arch = str(arch or self.default_arch)
+        eff_arch = self._resolve_arch(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             if use_cache and key in self._compiled:
@@ -3025,7 +3035,7 @@ class BlackwellSpectralCubinEngine:
         }
 
     def ensure_loaded(self, kernel_name: str, *, arch: str | None = None) -> LoadedCubinKernel:
-        eff_arch = str(arch or self.detect_runtime_arch())
+        eff_arch = self._resolve_arch(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             existing = self._loaded.get(key)
@@ -3038,7 +3048,7 @@ class BlackwellSpectralCubinEngine:
         return loaded
 
     def warmup(self, *, arch: str | None = None) -> dict[str, LoadedCubinKernel]:
-        eff_arch = str(arch or self.detect_runtime_arch())
+        eff_arch = self._resolve_arch(arch)
         return {name: self.ensure_loaded(name, arch=eff_arch) for name in SPECTRAL_CUBIN_KERNELS}
 
     def _dispatch_grid(

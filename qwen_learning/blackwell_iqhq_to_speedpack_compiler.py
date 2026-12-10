@@ -1798,8 +1798,14 @@ class BlackwellE8ToLUT2CubinEngine:
             self._executor = cubin_mod.DirectCUDADriverExecutor()
         return self._executor
 
+    def _resolve_arch(self, arch: str | None = None, *, device_ordinal: int = 0) -> str:
+        raw = str(arch or self.default_arch).strip()
+        if not raw or raw.lower() == "auto":
+            return self._detect_host_arch(device_ordinal=int(device_ordinal), fallback="sm_120a")
+        return raw
+
     def emit_ptx(self, kernel_name: str, *, arch: str | None = None) -> str:
-        eff_arch = str(arch or self.default_arch)
+        eff_arch = self._resolve_arch(arch)
         if kernel_name == E8_DEQUANT_KERNEL_NAME:
             return emit_e8_2bit_dequant_ptx(arch=eff_arch)
         if kernel_name == E8_TO_LUT2_KERNEL_NAME:
@@ -1813,7 +1819,7 @@ class BlackwellE8ToLUT2CubinEngine:
         arch: str | None = None,
         enforce_zero_spill: bool = True,
     ) -> Any:
-        eff_arch = str(arch or self.default_arch)
+        eff_arch = self._resolve_arch(arch)
         key = (kernel_name, eff_arch)
         with self._lock:
             art = self._compiled.get(key)

@@ -834,7 +834,15 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
         )
 
         dev = torch.device("cuda")
+        cc = torch.cuda.get_device_capability(dev)
+        is_gb10 = cc == (12, 1)
+        max_us_all = 60.0 if is_gb10 else 25.0
+        max_us_h1 = 30.0 if is_gb10 else 15.0
         eng = BlackwellSpectralCubinEngine()
+        if is_gb10:
+            self.assertEqual(eng.detect_runtime_arch(), "sm_121a")
+        elif cc == (12, 0):
+            self.assertEqual(eng.detect_runtime_arch(), "sm_120a")
         eng.warmup()
 
         for n_hor, d_dim, rank, gx in ((1, 2048, 128, 64), (4, 2048, 128, 32), (4, 2048, 256, 32)):
@@ -908,9 +916,17 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
             e_ev.record()
             torch.cuda.synchronize()
             us_cg = s_ev.elapsed_time(e_ev) * 1000.0 / 400.0
-            self.assertLess(us_cg, 25.0, f"CUDAGraph ridge_resid H={n_hor} R={rank} too slow: {us_cg:.2f} us")
+            self.assertLess(
+                us_cg,
+                max_us_all,
+                f"CUDAGraph ridge_resid H={n_hor} R={rank} exceeded <{max_us_all:.0f} us ({cc}): {us_cg:.2f} us",
+            )
             if n_hor == 1 and rank == 128:
-                self.assertLess(us_cg, 15.0, f"H=1 R=128 CUDAGraph exceeded <15 us target: {us_cg:.2f} us")
+                self.assertLess(
+                    us_cg,
+                    max_us_h1,
+                    f"H=1 R=128 CUDAGraph exceeded <{max_us_h1:.0f} us target ({cc}): {us_cg:.2f} us",
+                )
 
     def test_cubin_rls_potter_parity_and_sub_40us_latency(self) -> None:
         import torch
@@ -920,7 +936,14 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
         )
 
         dev = torch.device("cuda")
+        cc = torch.cuda.get_device_capability(dev)
+        is_gb10 = cc == (12, 1)
+        max_us_rls = 60.0 if is_gb10 else 40.0
         eng = BlackwellSpectralCubinEngine()
+        if is_gb10:
+            self.assertEqual(eng.detect_runtime_arch(), "sm_121a")
+        elif cc == (12, 0):
+            self.assertEqual(eng.detect_runtime_arch(), "sm_120a")
         eng.warmup()
 
         n_hor, d_dim, rank = 4, 2048, 64
@@ -952,7 +975,11 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
         e_ev.record()
         torch.cuda.synchronize()
         us_rls = s_ev.elapsed_time(e_ev) * 1000.0 / 300.0
-        self.assertLess(us_rls, 40.0, f"RLS Potter .cubin exceeded <40 us target: {us_rls:.2f} us")
+        self.assertLess(
+            us_rls,
+            max_us_rls,
+            f"RLS Potter .cubin exceeded <{max_us_rls:.0f} us target ({cc}): {us_rls:.2f} us",
+        )
 
     def test_gpu_solver_speed_and_vram_budget_d2048_h4(self) -> None:
         import torch
@@ -962,6 +989,9 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
         )
 
         dev = torch.device("cuda")
+        cc = torch.cuda.get_device_capability(dev)
+        is_gb10 = cc == (12, 1)
+        max_solve_ms = 16.0 if is_gb10 else 8.0
         torch.backends.cuda.matmul.allow_tf32 = True
 
         for n_samp in (64, 256, 512, 1024):
@@ -987,7 +1017,9 @@ class TestBlackwellRTX5090CUDA(unittest.TestCase):
             peak_mb = torch.cuda.max_memory_allocated() / (1024.0 ** 2)
             self.assertLess(peak_mb, 512.0, f"VRAM exceeded 512 MiB at N={n_samp}: {peak_mb:.1f} MiB")
             self.assertLess(
-                min(times), 8.0, f"GPU solve too slow at N={n_samp}: median={statistics.median(times):.2f} ms"
+                min(times),
+                max_solve_ms,
+                f"GPU solve too slow at N={n_samp} ({cc}): median={statistics.median(times):.2f} ms",
             )
 
     def test_qwen4_shaped_d2048_v248320_sgd_vs_spectral_warmstart_cuda(self) -> None:

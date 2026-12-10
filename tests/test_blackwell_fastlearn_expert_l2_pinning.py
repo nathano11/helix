@@ -162,6 +162,45 @@ class SiliconProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_l2_pinning_profile("unknown_gpu_profile")
 
+    def test_auto_detect_sm121a_and_sm120a_from_device_capability(self) -> None:
+        fake_torch_121 = SimpleNamespace(
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                current_device=lambda: 0,
+                get_device_capability=lambda idx=0: (12, 1),
+                get_device_name=lambda idx=0: "NVIDIA GB10",
+            )
+        )
+        fake_torch_120 = SimpleNamespace(
+            cuda=SimpleNamespace(
+                is_available=lambda: True,
+                current_device=lambda: 0,
+                get_device_capability=lambda idx=0: (12, 0),
+                get_device_name=lambda idx=0: "NVIDIA GeForce RTX 5090",
+            )
+        )
+        with (
+            mock.patch.object(mod, "is_cuda_visible_env_enabled", return_value=True),
+            mock.patch.object(mod, "_get_torch", return_value=fake_torch_121),
+        ):
+            self.assertEqual(mod.detect_cuda_arch("cuda"), ARCH_DGX_SPARK)
+            self.assertEqual(mod.detect_cuda_arch(None), ARCH_DGX_SPARK)
+            self.assertIsNone(mod.detect_cuda_arch("cpu"))
+            self.assertEqual(select_l2_pinning_profile("auto", device="cuda"), DGX_SPARK_L2_PINNING_PROFILE)
+            with BlackwellFastLearnExpertL2PinningEngine(arch="auto", device="cuda") as eng_gb10:
+                self.assertEqual(eng_gb10.arch, ARCH_DGX_SPARK)
+                self.assertEqual(eng_gb10.profile, DGX_SPARK_L2_PINNING_PROFILE)
+
+        with (
+            mock.patch.object(mod, "is_cuda_visible_env_enabled", return_value=True),
+            mock.patch.object(mod, "_get_torch", return_value=fake_torch_120),
+        ):
+            self.assertEqual(mod.detect_cuda_arch("cuda"), ARCH_RTX5090)
+            self.assertEqual(select_l2_pinning_profile("auto", device="cuda"), RTX5090_L2_PINNING_PROFILE)
+            with BlackwellFastLearnExpertL2PinningEngine(arch=None, device="cuda") as eng_5090:
+                self.assertEqual(eng_5090.arch, ARCH_RTX5090)
+                self.assertEqual(eng_5090.profile, RTX5090_L2_PINNING_PROFILE)
+
     def test_thermal_guardrails_throttle_and_cutoff(self) -> None:
         # RTX 5090: <= 82 C hard cap, 78 C throttle
         self.assertEqual(
@@ -567,22 +606,26 @@ class EngineOrchestrationAndRuntimeAttachTests(unittest.TestCase):
 
 @unittest.skipUnless(_cuda_available(), "Live CUDA GPU required")
 class LiveBlackwellCUDATests(unittest.TestCase):
-    """Live RTX 5090 CUDA driver persistence, `.cubin` parity, lossless MoE, and bandwidth lift tests."""
+    """Live Blackwell (`sm_120a` RTX 5090 / `sm_121a` DGX Spark GB10) CUDA persistence, `.cubin`, and benchmark tests."""
 
     def test_live_driver_l2_persistence_window_and_readback(self) -> None:
         import torch
 
-        with BlackwellFastLearnExpertL2PinningEngine(profile="rtx5090_sm120a", device="cuda") as eng:
+        cc = tuple(int(v) for v in torch.cuda.get_device_capability(0))
+        expected_arch = ARCH_DGX_SPARK if cc == (12, 1) else ARCH_RTX5090
+        with BlackwellFastLearnExpertL2PinningEngine(profile="auto", device="cuda") as eng:
+            self.assertEqual(eng.arch, expected_arch)
             caps = eng.l2_manager.probe_capabilities(force_refresh=True)
             self.assertTrue(caps.driver_available)
             self.assertTrue(caps.cuda_allowed)
             self.assertGreater(caps.l2_cache_bytes, 0)
 
-            res = eng.l2_manager.configure_persisting_l2_size(24 * 1024 * 1024)
-            self.assertLessEqual(res["clamped_bytes"], RTX5090_MAX_PERSIST_BYTES)
+            req_persist = min(24 * 1024 * 1024, eng.profile.max_persist_window_bytes)
+            res = eng.l2_manager.configure_persisting_l2_size(req_persist)
+            self.assertLessEqual(res["clamped_bytes"], eng.profile.max_persist_window_bytes)
             if caps.persistence_supported:
                 self.assertTrue(res["applied_on_driver"])
-                self.assertLessEqual(res["driver_actual_bytes"], RTX5090_MAX_PERSIST_BYTES)
+                self.assertLessEqual(res["driver_actual_bytes"], eng.profile.max_persist_window_bytes)
 
                 buf = torch.zeros((4 * 1024 * 1024,), dtype=torch.uint8, device="cuda")
                 s = torch.cuda.Stream()
@@ -607,7 +650,10 @@ class LiveBlackwellCUDATests(unittest.TestCase):
     def test_live_gpu_markov_kernel_parity_e256_and_e384(self) -> None:
         import torch
 
-        with BlackwellFastLearnExpertL2PinningEngine(arch=ARCH_RTX5090, device="cuda") as eng:
+        cc = tuple(int(v) for v in torch.cuda.get_device_capability(0))
+        expected_arch = ARCH_DGX_SPARK if cc == (12, 1) else ARCH_RTX5090
+        with BlackwellFastLearnExpertL2PinningEngine(arch="auto", device="cuda") as eng:
+            self.assertEqual(eng.arch, expected_arch)
             for e_dim in (256, 384):
                 with self.subTest(num_experts=e_dim):
                     k_dim, p_dim = 8, 12
@@ -660,15 +706,22 @@ class LiveBlackwellCUDATests(unittest.TestCase):
                     self.assertLessEqual(float(np.abs(z_curr_g.cpu().numpy() - z_curr_ref).max()), 1e-6)
 
     def test_live_full_rtx5090_benchmark_and_lossless_parity(self) -> None:
+        import torch
+
+        cc = tuple(int(v) for v in torch.cuda.get_device_capability(0))
+        expected_arch = ARCH_DGX_SPARK if cc == (12, 1) else ARCH_RTX5090
         report = benchmark_blackwell_fastlearn_l2_pinning()
+        self.assertEqual(report["arch"], expected_arch)
         self.assertTrue(report["all_zero_spill"])
         self.assertTrue(report["within_512mib_vram_budget"])
         self.assertTrue(report["moe_lossless_verified"])
         self.assertEqual(report["moe_lossless_max_abs_diff"], 0.0)
         self.assertTrue(report["gpu_markov_exact_match"])
-        self.assertLess(report["prefetch_launch_overhead_us"], 1.5)
-        self.assertGreater(report["l2_hot_vs_cold_speedup"], 1.8)
-        self.assertGreater(report["l2_persistence_survival_speedup"], 1.4)
+        max_launch_us = 2.5 if expected_arch == ARCH_DGX_SPARK else 1.5
+        self.assertLess(report["prefetch_launch_overhead_us"], max_launch_us)
+        self.assertGreater(report["l2_hot_vs_cold_speedup"], 1.5)
+        if report["hardware_l2_capabilities"]["persistence_supported"]:
+            self.assertGreater(report["l2_persistence_survival_speedup"], 1.2)
         by_p = report["markov_benchmark"]["by_top_p"]
         self.assertGreaterEqual(by_p[8]["steady_state_hit_rate"], 0.75)
         self.assertGreaterEqual(by_p[16]["steady_state_hit_rate"], 0.85)

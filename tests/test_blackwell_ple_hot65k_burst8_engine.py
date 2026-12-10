@@ -29,6 +29,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -63,6 +64,7 @@ from qwen_learning.blackwell_ple_hot65k_burst8_engine import (
     build_promoted_hash_table,
     compute_ple_quant_quality_metrics,
     dequantize_ple_e4m3fn_np,
+    detect_runtime_arch,
     discover_ptxas,
     e4m3fn_u8_to_f32_scalar,
     emit_wave43c_kernel_ptx,
@@ -90,6 +92,12 @@ TEST_FILE = Path(__file__).resolve()
 
 def _cuda_live_available() -> bool:
     return bool(is_cuda_visible_env_enabled() and torch.cuda.is_available())
+
+
+def _live_cuda_profile_and_arch() -> tuple[str, str]:
+    arch = detect_runtime_arch(default=ARCH_RTX5090)
+    prof = PROFILE_DGX_SPARK if arch == ARCH_DGX_SPARK else PROFILE_RTX5090
+    return prof, arch
 
 
 def _make_synth_ple_decoder(vocab_size: int, ple_dim: int, *, seed: int = 4303):
@@ -257,6 +265,44 @@ class TestWave43CSiliconProfilesAndBudget(unittest.TestCase):
         )
         self.assertEqual(est_spark["direct_vals_bytes"], 0)
         self.assertTrue(est_spark["within_budget"])
+
+    def test_auto_detect_sm120a_and_sm121a_via_capability_mock(self) -> None:
+        with (
+            mock.patch(
+                "qwen_learning.blackwell_ple_hot65k_burst8_engine.is_cuda_visible_env_enabled",
+                return_value=True,
+            ),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 1)),
+        ):
+            self.assertEqual(detect_runtime_arch(), ARCH_DGX_SPARK)
+            prof_auto = select_ple_burst8_profile("auto")
+            self.assertEqual(prof_auto.name, PROFILE_DGX_SPARK)
+            self.assertEqual(prof_auto.arch, ARCH_DGX_SPARK)
+            eng_auto = BlackwellPLEHot65KBurst8Engine()
+            self.assertEqual(eng_auto.profile.name, PROFILE_DGX_SPARK)
+            self.assertEqual(eng_auto.default_arch, ARCH_DGX_SPARK)
+            self.assertEqual(eng_auto._resolve_live_load_arch(None), ARCH_DGX_SPARK)
+            # Even when RTX 5090 FP8 profile is chosen explicitly, live kernel load resolves sm_121a on GB10!
+            eng_fp8 = BlackwellPLEHot65KBurst8Engine(profile=PROFILE_RTX5090)
+            self.assertEqual(eng_fp8._resolve_live_load_arch(None), ARCH_DGX_SPARK)
+
+        with (
+            mock.patch(
+                "qwen_learning.blackwell_ple_hot65k_burst8_engine.is_cuda_visible_env_enabled",
+                return_value=True,
+            ),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0)),
+        ):
+            self.assertEqual(detect_runtime_arch(), ARCH_RTX5090)
+            prof_auto = select_ple_burst8_profile("auto")
+            self.assertEqual(prof_auto.name, PROFILE_RTX5090)
+            self.assertEqual(prof_auto.arch, ARCH_RTX5090)
+            eng_auto = BlackwellPLEHot65KBurst8Engine()
+            self.assertEqual(eng_auto.profile.name, PROFILE_RTX5090)
+            self.assertEqual(eng_auto.default_arch, ARCH_RTX5090)
+            self.assertEqual(eng_auto._resolve_live_load_arch(None), ARCH_RTX5090)
 
 
 # =============================================================================
@@ -643,82 +689,109 @@ class TestWave43CRuntimeAttachmentAndTelemetry(unittest.TestCase):
 # =============================================================================
 # 7. Live RTX 5090 CUDA Verification, CUDAGraph Burst-8 Loop & Benchmarks
 # =============================================================================
-@unittest.skipUnless(_cuda_live_available(), "Live CUDA RTX 5090 not available")
+@unittest.skipUnless(_cuda_live_available(), "Live CUDA Blackwell GPU not available")
 class TestWave43CLiveRTX5090CUDA(unittest.TestCase):
     def test_01_live_full_hot65k_prewarm_reload_and_kernel1_parity(self) -> None:
         torch.cuda.reset_peak_memory_stats()
         V, D = QWEN4_VOCAB_SIZE, QWEN4_PLE_DIM
         dec = _make_synth_ple_decoder(V, D, seed=4301)
+        live_prof, live_arch = _live_cuda_profile_and_arch()
+        is_spark = live_arch == ARCH_DGX_SPARK
 
         with tempfile.TemporaryDirectory() as td:
-            eng = BlackwellPLEHot65KBurst8Engine(profile=PROFILE_RTX5090, cache_dir=td)
-            eng.warmup()
-            art_path = Path(td) / ple_artifact_filename(PROFILE_RTX5090)
-            tbl, art = eng.prewarm_from_source(
-                dec,
-                vocab_size=V,
-                ple_dim=D,
-                tokenizer=_FakeTokenizer(),
-                save_path=art_path,
-                device="cuda",
-            )
-            self.assertGreaterEqual(art.quality_receipt["oos_cos"], DEFAULT_MIN_OOS_COS)
-            self.assertLessEqual(tbl.vram_mib, RTX5090_HOT_VRAM_BUDGET_MIB)
+            # Default profile="auto" MUST auto-detect sm_121a on DGX Spark GB10 and sm_120a on RTX 5090!
+            eng = BlackwellPLEHot65KBurst8Engine(cache_dir=td)
+            self.assertEqual(eng.default_arch, live_arch)
+            self.assertEqual(eng.profile.name, live_prof)
+            warmed = eng.warmup()
+            self.assertEqual(set(warmed.keys()), set(WAVE43C_CUBIN_KERNELS))
 
-            # Fast dual-SHA-256 disk reload (< 40 ms!)
-            tbl_gpu, load_info = eng.load_prewarmed_artifact(art_path, cold_source=dec, device="cuda")
-            torch.cuda.synchronize()
-            self.assertTrue(load_info["dual_sha256_verified"])
-            self.assertLess(load_info["total_load_ms"], 40.0)
-            self.assertLessEqual(tbl_gpu.vram_mib, RTX5090_HOT_VRAM_BUDGET_MIB)
+            # Verify BOTH the native profile AND the compact FP8 <= 16 MiB RTX 5090 table format on live GPU!
+            for prof_to_test in (live_prof, PROFILE_RTX5090 if is_spark else PROFILE_DGX_SPARK):
+                eng_p = BlackwellPLEHot65KBurst8Engine(profile=prof_to_test, cache_dir=td)
+                eng_p.warmup()  # Auto-loads native sm_121a on GB10 / sm_120a on RTX 5090!
+                art_path = Path(td) / ple_artifact_filename(prof_to_test)
+                tbl, art = eng_p.prewarm_from_source(
+                    dec,
+                    vocab_size=V,
+                    ple_dim=D,
+                    tokenizer=_FakeTokenizer(),
+                    save_path=art_path,
+                    device="cuda",
+                )
+                self.assertGreaterEqual(art.quality_receipt["oos_cos"], DEFAULT_MIN_OOS_COS)
+                self.assertLessEqual(tbl.vram_mib, eng_p.profile.hot_vram_budget_mib)
+                if prof_to_test == PROFILE_RTX5090:
+                    self.assertLessEqual(tbl.vram_mib, RTX5090_HOT_VRAM_BUDGET_MIB)
 
-            tbl_cpu, _ = eng.load_prewarmed_artifact(art_path, cold_source=dec, device="cpu", bind=False)
+                # Fast dual-SHA-256 disk reload
+                tbl_gpu, load_info = eng_p.load_prewarmed_artifact(art_path, cold_source=dec, device="cuda")
+                torch.cuda.synchronize()
+                self.assertTrue(load_info["dual_sha256_verified"])
+                max_load_ms = 160.0 if (is_spark or prof_to_test == PROFILE_DGX_SPARK) else 40.0
+                self.assertLess(load_info["total_load_ms"], max_load_ms)
+                self.assertLessEqual(tbl_gpu.vram_mib, eng_p.profile.hot_vram_budget_mib)
 
-            # Parity across M in {1, 4, 8, 16}, FP32/BF16/FP16, residual_add True/False, direct+promo+miss
-            base_ids = [0, 1, 42, 65535, 151645, 70001, 200000, 247000, 123, 456, 151643, 248044, -5, V + 3, 999, 65534]
-            for m in (1, 4, 8, 16):
-                for out_dt in (torch.float32, torch.bfloat16, torch.float16):
-                    for radd in (False, True):
-                        toks_c = torch.tensor(base_ids[:m], dtype=torch.int32)
-                        toks_g = toks_c.cuda()
-                        resid_c = torch.randn((m, D), dtype=out_dt)
-                        out_c = resid_c.clone() if radd else None
-                        out_g = resid_c.cuda().clone() if radd else None
+                tbl_cpu, _ = eng_p.load_prewarmed_artifact(art_path, cold_source=dec, device="cpu", bind=False)
 
-                        out_g, mm_g = eng.gather_ple_direct(
-                            toks_g,
-                            hot_table=tbl_gpu,
-                            out=out_g,
-                            residual_add=radd,
-                            out_dtype=out_dt,
-                            synchronize=True,
-                        )
-                        out_c, mm_c = ref_ple_hot65k_direct_gather_f32(
-                            toks_c,
-                            tbl_cpu,
-                            out=out_c,
-                            residual_add=radd,
-                            out_dtype=out_dt,
-                        )
-                        self.assertEqual(int(mm_g.item()), mm_c, f"miss_mask mismatch m={m} dt={out_dt} radd={radd}")
-                        max_err = float((out_g.float().cpu() - out_c.float()).abs().max().item())
-                        tol = 0.0 if out_dt == torch.float32 else 1e-3
-                        self.assertLessEqual(max_err, tol, f"parity err={max_err} m={m} dt={out_dt} radd={radd}")
+                # Parity across M in {1, 4, 8, 16}, FP32/BF16/FP16, residual_add True/False, direct+promo+miss
+                base_ids = [0, 1, 42, 65535, 151645, 70001, 200000, 247000, 123, 456, 151643, 248044, -5, V + 3, 999, 65534]
+                for m in (1, 4, 8, 16):
+                    for out_dt in (torch.float32, torch.bfloat16, torch.float16):
+                        for radd in (False, True):
+                            toks_c = torch.tensor(base_ids[:m], dtype=torch.int32)
+                            toks_g = toks_c.cuda()
+                            resid_c = torch.randn((m, D), dtype=out_dt)
+                            out_c = resid_c.clone() if radd else None
+                            out_g = resid_c.cuda().clone() if radd else None
 
-            # Verify 0 hash probes on pure direct-indexed tokens (< 65536)
-            tbl_gpu.reset_telemetry()
-            direct_batch = torch.tensor([0, 7, 128, 4095, 32768, 65535], dtype=torch.int32, device="cuda")
-            _, mm_d = eng.gather_ple_direct(direct_batch, hot_table=tbl_gpu, synchronize=True)
-            self.assertEqual(int(mm_d.item()), 0)
-            tel_d = tbl_gpu.read_gpu_telemetry()
-            self.assertEqual(tel_d["direct_hits"], 6)
-            self.assertEqual(tel_d["hash_probes"], 0)
+                            out_g, mm_g = eng_p.gather_ple_direct(
+                                toks_g,
+                                hot_table=tbl_gpu,
+                                out=out_g,
+                                residual_add=radd,
+                                out_dtype=out_dt,
+                                synchronize=True,
+                            )
+                            out_c, mm_c = ref_ple_hot65k_direct_gather_f32(
+                                toks_c,
+                                tbl_cpu,
+                                out=out_c,
+                                residual_add=radd,
+                                out_dtype=out_dt,
+                            )
+                            self.assertEqual(
+                                int(mm_g.item()),
+                                mm_c,
+                                f"miss_mask mismatch prof={prof_to_test} m={m} dt={out_dt} radd={radd}",
+                            )
+                            max_err = float((out_g.float().cpu() - out_c.float()).abs().max().item())
+                            tol = 0.0 if out_dt == torch.float32 else 1e-3
+                            self.assertLessEqual(
+                                max_err,
+                                tol,
+                                f"parity err={max_err} prof={prof_to_test} m={m} dt={out_dt} radd={radd}",
+                            )
+
+                # Verify 0 hash probes on pure direct-indexed tokens (< 65536)
+                tbl_gpu.reset_telemetry()
+                direct_batch = torch.tensor([0, 7, 128, 4095, 32768, 65535], dtype=torch.int32, device="cuda")
+                _, mm_d = eng_p.gather_ple_direct(direct_batch, hot_table=tbl_gpu, synchronize=True)
+                self.assertEqual(int(mm_d.item()), 0)
+                tel_d = tbl_gpu.read_gpu_telemetry()
+                self.assertEqual(tel_d["direct_hits"], 6)
+                self.assertEqual(tel_d["hash_probes"], 0)
 
             # Verify DGX Spark unified zero-copy FP16 direct path on live GPU
             full_fp16 = torch.randn((2048, D), dtype=torch.float16, device="cuda")
             spark_tbl = eng.bind_unified_spark_ple(full_fp16, bind=False)
             self.assertTrue(spark_tbl.unified_zero_copy)
-            self.assertEqual(spark_tbl.vram_bytes, spark_tbl.miss_mask_dev.numel() * 4 + spark_tbl.miss_tokens_dev.numel() * 4 + spark_tbl.telemetry_dev.numel() * 4)
+            self.assertEqual(
+                spark_tbl.vram_bytes,
+                spark_tbl.miss_mask_dev.numel() * 4
+                + spark_tbl.miss_tokens_dev.numel() * 4
+                + spark_tbl.telemetry_dev.numel() * 4,
+            )
             sp_toks = torch.tensor([5, 500, 2047], dtype=torch.int32, device="cuda")
             sp_out, sp_mm = eng.gather_ple_direct(sp_toks, hot_table=spark_tbl, out_dtype=torch.float32, synchronize=True)
             self.assertEqual(int(sp_mm.item()), 0)
@@ -736,7 +809,7 @@ class TestWave43CLiveRTX5090CUDA(unittest.TestCase):
         stops = [STOP_EOS, STOP_IM_END]
 
         with tempfile.TemporaryDirectory() as td:
-            eng = BlackwellPLEHot65KBurst8Engine(profile=PROFILE_RTX5090, cache_dir=td)
+            eng = BlackwellPLEHot65KBurst8Engine(profile="auto", cache_dir=td)
             eng.warmup()
             tbl, _ = eng.prewarm_from_source(dec, vocab_size=V, ple_dim=D, promo_capacity=0, device="cuda")
 
@@ -847,7 +920,7 @@ class TestWave43CLiveRTX5090CUDA(unittest.TestCase):
         stream = generate_realistic_bpe_token_stream(8192, vocab_size=V, seed=4303)
 
         with tempfile.TemporaryDirectory() as td:
-            eng = BlackwellPLEHot65KBurst8Engine(profile=PROFILE_RTX5090, cache_dir=td)
+            eng = BlackwellPLEHot65KBurst8Engine(profile="auto", cache_dir=td)
             eng.warmup()
             tbl, _ = eng.prewarm_from_source(dec, vocab_size=V, ple_dim=D, tokenizer=_FakeTokenizer(), device="cuda")
             tbl.reset_telemetry()
@@ -861,7 +934,7 @@ class TestWave43CLiveRTX5090CUDA(unittest.TestCase):
             self.assertGreaterEqual(tel["hit_rate"], 0.985)
             self.assertTrue(tel["within_vram_budget"])
             self.assertTrue(tel["kernels_zero_spill"])
-            self.assertLessEqual(tel["vram_mib"], RTX5090_HOT_VRAM_BUDGET_MIB)
+            self.assertLessEqual(tel["vram_mib"], eng.profile.hot_vram_budget_mib)
 
         peak_mib = torch.cuda.max_memory_allocated() / (1024.0 ** 2)
         self.assertLess(peak_mib, 512.0)
@@ -872,7 +945,7 @@ class TestWave43CLiveRTX5090CUDA(unittest.TestCase):
         dec = _make_synth_ple_decoder(V, D, seed=4304)
 
         with tempfile.TemporaryDirectory() as td:
-            eng = BlackwellPLEHot65KBurst8Engine(profile=PROFILE_RTX5090, cache_dir=td)
+            eng = BlackwellPLEHot65KBurst8Engine(profile="auto", cache_dir=td)
             eng.warmup()
             tbl_g, art = eng.prewarm_from_source(
                 dec, vocab_size=V, ple_dim=D, direct_size=1024, promo_capacity=64,

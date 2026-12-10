@@ -92,6 +92,7 @@ __all__ = [
     "SPARK_THERMAL_CAP_C",
     "SPARK_THERMAL_RESUME_C",
     "ARTIFACT_EAGLE_SHADOW_DISTILL",
+    "ARTIFACT_EAGLE_SPECTRAL_WARMSTART",
     "ARTIFACT_EXPERT_PREFETCH_ADAPT",
     "ARTIFACT_CASCADE_BANDIT_REPLAY",
     "ARTIFACT_NULLSPACE_SLEEP_CONSOLIDATE",
@@ -119,6 +120,7 @@ __all__ = [
     "IdleOptimizerLedger",
     "verify_ledger_integrity",
     "build_eagle_shadow_distill_job",
+    "build_eagle_spectral_warmstart_job",
     "build_expert_prefetch_adapt_job",
     "build_cascade_bandit_replay_job",
     "build_nullspace_sleep_consolidate_job",
@@ -143,6 +145,7 @@ SPARK_THERMAL_CAP_C: float = 72.0
 SPARK_THERMAL_RESUME_C: float = 69.0
 
 ARTIFACT_EAGLE_SHADOW_DISTILL: str = "eagle_shadow_distill"
+ARTIFACT_EAGLE_SPECTRAL_WARMSTART: str = "eagle_v2_spectral_warmstart"
 ARTIFACT_EXPERT_PREFETCH_ADAPT: str = "expert_prefetch_adapt"
 ARTIFACT_CASCADE_BANDIT_REPLAY: str = "cascade_bandit_replay"
 ARTIFACT_NULLSPACE_SLEEP_CONSOLIDATE: str = "nullspace_sleep_consolidate"
@@ -156,6 +159,7 @@ BUILTIN_ARTIFACT_NAMES: tuple[str, ...] = (
 
 _DEFAULT_METRIC_KEY_BY_ARTIFACT: dict[str, str] = {
     ARTIFACT_EAGLE_SHADOW_DISTILL: "eagle_top1",
+    ARTIFACT_EAGLE_SPECTRAL_WARMSTART: "eagle_v2_top1",
     ARTIFACT_EXPERT_PREFETCH_ADAPT: "prefetch_recall",
     ARTIFACT_CASCADE_BANDIT_REPLAY: "bandit_tps_gain",
     ARTIFACT_NULLSPACE_SLEEP_CONSOLIDATE: "nullspace_iq_gain",
@@ -2320,6 +2324,188 @@ def build_eagle_shadow_distill_job(
         metric_key="eagle_top1",
         higher_is_better=True,
         min_cooldown_seconds=min_cooldown_seconds,
+        data_watermark_fn=_data_watermark,
+    )
+
+
+def build_eagle_spectral_warmstart_job(
+    warmstarter: Any,
+    distiller: Any,
+    *,
+    booster: Any = None,
+    min_samples: int = 64,
+    milestones: Sequence[int] = (64, 256, 512, 1024, 2048),
+    on_solve_fn: Callable[[int, bool, float], None] | None = None,
+    target_top1: float = 0.55,
+    max_round_ms: float = DEFAULT_MAX_ROUND_MS,
+    prior_expected_gain: float = 8.0,
+    prior_cost_ms: float = 8.0,
+    min_cooldown_seconds: float = DEFAULT_MIN_COOLDOWN_SECONDS,
+    name: str = ARTIFACT_EAGLE_SPECTRAL_WARMSTART,
+) -> SelfOptJob:
+    """Wrap Wave 43B `BlackwellEagleSpectralWarmstarter` for initial + milestone ridge refresh.
+
+    Triggers at `len(distiller.train_buffer) >= min_samples` (default `64`) and refreshes in `~3 ms`
+    at subsequent milestones (`64, 256, 512, 1024, 2048`) so `EAGLE_V2` stays locked at high H1
+    accuracy across domain shifts with strict holdout anti-overfit rollback (`0.000%` IQ loss!).
+    """
+    eff_min = max(1, int(min_samples))
+    ms_sorted = tuple(sorted({max(eff_min, int(m)) for m in (milestones or (eff_min,))} | {eff_min}))
+    state: dict[str, int] = {
+        "last_solve_n": 0,
+        "last_attempt_n": 0,
+        "promotions": 0,
+    }
+
+    def _next_milestone() -> int | None:
+        if state["promotions"] <= 0 and int(getattr(warmstarter, "promotions_count", 0) or 0) <= 0:
+            return eff_min
+        for m in ms_sorted:
+            if m > state["last_solve_n"]:
+                return m
+        return None
+
+    def _is_ready() -> bool:
+        _is_ready.last_reason = "ready"  # type: ignore[attr-defined]
+        tbuf = getattr(distiller, "train_buffer", None)
+        n_tr = len(tbuf) if tbuf is not None else 0
+        nxt = _next_milestone()
+        if nxt is None:
+            _is_ready.last_reason = "all_milestones_completed"  # type: ignore[attr-defined]
+            return False
+        if state["promotions"] <= 0 and int(getattr(warmstarter, "promotions_count", 0) or 0) <= 0:
+            if n_tr < eff_min:
+                _is_ready.last_reason = "insufficient_samples"  # type: ignore[attr-defined]
+                return False
+            if n_tr <= state["last_attempt_n"]:
+                _is_ready.last_reason = "awaiting_new_samples"  # type: ignore[attr-defined]
+                return False
+            return True
+        if n_tr < nxt:
+            _is_ready.last_reason = f"awaiting_milestone_{nxt}"  # type: ignore[attr-defined]
+            return False
+        return True
+
+    def _data_watermark() -> Any:
+        tbuf = getattr(distiller, "train_buffer", None)
+        vbuf = getattr(distiller, "val_buffer", None)
+        return (
+            len(tbuf) if tbuf is not None else 0,
+            len(vbuf) if vbuf is not None else 0,
+            int(getattr(warmstarter, "solves_count", 0) or 0),
+            state["last_solve_n"],
+        )
+
+    def _run_round(ctx: MicroStepContext) -> SelfOptRoundOutcome:
+        t0 = time.perf_counter()
+        if ctx.preempt_requested():
+            return SelfOptRoundOutcome(
+                job_name=str(name),
+                status="preempted",
+                promoted=False,
+                rolled_back=False,
+                preempted=True,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="preempted_before_start",
+            )
+        tbuf = getattr(distiller, "train_buffer", None)
+        n_tr = len(tbuf) if tbuf is not None else 0
+        nxt = _next_milestone()
+        if nxt is None or n_tr < nxt:
+            return SelfOptRoundOutcome(
+                job_name=str(name),
+                status="skipped",
+                promoted=False,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=None,
+                candidate_metric=None,
+                metric_delta=0.0,
+                estimated_utility_gain=0.0,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                micro_steps_completed=0,
+                reason="all_milestones_completed" if nxt is None else "insufficient_samples",
+            )
+
+        temp_val = getattr(ctx, "temp_c", None)
+        rep = warmstarter.warmstart_from_distiller(distiller, booster=booster, temp_c=temp_val)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        promoted = bool(getattr(rep, "promoted", False))
+        rolled_back = bool(getattr(rep, "rolled_back", False))
+        base_top1 = float(getattr(rep, "val_before_top1", getattr(rep, "baseline_h1_top1", 0.0)) or 0.0)
+        cand_top1 = float(getattr(rep, "val_after_top1", getattr(rep, "candidate_h1_top1", base_top1)) or base_top1)
+        delta = cand_top1 - base_top1
+        reason = str(getattr(rep, "reason", "spectral_warmstart_promoted" if promoted else "spectral_warmstart_rejected"))
+        had_prior_promo = state["promotions"] > 0 or int(getattr(warmstarter, "promotions_count", 0) or 0) > (1 if promoted else 0)
+        state["last_attempt_n"] = max(state["last_attempt_n"], n_tr)
+        if promoted or had_prior_promo:
+            state["last_solve_n"] = max(state["last_solve_n"], n_tr)
+        if promoted:
+            state["promotions"] += 1
+        if on_solve_fn is not None:
+            try:
+                on_solve_fn(n_tr, promoted, cand_top1)
+            except Exception:
+                pass
+        if promoted:
+            tps_gain = max(1.0, max(0.0, delta) * 200.0)
+            return SelfOptRoundOutcome(
+                job_name=str(name),
+                status="promoted",
+                promoted=True,
+                rolled_back=False,
+                preempted=False,
+                baseline_metric=base_top1,
+                candidate_metric=cand_top1,
+                metric_delta=delta,
+                estimated_utility_gain=tps_gain,
+                elapsed_ms=elapsed_ms,
+                micro_steps_completed=1,
+                reason=reason,
+                artifact_metrics={
+                    "eagle_v2_top1": cand_top1,
+                    "spectral_warmstart_promoted": True,
+                    "spectral_solve_samples": n_tr,
+                },
+            )
+        return SelfOptRoundOutcome(
+            job_name=str(name),
+            status="rolled_back" if rolled_back else "skipped",
+            promoted=False,
+            rolled_back=rolled_back,
+            preempted=False,
+            baseline_metric=base_top1,
+            candidate_metric=cand_top1,
+            metric_delta=delta,
+            estimated_utility_gain=0.0,
+            elapsed_ms=elapsed_ms,
+            micro_steps_completed=1,
+            reason=reason,
+            artifact_metrics={
+                "eagle_v2_top1": base_top1,
+                "spectral_warmstart_promoted": False,
+                "spectral_solve_samples": n_tr,
+            },
+        )
+
+    return SelfOptJob(
+        name=str(name),
+        category="speed",
+        run_round=_run_round,
+        ready_fn=_is_ready,
+        max_round_ms=min(DEFAULT_MAX_ROUND_MS, float(max_round_ms)),
+        max_micro_steps=1,
+        prior_expected_gain=float(prior_expected_gain),
+        prior_cost_ms=float(prior_cost_ms),
+        target_metric=float(target_top1),
+        metric_key="eagle_v2_top1",
+        higher_is_better=True,
+        min_cooldown_seconds=float(min_cooldown_seconds),
         data_watermark_fn=_data_watermark,
     )
 

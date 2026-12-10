@@ -2553,7 +2553,8 @@ def test_wave34a_zero_svd_nvfp4_pack_cold_reconstruct_and_dual_silicon_parity() 
     assert p5090["promote_hero_fp8"] is True
     assert p5090["promote_warm_fp8"] is True
     assert p5090["cold_promote_mode"] == "nvfp4"
-    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048)
+    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048, 4096)
+    assert p5090["cuda_graph_max_kv_len"] == 4096
     assert p5090["ple_gpu_hot_cache_slots"] == 65536
     assert p5090["use_hlx_cubin_kernels"] is True
 
@@ -2561,7 +2562,8 @@ def test_wave34a_zero_svd_nvfp4_pack_cold_reconstruct_and_dual_silicon_parity() 
     assert pspark["promote_hero_fp8"] is True
     assert pspark["promote_warm_fp8"] is True
     assert pspark["cold_promote_mode"] == "fp8"
-    assert tuple(pspark["cuda_graph_buckets"]) == (512, 2048)
+    assert tuple(pspark["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
+    assert pspark["cuda_graph_max_kv_len"] == 8192
     assert pspark["promote_vram_budget_gib"] == pytest.approx(48.0)
     assert pspark["deltanet_chunk_size"] == 32
     assert pspark["thermal_cap_c"] == pytest.approx(75.0)
@@ -2711,12 +2713,14 @@ def test_wave34a_fp8_m_ge_2_async_prefix_snapshot_buckets_and_telemetry(tmp_path
         enable_prefix_cache=True,
     )
     try:
-        assert rt._cuda_graph_buckets == (512, 2048)
+        assert rt._cuda_graph_buckets == (512, 2048, 4096)
         assert rt._select_cuda_graph_bucket(1) == 512
         assert rt._select_cuda_graph_bucket(512) == 512
         assert rt._select_cuda_graph_bucket(513) == 2048
         assert rt._select_cuda_graph_bucket(2048) == 2048
-        assert rt._select_cuda_graph_bucket(2049) is None
+        assert rt._select_cuda_graph_bucket(2049) == 4096
+        assert rt._select_cuda_graph_bucket(4096) == 4096
+        assert rt._select_cuda_graph_bucket(4097) is None
 
         def _make_gstate(cap: int, conv_dt: Any) -> _StaticCUDAGraphState:
             return _StaticCUDAGraphState(
@@ -2812,8 +2816,8 @@ def test_wave34a_fp8_m_ge_2_async_prefix_snapshot_buckets_and_telemetry(tmp_path
             "cubin_kernels_active",
         ):
             assert k_req in ktel, f"Missing Wave 34A key {k_req!r} in kernel_telemetry()"
-        assert ktel["cuda_graph_buckets"] == [512, 2048]
-        assert ktel["cuda_graph"]["buckets"] == [512, 2048]
+        assert ktel["cuda_graph_buckets"] == [512, 2048, 4096]
+        assert ktel["cuda_graph"]["buckets"] == [512, 2048, 4096]
         assert ktel["cubin_kernels_active"]["any_active"] is False
         assert ktel["ple_gpu_hot_cache"]["enabled"] is False
 
@@ -5793,6 +5797,611 @@ def test_iqhq_warm_nvfp4_lorc_promotes_to_fp8_saves_bytes_and_preserves_cos_pari
     assert len(experts_wonly.warm_up) == 0 and len(experts_wonly.warm_gate) == 0 and len(experts_wonly.warm_down) == 0
     assert sorted(experts_wonly._warm_fp8_batched["up"].eid_to_cidx.keys()) == [2, 3, 4, 5]
     assert experts_wonly.resident_bytes() < wonly_before
+
+
+def test_wave43_wire_all7_engines_dual_arch_parity_gates_and_4096_buckets_real_qwen4(tmp_path: Path) -> None:
+    """Wave 43-WIRE (#244/#245): All 7 Wave 43 engines, dual-arch sm_120a/sm_121a profiles, fail-closed parity gates, and 4096/8192 buckets."""
+    import json
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+        resolve_hardware_profile,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.cache_utils import DynamicCache
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.blackwell_unified_moe_tier_dispatcher_cubin import build_synthetic_3tier_moe_weights
+
+    torch.manual_seed(20264343)
+    q4_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=32,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=8192,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    q4_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.float32).eval()
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+
+    prof_5090 = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    prof_spark = resolve_hardware_profile("spark-gb10-max-speed", torch.device("cpu"))
+    assert tuple(prof_5090["cuda_graph_buckets"]) == (512, 2048, 4096)
+    assert tuple(prof_spark["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
+
+    rt = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_5090,
+        deltanet_mega_cubin="on",
+        eagle_spectral_warmstart="on",
+        ple_burst8_engine="on",
+        moe_3tier_dispatcher="on",
+        iqhq_speedpack="on",
+        flash_prefill_gqa256="on",
+        markov_l2_pin="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        # 0. Bucket selection & failed-4096 isolation (never breaks 512/2048!)
+        assert rt._cuda_graph_buckets == (512, 2048, 4096)
+        assert rt._select_cuda_graph_bucket(3000) == 4096
+        rt._cuda_graph_failed_buckets.add(4096)
+        assert rt._select_cuda_graph_bucket(3000) is None
+        assert rt._select_cuda_graph_bucket(1500) == 2048
+        assert rt._select_cuda_graph_bucket(200) == 512
+        rt._cuda_graph_failed_buckets.clear()
+        assert rt._resolve_effective_blackwell_arch() == "sm_120a"
+
+        # 1. Wave 43A: Real Qwen4 DeltaNet B=1 + M=8 tree parity <= 1e-3 + fail-closed gate!
+        eng_43a = rt._ensure_deltanet_mega_cubin()
+        assert eng_43a is not None
+        assert rt._deltanet_mega_all_layers_compat is True
+        p43a = rt._verify_wave43a_deltanet_mega_parity(eng_43a, backend="cpu")
+        assert p43a["checked"] is True
+        assert p43a["b1_ok"] is True and float(p43a["b1_max_abs_err"]) <= 1e-3
+        assert p43a["tree_ok"] is True and float(p43a["tree_max_abs_err"]) <= 1e-3
+
+        class _CorruptDN:
+            def decode_mega(self, *args, **kwargs):
+                return {"out": torch.full((1, 1, 8, 32), float("nan")), "recurrent_state": torch.zeros((1, 8, 32, 32))}
+
+        p43a_bad = rt._verify_wave43a_deltanet_mega_parity(_CorruptDN(), backend="cpu")
+        assert p43a_bad["b1_ok"] is False and rt._deltanet_mega_b1_parity_ok is False
+        assert p43a_bad["tree_ok"] is False and rt._deltanet_mega_tree_parity_ok is False
+        # Re-verify good engine restores parity flags
+        p43a_good = rt._verify_wave43a_deltanet_mega_parity(eng_43a, backend="cpu")
+        assert p43a_good["b1_ok"] is True and p43a_good["tree_ok"] is True
+
+        # 2. Wave 43B: Eagle Spectral Warmstarter attach & safe insufficient-samples guard
+        ws_43b = rt._ensure_eagle_spectral_warmstarter()
+        assert ws_43b is not None
+        rep_43b = rt.trigger_eagle_spectral_warmstart()
+        assert rep_43b["promoted"] is False
+
+        # 3. Wave 43C: PLE Hot-65K Burst-8 engine attach
+        eng_43c = rt._ensure_ple_burst8_engine()
+        assert eng_43c is not None
+        assert eng_43c.burst_state is not None
+
+        # 4. Wave 43D: 3-Tier Unified MoE dispatcher + parity gate + fail-closed corrupt rejection
+        disp_43d = rt._ensure_moe_3tier_dispatcher()
+        assert disp_43d is not None
+        w_syn = build_synthetic_3tier_moe_weights(
+            hidden_size=64, intermediate_size=32, shared_intermediate_size=32,
+            hero_count=2, warm_count=4, cold_count=10, include_shared=False, seed=4304,
+        )
+        p43d = rt._verify_wave43d_moe_3tier_parity(disp_43d, w_syn, backend="cpu")
+        assert p43d["checked"] is True and p43d["ok"] is True and float(p43d["max_abs_err"]) <= 1e-3
+
+        class _CorruptMoE:
+            def forward(self, x, *args, **kwargs):
+                return torch.full_like(x, 99.0)
+
+        p43d_bad = rt._verify_wave43d_moe_3tier_parity(_CorruptMoE(), w_syn, backend="cpu")
+        assert p43d_bad["ok"] is False and rt._moe_3tier_parity_ok is False
+
+        # 5. Wave 43E: IQHQ SpeedPack graceful `no_manifest` no-op when manifest absent
+        comp_43e = rt._ensure_iqhq_speedpack()
+        assert comp_43e is not None
+        assert rt.speedpack_telemetry()["status"] == "no_manifest"
+
+        # 6. Wave 43F: Flash-Prefill GQA-256 past_len=0 & past_len>0 parity + live prefill hook + fail-closed gate!
+        eng_43f = rt._ensure_flash_prefill_gqa256()
+        assert eng_43f is not None
+        p43f = rt._verify_wave43f_flash_prefill_parity(eng_43f, backend="cpu")
+        assert p43f["checked"] is True and p43f["ok"] is True
+        assert p43f["past0_ok"] is True and p43f["past_pos_ok"] is True
+        assert float(p43f["max_abs_err"]) <= 1e-3
+
+        # Live prefill through Qwen4MoeTextAttention (`T=20 >= 16, D=256, GQA=8:1`) MUST hit Wave 43F & match eager!
+        inp_pre = torch.randint(4, 90, (1, 20), dtype=torch.long)
+        with torch.inference_mode():
+            c_ref = DynamicCache(config=q4_cfg)
+            rt._flash_prefill_parity_ok = False
+            out_ref = model(input_ids=inp_pre, cache=c_ref, use_cache=True).logits
+            c_fp = DynamicCache(config=q4_cfg)
+            c_fp._helix_qsa_bypass_ok = True
+            rt._flash_prefill_parity_ok = True
+            calls_before = rt._flash_prefill_calls
+            out_fp = model(input_ids=inp_pre, cache=c_fp, use_cache=True).logits
+            assert rt._flash_prefill_calls == calls_before + 1
+            assert float((out_fp - out_ref).abs().max().item()) <= 1e-3
+
+        class _CorruptFP:
+            def flash_prefill_gqa_causal(self, q, *args, **kwargs):
+                return torch.full_like(q, float("nan"))
+
+        p43f_bad = rt._verify_wave43f_flash_prefill_parity(_CorruptFP(), backend="cpu")
+        assert p43f_bad["ok"] is False and rt._flash_prefill_parity_ok is False
+
+        # 7. Wave 43G: Markov L2 Pinning non-mutating router hooks & strict L2 cap (`<= 48 MiB` on sm_120a)
+        eng_43g = rt._ensure_markov_l2_pin()
+        assert eng_43g is not None
+        l2_tel = rt.fastlearn_expert_l2_pinning_telemetry()
+        assert l2_tel["hooks_attached"] >= 1
+        assert 0.0 < float(l2_tel["l2_persist_cap_mb"]) <= 48.0
+        assert l2_tel["iq_loss_pct"] == 0.0
+        with torch.inference_mode():
+            c_l2 = DynamicCache(config=q4_cfg)
+            out_l2 = model(input_ids=inp_pre, cache=c_l2, use_cache=True).logits
+        assert float((out_l2 - out_ref).abs().max().item()) <= 1e-6
+
+        # 8. Full `kernel_telemetry()` finite JSON check
+        ktel = rt.kernel_telemetry()
+        for k43 in (
+            "deltanet_mega_cubin",
+            "eagle_spectral_warmstart",
+            "ple_burst8_engine",
+            "moe_3tier_dispatcher",
+            "iqhq_speedpack",
+            "flash_prefill_gqa256",
+            "markov_l2_pin",
+        ):
+            assert k43 in ktel
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt.unload()
+
+    # 9. Verify DGX Spark GB10 (`sm_121a`) profile resolves native `sm_121a` + `<= 12 MiB` L2 cap + `8192` bucket!
+    rt_spark = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_spark,
+        deltanet_mega_cubin="on",
+        eagle_spectral_warmstart="on",
+        ple_burst8_engine="on",
+        moe_3tier_dispatcher="on",
+        iqhq_speedpack="on",
+        flash_prefill_gqa256="on",
+        markov_l2_pin="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        assert rt_spark._resolve_effective_blackwell_arch() == "sm_121a"
+        assert rt_spark._cuda_graph_buckets == (512, 2048, 4096, 8192)
+        assert rt_spark._ensure_deltanet_mega_cubin().profile.arch == "sm_121a"
+        assert rt_spark._ensure_eagle_spectral_warmstarter().profile.arch == "sm_121a"
+        assert rt_spark._ensure_ple_burst8_engine().profile.arch == "sm_121a"
+        assert rt_spark._ensure_moe_3tier_dispatcher().default_arch == "sm_121a"
+        assert rt_spark._ensure_iqhq_speedpack().profile.arch == "sm_121a"
+        assert rt_spark._ensure_flash_prefill_gqa256().profile.arch == "sm_121a"
+        eng_g_sp = rt_spark._ensure_markov_l2_pin()
+        assert eng_g_sp.arch == "sm_121a"
+        assert 0.0 < float(rt_spark.fastlearn_expert_l2_pinning_telemetry()["l2_persist_cap_mb"]) <= 12.0
+    finally:
+        rt_spark.unload()
+
+
+def test_wave43a_deltanet_mega_sigmoid_gate_end_to_end_real_qwen4(tmp_path: Path) -> None:
+    """Wave 43A (#258/#260): Real Qwen4 `output_gate_type='sigmoid'` compatibility, parity gate, and exact HF layer match!"""
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+        resolve_hardware_profile,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.cache_utils import DynamicCache
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(20264360)
+    q4_cfg = Qwen4MoeTextConfig(
+        vocab_size=64,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention"],
+        hc_count=4,
+        hc_lowrank=16,
+        ple_layer_ids=[],
+        output_gate_type="sigmoid",
+        use_cache=True,
+    )
+    model = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.float32).eval()
+    la = model.model.layers[0].linear_attn
+    assert str(la.norm.activation) == "sigmoid"
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=64)
+    rt = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 1},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu")),
+        deltanet_mega_cubin="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        eng = rt._ensure_deltanet_mega_cubin()
+        assert eng is not None
+        assert rt._deltanet_mega_all_layers_compat is True
+        assert rt._deltanet_mega_attach_info["gate_activations"] == ["sigmoid"]
+
+        p_res = rt._verify_wave43a_deltanet_mega_parity(eng, backend="cpu")
+        assert p_res["checked"] is True
+        assert p_res["gate_activation"] == "sigmoid"
+        assert p_res["b1_ok"] is True and float(p_res["b1_max_abs_err"]) <= 1e-3
+        assert p_res["tree_ok"] is True and float(p_res["tree_max_abs_err"]) <= 1e-3
+
+        # End-to-end exact match between real HF `Qwen4MoeTextGatedDeltaNet` (`activation='sigmoid'`) and `decode_mega`!
+        with torch.inference_mode():
+            cache_hf = DynamicCache(config=q4_cfg)
+            x_pre = torch.randn((1, 4, 64), dtype=torch.float32) * 0.25
+            _ = la(x_pre, cache=cache_hf)
+            conv_before = cache_hf.get_conv_state(0, state_idx=0).clone()
+            rec_before = cache_hf.get_recurrent_state(0, state_idx=0).clone()
+
+            x_step = torch.randn((1, 1, 64), dtype=torch.float32) * 0.25
+            y_hf = la(x_step, cache=cache_hf)
+            rec_hf = cache_hf.get_recurrent_state(0, state_idx=0).clone()
+
+            mq = la.in_proj_qkv(x_step)
+            z = la.in_proj_z(x_step)
+            b_raw = la.in_proj_b(x_step)
+            a_raw = la.in_proj_a(x_step)
+            cw = la.conv1d.weight.detach().squeeze(1).contiguous()
+            na_exp = (-la.A_log.detach().to(torch.float32).exp()).contiguous()
+            dtb = la.dt_bias.detach().to(torch.float32).contiguous()
+            nw = la.norm.weight.detach().contiguous()
+            n_eps = float(la.norm.variance_epsilon)
+
+            res_mega = eng.decode_mega(
+                mq,
+                conv_before.clone(),
+                cw,
+                a_raw,
+                b_raw,
+                na_exp,
+                dtb,
+                rec_before.clone(),
+                z=z,
+                norm_weight=nw,
+                num_k_heads=int(la.num_k_heads),
+                num_v_heads=int(la.num_v_heads),
+                head_k_dim=int(la.head_k_dim),
+                head_v_dim=int(la.head_v_dim),
+                l2_eps=1e-6,
+                norm_eps=n_eps,
+                apply_silu=True,
+                apply_l2_norm_qk=True,
+                zero_centered_norm=False,
+                gate_activation="sigmoid",
+                a_is_neg_exp=True,
+                in_place=True,
+                backend="cpu",
+            )
+            y_mega = la.out_proj(res_mega["out"].reshape(1, 1, -1))
+            out_err = float((y_mega - y_hf).abs().max().item())
+            rec_err = float((res_mega["recurrent_state"] - rec_hf).abs().max().item())
+            assert out_err <= 1e-4, f"Wave 43A sigmoid gate mismatch vs real Qwen4 layer: out_err={out_err}"
+            assert rec_err <= 1e-4, f"Wave 43A recurrent state mismatch vs real Qwen4 layer: rec_err={rec_err}"
+    finally:
+        rt.unload()
+
+
+def test_wave43_hotpatch_and_wave44_wire_all4_engines_dual_arch_real_qwen4(tmp_path: Path) -> None:
+    """Wave 43-HOTPATCH + Wave 44-WIRE (#265): 43F 4D causal mask, 43G profiling-skip, net-speedup guard, and all 4 Wave 44 engines!"""
+    import json
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+        resolve_hardware_profile,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.cache_utils import DynamicCache
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(20264444)
+    q4_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=32,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=8192,
+        indexer_compress_ratio=4,
+        output_gate_type="sigmoid",
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    q4_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.float32).eval()
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    prof_5090 = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    prof_spark = resolve_hardware_profile("spark-gb10-max-speed", torch.device("cpu"))
+
+    rt = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_5090,
+        flash_prefill_gqa256="on",
+        markov_l2_pin="on",
+        precond_lmhead_bnb="on",
+        fused_fp8_multi_proj="on",
+        tree_verify_commit_cubin="on",
+        hlx_ir_supercompiler="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        # Part A.1: Wave 43F fires even with explicit 4D causal mask `(1, 1, T, T)` (matches real HF Qwen4MoeTextModel!)
+        eng_43f = rt._ensure_flash_prefill_gqa256()
+        assert eng_43f is not None
+        p43f = rt._verify_wave43f_flash_prefill_parity(eng_43f, backend="cpu")
+        assert p43f["ok"] is True
+
+        inp_20 = torch.randint(4, 90, (1, 20), dtype=torch.long)
+        causal_4d = torch.triu(torch.full((1, 1, 20, 20), float("-inf"), dtype=torch.float32), diagonal=1)
+        with torch.inference_mode():
+            c_ref = DynamicCache(config=q4_cfg)
+            rt._flash_prefill_parity_ok = False
+            out_ref = model(input_ids=inp_20, cache=c_ref, use_cache=True).logits
+            c_4d = DynamicCache(config=q4_cfg)
+            c_4d._helix_qsa_bypass_ok = True
+            rt._flash_prefill_parity_ok = True
+            calls_before = rt._flash_prefill_calls
+            out_4d = model(input_ids=inp_20, cache=c_4d, use_cache=True).logits
+            assert rt._flash_prefill_calls == calls_before + 1
+            assert float((out_4d - out_ref).abs().max().item()) <= 1e-3
+
+            # Directly invoke `self_attn` with an explicit 4D causal mask `(1, 1, 20, 20)` (as passed by HF `Qwen4MoeTextModel`!)
+            sa_mod = model.model.layers[1].self_attn
+            h_sa = torch.randn((1, 20, 128), dtype=torch.float32) * 0.2
+            pos_3d = torch.arange(20, dtype=torch.long).view(1, 1, 20).expand(3, 1, 20)
+            pe_20 = model.model.rotary_emb(h_sa, pos_3d)
+            c_sa_ref = DynamicCache(config=q4_cfg)
+            comp_mask_20 = torch.arange(21, dtype=torch.long).unsqueeze(0)
+            rt._flash_prefill_parity_ok = False
+            sa_ref_out, _ = sa_mod(h_sa, pe_20, attention_mask=comp_mask_20, cache=c_sa_ref)
+            c_sa_4d = DynamicCache(config=q4_cfg)
+            c_sa_4d._helix_qsa_bypass_ok = True
+            rt._flash_prefill_parity_ok = True
+            calls_sa_before = rt._flash_prefill_calls
+            sa_4d_out, _ = sa_mod(h_sa, pe_20, attention_mask=causal_4d, cache=c_sa_4d)
+            assert rt._flash_prefill_calls == calls_sa_before + 1
+            assert float((sa_4d_out - sa_ref_out).abs().max().item()) <= 1e-3
+
+        # Part A.2: Wave 43G hook skips cleanly while profiling (`_is_profiling=True`) with zero host sync!
+        eng_43g = rt._ensure_markov_l2_pin()
+        assert eng_43g is not None
+        assert rt.fastlearn_expert_l2_pinning_telemetry()["zero_host_sync_cuda_hook"] is True
+        rt._is_profiling = True
+        p_calls_before = rt._markov_l2_prefetch_calls
+        with torch.inference_mode():
+            _ = model(input_ids=inp_20[:, :4], cache=DynamicCache(config=q4_cfg), use_cache=True)
+        assert rt._markov_l2_prefetch_calls == p_calls_before
+        rt._is_profiling = False
+
+        # Part A.3: Net-speedup speculative guard (`expected_tree_alpha >= 1.65` / `active_draft_depth >= 2` / live EMA >= 1.6)
+        rt._eagle_v2_live_eval_steps = 0
+        rt._eagle_v2_live_alpha_ema = 2.0
+        assert rt._eagle_v2_net_speedup_ok({"ready_for_draft": True, "expected_tree_alpha": 1.25, "active_draft_depth": 1}) is False
+        assert rt._eagle_v2_net_speedup_ok({"ready_for_draft": True, "expected_tree_alpha": 1.78, "active_draft_depth": 1}) is True
+        assert rt._eagle_v2_net_speedup_ok({"ready_for_draft": True, "expected_tree_alpha": 1.40, "active_draft_depth": 2}) is True
+        rt._eagle_v2_live_eval_steps = 10
+        rt._eagle_v2_live_alpha_ema = 1.30
+        assert rt._eagle_v2_net_speedup_ok({"ready_for_draft": True, "expected_tree_alpha": 1.90, "active_draft_depth": 2}) is False
+        rt._eagle_v2_live_eval_steps = 0
+        rt._eagle_v2_live_alpha_ema = 2.0
+
+        # Part B.1 (Wave 44A): Preconditioned LM-Head BnB + zero-sync RMS tracker hook + on-demand index build!
+        eng_44a = rt._ensure_precond_lmhead_bnb()
+        assert eng_44a is not None
+        tel_44a_pre = rt.precond_lmhead_bnb_telemetry()
+        assert tel_44a_pre["initialized"] is True and tel_44a_pre["index_built"] is False and tel_44a_pre["hook_attached"] is True
+        with torch.inference_mode():
+            out_44a = model(input_ids=inp_20, cache=DynamicCache(config=q4_cfg), use_cache=True).logits
+        assert float((out_44a - out_ref).abs().max().item()) <= 1e-6
+        tel_44a_post = rt.precond_lmhead_bnb_telemetry()
+        assert tel_44a_post["rms_samples_observed"] >= 20
+        head_44a = rt.build_precond_lmhead_index(num_clusters=4, global_rank=4, cluster_rank=2, force=True)
+        assert head_44a is not None and rt.precond_lmhead_bnb_telemetry()["index_built"] is True
+
+        # Part B.2 (Wave 44B): Fused FP8 Multi-Proj packs DeltaNet+FullAttn banks, passes parity & rejects corrupt!
+        eng_44b = rt._ensure_fused_fp8_multi_proj()
+        assert eng_44b is not None
+        tel_44b = rt.fused_fp8_multi_proj_telemetry()
+        assert tel_44b["banks_packed"] == 2
+        assert tel_44b["deltanet_banks"] == 1 and tel_44b["fullattn_banks"] == 1
+        assert tel_44b["parity_checked"] is True and tel_44b["parity_ok"] is True
+        assert float(tel_44b["parity_max_abs_err"]) <= 1e-3
+
+        class _Corrupt44B:
+            def run_bank(self, x, bank, **kwargs):
+                return tuple(torch.full((x.shape[0], s), float("nan")) for s in bank.segment_sizes)
+
+        bad_44b = rt._verify_wave44b_fused_fp8_multi_proj_parity(_Corrupt44B(), next(iter(rt._wave44b_layer_banks.values())), backend="cpu")
+        assert bad_44b["ok"] is False and rt._fused_fp8_multi_proj_parity_ok is False
+        good_44b = rt._verify_wave44b_fused_fp8_multi_proj_parity(eng_44b, next(iter(rt._wave44b_layer_banks.values())), backend="cpu")
+        assert good_44b["ok"] is True
+
+        # Part B.3 (Wave 44C): Zero-Sync Tree Verify + KV-Commit parity + fail-closed corrupt rejection!
+        eng_44c = rt._ensure_tree_verify_commit_cubin()
+        assert eng_44c is not None
+        tel_44c = rt.tree_verify_commit_cubin_telemetry()
+        assert tel_44c["parity_checked"] is True and tel_44c["parity_ok"] is True
+
+        class _Corrupt44C:
+            def verify_and_commit(self, **kwargs):
+                return {"accepted_len": [99], "accepted_tokens": [0], "accepted_node_indices": [0], "new_kv_len": [999]}
+
+        bad_44c = rt._verify_wave44c_tree_verify_commit_parity(_Corrupt44C(), backend="cpu")
+        assert bad_44c["ok"] is False and rt._tree_verify_commit_parity_ok is False
+        assert rt._verify_wave44c_tree_verify_commit_parity(eng_44c, backend="cpu")["ok"] is True
+
+        # Part B.4 (Wave 44D): HLX-IR E-Graph -> Blackwell PTX Supercompiler attach & telemetry!
+        eng_44d = rt._ensure_hlx_ir_supercompiler()
+        assert eng_44d is not None
+        tel_44d = rt.hlx_ir_supercompiler_telemetry()
+        assert tel_44d["initialized"] is True and tel_44d["egraph_rules"] >= 30
+        assert hasattr(rt, "hlx_ir_resid_qwen4_rmsnorm_fp8")
+
+        ktel = rt.kernel_telemetry()
+        for k44 in ("precond_lmhead_bnb", "fused_fp8_multi_proj", "tree_verify_commit_cubin", "hlx_ir_supercompiler"):
+            assert k44 in ktel
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt.unload()
+
+    # Dual-Arch DGX Spark GB10 (`sm_121a`) verification across all 4 Wave 44 engines!
+    rt_sp = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_spark,
+        precond_lmhead_bnb="on",
+        fused_fp8_multi_proj="on",
+        tree_verify_commit_cubin="on",
+        hlx_ir_supercompiler="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        assert rt_sp._resolve_effective_blackwell_arch() == "sm_121a"
+        assert rt_sp.precond_lmhead_bnb_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.fused_fp8_multi_proj_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.tree_verify_commit_cubin_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.hlx_ir_supercompiler_telemetry()["arch"] == "sm_121a"
+    finally:
+        rt_sp.unload()
+
+
+
 
 
 

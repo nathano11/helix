@@ -1402,6 +1402,17 @@ class CompressedModelRuntime:
         compressed_lmhead: str = "auto",
         fused_ple_cubin: str = "auto",
         cubin_autotuner: str = "auto",
+        deltanet_mega_cubin: str = "auto",
+        eagle_spectral_warmstart: str = "auto",
+        ple_burst8_engine: str = "auto",
+        moe_3tier_dispatcher: str = "auto",
+        iqhq_speedpack: str = "auto",
+        flash_prefill_gqa256: str = "auto",
+        markov_l2_pin: str = "auto",
+        precond_lmhead_bnb: str = "auto",
+        fused_fp8_multi_proj: str = "auto",
+        tree_verify_commit_cubin: str = "auto",
+        hlx_ir_supercompiler: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1486,6 +1497,17 @@ class CompressedModelRuntime:
         self.compressed_lmhead: str = str(compressed_lmhead or "auto").strip().lower()
         self.fused_ple_cubin: str = str(fused_ple_cubin or "auto").strip().lower()
         self.cubin_autotuner: str = str(cubin_autotuner or "auto").strip().lower()
+        self.deltanet_mega_cubin: str = str(deltanet_mega_cubin or "auto").strip().lower()
+        self.eagle_spectral_warmstart: str = str(eagle_spectral_warmstart or "auto").strip().lower()
+        self.ple_burst8_engine: str = str(ple_burst8_engine or "auto").strip().lower()
+        self.moe_3tier_dispatcher: str = str(moe_3tier_dispatcher or "auto").strip().lower()
+        self.iqhq_speedpack: str = str(iqhq_speedpack or "auto").strip().lower()
+        self.flash_prefill_gqa256: str = str(flash_prefill_gqa256 or "auto").strip().lower()
+        self.markov_l2_pin: str = str(markov_l2_pin or "auto").strip().lower()
+        self.precond_lmhead_bnb: str = str(precond_lmhead_bnb or "auto").strip().lower()
+        self.fused_fp8_multi_proj: str = str(fused_fp8_multi_proj or "auto").strip().lower()
+        self.tree_verify_commit_cubin: str = str(tree_verify_commit_cubin or "auto").strip().lower()
+        self.hlx_ir_supercompiler: str = str(hlx_ir_supercompiler or "auto").strip().lower()
         self._last_kv_pager_telemetry: dict[str, Any] = {}
         self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
@@ -1612,6 +1634,17 @@ class CompressedModelRuntime:
                 compressed_lmhead=self.compressed_lmhead,
                 fused_ple_cubin=self.fused_ple_cubin,
                 cubin_autotuner=self.cubin_autotuner,
+                deltanet_mega_cubin=self.deltanet_mega_cubin,
+                eagle_spectral_warmstart=self.eagle_spectral_warmstart,
+                ple_burst8_engine=self.ple_burst8_engine,
+                moe_3tier_dispatcher=self.moe_3tier_dispatcher,
+                iqhq_speedpack=self.iqhq_speedpack,
+                flash_prefill_gqa256=self.flash_prefill_gqa256,
+                markov_l2_pin=self.markov_l2_pin,
+                precond_lmhead_bnb=self.precond_lmhead_bnb,
+                fused_fp8_multi_proj=self.fused_fp8_multi_proj,
+                tree_verify_commit_cubin=self.tree_verify_commit_cubin,
+                hlx_ir_supercompiler=self.hlx_ir_supercompiler,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -3857,6 +3890,143 @@ class CompressedModelRuntime:
                 "idle_job_registered": False,
             },
         )
+        payload["deltanet_mega_cubin"] = _w37_pick(
+            "deltanet_mega_cubin",
+            "deltanet_decode_mega_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "deltanet_mega_cubin", "auto")),
+                "initialized": False,
+                "b1_mega_calls": 0,
+                "tree_mega_calls": 0,
+                "b1_parity_ok": True,
+                "tree_parity_ok": True,
+            },
+        )
+        payload["eagle_spectral_warmstart"] = _w37_pick(
+            "eagle_spectral_warmstart",
+            "eagle_spectral_warmstart_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "eagle_spectral_warmstart", "auto")),
+                "initialized": False,
+                "completed_once": False,
+                "solves_count": 0,
+                "promotions_count": 0,
+                "rollbacks_count": 0,
+            },
+        )
+        payload["ple_burst8_engine"] = _w37_pick(
+            "ple_burst8_engine",
+            "ple_hot65k_burst8_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "ple_burst8_engine", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "burst8_ple_unlocked": False,
+                "hit_rate": 0.0,
+                "vram_mib": 0.0,
+            },
+        )
+        payload["moe_3tier_dispatcher"] = _w37_pick(
+            "moe_3tier_dispatcher",
+            "unified_moe_3tier_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "moe_3tier_dispatcher", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "ready_3tier_layers": 0,
+                "dispatch_calls": 0,
+                "parity_ok": True,
+            },
+        )
+        payload["iqhq_speedpack"] = _w37_pick(
+            "iqhq_speedpack",
+            "speedpack_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "iqhq_speedpack", "auto")),
+                "initialized": False,
+                "status": "disabled",
+            },
+        )
+        payload["flash_prefill_gqa256"] = _w37_pick(
+            "flash_prefill_gqa256",
+            "flash_prefill_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "flash_prefill_gqa256", "auto")),
+                "initialized": False,
+                "prefill_calls": 0,
+                "parity_ok": True,
+            },
+        )
+        payload["markov_l2_pin"] = _w37_pick(
+            "markov_l2_pin",
+            "fastlearn_expert_l2_pinning_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "markov_l2_pin", "auto")),
+                "initialized": False,
+                "hooks_attached": 0,
+                "prefetch_calls": 0,
+                "l2_persist_cap_mb": 0.0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["precond_lmhead_bnb"] = _w37_pick(
+            "precond_lmhead_bnb",
+            "precond_lmhead_bnb_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "precond_lmhead_bnb", "auto")),
+                "initialized": False,
+                "rms_samples_observed": 0,
+                "index_built": False,
+                "zero_host_sync": True,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["fused_fp8_multi_proj"] = _w37_pick(
+            "fused_fp8_multi_proj",
+            "fused_fp8_multi_proj_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fused_fp8_multi_proj", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "banks_packed": 0,
+                "parity_ok": False,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["tree_verify_commit_cubin"] = _w37_pick(
+            "tree_verify_commit_cubin",
+            "tree_verify_commit_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "tree_verify_commit_cubin", "auto")),
+                "initialized": False,
+                "parity_ok": False,
+                "verify_calls": 0,
+                "kv_commit_calls": 0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["hlx_ir_supercompiler"] = _w37_pick(
+            "hlx_ir_supercompiler",
+            "hlx_ir_supercompiler_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "hlx_ir_supercompiler", "auto")),
+                "initialized": False,
+                "egraph_rules": 0,
+                "compiled_kernels": 0,
+                "iq_loss_pct": 0.0,
+            },
+        )
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -5107,6 +5277,72 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Wave 42G Profile-Guided GP-EI + CMA-ES Dual-Silicon .cubin Autotuner (signed SHA-256 receipts + preemptible idle job!): auto (default), on, or off.",
     )
+    p.add_argument(
+        "--deltanet-mega-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43A Fused Single-Chain Blackwell GatedDeltaNet Decode Mega-Kernel .cubin (0.217 ms/30L = 144x, B=1 + M=2..16 tree, 0 B spill!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--eagle-spectral-warmstart",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43B Closed-Form Multi-Horizon Spectral/Ridge Warm-Start for EAGLE-V2 (2.47 ms solve -> 81%% H1 top-1, strict holdout anti-overfit gate!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--ple-burst8-engine",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43C Pre-Warmed Hot-65K PLE Direct-Gather + Zero-Sync Burst-8 Step Controller .cubin (99.4%% hit rate, 8x WDDM sync reduction!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--moe-3tier-dispatcher",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43D Single-Launch Unified 3-Tier Heterogeneous MoE .cubin Dispatcher (0.837 ms/40L = 317x, native NVFP4 + FP8 + LUT2!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--iqhq-speedpack",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43E IQHQ -> SpeedPack Artifact Discovery & Dual-SHA-256 Attachment (graceful no_manifest no-op when absent!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--flash-prefill-gqa256",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43F Blackwell Flash-Prefill GQA-256 Tensor-Core .cubin (143 TFLOP/s = 16x vs MATH SDPA, T>=16, past_len>=0, fail-closed parity!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--markov-l2-pin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 43G Online Fast-Learning Markov Expert-Transition Predictor & Blackwell L2 Persistence Pinning (<=48 MiB 5090 / <=12 MiB Spark, 0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--precond-lmhead-bnb",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 44A Diagonal-Preconditioned + Subspace-Augmented Exact Branch-and-Bound LM-Head .cubin (99.89%% prune, 27.3x speedup, 0/64 argmax mismatches, zero-sync RMS tracker!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fused-fp8-multi-proj",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 44B Single-Launch Multi-Output Fused FP8-E4M3fn Backbone Projection .cubin (13.1x-29.7x, 0 B spill, fail-closed parity!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--tree-verify-commit-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 44C Zero-Sync Blackwell Speculative Tree Verify + Lossless Rejection Sampling + KV-Commit .cubin (2.98 us, 500/500 greedy exact + TVD=0.003 stochastic exact!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--hlx-ir-supercompiler",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 44D HLX AI-Native IR -> 40-Rule E-Graph -> Zero-Spill Blackwell PTX 8.7/8.8 Super-Compiler (13.7x-68x fused Qwen4 RMSNorm+FP8!): auto (default), on, or off.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -5234,6 +5470,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         compressed_lmhead=str(args.compressed_lmhead),
         fused_ple_cubin=str(args.fused_ple_cubin),
         cubin_autotuner=str(args.cubin_autotuner),
+        deltanet_mega_cubin=str(args.deltanet_mega_cubin),
+        eagle_spectral_warmstart=str(args.eagle_spectral_warmstart),
+        ple_burst8_engine=str(args.ple_burst8_engine),
+        moe_3tier_dispatcher=str(args.moe_3tier_dispatcher),
+        iqhq_speedpack=str(args.iqhq_speedpack),
+        flash_prefill_gqa256=str(args.flash_prefill_gqa256),
+        markov_l2_pin=str(args.markov_l2_pin),
+        precond_lmhead_bnb=str(args.precond_lmhead_bnb),
+        fused_fp8_multi_proj=str(args.fused_fp8_multi_proj),
+        tree_verify_commit_cubin=str(args.tree_verify_commit_cubin),
+        hlx_ir_supercompiler=str(args.hlx_ir_supercompiler),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

@@ -3011,3 +3011,174 @@ def test_25_wave42_cli_flags_format_help_and_health_telemetry() -> None:
         srv.server_close()
         th.join(timeout=5)
 
+
+def test_wave43_cli_flags_and_health_telemetry() -> None:
+    """Wave 43-WIRE (#244): All 7 Wave 43 CLI flags (`auto|on|off`) and `/health` telemetry blocks."""
+    parser = s5.build_arg_parser()
+    args_def = parser.parse_args([])
+    for attr in (
+        "deltanet_mega_cubin",
+        "eagle_spectral_warmstart",
+        "ple_burst8_engine",
+        "moe_3tier_dispatcher",
+        "iqhq_speedpack",
+        "flash_prefill_gqa256",
+        "markov_l2_pin",
+    ):
+        assert getattr(args_def, attr) == "auto"
+
+    args_set = parser.parse_args(
+        [
+            "--deltanet-mega-cubin", "on",
+            "--eagle-spectral-warmstart", "off",
+            "--ple-burst8-engine", "on",
+            "--moe-3tier-dispatcher", "off",
+            "--iqhq-speedpack", "on",
+            "--flash-prefill-gqa256", "on",
+            "--markov-l2-pin", "off",
+        ]
+    )
+    assert args_set.deltanet_mega_cubin == "on"
+    assert args_set.eagle_spectral_warmstart == "off"
+    assert args_set.ple_burst8_engine == "on"
+    assert args_set.moe_3tier_dispatcher == "off"
+    assert args_set.iqhq_speedpack == "on"
+    assert args_set.flash_prefill_gqa256 == "on"
+    assert args_set.markov_l2_pin == "off"
+
+    class _MockWave43Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "cuda_graph_buckets": [512, 2048, 4096],
+                "deltanet_mega_cubin": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "b1_mega_calls": 30, "tree_mega_calls": 10,
+                    "b1_parity_ok": True, "tree_parity_ok": True,
+                },
+                "eagle_spectral_warmstart": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "completed_once": True, "solves_count": 1, "promotions_count": 1, "rollbacks_count": 0,
+                },
+                "ple_burst8_engine": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "status": "ready", "burst8_ple_unlocked": True, "hit_rate": 0.9939, "vram_mib": 16.0,
+                },
+                "moe_3tier_dispatcher": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "status": "ready", "ready_3tier_layers": 40, "dispatch_calls": 40, "parity_ok": True,
+                },
+                "iqhq_speedpack": {
+                    "enabled": True, "mode": "on", "initialized": True, "status": "no_manifest",
+                },
+                "flash_prefill_gqa256": {
+                    "enabled": True, "mode": "on", "initialized": True, "prefill_calls": 10, "parity_ok": True,
+                },
+                "markov_l2_pin": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "hooks_attached": 40, "prefetch_calls": 39, "l2_persist_cap_mb": 48.0, "iq_loss_pct": 0.0,
+                },
+            }
+
+    rt = _make_stub_runtime(_MockWave43Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["cuda_graph_buckets"] == [512, 2048, 4096]
+        assert health["deltanet_mega_cubin"]["b1_mega_calls"] == 30
+        assert health["eagle_spectral_warmstart"]["promotions_count"] == 1
+        assert health["ple_burst8_engine"]["burst8_ple_unlocked"] is True
+        assert health["moe_3tier_dispatcher"]["ready_3tier_layers"] == 40
+        assert health["iqhq_speedpack"]["status"] == "no_manifest"
+        assert health["flash_prefill_gqa256"]["prefill_calls"] == 10
+        assert health["markov_l2_pin"]["l2_persist_cap_mb"] == pytest.approx(48.0)
+        assert health["markov_l2_pin"]["iq_loss_pct"] == 0.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_wave44_cli_flags_and_health_telemetry() -> None:
+    """Wave 44-WIRE (#265): All 4 Wave 44 CLI flags (`auto|on|off`), `--help` formatting, and `/health` blocks."""
+    parser = s5.build_arg_parser()
+    help_txt = parser.format_help()
+    for fl in (
+        "--precond-lmhead-bnb",
+        "--fused-fp8-multi-proj",
+        "--tree-verify-commit-cubin",
+        "--hlx-ir-supercompiler",
+    ):
+        assert fl in help_txt, f"Missing CLI flag {fl} in --help"
+
+    args_def = parser.parse_args([])
+    for attr in ("precond_lmhead_bnb", "fused_fp8_multi_proj", "tree_verify_commit_cubin", "hlx_ir_supercompiler"):
+        assert getattr(args_def, attr) == "auto"
+
+    args_set = parser.parse_args(
+        [
+            "--precond-lmhead-bnb", "on",
+            "--fused-fp8-multi-proj", "off",
+            "--tree-verify-commit-cubin", "on",
+            "--hlx-ir-supercompiler", "off",
+        ]
+    )
+    assert args_set.precond_lmhead_bnb == "on"
+    assert args_set.fused_fp8_multi_proj == "off"
+    assert args_set.tree_verify_commit_cubin == "on"
+    assert args_set.hlx_ir_supercompiler == "off"
+
+    class _MockWave44Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "precond_lmhead_bnb": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "rms_samples_observed": 128, "index_built": False, "zero_host_sync": True, "iq_loss_pct": 0.0,
+                },
+                "fused_fp8_multi_proj": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "status": "ready", "banks_packed": 40, "parity_ok": True, "iq_loss_pct": 0.0,
+                },
+                "tree_verify_commit_cubin": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "parity_ok": True, "verify_calls": 16, "kv_commit_calls": 16, "iq_loss_pct": 0.0,
+                },
+                "hlx_ir_supercompiler": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "egraph_rules": 40, "compiled_kernels": 5, "iq_loss_pct": 0.0,
+                },
+            }
+
+    rt = _make_stub_runtime(_MockWave44Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["precond_lmhead_bnb"]["rms_samples_observed"] == 128
+        assert health["precond_lmhead_bnb"]["zero_host_sync"] is True
+        assert health["fused_fp8_multi_proj"]["banks_packed"] == 40
+        assert health["fused_fp8_multi_proj"]["parity_ok"] is True
+        assert health["tree_verify_commit_cubin"]["parity_ok"] is True
+        assert health["tree_verify_commit_cubin"]["verify_calls"] == 16
+        assert health["hlx_ir_supercompiler"]["egraph_rules"] == 40
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+

@@ -1720,6 +1720,187 @@ class TestAntiStarvationAndWatermarks(unittest.TestCase):
             self.assertEqual(out_bad.reason, "scheduler_fail_closed_rejected_regression")
             self.assertEqual(state, snap_before)
 
+    def test_wave43b_eagle_spectral_warmstart_idle_job_triggers_at_64_and_stops_after_promotion(self) -> None:
+        """Wave 43B (#244): Spectral ridge warmstart job waits until >=64 samples, promotes once, and stops cleanly."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from qwen_learning.idle_gpu_self_distill_scheduler import (
+            ARTIFACT_EAGLE_SPECTRAL_WARMSTART,
+            build_eagle_spectral_warmstart_job,
+        )
+
+        root = Path(tempfile.mkdtemp(prefix="helix_w43b_"))
+        self.addCleanup(shutil.rmtree, root, True)
+        drafter = SimpleNamespace(ready_for_draft=False)
+        distiller = SimpleNamespace(
+            drafter=drafter,
+            train_buffer=list(range(32)),
+            val_buffer=list(range(8)),
+        )
+        calls: list[int] = []
+
+        class _MockWarmstarter:
+            def __init__(self) -> None:
+                self.solves_count = 0
+                self.promotions_count = 0
+                self.should_promote = False
+
+            def warmstart_from_distiller(self, dist: Any, *, booster: Any = None, temp_c: float | None = None) -> Any:
+                self.solves_count += 1
+                calls.append(len(dist.train_buffer))
+                if self.should_promote:
+                    self.promotions_count += 1
+                    dist.drafter.ready_for_draft = True
+                    return SimpleNamespace(
+                        promoted=True,
+                        rolled_back=False,
+                        val_before_top1=0.02,
+                        val_after_top1=0.8125,
+                        reason="spectral_warmstart_promoted",
+                    )
+                return SimpleNamespace(
+                    promoted=False,
+                    rolled_back=True,
+                    val_before_top1=0.02,
+                    val_after_top1=0.01,
+                    reason="anti_overfit_noise_rejected",
+                )
+
+        ws = _MockWarmstarter()
+        job = build_eagle_spectral_warmstart_job(ws, distiller, min_samples=64, min_cooldown_seconds=0.0)
+        clock = _FakeClock(2000.0)
+        sched = IdleGPUSelfDistillScheduler(
+            state_dir=root,
+            silicon_profile="rtx5090",
+            min_idle_seconds=1.0,
+            clock=clock,
+        )
+        sched.register_job(job)
+        clock.advance(2.0)
+
+        # 1) Below 64 samples -> NOT ready!
+        self.assertIsNone(sched.run_once())
+        self.assertEqual(len(calls), 0)
+
+        # 2) At 64 samples with holdout noise rejection -> rolls back cleanly, stays unpromoted
+        distiller.train_buffer = list(range(64))
+        out_rej = sched.run_once()
+        self.assertIsNotNone(out_rej)
+        assert out_rej is not None
+        self.assertFalse(out_rej.promoted)
+        self.assertTrue(out_rej.rolled_back)
+        self.assertEqual(calls, [64])
+
+        # 3) More data arrives (80 samples) & holdout improves -> promotes ONCE & unlocks drafter!
+        distiller.train_buffer = list(range(80))
+        ws.should_promote = True
+        clock.advance(2.0)
+        out_ok = sched.run_once()
+        self.assertIsNotNone(out_ok)
+        assert out_ok is not None
+        self.assertTrue(out_ok.promoted)
+        self.assertEqual(out_ok.job_name, ARTIFACT_EAGLE_SPECTRAL_WARMSTART)
+        self.assertAlmostEqual(float(out_ok.candidate_metric or 0.0), 0.8125, places=4)
+        self.assertTrue(drafter.ready_for_draft)
+
+        # 4) Between milestones (80 -> 128 < 256), job stays idle; at 256 & 512 it refreshes once per milestone!
+        distiller.train_buffer = list(range(128))
+        clock.advance(2.0)
+        self.assertIsNone(sched.run_once())
+        self.assertEqual(len(calls), 2)
+
+    def test_wave43b_eagle_spectral_warmstart_periodic_milestones_64_256_512(self) -> None:
+        """Wave 43B (#265): Spectral ridge refresh fires at milestones {64, 256, 512} and stops after last milestone."""
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from qwen_learning.idle_gpu_self_distill_scheduler import (
+            ARTIFACT_EAGLE_SPECTRAL_WARMSTART,
+            build_eagle_spectral_warmstart_job,
+        )
+
+        root = Path(tempfile.mkdtemp(prefix="helix_w43b_ms_"))
+        self.addCleanup(shutil.rmtree, root, True)
+        drafter = SimpleNamespace(ready_for_draft=False)
+        distiller = SimpleNamespace(
+            drafter=drafter,
+            train_buffer=list(range(64)),
+            val_buffer=list(range(16)),
+        )
+        solve_events: list[tuple[int, bool]] = []
+
+        class _MockMilestoneWS:
+            def __init__(self) -> None:
+                self.solves_count = 0
+                self.promotions_count = 0
+
+            def warmstart_from_distiller(self, dist: Any, *, booster: Any = None, temp_c: float | None = None) -> Any:
+                self.solves_count += 1
+                self.promotions_count += 1
+                dist.drafter.ready_for_draft = True
+                top1 = min(0.85, 0.35 + 0.15 * self.solves_count)
+                return SimpleNamespace(
+                    promoted=True,
+                    rolled_back=False,
+                    val_before_top1=top1 - 0.15,
+                    val_after_top1=top1,
+                    reason="spectral_milestone_refresh",
+                )
+
+        ws = _MockMilestoneWS()
+        job = build_eagle_spectral_warmstart_job(
+            ws,
+            distiller,
+            min_samples=64,
+            milestones=(64, 256, 512),
+            on_solve_fn=lambda n, p, _t: solve_events.append((n, p)),
+            min_cooldown_seconds=0.0,
+        )
+        clock = _FakeClock(3000.0)
+        sched = IdleGPUSelfDistillScheduler(
+            state_dir=root,
+            silicon_profile="rtx5090",
+            min_idle_seconds=1.0,
+            clock=clock,
+        )
+        sched.register_job(job)
+        clock.advance(2.0)
+
+        # Milestone 64 triggers!
+        out_64 = sched.run_once()
+        self.assertIsNotNone(out_64)
+        assert out_64 is not None and out_64.promoted and out_64.job_name == ARTIFACT_EAGLE_SPECTRAL_WARMSTART
+        self.assertEqual(solve_events, [(64, True)])
+
+        # Between 64 and 256 (e.g. 180) -> skips cleanly!
+        distiller.train_buffer = list(range(180))
+        clock.advance(2.0)
+        self.assertIsNone(sched.run_once())
+
+        # Milestone 256 triggers refresh even though drafter.ready_for_draft is already True!
+        distiller.train_buffer = list(range(256))
+        clock.advance(2.0)
+        out_256 = sched.run_once()
+        self.assertIsNotNone(out_256)
+        assert out_256 is not None and out_256.promoted
+        self.assertEqual(solve_events, [(64, True), (256, True)])
+
+        # Milestone 512 triggers refresh, then 1024 stops cleanly (no milestones > 512)!
+        distiller.train_buffer = list(range(512))
+        clock.advance(2.0)
+        out_512 = sched.run_once()
+        self.assertIsNotNone(out_512)
+        assert out_512 is not None and out_512.promoted
+        self.assertEqual(solve_events, [(64, True), (256, True), (512, True)])
+
+        distiller.train_buffer = list(range(1024))
+        clock.advance(2.0)
+        self.assertIsNone(sched.run_once())
+        self.assertEqual(ws.solves_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

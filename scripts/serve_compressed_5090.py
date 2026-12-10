@@ -1572,13 +1572,13 @@ class CompressedModelRuntime:
         self.device = resolve_server_device(str(device)) if not isinstance(device, torch.device) else device
         self.force_torch = self.device.type != "cuda"
         # Hard Windows WDDM VRAM cap: mathematically prevents PyTorch from ever reserving
-        # >88% (~28.7 GiB on 32.6 GiB RTX 5090) and silently paging into Windows shared RAM
-        # (which previously hit 45.6 GiB reserved -> nvlddmkm.sys 0x000000d1 BSOD!).
+        # >92% (~29.27 GiB on 31.82 GiB RTX 5090, leaving 2.55 GiB safety buffer below physical GDDR7)
+        # so WDDM can never silently page 45+ GiB into shared RAM (`nvlddmkm.sys` 0x000000d1 BSOD!).
         if self.device.type == "cuda" and torch.cuda.is_available():
             cap_frac = (
                 float(vram_cap_fraction)
                 if vram_cap_fraction is not None
-                else (0.88 if os.name == "nt" else 0.0)
+                else (0.92 if os.name == "nt" else 0.0)
             )
             if 0.10 <= cap_frac <= 0.98:
                 try:
@@ -4815,40 +4815,61 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         })
         final_res: GenerationResult | None = None
         tool_filter = ToolCallStreamFilter() if parse_tools else None
-        with rt.acquire_foreground_lease("http_chat_sse"):
-            for ev in rt.stream_generate_chat(
-                messages,
-                max_tokens=params["max_tokens"],
-                temperature=params["temperature"],
-                top_p=params["top_p"],
-                top_k=params["top_k"],
-                stop=params["stop"],
-                seed=params["seed"],
-                reasoning_effort=reasoning_effort,
-                enable_thinking=enable_thinking,
-                repetition_penalty=params["repetition_penalty"],
-                **chat_tool_kw,
-            ):
-                if ev["type"] == "reasoning_delta" and ev.get("text"):
-                    self._write_sse({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
-                    })
-                elif ev["type"] == "delta" and ev.get("text"):
-                    vis_txt = tool_filter.feed(str(ev["text"])) if tool_filter is not None else str(ev["text"])
-                    if vis_txt:
+        stream_error: str | None = None
+        try:
+            with rt.acquire_foreground_lease("http_chat_sse"):
+                for ev in rt.stream_generate_chat(
+                    messages,
+                    max_tokens=params["max_tokens"],
+                    temperature=params["temperature"],
+                    top_p=params["top_p"],
+                    top_k=params["top_k"],
+                    stop=params["stop"],
+                    seed=params["seed"],
+                    reasoning_effort=reasoning_effort,
+                    enable_thinking=enable_thinking,
+                    repetition_penalty=params["repetition_penalty"],
+                    **chat_tool_kw,
+                ):
+                    if ev["type"] == "reasoning_delta" and ev.get("text"):
                         self._write_sse({
                             "id": req_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_name,
-                            "choices": [{"index": 0, "delta": {"content": vis_txt}, "finish_reason": None}],
+                            "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
                         })
-                elif ev["type"] == "done":
-                    final_res = ev["result"]
+                    elif ev["type"] == "delta" and ev.get("text"):
+                        vis_txt = tool_filter.feed(str(ev["text"])) if tool_filter is not None else str(ev["text"])
+                        if vis_txt:
+                            self._write_sse({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": {"content": vis_txt}, "finish_reason": None}],
+                            })
+                    elif ev["type"] == "done":
+                        final_res = ev["result"]
+        except Exception as exc:
+            stream_error = f"{type(exc).__name__}: {exc}"
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            try:
+                self._write_sse({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"content": f"\n\n[HELIX runtime error: {stream_error}]"}, "finish_reason": "stop"}],
+                })
+                self._write_sse_done()
+            except Exception:
+                pass
+            return
 
         stream_tool_calls: list[dict[str, Any]] = []
         if tool_filter is not None:

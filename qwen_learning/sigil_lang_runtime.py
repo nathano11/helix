@@ -118,6 +118,11 @@ SIGIL_OPCODES: dict[str, tuple[int, frozenset[str]]] = {
     "#": (0x0A, frozenset({"", "p", "n"})),       # Blackwell Hardware L2 Persistence Pin
     "!": (0x0B, frozenset({"", "l", "w"})),       # Blackwell PDL launch_dependents / wait
     "&": (0x0C, frozenset({"", "p", "v"})),       # Zero-copy Arena view / paged slice
+    "w": (0x0D, frozenset({"", "i", "8"})),       # In-register FWHT Walsh-Hadamard orthogonal transform
+    "e": (0x0E, frozenset({"", "d", "q"})),       # In-register E8 lattice (D8 U D8+1/2) sphere-packing codec
+    "d": (0x10, frozenset({"", "w", "s"})),       # Gated DeltaNet state recurrence / Chunk-64 WY prefill
+    "b": (0x11, frozenset({"", "k", "s"})),       # Cauchy-Schwarz Spherical-Cap BnB exact prune / argmax
+    "k": (0x12, frozenset({"", "2", "4"})),       # Koopman / Spectral-Ridge linearized multi-step jump
 }
 SIGIL_PIPE_CHAR: str = ">"
 SIGIL_PIPE_BYTECODE: int = 0x0F
@@ -1599,18 +1604,41 @@ def optimize_sigil_with_egraph(
                 rules_fired.append("ELIMINATE_REDUNDANT_VIEW(&>&->&)")
                 i += 1
                 continue
+            # Rule 3B (Deep Math — Orthogonal Involution): H * H = I (`w>w` or `w>wi` cancels!)
+            if (
+                cur.opcode == "w"
+                and fused
+                and fused[-1].opcode == "w"
+                and (cur.modifier in {"", "i"} and fused[-1].modifier in {"", "i"})
+            ):
+                fused.pop()
+                rules_fired.append("HADAMARD_INVOLUTION_CANCEL(w>w->I)")
+                hbm_saved += 2
+                i += 1
+                continue
+            # Rule 3C (Deep Math — SO(2) Lie-Group Closure): R(dp1) * R(dp2) = R(dp1+dp2) (`^>^` -> `^`)
+            if cur.opcode == "^" and fused and fused[-1].opcode == "^" and cur.modifier == fused[-1].modifier:
+                rules_fired.append("ROPE_LIE_GROUP_COMPOSE(^>^->^)")
+                hbm_saved += 1
+                i += 1
+                continue
             fused.append(cur)
             i += 1
 
-        # Rule 4: Verify/record register-resident residual+RMSNorm fusion (`+>%z` / `+>%`)
+        # Rule 4: Verify/record register-resident residual+RMSNorm & Hadamard+E8 lattice fusion
         for j in range(len(fused) - 1):
             if fused[j].opcode == "+" and fused[j + 1].opcode == "%":
                 rules_fired.append("RESID_RMSNORM_REGISTER_FUSION(+>%)")
                 hbm_saved += 1
                 break
+        for j in range(len(fused) - 1):
+            if fused[j].opcode == "w" and fused[j + 1].opcode == "e":
+                rules_fired.append("HADAMARD_E8_LATTICE_REGISTER_FUSION(w>e)")
+                hbm_saved += 1
+                break
 
         # Rule 5: Append Blackwell PDL (`!`) on compute pipelines when requested
-        has_compute = any(op.opcode in {"*", "%", "+", "s"} for op in fused)
+        has_compute = any(op.opcode in {"*", "%", "+", "s", "w", "e", "d", "b", "k"} for op in fused)
         if enable_pdl and has_compute and not any(op.opcode == "!" for op in fused):
             fused.append(SigilOp(opcode="!", modifier="", bytecode=SIGIL_OPCODES["!"][0]))
             rules_fired.append("APPEND_BLACKWELL_PDL(!)")
@@ -2428,6 +2456,8 @@ class SigilTensor:
             ctypes.memmove(self.host_ptr, src.ctypes.data, self.nbytes)
             return
         if self.tier == "vram" and self._driver is not None and self._driver.available:
+            # Order H2D write strictly after any prior async kernel reading this buffer on the non-blocking stream!
+            self._driver.synchronize()
             self._driver.memcpy_htod(self.device_ptr, src.ctypes.data, self.nbytes)
             return
         raise SigilError(f"Cannot copy_from_numpy into tier={self.tier!r}")

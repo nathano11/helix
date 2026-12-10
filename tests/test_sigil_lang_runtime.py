@@ -96,10 +96,10 @@ def test_parse_all_1char_opcodes_and_canonical_chains() -> None:
     assert k0.has_pdl is True
     assert k0.load_cache_hint == "ca"
 
-    # Exercise all 12 primary opcodes + pipe `>`
+    # Exercise all 17 primary opcodes (12 core + 5 deep-math w/e/d/b/k) + pipe `>`
     full_src = """
     // Full SIGIL opcode coverage test
-    a0: w,x -> @s>$a>~4>*m>+4>%r>^i>s*>?8>#p>!w>&
+    a0: w,x -> @s>$a>~4>*m>+4>%r>^i>s*>?8>#p>!w>&>w>e>d>b>k
     """
     p_full = parse_sigil(full_src)
     ka = p_full.get("a0")

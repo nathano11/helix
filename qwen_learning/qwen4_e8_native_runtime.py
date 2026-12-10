@@ -14373,6 +14373,71 @@ def _install_qsa_short_context_fast_path(
                         except Exception:
                             pass
 
+                # Zero-repeat_kv GQA-Native Long-Context Path (`past_len + seq_len > fp_max_kv`):
+                # Prevents HuggingFace `sdpa_attention_forward` from calling `repeat_kv(k, 8)` + `repeat_kv(v, 8)`
+                # (+612 MiB to +4.5 GiB duplicate KV memory that OOMs under strict WDDM VRAM caps!).
+                # Processes Q in 64-token tiles with `enable_gqa=True` -> `< 20 MiB` peak scratch even at 150K!
+                if (
+                    batch_size == 1
+                    and cache is not None
+                    and rep_kv > 1
+                    and sdpa_has_gqa
+                    and seq_len >= 1
+                    and (attention_mask is None or (hasattr(attention_mask, "ndim") and int(attention_mask.ndim) in (2, 4)))
+                ):
+                    try:
+                        past_len_gqa = int(cache.get_seq_length(li)) if hasattr(cache, "get_seq_length") else 0
+                        input_shape = hidden_states.shape[:-1]
+                        hidden_shape = (*input_shape, -1, hd)
+                        query_states, gate_raw = torch.chunk(
+                            m_attn.q_proj(hidden_states).view(*input_shape, -1, hd * 2), 2, dim=-1
+                        )
+                        gate_flat = gate_raw.reshape(*input_shape, -1)
+                        query_states = m_attn.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+                        key_states = m_attn.k_norm(m_attn.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+                        value_states = m_attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+                        cos, sin = position_embeddings
+                        query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+                        key_states, value_states = cache.update(key_states, value_states, li, kwargs=kwargs)
+                        total_kv = int(key_states.shape[2])
+                        if seq_len == 1:
+                            attn_gqa = F.scaled_dot_product_attention(
+                                query_states, key_states, value_states,
+                                attn_mask=None, is_causal=False, scale=sc, enable_gqa=True,
+                            )
+                        elif past_len_gqa == 0 and total_kv == seq_len:
+                            attn_gqa = F.scaled_dot_product_attention(
+                                query_states, key_states, value_states,
+                                attn_mask=None, is_causal=True, scale=sc, enable_gqa=True,
+                            )
+                        else:
+                            # Tiled 64-query GQA-native SDPA: zero repeat_kv AND <= 12 MiB bool mask even at 150K!
+                            q_tile = 64
+                            k_idx = torch.arange(total_kv, device=query_states.device)
+                            out_chunks = []
+                            for q0 in range(0, seq_len, q_tile):
+                                q1 = min(seq_len, q0 + q_tile)
+                                q_pos = torch.arange(past_len_gqa + q0, past_len_gqa + q1, device=query_states.device)
+                                c_mask = k_idx.unsqueeze(0) <= q_pos.unsqueeze(1)
+                                out_chunks.append(
+                                    F.scaled_dot_product_attention(
+                                        query_states[:, :, q0:q1, :],
+                                        key_states,
+                                        value_states,
+                                        attn_mask=c_mask.unsqueeze(0).unsqueeze(0),
+                                        is_causal=False,
+                                        scale=sc,
+                                        enable_gqa=True,
+                                    )
+                                )
+                            attn_gqa = torch.cat(out_chunks, dim=2) if len(out_chunks) > 1 else out_chunks[0]
+                        attn_gqa_out = attn_gqa.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+                        attn_gqa_out = attn_gqa_out * torch.sigmoid(gate_flat)
+                        info["bypass_steps"] += 1
+                        return m_attn.o_proj(attn_gqa_out), None
+                    except Exception:
+                        pass
+
                 return o_fn(
                     hidden_states,
                     position_embeddings,

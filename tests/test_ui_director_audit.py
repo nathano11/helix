@@ -185,8 +185,8 @@ def test_user_ui_polish_permanent_top_bar_model_pill_composer_toggles_and_slash_
     assert 'id="commandBtn"' not in html_part
     assert "commandBtn" not in js_part
 
-    # 2. Clean minimalist split composer: Config -> Mic -> Attach in .actions (ZERO count badges!);
-    #    all mode toggles + Library selector inside #configMenu; pure Attachments inside #composeMenu
+    # 2. Clean minimalist split composer (#330): Config -> Mic -> Attach in .actions (ZERO count badges!);
+    #    #configMenu has ONLY Think, Tools, Web; ONE unified #composeMenu holds Attachments + Context Library
     m_act = re.search(r'<div class="actions">(.*?)</div>', html_part, re.S)
     assert m_act is not None
     actions_html = m_act.group(1)
@@ -199,17 +199,19 @@ def test_user_ui_polish_permanent_top_bar_model_pill_composer_toggles_and_slash_
         actions_html,
         re.S,
     ), ".actions must order #configMenuBtn -> #mic -> #plusBtn with crisp icons and zero count badges"
-    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="lib-books-popup"', html_part, re.S)
+    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="attach-panel"', html_part, re.S)
     assert m_cfg is not None
     cfg_html = m_cfg.group(1)
-    for btn_id, label in (("thinkMenuBtn", "Think"), ("toolsMenuBtn", "Tools"), ("webMenuBtn", "Web"), ("researchQuickBtn", "Research notebook")):
+    cfg_btn_ids = re.findall(r'<button[^>]*id="([^"]+)"', cfg_html)
+    assert cfg_btn_ids == ["thinkMenuBtn", "toolsMenuBtn", "webMenuBtn"], f"#configMenu must contain ONLY Think/Tools/Web, got {cfg_btn_ids}"
+    for btn_id, label in (("thinkMenuBtn", "Think"), ("toolsMenuBtn", "Tools"), ("webMenuBtn", "Web")):
         m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', cfg_html, re.S)
         assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0), f"#{btn_id} must live inside #configMenu"
-    m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
+    m_cm = re.search(r'<div class="attach-panel" id="composeMenu"[^>]*>(.*?)</div>\s*<nav class="menu" id="commands"', html_part, re.S)
     assert m_cm is not None
     cm_html = m_cm.group(1)
-    for forbidden_toggle in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "mic"):
-        assert f'id="{forbidden_toggle}"' not in cm_html, f"#{forbidden_toggle} must NOT live inside attachments #composeMenu"
+    for forbidden_toggle in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "mic", "libDdManageBtn"):
+        assert f'id="{forbidden_toggle}"' not in cm_html, f"#{forbidden_toggle} must NOT live inside unified #composeMenu"
 
     # 3. Expanded slash-command catalog (>= 40 wired commands) with first-class generation commands & zero purged clutter commands
     ui_cmds = set(re.findall(r"\['(/[a-z0-9_-]+)'", js_part))
@@ -251,23 +253,24 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     assert 'id="sideTab"' in html_part
     assert "if ($('sideTab'))" in js_part
 
-    # 2. Split composer menus: #configMenuBtn -> #configMenu (toggles + Library + Workspace),
-    #    #mic in the middle, #plusBtn -> #composeMenu (pure Attachments only)
-    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="lib-books-popup"', html_part, re.S)
+    # 2. Split composer menus (#330): #configMenuBtn -> #configMenu (strictly Think/Tools/Web ONLY),
+    #    #mic in the middle, #plusBtn -> ONE unified #composeMenu (Attach files & media + Context Library sections & books)
+    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="attach-panel"', html_part, re.S)
     assert m_cfg is not None
     cfg_html = m_cfg.group(1)
-    for item_id in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "libDropdownList", "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn", "newWinQuickBtn", "projectQuickBtn"):
-        assert f'id="{item_id}"' in cfg_html, f"Missing #{item_id} inside #configMenu"
-    m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
+    assert re.findall(r'<button[^>]*id="([^"]+)"', cfg_html) == ["thinkMenuBtn", "toolsMenuBtn", "webMenuBtn"]
+    for forbidden_in_cfg in ("researchQuickBtn", "libDropdownList", "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn", "newWinQuickBtn", "projectQuickBtn"):
+        assert f'id="{forbidden_in_cfg}"' not in cfg_html, f"#{forbidden_in_cfg} must NOT clutter #configMenu"
+    m_cm = re.search(r'<div class="attach-panel" id="composeMenu"[^>]*>(.*?)</div>\s*<nav class="menu" id="commands"', html_part, re.S)
     assert m_cm is not None
     cm_html = m_cm.group(1)
     assert 'id="configMenuBtn"' in html_part and 'id="plusBtn"' in html_part and 'id="plusModesBadge"' not in html_part
     assert 'id="mic"' not in cm_html and 'id="mic"' not in cfg_html, "#mic must live in .actions between #configMenuBtn and #plusBtn"
-    for item_id in ("attach", "libMenuBtn"):
-        assert f'id="{item_id}"' in cm_html, f"Missing #{item_id} inside #composeMenu"
-    for non_attach in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
-        assert f'id="{non_attach}"' not in cm_html, f"#{non_attach} belongs in #configMenu, not #composeMenu"
-    assert "wirePopup('composeMenu','plusBtn')" in js_part
+    for item_id in ("attach", "attachCloseBtn", "libDdNewSecBtn", "libDdUploadBtn", "libFolderBtn", "libClearBtn", "libDdSummary", "libDropdownList"):
+        assert f'id="{item_id}"' in cm_html, f"Missing #{item_id} inside unified #composeMenu"
+    for non_attach in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "libDdManageBtn", "libMenuBtn"):
+        assert f'id="{non_attach}"' not in cm_html, f"#{non_attach} must not appear in unified #composeMenu"
+    assert "function toggleAttachPanel(" in js_part
     assert "function toggleConfigMenu(" in js_part
 
     # 3. Curated Aesthetic Themes (matching HELIX colors) + Primary/Secondary Accent Wheel + Background Dots toggle + Typography
@@ -419,13 +422,16 @@ assert.equal(els.ctxText.textContent, '~1,420 / 10,000,000,000');
 
 
 
-    # 2. Unlimited multi-file & folder Context Library panel + reasoning drawer
+    # 2. Unified Attachments + Context Library panel (ZERO duplicate drawer) + reasoning drawer
     for dom_id in (
-        "contextLibraryPanel", "libSummary", "libFilesBtn", "libFolderBtn", "libClearBtn",
-        "libCloseBtn", "libFilesInput", "libFolderInput", "libDropzone", "libProgress",
-        "libFilter", "libList", "configMenuBtn", "configMenu", "libMenuBtn", "libMenuTag",
+        "composeMenu", "attach", "attachCloseBtn", "libFolderBtn", "libClearBtn",
+        "libFilesInput", "libFolderInput", "libProgress",
+        "libDdNewSecBtn", "libDdUploadBtn", "libDdSummary", "libDropdownList",
+        "configMenuBtn", "configMenu",
     ):
-        assert f'id="{dom_id}"' in html_part, f"Missing Context Library element #{dom_id}"
+        assert f'id="{dom_id}"' in html_part, f"Missing unified Attach/Library element #{dom_id}"
+    for retired_drawer_id in ("contextLibraryPanel", "libDdManageBtn", "libBooksPopup", "libMenuBtn"):
+        assert f'id="{retired_drawer_id}"' not in html_part, f"Retired duplicate drawer element #{retired_drawer_id} must stay removed"
     assert "webkitdirectory" in html_part and 'id="libFilesInput" hidden multiple' in html_part
     for tok in (
         "function uploadContextLibraryFiles(", "function deleteContextLibraryFile(",
@@ -498,25 +504,22 @@ def test_sections_books_included_popup_unlimited_all_format_uploads_and_zero_sta
     assert "innerHTML" not in txt
     html_part, js_part = txt.split("<script>", 1)
 
-    # 1. Library Sections selector inside #configMenu + hover ⋮ Included Books popup
+    # 1. Unified Library Sections + inline ⋮ books drawer inside #composeMenu (no separate drawer or floating popup)
     for dom_id in (
-        "configMenuBtn", "configMenu", "libDropdownList", "libDdSummary",
-        "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn",
-        "libBooksPopup", "libPopTitle", "libPopStats", "libPopRenameBtn", "libPopDeleteSecBtn",
-        "libPopCloseBtn", "libPopAllBtn", "libPopNoneBtn", "libPopAddFilesBtn",
-        "libPopAddFolderBtn", "libPopFilter", "libPopProgress", "libPopList",
-        "libSectionsBar", "libNewSectionBtn",
+        "plusBtn", "composeMenu", "attach", "attachCloseBtn",
+        "libDropdownList", "libDdSummary", "libDdNewSecBtn", "libDdUploadBtn",
+        "libFolderBtn", "libClearBtn", "libProgress",
     ):
-        assert f'id="{dom_id}"' in html_part, f"Missing Library Sections/Popup element #{dom_id}"
+        assert f'id="{dom_id}"' in html_part, f"Missing unified Library element #{dom_id}"
     assert '<symbol id="i-more"' in html_part and "icon('more')" in js_part
-    assert ".lib-sec-more" in html_part and ".lib-books-popup" in html_part
+    assert ".lib-sec-more" in html_part and ".lib-sec-drawer" in html_part
     for tok in (
-        "/api/context-library/manage", "function toggleConfigMenu(", "function openLibraryBooksPopup(",
-        "function closeLibraryBooksPopup(", "function renderLibraryDropdown(", "function renderLibraryBooksPopup(",
+        "/api/context-library/manage", "function toggleAttachPanel(", "function toggleSectionBooks(",
+        "function closeLibraryBooksPopup(", "function renderLibraryDropdown(", "function renderSectionBooksDrawer(",
         "function selectLibrarySelection(", "function createLibrarySection(", "function renameLibrarySection(",
         "function deleteLibrarySection(", "function toggleLibraryBook(", "function setLibrarySectionBooks(",
     ):
-        assert tok in js_part, f"Missing Library Sections/Popup JS token: {tok}"
+        assert tok in js_part, f"Missing unified Library JS token: {tok}"
 
     # 2. Unlimited multi-format file uploads: EXACT SAME broad set of 69+ file types in BOTH #files and #libFilesInput
     m_chat_files = re.search(r'<input[^>]*id="files"[^>]*>', html_part)
@@ -570,12 +573,11 @@ assert.equal(decodeTextBuffer(Buffer.from([0x00,0x01,0x02,0x03])), null);
         assert f'id="{dom_id}"' in html_part, f"Missing live Settings banner element #{dom_id}"
     assert ".color-targets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))" in html_part
 
-    # 4. Section drawer "New Section" button looks clearly enabled (solid border, crisp ink — NO dashed/muted styling)
-    m_new_sec_css = re.search(r"#libNewSectionBtn\{[^}]+\}", html_part)
+    # 4. Unified Library panel "New Section" button looks clearly enabled (solid border, crisp ink — NO dashed/muted styling)
+    m_new_sec_css = re.search(r"#libDdNewSecBtn\{[^}]+\}", html_part)
     assert m_new_sec_css is not None
     assert "dashed" not in m_new_sec_css.group(0) and "dotted" not in m_new_sec_css.group(0)
     assert "color:var(--ink)" in m_new_sec_css.group(0) and "border:1px solid" in m_new_sec_css.group(0)
-    assert "#libDdNewSecBtn{" in html_part and "color:var(--ink)" in html_part.split("#libDdNewSecBtn{", 1)[1].split("}", 1)[0]
 
     # 5. Clicking ANY tab/window always focuses & brings it to front (zero stuck tabs!)
     assert "#panel-chat.main-win.max{background:var(--bg)" in html_part
@@ -642,13 +644,18 @@ def test_mobile_native_login_modal_and_mobile_ui_overhaul() -> None:
     assert "#projectSelect{height:32px;min-height:32px;line-height:30px;font-size:16px;max-width:126px}" in html_part
     assert "#send,#stop{position:sticky;" not in html_part, "#send/#stop must not use position:sticky and occlude .actions buttons on 390px"
     assert "#paletteBtn,#status,#topWinStrip{display:none!important}" in html_part
-    for obsolete_id in ("thinkBtn", "toolsBtn", "webBtn", "modePills", "recStopBtn", "mobileModesBtn", "mobileModesBadge", "mobileModesMenu", "thinkMobBtn", "toolsMobBtn", "webMobBtn", "plusModesBadge", "libBtn", "libBtnLabel", "libCountBadge", "libDropdown"):
-        assert f'id="{obsolete_id}"' not in html_part, f"Obsolete composer clutter #{obsolete_id} must be removed"
+    for obsolete_id in (
+        "thinkBtn", "toolsBtn", "webBtn", "modePills", "recStopBtn", "mobileModesBtn",
+        "mobileModesBadge", "mobileModesMenu", "thinkMobBtn", "toolsMobBtn", "webMobBtn",
+        "plusModesBadge", "libBtn", "libBtnLabel", "libCountBadge", "libDropdown",
+        "researchQuickBtn", "useResearch", "contextLibraryPanel", "libDdManageBtn", "libBooksPopup",
+        "newWinQuickBtn", "projectQuickBtn", "projectMenuTag", "libMenuBtn", "libMenuTag",
+    ):
+        assert f'id="{obsolete_id}"' not in html_part, f"Obsolete/duplicate UI clutter #{obsolete_id} must be removed"
     assert "#configMenuBtn,#mic,#plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}" in html_part
     for menu_toggle in ('id="thinkMenuBtn" class="toggle" aria-pressed="true"',
                         'id="toolsMenuBtn" class="toggle" aria-pressed="true"',
-                        'id="webMenuBtn" class="toggle" aria-pressed="true"',
-                        'id="researchQuickBtn" class="toggle" aria-pressed="false"'):
+                        'id="webMenuBtn" class="toggle" aria-pressed="true"'):
         assert menu_toggle in html_part
 
     # 4. #scrim sits cleanly beside #sidebar (never occluded!) & drawer/inert sync on openPanel/resize
@@ -781,7 +788,7 @@ assert.ok(Number.isNaN(evalMathExpr('window.alert(1)', 0)));
     ):
         assert tok in js_part, f"Missing forensic audit #75 JS fix: {tok}"
     assert "#sideTab{position:absolute;left:286px;top:50%;z-index:20;" in html_part
-    assert "left:clamp(6px,342px,calc(100% - 396px))" in html_part
+    assert ".attach-panel{position:absolute;left:8px;bottom:calc(100% + 6px);z-index:38;" in html_part
     assert "env(safe-area-inset-top)" in html_part
     assert ".os-3d-bar select,.os-audio-bar select,.os-plot-bar select{font-size:16px}" in html_part
     assert ".os-files-body>*{min-width:0;max-width:100%}" in html_part
@@ -808,9 +815,9 @@ def test_swiss_grid_mobile_touch_and_user_editable_context_window() -> None:
     assert ".turn-foot .acts{display:flex;flex-wrap:nowrap;align-items:center;gap:4px;margin-left:auto;max-width:100%;overflow-x:auto;scrollbar-width:none;opacity:1}" in html_part
     assert ".code-head{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-height:36px;" in html_part
     assert "#telemetry{display:flex;flex-wrap:nowrap;align-items:center;gap:16px;min-height:22px;margin-top:6px;padding:0 2px;white-space:nowrap;overflow:hidden;" in html_part
-    assert "#contextLibraryPanel .lib-head-top{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;min-width:0;overflow:hidden}" in html_part
-    assert "#contextLibraryPanel .lib-acts{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none;min-width:0}" in html_part
-    assert "#libSectionsBar{display:flex;flex-wrap:nowrap;align-items:center;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;min-width:0}" in html_part
+    assert ".att-head{display:flex;align-items:center;gap:7px;" in html_part
+    assert ".att-lib-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;" in html_part
+    assert "Model &amp; Context" in html_part and "helix-research" not in txt
 
     # 2. @media(pointer:coarse) uses invisible ::after touch hit-area expansion instead of exploding compact toolbar boxes
     coarse_css = html_part.split("@media(pointer:coarse){", 1)[1].split("</style>", 1)[0]
@@ -1013,59 +1020,60 @@ def test_context_window_busy_lock_token_persistence_library_preservation_and_com
             "  };",
             "}",
             "const els = {",
-            "  ctxText: makeEl(), ctxFill: makeEl(), ctxCell: makeEl(),",
-            "  configMenuBtn: makeEl(), plusBtn: makeEl(), projectMenuTag: makeEl(),",
-            "  thinkMenuBtn: makeEl(), toolsMenuBtn: makeEl(), webMenuBtn: makeEl(), researchQuickBtn: makeEl(),",
-            "  libMenuTag: makeEl(),",
+            "  ctxText: makeEl(), ctxFill: makeEl(), ctxCell: makeEl(), speedText: makeEl(),",
+            "  configMenuBtn: makeEl(), plusBtn: makeEl(), libClearBtn: makeEl(),",
+            "  thinkMenuBtn: makeEl(), toolsMenuBtn: makeEl(), webMenuBtn: makeEl(),",
             "};",
             "const $ = id => els[id] || null;",
             "const CTX_BUSY_TIP = 'Finish or stop generation before changing context window';",
             "const features = { thinking: true, tools: true, web_search: true };",
-            "const prefs = { thinking: '', tools: '', webSearch: '', research: '' };",
+            "const prefs = { thinking: '', tools: '', webSearch: '' };",
             "const wantsThinking = () => prefs.thinking !== 'false';",
             "const wantsTools = () => prefs.tools !== 'false';",
             "const wantsWeb = () => prefs.webSearch !== 'false';",
             "const state = {",
-            "  busy: false, chatTokens: 4500, project: { room: '' },",
-            "  context: { used: 18500, max: 1000000, nativeMax: 10000000000, modelId: 'qwen4', overrideActive: false, estimate: false, measured: true, measuredUsed: 18500 },",
+            "  busy: false, chatTokens: 4500, files: [], project: { room: '' },",
+            "  telemetry: { tps: null, tokens: 0, ttftMs: 0, cachePct: null, cacheCached: 0, cacheEval: 0 },",
+            "  context: { used: 18500, max: 1048576, nativeMax: 10737418240, modelId: 'qwen4', overrideActive: false, estimate: false, measured: true, measuredUsed: 18500 },",
             "  library: { sections: [{ id: 'sec_a', name: 'Specs', book_count: 2, included_count: 2, estimated_tokens: 14000, active_tokens: 14000, books: [] }], active_selection: 'sec_a', files: [], file_count: 2, active_file_count: 2, total_bytes: 56000, estimated_tokens: 14000, uploading: false },",
             "};",
             "function renderLibraryDropdown() {}",
-            "function renderLibraryBooksPopup() {}",
             grab("exactInt"),
             grab("compactCtx"),
+            grab("setRate"),
             grab("setContext"),
             grab("syncContextWindowLock"),
             grab("applyContextWindowInfo"),
             grab("librarySectionsList"),
             grab("activeLibraryLabel"),
             grab("syncConfigMenuButton"),
+            grab("syncAttachButton"),
             grab("renderContextLibrary"),
             grab("syncToggles"),
+            grab("createRateTracker"),
             r"""
-// 1. Saving a new context window preserves measured token count AND active Library selection
+// 1. Saving a new context window preserves measured token count AND active Library selection (reflected on #plusBtn!)
 renderContextLibrary();
 assert.equal(activeLibraryLabel(), 'Specs');
-assert.equal(els.libMenuTag.textContent, '2');
-assert.equal(els.configMenuBtn.dataset.active, 'true');
-assert.match(els.configMenuBtn.title, /Library: Specs/);
+assert.equal(els.plusBtn.dataset.active, 'true');
+assert.match(els.plusBtn.title, /Library: Specs/);
 
-applyContextWindowInfo({ max_context_tokens: 100000000, native_max_context_tokens: 10000000000, model_id: 'qwen4', context_override_active: true }, true);
+applyContextWindowInfo({ max_context_tokens: 67108864, native_max_context_tokens: 10737418240, model_id: 'qwen4', context_override_active: true }, true);
 assert.equal(state.context.used, 18500, 'Token count must persist across context window save');
-assert.equal(state.context.max, 100000000);
-assert.equal(els.ctxText.textContent, '18,500 / 100,000,000');
+assert.equal(state.context.max, 67108864);
+assert.equal(els.ctxText.textContent, '18,500 / 67,108,864');
 assert.equal(state.library.active_selection, 'sec_a', 'Library selection must not turn off on context save');
 renderContextLibrary();
 assert.equal(activeLibraryLabel(), 'Specs');
-assert.match(els.configMenuBtn.title, /Library: Specs/);
+assert.match(els.plusBtn.title, /Library: Specs/);
 
 // Even with 0 active files (e.g. empty section or All before books upload), active selection stays ON (not 'None')
 state.library.active_selection = 'all';
 state.library.active_file_count = 0;
 renderContextLibrary();
 assert.equal(activeLibraryLabel(), 'All Sections');
-assert.equal(els.libMenuTag.textContent, 'On');
-assert.match(els.configMenuBtn.title, /Library: All Sections/);
+assert.equal(els.plusBtn.dataset.active, 'true');
+assert.match(els.plusBtn.title, /Library: All Sections/);
 
 // 2. Mid-generation busy lock disables #ctxCell with exact tooltip and notifies Settings UI
 state.busy = true;
@@ -1079,24 +1087,29 @@ state.busy = false;
 syncContextWindowLock();
 assert.equal(els.ctxCell.classList.has('locked'), false);
 assert.equal(els.ctxCell.getAttribute('aria-disabled'), 'false');
-assert.match(els.ctxCell.title, /18,500 \/ 100,000,000/);
+assert.match(els.ctxCell.title, /18,500 \/ 67,108,864/);
 
-// 3. Config button reflects active toggles + active Library cleanly with ZERO count badge
-state.library.active_selection = 'none';
+// 3. Config button strictly tracks Think/Tools/Web ONLY (no Research, no Library, no count badge!)
 syncToggles();
 assert.equal(els.configMenuBtn.dataset.active, 'true');
-assert.match(els.configMenuBtn.title, /Think, Tools, Web/);
-prefs.research = 'true';
-syncToggles();
-assert.match(els.configMenuBtn.title, /Think, Tools, Web, Research/);
-prefs.thinking = 'false'; prefs.tools = 'false'; prefs.webSearch = 'false'; prefs.research = '';
+assert.equal(els.configMenuBtn.title, 'Chat behavior (Think, Tools, Web)');
+prefs.thinking = 'false'; prefs.tools = 'false'; prefs.webSearch = 'false';
 syncToggles();
 assert.equal(els.configMenuBtn.dataset.active, 'false');
-assert.equal(els.configMenuBtn.title, 'Chat modes & Context Library');
-state.library.active_selection = 'sec_a';
-renderContextLibrary();
-assert.equal(els.configMenuBtn.dataset.active, 'true');
-assert.match(els.configMenuBtn.title, /Library: Specs/);
+assert.equal(els.configMenuBtn.title, 'Chat behavior: Think, Tools, Web');
+
+// 4. Live rolling tok/s meter fluctuates genuinely with burst vs slow decode (#331)
+const tracker = createRateTracker(700, 0.4);
+for (let i = 0; i < 40; i++) tracker.push(1000 + i * 10, 1); // 100 tok/s fast burst over 400ms
+const fastRate = tracker.sample(1400);
+assert.ok(fastRate > 75 && fastRate < 125, 'Expected fast burst ~100 tok/s, got ' + fastRate);
+for (let i = 1; i <= 10; i++) tracker.push(1400 + i * 100, 1); // slows down to 10 tok/s over next 1000ms
+const slowRate = tracker.sample(2400);
+assert.ok(slowRate < 25, 'Expected rolling rate to drop cleanly on slowdown, got ' + slowRate);
+assert.ok(fastRate > slowRate * 3, 'Live rolling rate must genuinely fluctuate instead of freezing on cumulative average');
+// Final turn average cleanly overwrites live rolling rate via setRate
+setRate(47.3);
+assert.equal(els.speedText.textContent, '47.3');
 """,
         ])
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)

@@ -69,6 +69,10 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+# Wave 48F (#333): Prevent Windows WDDM silent paging (`vram_reserved_mb = 45.6 GiB` on 32 GiB RTX 5090!)
+# by reclaiming unused caching-allocator split slabs BEFORE reserved memory crosses physical GDDR7 capacity.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128,garbage_collection_threshold:0.8")
+
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
@@ -1379,6 +1383,8 @@ class GenerationResult:
     kv_pyramid: dict[str, Any] = dataclasses.field(default_factory=dict)
     decode_tok_per_s: float = 0.0
     prefill_ms: float = 0.0
+    prefill_wall_s: float = 0.0
+    prefill_tok_per_s: float = 0.0
     decode_ms: float = 0.0
     deltanet_fused_steps: int = 0
     runtime_backend: str = "generic_compressed"
@@ -1553,6 +1559,11 @@ class CompressedModelRuntime:
         elastic_vram_uva: str = "auto",
         spark_nvme_vram: str = "auto",
         hlx_v5_compiler: str = "auto",
+        compressed_wire_vvram: str = "auto",
+        adaptive_vvram_migrator: str = "auto",
+        elastic_kv_vvram_pager: str = "auto",
+        cluster_vvram_fabric: str = "auto",
+        vram_cap_fraction: float | None = None,
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1560,6 +1571,26 @@ class CompressedModelRuntime:
             raise FileNotFoundError(f"Compressed model directory does not exist: {self.model_dir}")
         self.device = resolve_server_device(str(device)) if not isinstance(device, torch.device) else device
         self.force_torch = self.device.type != "cuda"
+        # Hard Windows WDDM VRAM cap: mathematically prevents PyTorch from ever reserving
+        # >88% (~28.7 GiB on 32.6 GiB RTX 5090) and silently paging into Windows shared RAM
+        # (which previously hit 45.6 GiB reserved -> nvlddmkm.sys 0x000000d1 BSOD!).
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            cap_frac = (
+                float(vram_cap_fraction)
+                if vram_cap_fraction is not None
+                else (0.88 if os.name == "nt" else 0.0)
+            )
+            if 0.10 <= cap_frac <= 0.98:
+                try:
+                    dev_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
+                    torch.cuda.set_per_process_memory_fraction(cap_frac, device=dev_idx)
+                    self.vram_cap_fraction = cap_frac
+                except Exception:
+                    self.vram_cap_fraction = 0.0
+            else:
+                self.vram_cap_fraction = 0.0
+        else:
+            self.vram_cap_fraction = 0.0
         self.kv_mode = kv_mode
         self.kv_tier = kv_tier
         self.kv_engine = kv_engine
@@ -2432,6 +2463,14 @@ class CompressedModelRuntime:
             "consolidated_blocks": 0,
             "evicted_bytes": 0,
         }
+        pre_ms_v = float(getattr(nres, "prefill_ms", 0.0) or 0.0)
+        pre_wall_s = float(getattr(nres, "prefill_wall_s", 0.0) or (pre_ms_v / 1000.0))
+        pre_delta_n = int(getattr(nres, "prefix_delta_tokens", 0) or int(nres.prompt_tokens))
+        pre_tps_v = float(getattr(nres, "prefill_tok_per_s", 0.0) or 0.0)
+        if pre_tps_v <= 0.0 and pre_wall_s > 1e-6 and pre_delta_n > 0:
+            pre_tps_v = float(pre_delta_n) / pre_wall_s
+        self._last_prefill_tok_per_s = round(pre_tps_v, 2)
+        self._last_prefill_wall_s = round(pre_wall_s, 4)
         return GenerationResult(
             text=str(nres.raw_text),
             token_ids=list(nres.token_ids),
@@ -2452,7 +2491,9 @@ class CompressedModelRuntime:
             evicted_bytes=0,
             kv_pyramid=kv_pyr_tel,
             decode_tok_per_s=round(float(nres.decode_tok_per_s), 3),
-            prefill_ms=round(float(nres.prefill_ms), 2),
+            prefill_ms=round(pre_ms_v, 2),
+            prefill_wall_s=round(pre_wall_s, 4),
+            prefill_tok_per_s=round(pre_tps_v, 2),
             decode_ms=round(float(nres.decode_ms), 2),
             deltanet_fused_steps=dn_steps,
             runtime_backend=self.runtime_backend,
@@ -4323,6 +4364,18 @@ class CompressedModelRuntime:
                 "iq_loss_pct": 0.0,
             },
         )
+        p_stats = _w37_pick("prefill_stats", "prefill_stats", {})
+        if not isinstance(p_stats, dict):
+            p_stats = {}
+        p_tps = float(p_stats.get("prefill_tok_per_s", getattr(self, "_last_prefill_tok_per_s", 0.0)) or 0.0)
+        p_ws = float(p_stats.get("prefill_wall_s", getattr(self, "_last_prefill_wall_s", 0.0)) or 0.0)
+        payload["prefill_tok_per_s"] = round(p_tps, 2)
+        payload["prefill_wall_s"] = round(p_ws, 4)
+        payload["prefill_stats"] = p_stats or {
+            "prefill_tok_per_s": round(p_tps, 2),
+            "prefill_wall_s": round(p_ws, 4),
+        }
+        payload["vram_cap_fraction"] = round(float(getattr(self, "vram_cap_fraction", 0.0)), 3)
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -4388,18 +4441,19 @@ def _build_timings_payload(res: GenerationResult) -> dict[str, Any]:
     pred_tps = float(res.decode_tok_per_s) if float(res.decode_tok_per_s) > 0.0 else float(res.tok_per_s)
     pred_ms = float(res.decode_ms) if float(res.decode_ms) > 0.0 else float(res.elapsed_ms)
     prompt_ms = float(res.prefill_ms)
-    prompt_tps = (
-        round(float(res.prompt_tokens) / max(1e-6, prompt_ms / 1000.0), 2)
-        if prompt_ms > 0.0
-        else 0.0
-    )
+    prompt_wall_s = float(getattr(res, "prefill_wall_s", 0.0) or (prompt_ms / 1000.0))
+    prompt_tps = float(getattr(res, "prefill_tok_per_s", 0.0) or 0.0)
+    if prompt_tps <= 0.0 and prompt_ms > 0.0:
+        prompt_tps = round(float(res.prompt_tokens) / max(1e-6, prompt_ms / 1000.0), 2)
     return {
         "predicted_per_second": round(pred_tps, 2),
         "predicted_n": int(res.completion_tokens),
         "predicted_ms": round(pred_ms, 2),
         "prompt_n": int(res.prompt_tokens),
         "prompt_ms": round(prompt_ms, 2),
-        "prompt_per_second": prompt_tps,
+        "prompt_per_second": round(prompt_tps, 2),
+        "prefill_tok_per_s": round(prompt_tps, 2),
+        "prefill_wall_s": round(prompt_wall_s, 4),
     }
 
 
@@ -4713,6 +4767,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
                     "prefill_ms": res.prefill_ms,
+                    "prefill_wall_s": res.prefill_wall_s,
+                    "prefill_tok_per_s": res.prefill_tok_per_s,
                     "decode_ms": res.decode_ms,
                     "tok_per_s": res.tok_per_s,
                     "decode_tok_per_s": res.decode_tok_per_s,
@@ -4834,6 +4890,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "runtime_backend": final_res.runtime_backend,
                     "elapsed_ms": final_res.elapsed_ms,
                     "prefill_ms": final_res.prefill_ms,
+                    "prefill_wall_s": final_res.prefill_wall_s,
+                    "prefill_tok_per_s": final_res.prefill_tok_per_s,
                     "decode_ms": final_res.decode_ms,
                     "tok_per_s": final_res.tok_per_s,
                     "decode_tok_per_s": final_res.decode_tok_per_s,
@@ -4921,6 +4979,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "runtime_backend": res.runtime_backend,
                     "elapsed_ms": res.elapsed_ms,
                     "prefill_ms": res.prefill_ms,
+                    "prefill_wall_s": res.prefill_wall_s,
+                    "prefill_tok_per_s": res.prefill_tok_per_s,
                     "decode_ms": res.decode_ms,
                     "tok_per_s": res.tok_per_s,
                     "decode_tok_per_s": res.decode_tok_per_s,
@@ -5745,6 +5805,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Wave 46B HLX v5 Self-Evolving AI-Native Systems Language & Memory-Hierarchy Supercompiler (86 E-Graph rules, RLS/Ridge cost model, 0 B spill!): auto (default), on, or off.",
     )
+    p.add_argument(
+        "--vram-cap-fraction",
+        type=float,
+        default=None,
+        help="Hard per-process CUDA VRAM ceiling fraction (default: 0.88 on Windows WDDM = ~28.7 GiB on 32.6 GiB RTX 5090 to block WDDM shared-RAM paging; 0.0 disables).",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -5891,6 +5957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elastic_vram_uva=str(args.elastic_vram_uva),
         spark_nvme_vram=str(args.spark_nvme_vram),
         hlx_v5_compiler=str(args.hlx_v5_compiler),
+        vram_cap_fraction=args.vram_cap_fraction,
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

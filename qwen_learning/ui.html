@@ -410,8 +410,6 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #panel-chat.empty #log{display:none}
 #panel-chat.empty #hero{display:flex;margin-top:auto}
 #panel-chat.empty .compose-wrap{margin-bottom:auto}
-#panel-chat.lib-open #helixCanvas{height:58px}
-#panel-chat.lib-open #empty{font-size:clamp(32px,6vw,54px);margin:4px 0 10px}
 #helixCanvas{display:block;width:100%;height:clamp(84px,16dvh,150px)}
 #empty{margin:8px 0 22px;font:300 clamp(50px,10vw,112px)/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;white-space:nowrap}
 #jump{position:absolute;left:50%;bottom:160px;z-index:4;transform:translateX(-50%);min-height:30px;background:var(--panel);box-shadow:var(--shadow)}
@@ -461,54 +459,13 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #projectNewBtn{min-height:28px;height:28px;width:28px;min-width:28px;padding:0;border-color:var(--line-2);color:var(--ink);flex-shrink:0}
 #projectNewBtn:hover:not(:disabled){border-color:var(--accent-ink);color:var(--ink)}
 #projectNewBtn .ic{width:12px;height:12px;display:block}
-#contextLibraryPanel{margin-bottom:8px;border:1px solid var(--line-2);background:var(--panel);display:grid;gap:8px;padding:10px 12px;min-width:0}
-#contextLibraryPanel .lib-head{display:flex;flex-direction:column;gap:8px;min-width:0}
-#contextLibraryPanel .lib-head-top{display:flex;align-items:center;flex-wrap:nowrap;gap:8px;min-width:0;overflow:hidden}
-#contextLibraryPanel .lib-title{display:inline-flex;align-items:center;gap:6px;flex-shrink:0;font:600 12px/1 var(--f-display);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
-#contextLibraryPanel .lib-title .ic{width:14px;height:14px;color:var(--accent-ink)}
-#libSummary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
-#contextLibraryPanel .lib-acts{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none;min-width:0}
-#contextLibraryPanel .lib-acts::-webkit-scrollbar{display:none}
-#contextLibraryPanel .lib-acts button{flex-shrink:0;min-height:28px;height:28px;padding:0 10px;font-size:11.5px;border-color:var(--line-2)}
-#libCloseBtn{margin-left:auto;flex-shrink:0;position:relative;width:28px;min-width:28px;height:28px;min-height:28px;padding:0!important;border-color:transparent!important;color:var(--muted)}
-#libSectionsBar{display:flex;flex-wrap:nowrap;align-items:center;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none;min-width:0}
-#libSectionsBar::-webkit-scrollbar{display:none}
-.lib-sec-pill{position:relative;display:inline-flex;align-items:center;flex-shrink:0;border:1px solid var(--line);background:var(--bg-2);color:var(--muted);transition:border-color .14s var(--ease),background-color .14s var(--ease)}
-.lib-sec-pill:hover{border-color:var(--line-2);color:var(--ink)}
-.lib-sec-pill.active{border-color:var(--accent-ink);background:var(--field);color:var(--ink)}
-.lib-sec-pill .lib-pill-pick{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 8px;border:0;background:transparent;color:inherit;font:500 11.5px/1 var(--f-body)}
-.lib-sec-pill .lib-pill-pick:hover{background:transparent}
-.lib-sec-pill .lib-pill-cnt{font:400 10px/1 var(--f-mono);color:var(--faint)}
-.lib-sec-pill .lib-sec-more{min-height:24px;height:24px;width:22px;min-width:22px;padding:0;border:0;border-left:1px solid transparent;color:var(--muted);opacity:0;transition:opacity .12s var(--ease),color .12s var(--ease),background-color .12s var(--ease)}
-.lib-sec-pill:hover .lib-sec-more,.lib-sec-pill:focus-within .lib-sec-more{opacity:1;border-left-color:var(--line)}
-.lib-sec-pill .lib-sec-more:hover{color:var(--ink);background:var(--hover)}
-.lib-sec-pill .lib-sec-more .ic{width:13px;height:13px}
-#libNewSectionBtn{min-height:26px;padding:0 10px;border:1px solid color-mix(in srgb,var(--accent-ink) 62%,var(--line-2));background:color-mix(in srgb,var(--accent) 16%,var(--field));font:600 11.5px/1 var(--f-body);color:var(--ink)}
-#libNewSectionBtn .ic,#libDdNewSecBtn .ic{color:var(--accent-ink)}
-#libNewSectionBtn:hover:not(:disabled),#libNewSectionBtn:focus-visible,#libDdNewSecBtn:hover:not(:disabled),#libDdNewSecBtn:focus-visible{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
-#libNewSectionBtn:hover:not(:disabled) .ic,#libNewSectionBtn:focus-visible .ic,#libDdNewSecBtn:hover:not(:disabled) .ic,#libDdNewSecBtn:focus-visible .ic{color:var(--on-accent)}
-#libDropzone{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 12px;border:1px dashed var(--line-2);background:var(--bg-2);color:var(--muted);font:400 12px/1.35 var(--f-mono);text-align:center;cursor:pointer;transition:border-color .14s var(--ease),background-color .14s var(--ease),color .14s var(--ease)}
-#libDropzone:hover,#libDropzone.drop-hot{border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 12%,var(--bg-2));color:var(--ink)}
-#libProgress,#libPopProgress{margin:0;font:400 11px/1.35 var(--f-mono);color:var(--accent-ink)}
-#libFilter,#libPopFilter{width:100%;min-height:30px;height:30px;padding:4px 9px;font:400 12px/1.2 var(--f-mono)}
-#libList{max-height:200px;overflow-y:auto;border-top:1px solid var(--line);display:flex;flex-direction:column}
-#libList .lib-empty,#libPopList .lib-empty{margin:0;padding:10px 4px 4px;font-size:12.5px;color:var(--faint)}
-.lib-row{display:flex;align-items:center;gap:8px;min-height:30px;padding:4px 2px;border-bottom:1px solid var(--line);font:400 12px/1.3 var(--f-mono)}
-.lib-row:last-child{border-bottom:0}
-.lib-row.excluded{opacity:.54}
-.lib-row .lib-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
-.lib-row .lib-sec-tag{flex:none;padding:1px 5px;border:1px solid var(--line);background:var(--bg-2);font-size:10px;color:var(--muted);max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lib-row .lib-meta{flex:none;font-size:10.5px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
-.lib-row button{min-height:22px;width:22px;min-width:22px;padding:0;border:0;color:var(--faint);flex:none}
-.lib-row button:hover{color:var(--red-ink);background:var(--hover)}
-.lib-row button .ic{width:12px;height:12px}
 input[type=checkbox].lib-book-chk{width:16px;min-width:16px;height:16px;min-height:16px;border:1px solid var(--line-2);background:var(--field);flex:none}
 input[type=checkbox].lib-book-chk::before{left:3px;top:3px;width:8px;height:8px;transform:scale(0);background:var(--on-accent)}
 input[type=checkbox].lib-book-chk:checked{background:var(--accent);border-color:var(--accent)}
 input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
-.config-popover{position:absolute;left:8px;bottom:calc(100% + 6px);z-index:38;width:min(332px,calc(100% - 16px));max-height:min(74dvh,520px);overflow-y:auto;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
+.config-popover{position:absolute;left:8px;bottom:calc(100% + 6px);z-index:38;width:min(236px,calc(100% - 16px));background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
 .cfg-section{padding:4px;display:flex;flex-direction:column}
-.cfg-section .menu-head{padding:7px 10px 4px;font:600 9.5px/1 var(--f-display);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+.cfg-section .menu-head,.att-sec .menu-head{padding:7px 10px 4px;font:600 9.5px/1 var(--f-display);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
 .cfg-section button{display:flex;width:100%;align-items:center;justify-content:flex-start;gap:9px;min-height:34px;padding:0 10px;border:0;background:transparent;color:var(--ink);font:500 13px/1.2 var(--f-body);letter-spacing:0;text-transform:none;text-align:left}
 .cfg-section button:hover:not(:disabled){background:var(--hover);color:var(--ink)}
 .cfg-section button[hidden]{display:none}
@@ -516,19 +473,43 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .cfg-section button:hover:not(:disabled) .ic,.cfg-section button[aria-pressed=true] .ic{color:var(--accent-ink)}
 .cfg-section .toggle .pip{width:6px;height:6px;background:var(--faint);flex:none;transition:background-color .16s}
 .cfg-section .toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
-.cfg-section .state-tag,#composeMenu .state-tag{margin-left:auto;padding-left:12px;font:500 10.5px/1 var(--f-mono);text-transform:uppercase;color:var(--muted);opacity:.85}
-.cfg-lib{border-top:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;flex-direction:column}
-.lib-dd-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);font:600 10.5px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
-.lib-dd-head-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
-.lib-dd-head-acts button{min-height:24px;height:24px;padding:0 8px;border:1px solid var(--line-2);background:var(--field);font:500 11px/1 var(--f-body);letter-spacing:0;text-transform:none;color:var(--ink)}
-.lib-dd-head-acts button:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink)}
-#libDdNewSecBtn{border-color:color-mix(in srgb,var(--accent-ink) 62%,var(--line-2));background:color-mix(in srgb,var(--accent) 16%,var(--field));font-weight:600;color:var(--ink)}
-.lib-dd-head-acts .ic{width:11px;height:11px}
-.lib-dd-list{max-height:min(32dvh,210px);overflow-y:auto;padding:4px}
-.lib-dd-sep{padding:7px 8px 3px;margin-top:3px;border-top:1px solid var(--line);font:600 9.5px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.cfg-section .state-tag{margin-left:auto;padding-left:12px;font:500 10.5px/1 var(--f-mono);text-transform:uppercase;color:var(--muted);opacity:.85}
+.attach-panel{position:absolute;left:8px;bottom:calc(100% + 6px);z-index:38;width:min(420px,calc(100% - 16px));max-height:min(72dvh,540px);overflow-y:auto;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
+.attach-panel.drop-hot{border-color:var(--accent-ink);box-shadow:0 0 0 2px var(--accent-ink),var(--shadow)}
+.att-head{display:flex;align-items:center;gap:7px;padding:8px 10px;border-bottom:1px solid var(--line);background:var(--bg-2);font:600 11px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--ink)}
+.att-head>.ic{width:13px;height:13px;color:var(--accent-ink);flex:none}
+#attachCloseBtn{margin-left:auto;position:relative;width:24px;min-width:24px;height:24px;min-height:24px;padding:0;border:0;background:transparent;color:var(--muted)}
+#attachCloseBtn:hover{background:var(--hover);color:var(--ink)}
+#attachCloseBtn .ic{width:13px;height:13px}
+.att-sec{padding:6px 8px 8px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:4px}
+.att-sec .menu-head{padding:2px 2px 2px}
+#attach{display:flex;width:100%;align-items:center;justify-content:flex-start;gap:9px;min-height:36px;padding:0 11px;border:1px solid color-mix(in srgb,var(--accent-ink) 45%,var(--line-2));background:color-mix(in srgb,var(--accent) 12%,var(--field));color:var(--ink);font:500 13px/1.2 var(--f-body);text-align:left}
+#attach:hover:not(:disabled){border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 22%,var(--field));color:var(--ink)}
+#attach .ic{width:14px;height:14px;color:var(--accent-ink);flex:none}
+#attach .att-sub{margin-left:auto;font:400 10.5px/1 var(--f-mono);color:var(--muted)}
+.att-lib{display:flex;flex-direction:column}
+.lib-dd-head{display:flex;align-items:center;gap:6px;padding:8px 10px 6px;font:600 10px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.lib-dd-head>.ic{width:12px;height:12px;color:var(--accent-ink);flex:none}
+.lib-dd-head-acts{display:inline-flex;align-items:center;gap:5px;margin-left:auto}
+#libDdNewSecBtn{min-height:26px;height:26px;padding:0 9px;border:1px solid var(--accent-ink);background:color-mix(in srgb,var(--accent) 20%,var(--field));font:600 11.5px/1 var(--f-body);letter-spacing:0;text-transform:none;color:var(--ink)}
+#libDdNewSecBtn .ic{width:11px;height:11px;color:var(--accent-ink)}
+#libDdNewSecBtn:hover:not(:disabled),#libDdNewSecBtn:focus-visible{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+#libDdNewSecBtn:hover:not(:disabled) .ic,#libDdNewSecBtn:focus-visible .ic{color:var(--on-accent)}
+.att-lib-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:0 10px 8px;border-bottom:1px solid var(--line)}
+.att-lib-tools button{min-height:26px;height:26px;padding:0 9px;border:1px solid var(--line-2);background:var(--field);font:500 11.5px/1 var(--f-body);color:var(--ink)}
+.att-lib-tools button:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink)}
+.att-lib-tools button .ic{width:12px;height:12px;color:var(--muted)}
+.att-lib-tools button:hover:not(:disabled) .ic{color:var(--accent-ink)}
+#libClearBtn{color:var(--muted)}
+#libClearBtn:hover:not(:disabled){border-color:var(--red);color:var(--red-ink)}
+#libDdSummary{margin-left:auto;font:400 10.5px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+#libProgress{margin:0;padding:6px 10px 0;font:400 11px/1.35 var(--f-mono);color:var(--accent-ink)}
+.lib-dd-list{padding:4px 6px 8px;display:flex;flex-direction:column;gap:2px}
+.lib-dd-sep{padding:7px 6px 3px;margin-top:3px;border-top:1px solid var(--line);font:600 9.5px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.lib-sec-group{display:flex;flex-direction:column}
 .lib-sec-item{position:relative;display:flex;align-items:center;gap:2px;min-height:36px;transition:background-color .12s var(--ease)}
 .lib-sec-item:hover,.lib-sec-item:focus-within{background:var(--hover)}
-.lib-sec-item.active{background:color-mix(in srgb,var(--accent) 14%,var(--field))}
+.lib-sec-item.active{background:color-mix(in srgb,var(--accent) 16%,var(--field))}
 .lib-sec-pick{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:36px;padding:4px 8px;border:0;background:transparent;color:var(--ink);text-align:left}
 .lib-sec-pick:hover:not(:disabled){background:transparent}
 .lib-sec-check{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--accent-ink)}
@@ -536,37 +517,19 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .lib-sec-info{flex:1;min-width:0;display:grid;gap:2px}
 .lib-sec-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 13px/1.2 var(--f-body);color:var(--ink)}
 .lib-sec-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 10.5px/1.1 var(--f-mono);color:var(--faint);font-variant-numeric:tabular-nums}
-.lib-sec-item .lib-sec-more{flex:none;width:30px;min-width:30px;height:30px;min-height:30px;margin-right:3px;padding:0;border:1px solid transparent;background:transparent;color:var(--muted);opacity:.72;transition:opacity .12s var(--ease),background-color .12s var(--ease),color .12s var(--ease),border-color .12s var(--ease)}
-.lib-sec-item:hover .lib-sec-more,.lib-sec-item:focus-within .lib-sec-more,.lib-sec-item.pop-open .lib-sec-more{opacity:1;color:var(--ink)}
-.lib-sec-item .lib-sec-more:hover{background:var(--panel);border-color:var(--line-2);color:var(--ink)}
+.lib-sec-item .lib-sec-more{flex:none;width:30px;min-width:30px;height:30px;min-height:30px;margin-right:3px;padding:0;border:1px solid transparent;background:transparent;color:var(--muted);opacity:.78;transition:opacity .12s var(--ease),background-color .12s var(--ease),color .12s var(--ease),border-color .12s var(--ease)}
+.lib-sec-item:hover .lib-sec-more,.lib-sec-item:focus-within .lib-sec-more,.lib-sec-item.pop-open .lib-sec-more{opacity:1;color:var(--ink);border-color:var(--line-2);background:var(--panel)}
 .lib-sec-item .lib-sec-more .ic{width:14px;height:14px}
-.lib-dd-foot{display:flex;align-items:center;gap:8px;padding:7px 10px;border-top:1px solid var(--line);background:var(--bg-2);font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
-.lib-dd-foot button{margin-left:auto;min-height:24px;height:24px;padding:0 8px;border:1px solid var(--line-2);font:500 11px/1 var(--f-body);color:var(--ink)}
-.lib-dd-foot button:hover{border-color:var(--accent-ink)}
-.lib-dd-foot .ic{width:11px;height:11px}
-.lib-books-popup{position:absolute;left:clamp(6px,342px,calc(100% - 396px));bottom:calc(100% + 6px);z-index:42;width:min(390px,calc(100% - 12px));max-height:min(62dvh,440px);background:var(--panel);border:1px solid var(--accent-ink);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .14s var(--ease)}
-.lib-books-popup.standalone{left:6px}
-.lib-books-popup.drop-hot{box-shadow:0 0 0 2px var(--accent-ink),var(--shadow)}
-.lib-pop-head{padding:10px 12px 8px;border-bottom:1px solid var(--line);background:var(--bg-2);display:grid;gap:6px}
-.lib-pop-title-row{display:flex;align-items:center;gap:6px;min-width:0}
-.lib-pop-title-row>.ic{width:14px;height:14px;color:var(--accent-ink);flex:none}
-#libPopTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13.5px/1.2 var(--f-display);color:var(--ink)}
-.lib-pop-title-row .icon-mini{width:24px;min-width:24px;height:24px;min-height:24px;padding:0;border:0;color:var(--muted);flex:none}
-.lib-pop-title-row .icon-mini:hover{background:var(--hover);color:var(--ink)}
-.lib-pop-title-row .icon-mini.danger-ink:hover{color:var(--red-ink)}
-.lib-pop-title-row .icon-mini .ic{width:13px;height:13px}
-.lib-pop-sub{display:flex;align-items:center;gap:8px;font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
-.lib-pop-bulk{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
-.lib-pop-bulk button{min-height:20px;height:20px;padding:0 6px;border:1px solid var(--line);font:500 10.5px/1 var(--f-mono);color:var(--muted)}
-.lib-pop-bulk button:hover{border-color:var(--accent-ink);color:var(--ink)}
-.lib-pop-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
-.lib-pop-tools button{min-height:26px;height:26px;padding:0 9px;font-size:11.5px;border-color:var(--line-2)}
-.lib-pop-tools button.primary-soft{border-color:var(--accent-ink);color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 10%,var(--field))}
-.lib-pop-tools button.primary-soft:hover{background:var(--accent);color:var(--on-accent)}
-.lib-pop-tools .ic{width:12px;height:12px}
-#libPopProgress{padding:5px 10px 0}
-.lib-pop-list{flex:1;min-height:60px;overflow-y:auto;padding:4px 10px 8px;display:flex;flex-direction:column}
-.lib-pop-book{display:flex;align-items:center;gap:8px;min-height:34px;padding:5px 2px;border-bottom:1px solid var(--line)}
+.lib-sec-drawer{margin:2px 0 6px 14px;padding:8px;border:1px solid var(--line-2);border-left:2px solid var(--accent-ink);background:var(--bg-2);display:flex;flex-direction:column;gap:6px}
+.lib-sec-drawer-tools{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+.lib-sec-drawer-tools button{min-height:24px;height:24px;padding:0 7px;border:1px solid var(--line-2);background:var(--field);font:500 11px/1 var(--f-body);color:var(--ink)}
+.lib-sec-drawer-tools button:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover)}
+.lib-sec-drawer-tools button.danger-ink:hover:not(:disabled){border-color:var(--red);color:var(--red-ink)}
+.lib-sec-drawer-tools .ic{width:11px;height:11px}
+.lib-sec-filter{width:100%;min-height:28px;height:28px;padding:3px 8px;font:400 11.5px/1.2 var(--f-mono)}
+.lib-pop-list{max-height:190px;overflow-y:auto;display:flex;flex-direction:column}
+.lib-pop-list .lib-empty{margin:0;padding:6px 2px 2px;font-size:12px;color:var(--faint)}
+.lib-pop-book{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 2px;border-bottom:1px solid var(--line)}
 .lib-pop-book:last-child{border-bottom:0}
 .lib-pop-book.excluded{opacity:.54}
 .lib-pop-book label{flex:1;min-width:0;display:flex;align-items:center;gap:8px;cursor:pointer}
@@ -576,8 +539,7 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .lib-pop-book .bk-del{min-height:22px;width:22px;min-width:22px;height:22px;padding:0;border:0;color:var(--faint);flex:none}
 .lib-pop-book .bk-del:hover{color:var(--red-ink);background:var(--hover)}
 .lib-pop-book .bk-del .ic{width:12px;height:12px}
-@media(hover:none){.lib-sec-item .lib-sec-more,.lib-sec-pill .lib-sec-more{opacity:1}}
-@media(max-width:740px){.lib-books-popup{left:6px;right:6px;width:auto}}
+@media(hover:none){.lib-sec-item .lib-sec-more{opacity:1}}
 #input{display:block;width:100%;min-height:50px;max-height:38dvh;padding:13px 14px 4px;border:0;background:none;resize:none;font-size:15.5px;line-height:1.5;overflow-y:auto}
 #input:focus-visible{outline:0}
 .actions{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;padding:6px 8px;min-width:0}
@@ -585,11 +547,10 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .actions button:hover:not(:disabled){color:var(--ink)}
 #configMenuBtn,#mic,#plusBtn{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border:1px solid var(--line-2);color:var(--muted);background:var(--field);flex-shrink:0}
 #configMenuBtn:hover:not(:disabled),#configMenuBtn[aria-expanded=true],#mic:hover:not(:disabled),#plusBtn:hover:not(:disabled),#plusBtn[aria-expanded=true]{border-color:var(--accent-ink);background:var(--hover);color:var(--accent-ink)}
-#configMenuBtn[data-active=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));color:var(--ink)}
+#configMenuBtn[data-active=true],#plusBtn[data-active=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));color:var(--ink)}
 #mic.rec{border-color:transparent;background:var(--red);color:#fff;animation:pulse-rec 1.4s var(--ease) infinite}
 #mic.rec:hover:not(:disabled){background:var(--red);color:#fff;border-color:#fff}
 @keyframes pulse-rec{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--red) 45%,transparent)}50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--red) 0%,transparent)}}
-#composeMenu{left:84px;bottom:calc(100% + 6px);min-width:232px;max-width:min(300px,calc(100vw - 16px))}
 #send,#stop{margin-left:auto;min-width:92px;height:32px;min-height:32px;border-color:transparent}
 #send{background:var(--accent);color:var(--on-accent)}
 #send:hover:not(:disabled){background:var(--accent-hi);color:var(--on-accent)}
@@ -1050,18 +1011,17 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   #send .lbl,#stop .lbl{display:inline}
   .actions button{height:36px;min-height:36px;padding:0 9px;gap:5px;font-size:12.5px}
   #configMenuBtn,#mic,#plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}
-  .config-popover{left:6px;width:calc(100% - 12px);max-height:min(70dvh,480px)}
-  #composeMenu{left:6px;right:auto;max-width:calc(100% - 12px)}
+  .config-popover{left:6px;width:min(236px,calc(100% - 12px))}
+  .attach-panel{left:6px;width:calc(100% - 12px);max-height:min(74dvh,500px)}
   #send,#stop{position:static;margin-left:auto;flex:none;min-width:72px;height:36px;min-height:36px;padding:0 11px;gap:5px;box-shadow:none}
   #telemetry{justify-content:space-between;flex-wrap:nowrap;white-space:nowrap;overflow:hidden;gap:8px;font-size:10.5px;margin-top:5px}
   #telemetry .ctx-track{width:40px}
   #commands{min-width:0;right:6px;max-width:none}
-  .lib-books-popup{left:6px;right:6px;width:auto}
   #modal,#modal.small,#modal.wide{inset:auto;left:0;right:0;top:var(--vvt,0px);width:100vw;max-width:100vw;height:var(--vvh,100dvh);max-height:var(--vvh,100dvh);margin:0;border:0}
   #modal header{height:calc(52px + env(safe-area-inset-top));padding:env(safe-area-inset-top) max(8px,env(safe-area-inset-right)) 0 max(14px,env(safe-area-inset-left))}
   #modalNativeBody{padding:16px max(16px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
   #modalNativeBody.os-sheet{padding:0}
-  .lib-sec-item .lib-sec-more,.lib-sec-pill .lib-sec-more{opacity:1;color:var(--ink)}
+  .lib-sec-item .lib-sec-more{opacity:1;color:var(--ink)}
   .os-3d{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(240px,52%) minmax(0,1fr)}
   .os-3d-side{border-left:0;border-top:1px solid var(--line)}
   .os-3d-bar button,.os-3d-bar select,.os-script-bar button,.os-script-bar input,.os-term-bar button,.os-audio-bar button,.os-audio-bar select,.os-media-bar button,.os-plot-bar button,.os-plot-bar select,.os-plot-bar input,.os-files-bar button,.os-files-edhead button,.os-hud-top button{min-height:32px;height:32px;line-height:30px}
@@ -1102,8 +1062,8 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   .panel-body:not(.os-sheet) input:not([type=checkbox]):not([type=range]),.panel-body:not(.os-sheet) select,.panel-body:not(.os-sheet) textarea,#chatSearch{min-height:44px}
   .ctx-input-row input,.ctx-input-row button{min-height:36px;height:36px}
   #sideTab{min-height:36px;height:36px}
-  .wm-edit-btn::after,#attachments .chip button::after,.lib-row button::after,.lib-pop-book .bk-del::after,.lib-pop-title-row .icon-mini::after,.lib-sec-item .lib-sec-more::after,#libCloseBtn::after{content:"";position:absolute;inset:-6px}
-  .lib-row button,.lib-pop-book .bk-del,.lib-pop-title-row .icon-mini,.lib-sec-item .lib-sec-more{position:relative}
+  .wm-edit-btn::after,#attachments .chip button::after,.lib-pop-book .bk-del::after,.lib-sec-item .lib-sec-more::after,#attachCloseBtn::after{content:"";position:absolute;inset:-6px}
+  .lib-pop-book .bk-del,.lib-sec-item .lib-sec-more{position:relative}
 }
 </style>
 </head>
@@ -1229,28 +1189,6 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
               <button type="button" id="projectLeaveBtn" title="Leave this joint project room" aria-label="Leave joint project"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
             </span>
           </div>
-          <section id="contextLibraryPanel" aria-label="Persistent Context Library" hidden>
-            <div class="lib-head">
-              <div class="lib-head-top">
-                <span class="lib-title"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Context Library</span></span>
-                <span id="libSummary">0 active · 0 tokens</span>
-                <button type="button" id="libCloseBtn" aria-label="Close context library" title="Hide context library"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-              </div>
-              <span class="lib-acts">
-                <button type="button" id="libNewSectionBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>New section</span></button>
-                <button type="button" id="libFilesBtn" title="Upload unlimited books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
-                <button type="button" id="libFolderBtn" title="Upload an entire folder recursively"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span>Add folder</span></button>
-                <button type="button" id="libClearBtn" disabled title="Remove all books from the persistent context library">Clear all</button>
-              </span>
-            </div>
-            <div id="libSectionsBar" aria-label="Library sections"></div>
-            <input type="file" id="libFilesInput" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
-            <input type="file" id="libFolderInput" hidden webkitdirectory directory multiple>
-            <div id="libDropzone" tabindex="0" role="button" aria-label="Drop files or folders to load into active library section">Drop files or folders to add to active section</div>
-            <p id="libProgress" role="status" hidden></p>
-            <input type="search" id="libFilter" placeholder="Filter loaded library books…" aria-label="Filter library books" hidden>
-            <div id="libList"></div>
-          </section>
           <form id="compose">
             <div id="attachments"></div>
             <label for="input" class="sr-only">Message</label>
@@ -1258,70 +1196,50 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <div class="actions">
               <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
               <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
-              <button type="button" id="configMenuBtn" aria-controls="configMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Chat configuration and library" title="Chat modes &amp; Context Library"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg></button>
+              <input type="file" id="libFilesInput" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
+              <input type="file" id="libFolderInput" hidden webkitdirectory directory multiple>
+              <button type="button" id="configMenuBtn" aria-controls="configMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Chat behavior toggles" title="Chat behavior: Think, Tools, Web"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg></button>
               <button type="button" id="mic" aria-pressed="false" aria-label="Voice input" title="Voice input"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg></button>
-              <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Attach files and media" title="Attach files, images &amp; media"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg></button>
+              <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-haspopup="dialog" aria-label="Attachments and Context Library" title="Attach files &amp; Context Library"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg></button>
               <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
               <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
             </div>
-            <div class="config-popover" id="configMenu" role="menu" aria-label="Chat configuration and library" hidden>
+            <div class="config-popover" id="configMenu" role="menu" aria-label="Chat behavior" hidden>
               <div class="cfg-section">
-                <div class="menu-head">Chat modes</div>
+                <div class="menu-head">Chat behavior</div>
                 <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
                 <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
                 <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
-                <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
               </div>
-              <div class="cfg-lib">
+            </div>
+            <div class="attach-panel" id="composeMenu" role="dialog" aria-label="Attachments and Context Library" hidden>
+              <div class="att-head">
+                <svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg>
+                <span>Attachments &amp; Library</span>
+                <button type="button" id="attachCloseBtn" aria-label="Close attachments and library" title="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+              </div>
+              <div class="att-sec">
+                <div class="menu-head">This message</div>
+                <button type="button" id="attach" title="Attach images, audio, video, 3D, PDF, code or text files to this message"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span><span class="att-sub">Files, images, PDF</span></button>
+              </div>
+              <div class="att-lib">
                 <div class="lib-dd-head">
-                  <span>Library</span>
+                  <svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg>
+                  <span>Context library</span>
                   <span class="lib-dd-head-acts">
-                    <button type="button" id="libDdNewSecBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Section</span></button>
-                    <button type="button" id="libDdManageBtn" title="Open full Context Library drawer"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Drawer</span></button>
+                    <button type="button" id="libDdNewSecBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>New section</span></button>
                   </span>
                 </div>
-                <div id="libDropdownList" class="lib-dd-list"></div>
-                <div class="lib-dd-foot">
+                <div class="att-lib-tools">
+                  <button type="button" id="libDdUploadBtn" title="Upload books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Upload books</span></button>
+                  <button type="button" id="libFolderBtn" title="Upload an entire folder recursively"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span>Add folder</span></button>
+                  <button type="button" id="libClearBtn" hidden title="Remove all books from the Context Library">Clear all</button>
                   <span id="libDdSummary">0 active · 0 tokens</span>
-                  <button type="button" id="libDdUploadBtn" title="Upload books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
                 </div>
-              </div>
-              <div class="cfg-section">
-                <div class="menu-head">Workspace</div>
-                <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
-                <button type="button" id="projectQuickBtn" title="Select or create a project for this chat window"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Project</span><span class="state-tag" id="projectMenuTag"></span></button>
+                <p id="libProgress" role="status" hidden></p>
+                <div id="libDropdownList" class="lib-dd-list"></div>
               </div>
             </div>
-            <div class="lib-books-popup" id="libBooksPopup" role="dialog" aria-label="Included books in section" hidden>
-              <div class="lib-pop-head">
-                <div class="lib-pop-title-row">
-                  <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>
-                  <strong id="libPopTitle">Section</strong>
-                  <button type="button" id="libPopRenameBtn" class="icon-mini" title="Rename section" aria-label="Rename section"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg></button>
-                  <button type="button" id="libPopCloseBtn" class="icon-mini" title="Close included books popup" aria-label="Close included books popup"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-                </div>
-                <div class="lib-pop-sub">
-                  <span id="libPopStats">0 of 0 included · 0 tokens</span>
-                  <span class="lib-pop-bulk">
-                    <button type="button" id="libPopAllBtn" title="Include all books in this section">All</button>
-                    <button type="button" id="libPopNoneBtn" title="Exclude all books in this section">None</button>
-                    <button type="button" id="libPopDeleteSecBtn" title="Delete section and its books">Delete</button>
-                  </span>
-                </div>
-              </div>
-              <div class="lib-pop-tools">
-                <button type="button" id="libPopAddFilesBtn" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
-                <button type="button" id="libPopAddFolderBtn"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span>Add folder</span></button>
-                <input type="search" id="libPopFilter" placeholder="Filter books…" aria-label="Filter books in section" hidden>
-              </div>
-              <p id="libPopProgress" role="status" hidden></p>
-              <div id="libPopList" class="lib-pop-list"></div>
-            </div>
-            <nav class="menu" id="composeMenu" aria-label="Attachments" hidden>
-              <div class="menu-head">Attachments</div>
-              <button type="button" id="attach" title="Attach images, audio, video, 3D, PDF or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
-              <button type="button" id="libMenuBtn" title="Upload files or folders into Context Library"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl">Upload to Context library</span><span class="state-tag" id="libMenuTag"></span></button>
-            </nav>
             <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
           </form>
           <div id="telemetry" aria-label="Live context and generation speed">
@@ -1358,14 +1276,14 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 
 <template id="settingsView">
   <div class="tabs" role="tablist" aria-label="Settings sections">
-    <button type="button" role="tab" data-tab="chat" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Model &amp; Omni</span></button>
-    <button type="button" role="tab" data-tab="voice" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Voice I/O</span></button>
+    <button type="button" role="tab" data-tab="chat" aria-selected="true"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Model &amp; Context</span></button>
+    <button type="button" role="tab" data-tab="voice" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Voice</span></button>
     <button type="button" role="tab" data-tab="look" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-theme"/></svg><span>Appearance</span></button>
     <button type="button" role="tab" data-tab="api" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-key"/></svg><span>API</span></button>
     <button type="button" role="tab" data-tab="system" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>System</span></button>
   </div>
   <div class="pane" data-pane="chat" role="tabpanel">
-    <h3>Model &amp; Omni</h3>
+    <h3>Model &amp; Context</h3>
     <div class="settings-live-card" id="settingsLiveBanner">
       <div class="settings-live-stat"><span>Active model</span><b id="settingsLiveModel">—</b></div>
       <div class="settings-live-stat"><span>Context window</span><b id="settingsLiveCtx">—</b></div>
@@ -1410,7 +1328,6 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
         </div>
         <label class="check"><input type="checkbox" id="prefThinking"><span>Think before answering</span></label>
         <label class="check"><input type="checkbox" id="prefWeb"><span>Search the web</span></label>
-        <label class="check"><input type="checkbox" id="useResearch"><span>Use research notebook</span></label>
         <label class="field" id="modelRow">Model<input id="model" placeholder="Default route" maxlength="128"></label>
       </div>
     </details>
@@ -1460,18 +1377,18 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       <summary><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>Serving &amp; Planner</span></summary>
       <div>
         <label class="field">Serving profile<select id="omniSparkProfile"><option value="spark_balanced_1m">Balanced (Q8 K / Q4 V)</option><option value="spark_1.5m_2slot_q4v">2-Slot Q4-V</option><option value="spark_1.5m_2slot_q8">2-Slot Q8</option><option value="spark_full_omni_video_1m">Full Omni + Video (2-Slot)</option><option value="spark_max_precision_q6k_1m">Max Precision Q6_K (Q8/Q8)</option><option value="spark_4m_hadamard_int2_omni">Ultra-Long Context YaRN (Hadamard K4/V2)</option></select></label>
-        <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Bandit &amp; surgeon control injection<small>Applies learned routing and KV knobs when enabled under System.</small></span></label>
-        <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native Omni media heads<small>Use native checkpoint media heads when offline or in fast mode.</small></span></label>
+        <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Planner control injection</span></label>
+        <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native Omni media heads</span></label>
         <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Reset defaults</span></button></div>
       </div>
     </details>
   </div>
   <div class="pane" data-pane="voice" role="tabpanel" hidden>
-    <h3>Voice I/O</h3>
+    <h3>Voice</h3>
     <label class="field">Playback voice<input id="voiceName" maxlength="64" placeholder="amy"></label>
     <label class="field">Playback rate (WPM)<input id="voiceRate" type="number" min="50" max="300" step="1" placeholder="170"></label>
     <label class="check"><input type="checkbox" id="autoSpeak"><span>Speak replies automatically</span></label>
-    <label class="check"><input type="checkbox" id="autoSendVoice"><span>Send voice messages immediately<small>Off places transcript in the input box.</small></span></label>
+    <label class="check"><input type="checkbox" id="autoSendVoice"><span>Send voice immediately</span></label>
     <div class="row"><button id="voiceTest" type="button"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Test voice</span></button></div>
   </div>
   <div class="pane" data-pane="look" role="tabpanel" hidden>
@@ -2048,29 +1965,41 @@ function setDraft(text, focus) {
 function syncConfigMenuButton() {
   const btn = $('configMenuBtn');
   if (!btn) return;
-  const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb(), researchOn = prefs.research === 'true';
+  const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb();
   const activeNames = [
     features.thinking && thinkOn && 'Think',
     features.tools && toolsOn && 'Tools',
-    features.web_search && webOn && 'Web',
-    researchOn && 'Research'
+    features.web_search && webOn && 'Web'
   ].filter(Boolean);
+  btn.dataset.active = String(activeNames.length > 0);
+  btn.title = activeNames.length
+    ? ('Chat behavior (' + activeNames.join(', ') + ')')
+    : 'Chat behavior: Think, Tools, Web';
+  btn.setAttribute('aria-label',activeNames.length
+    ? ('Chat behavior (' + activeNames.join(', ') + ')')
+    : 'Chat behavior toggles');
+}
+function syncAttachButton() {
+  const btn = $('plusBtn');
+  if (!btn) return;
   const lib = state.library || {};
   const sel = lib.active_selection || 'none';
   const libOn = sel !== 'none';
   const libLbl = sel === 'all' ? 'All Sections' : (libOn ? activeLibraryLabel() : '');
-  const summaryParts = [...activeNames];
-  if (libOn && libLbl) summaryParts.push('Library: ' + libLbl);
-  btn.dataset.active = String(summaryParts.length > 0);
-  btn.title = summaryParts.length
-    ? ('Chat modes & Context Library (' + summaryParts.join(', ') + ')')
-    : 'Chat modes & Context Library';
-  btn.setAttribute('aria-label',summaryParts.length
-    ? ('Chat configuration and library (' + summaryParts.join(', ') + ')')
-    : 'Chat configuration and library');
+  const attached = Array.isArray(state.files) ? state.files.length : 0;
+  const parts = [];
+  if (attached > 0) parts.push(attached + ' file' + (attached === 1 ? '' : 's'));
+  if (libOn && libLbl) parts.push('Library: ' + libLbl);
+  btn.dataset.active = String(parts.length > 0);
+  btn.title = parts.length
+    ? ('Attachments & Context Library (' + parts.join(', ') + ')')
+    : 'Attach files & Context Library';
+  btn.setAttribute('aria-label',parts.length
+    ? ('Attachments and Context Library (' + parts.join(', ') + ')')
+    : 'Attachments and Context Library');
 }
 function syncToggles() {
-  const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb(), researchOn = prefs.research === 'true';
+  const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb();
   const syncMenu = (menuId, enabled, on) => {
     const el = $(menuId);
     if (!el) return;
@@ -2082,9 +2011,7 @@ function syncToggles() {
   syncMenu('thinkMenuBtn',features.thinking,thinkOn);
   syncMenu('toolsMenuBtn',features.tools,toolsOn);
   syncMenu('webMenuBtn',features.web_search,webOn);
-  syncMenu('researchQuickBtn',true,researchOn);
   syncConfigMenuButton();
-  if ($('projectMenuTag')) $('projectMenuTag').textContent = state.project.room ? '#' + state.project.room : 'Off';
 }
 function follow(force) {
   const log = $('log');
@@ -2354,6 +2281,7 @@ function renderFiles() {
     chip.append(remove);
     $('attachments').append(chip);
   });
+  syncAttachButton();
   syncComposer();
 }
 
@@ -2408,7 +2336,6 @@ function applyContextLibraryData(data, invalidateMeasured) {
   state.library.total_estimated_tokens = Math.max(0,Number(data.total_estimated_tokens ?? data.estimated_tokens) || 0);
   if (state.library.popupSectionId && !librarySectionsList().some(s => s.id === state.library.popupSectionId)) {
     state.library.popupSectionId = '';
-    if ($('libBooksPopup')) $('libBooksPopup').hidden = true;
   }
   if (typeof data.context_override_active === 'boolean' || !state.context.overrideActive) {
     applyContextWindowInfo(data,false);
@@ -2419,17 +2346,29 @@ function applyContextLibraryData(data, invalidateMeasured) {
     window._syncContextWindowUI();
   }
 }
-function toggleContextLibrary(forceOpen) {
-  const panel = $('contextLibraryPanel');
+function toggleAttachPanel(forceOpen) {
+  const panel = $('composeMenu'), btn = $('plusBtn');
   if (!panel) return;
   const next = typeof forceOpen === 'boolean' ? forceOpen : panel.hidden;
-  state.library.open = next;
-  panel.hidden = !next;
-  if ($('panel-chat')) $('panel-chat').classList.toggle('lib-open',next);
   if (next) {
+    setPopup('menu','menuBtn',false);
+    setPopup('commands',null,false);
     toggleConfigMenu(false);
-    if (state.identity) refreshContextLibrary();
   }
+  state.library.open = next;
+  state.library.dropdownOpen = next;
+  panel.hidden = !next;
+  if (btn) btn.setAttribute('aria-expanded',String(next));
+  if (next) {
+    renderContextLibrary();
+    if (state.identity) refreshContextLibrary();
+  } else {
+    state.library.popupSectionId = '';
+    state.library.sectionFilter = '';
+  }
+}
+function toggleContextLibrary(forceOpen) {
+  toggleAttachPanel(forceOpen);
 }
 function toggleConfigMenu(forceOpen) {
   const menu = $('configMenu'), btn = $('configMenuBtn');
@@ -2437,33 +2376,23 @@ function toggleConfigMenu(forceOpen) {
   const next = typeof forceOpen === 'boolean' ? forceOpen : menu.hidden;
   if (next) {
     setPopup('menu','menuBtn',false);
-    setPopup('composeMenu','plusBtn',false);
+    toggleAttachPanel(false);
     setPopup('commands',null,false);
   }
-  state.library.dropdownOpen = next;
   menu.hidden = !next;
   if (btn) btn.setAttribute('aria-expanded',String(next));
-  if (!next) closeLibraryBooksPopup();
-  else {
-    syncToggles();
-    renderLibraryDropdown();
-    if (state.identity) refreshContextLibrary();
-  }
+  if (next) syncToggles();
 }
-function openLibraryBooksPopup(sectionId) {
-  const pop = $('libBooksPopup');
-  if (!pop || !sectionId) return;
-  state.library.popupSectionId = sectionId;
-  if ($('libPopFilter')) $('libPopFilter').value = '';
-  if ($('libPopProgress')) {$('libPopProgress').textContent = ''; $('libPopProgress').hidden = true;}
-  pop.classList.toggle('standalone',!state.library.dropdownOpen);
-  pop.hidden = false;
+function toggleSectionBooks(sectionId) {
+  if (!sectionId) return;
+  state.library.popupSectionId = state.library.popupSectionId === sectionId ? '' : sectionId;
+  state.library.sectionFilter = '';
   renderLibraryDropdown();
-  renderLibraryBooksPopup();
 }
 function closeLibraryBooksPopup() {
+  if (!state.library.popupSectionId) return;
   state.library.popupSectionId = '';
-  if ($('libBooksPopup')) $('libBooksPopup').hidden = true;
+  state.library.sectionFilter = '';
   renderLibraryDropdown();
 }
 let libReqSeq = 0;
@@ -2496,7 +2425,9 @@ async function createLibrarySection() {
   const data = await manageContextLibrary({op:'create_section',name:name.trim()},false);
   if (data && data.section) {
     await manageContextLibrary({op:'select',selection:data.section.id},true);
-    openLibraryBooksPopup(data.section.id);
+    state.library.popupSectionId = data.section.id;
+    state.library.sectionFilter = '';
+    renderLibraryDropdown();
     feedback('Created library section "' + data.section.name + '".');
   }
   return data;
@@ -2528,6 +2459,93 @@ async function toggleLibraryBook(bookId, included) {
 async function setLibrarySectionBooks(sectionId, included) {
   await manageContextLibrary({op:'set_section_books',section_id:sectionId,included:Boolean(included)},true);
 }
+function renderSectionBooksDrawer(sec) {
+  const drawer = node(document,'div',null,'lib-sec-drawer');
+  const books = Array.isArray(sec.books) ? sec.books : state.library.files.filter(f => f.section_id === sec.id);
+  const incCount = books.filter(b => b.included !== false).length;
+
+  const tools = node(document,'div',null,'lib-sec-drawer-tools');
+  const mkBtn = (label, icName, title, onClick, cls) => {
+    const b = node(document,'button',null,cls || '');
+    b.type = 'button';
+    b.title = title;
+    if (icName) b.append(icon(icName));
+    if (label) b.append(node(document,'span',label));
+    b.onclick = event => {event.stopPropagation(); onClick();};
+    return b;
+  };
+  tools.append(
+    mkBtn('Upload','plus','Upload books into ' + sec.name,() => {
+      state.library.uploadTargetSectionId = sec.id;
+      $('libFilesInput').click();
+    }),
+    mkBtn('Folder','book','Upload a folder into ' + sec.name,() => {
+      state.library.uploadTargetSectionId = sec.id;
+      $('libFolderInput').click();
+    })
+  );
+  const allBtn = mkBtn('All','','Include all books in ' + sec.name,() => setLibrarySectionBooks(sec.id,true));
+  allBtn.disabled = !books.length || incCount === books.length;
+  const noneBtn = mkBtn('None','','Exclude all books in ' + sec.name,() => setLibrarySectionBooks(sec.id,false));
+  noneBtn.disabled = !books.length || incCount === 0;
+  tools.append(allBtn,noneBtn);
+  tools.append(mkBtn('Rename','edit','Rename section ' + sec.name,() => renameLibrarySection(sec.id)));
+  if (sec.id !== 'default') {
+    tools.append(mkBtn('Delete','','Delete section ' + sec.name,() => deleteLibrarySection(sec.id),'danger-ink'));
+  }
+  drawer.append(tools);
+
+  if (books.length >= 6) {
+    const flt = document.createElement('input');
+    flt.type = 'search';
+    flt.className = 'lib-sec-filter';
+    flt.placeholder = 'Filter books in ' + sec.name + '…';
+    flt.value = state.library.sectionFilter || '';
+    flt.setAttribute('aria-label','Filter books in ' + sec.name);
+    flt.oninput = () => {state.library.sectionFilter = flt.value; renderLibraryDropdown();};
+    drawer.append(flt);
+  }
+
+  const list = node(document,'div',null,'lib-pop-list');
+  const q = (state.library.sectionFilter || '').trim().toLowerCase();
+  const shown = q ? books.filter(b => String(b.path || b.name || '').toLowerCase().includes(q)) : books;
+  if (!books.length) {
+    list.append(node(document,'p','No books in "' + sec.name + '" yet. Upload files or drop them here.','lib-empty'));
+  } else if (!shown.length) {
+    list.append(node(document,'p','No books match "' + q + '".','lib-empty'));
+  } else {
+    for (const book of shown.slice(0,250)) {
+      const isInc = book.included !== false;
+      const row = node(document,'div',null,'lib-pop-book' + (isInc ? '' : ' excluded'));
+      const lbl = document.createElement('label');
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.className = 'lib-book-chk';
+      chk.checked = isInc;
+      chk.setAttribute('aria-label','Include ' + (book.path || book.name));
+      chk.onchange = () => toggleLibraryBook(book.id,chk.checked);
+      const info = node(document,'span',null,'bk-info');
+      const nm = node(document,'span',book.path || book.name,'bk-name');
+      nm.title = book.path || book.name;
+      const meta = node(document,'span',formatBytes(book.bytes) + ' · ' + exactInt(book.estimated_tokens) + ' tok','bk-meta');
+      info.append(nm,meta);
+      lbl.append(chk,info);
+      const del = node(document,'button',null,'bk-del');
+      del.type = 'button';
+      del.title = 'Remove ' + (book.path || book.name);
+      del.setAttribute('aria-label','Remove ' + (book.path || book.name));
+      del.append(icon('x'));
+      del.onclick = () => deleteContextLibraryFile(book.id);
+      row.append(lbl,del);
+      list.append(row);
+    }
+    if (shown.length > 250) {
+      list.append(node(document,'p','Showing first 250 of ' + exactInt(shown.length) + ' books — filter above to search.','lib-empty'));
+    }
+  }
+  drawer.append(list);
+  return drawer;
+}
 function renderLibraryDropdown() {
   const list = $('libDropdownList');
   if (!list) return;
@@ -2538,8 +2556,10 @@ function renderLibraryDropdown() {
   const includedAll = state.library.files.filter(f => f.included !== false);
   const includedAllTok = includedAll.reduce((n,f) => n + (Number(f.estimated_tokens) || 0),0);
 
-  const makeRow = (id, title, sub, isActive, onPick, hasMore, sectionId) => {
-    const row = node(document,'div',null,'lib-sec-item' + (isActive ? ' active' : '') + (sectionId && state.library.popupSectionId === sectionId ? ' pop-open' : ''));
+  const makeRow = (id, title, sub, isActive, onPick, secObj) => {
+    const expanded = Boolean(secObj && state.library.popupSectionId === secObj.id);
+    const group = node(document,'div',null,'lib-sec-group');
+    const row = node(document,'div',null,'lib-sec-item' + (isActive ? ' active' : '') + (expanded ? ' pop-open' : ''));
     const pick = node(document,'button',null,'lib-sec-pick');
     pick.type = 'button';
     pick.setAttribute('role','menuitemradio');
@@ -2551,197 +2571,48 @@ function renderLibraryDropdown() {
     pick.append(chk,info);
     pick.onclick = () => onPick();
     row.append(pick);
-    if (hasMore && sectionId) {
+    if (secObj) {
       const more = node(document,'button',null,'lib-sec-more');
       more.type = 'button';
-      more.title = 'Included books & options for ' + title;
-      more.setAttribute('aria-label','Included books for ' + title);
+      more.title = 'Books & options for ' + title;
+      more.setAttribute('aria-label','Books for ' + title);
+      more.setAttribute('aria-expanded',String(expanded));
       more.append(icon('more'));
       more.onclick = event => {
         event.stopPropagation();
-        if (state.library.popupSectionId === sectionId && !$('libBooksPopup').hidden) closeLibraryBooksPopup();
-        else openLibraryBooksPopup(sectionId);
+        toggleSectionBooks(secObj.id);
       };
       row.append(more);
     }
-    return row;
+    group.append(row);
+    if (expanded && secObj) group.append(renderSectionBooksDrawer(secObj));
+    return group;
   };
 
-  list.append(makeRow('none','None','Off · 0 tokens',sel === 'none',() => {selectLibrarySelection('none');},false,''));
-  list.append(makeRow('all','All Sections',exactInt(includedAll.length) + ' / ' + exactInt(totalBooks) + ' books · ' + exactInt(includedAllTok) + ' tok',sel === 'all',() => {selectLibrarySelection('all');},false,''));
+  list.append(makeRow('none','Off','No library · 0 tokens',sel === 'none',() => {selectLibrarySelection('none');},null));
+  list.append(makeRow('all','All',exactInt(includedAll.length) + ' / ' + exactInt(totalBooks) + ' books · ' + exactInt(includedAllTok) + ' tok',sel === 'all',() => {selectLibrarySelection('all');},null));
   list.append(node(document,'div','Sections','lib-dd-sep'));
   for (const sec of secs) {
     const inc = Number(sec.included_count ?? (sec.books ? sec.books.filter(b => b.included !== false).length : 0)) || 0;
     const tot = Number(sec.book_count ?? (sec.books ? sec.books.length : 0)) || 0;
     const tok = Number(sec.estimated_tokens) || 0;
     const sub = exactInt(inc) + ' / ' + exactInt(tot) + ' books · ' + exactInt(tok) + ' tok';
-    list.append(makeRow(sec.id,sec.name,sub,sel === sec.id,() => {selectLibrarySelection(sec.id);},true,sec.id));
+    list.append(makeRow(sec.id,sec.name,sub,sel === sec.id,() => {selectLibrarySelection(sec.id);},sec));
   }
   const footSum = $('libDdSummary');
   if (footSum) {
     footSum.textContent = exactInt(state.library.active_file_count) + ' active · ' + exactInt(state.library.estimated_tokens) + ' tok';
   }
 }
-function renderLibraryBooksPopup() {
-  const pop = $('libBooksPopup');
-  if (!pop || pop.hidden || !state.library.popupSectionId) return;
-  const sec = librarySectionsList().find(s => s.id === state.library.popupSectionId);
-  if (!sec) {closeLibraryBooksPopup(); return;}
-  const books = Array.isArray(sec.books) ? sec.books : state.library.files.filter(f => f.section_id === sec.id);
-  const incCount = books.filter(b => b.included !== false).length;
-  const incTok = books.filter(b => b.included !== false).reduce((n,b) => n + (Number(b.estimated_tokens) || 0),0);
-  if ($('libPopTitle')) $('libPopTitle').textContent = sec.name;
-  if ($('libPopStats')) $('libPopStats').textContent = exactInt(incCount) + ' of ' + exactInt(books.length) + ' included · ' + exactInt(incTok) + ' tokens';
-  if ($('libPopAllBtn')) $('libPopAllBtn').disabled = !books.length || incCount === books.length;
-  if ($('libPopNoneBtn')) $('libPopNoneBtn').disabled = !books.length || incCount === 0;
-  const filter = $('libPopFilter');
-  if (filter) filter.hidden = books.length < 6;
-  const q = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
-  const shown = q ? books.filter(b => String(b.path || b.name || '').toLowerCase().includes(q)) : books;
-  const list = $('libPopList');
-  if (!list) return;
-  list.replaceChildren();
-  if (!books.length) {
-    list.append(node(document,'p','No books in "' + sec.name + '" yet. Click Add books, Add folder, or drop files here.','lib-empty'));
-    return;
-  }
-  if (!shown.length) {
-    list.append(node(document,'p','No books match "' + q + '".','lib-empty'));
-    return;
-  }
-  for (const book of shown.slice(0,250)) {
-    const isInc = book.included !== false;
-    const row = node(document,'div',null,'lib-pop-book' + (isInc ? '' : ' excluded'));
-    const lbl = document.createElement('label');
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.className = 'lib-book-chk';
-    chk.checked = isInc;
-    chk.setAttribute('aria-label','Include ' + (book.path || book.name));
-    chk.onchange = () => toggleLibraryBook(book.id,chk.checked);
-    const info = node(document,'span',null,'bk-info');
-    const nm = node(document,'span',book.path || book.name,'bk-name');
-    nm.title = book.path || book.name;
-    const meta = node(document,'span',formatBytes(book.bytes) + ' · ' + exactInt(book.estimated_tokens) + ' tok','bk-meta');
-    info.append(nm,meta);
-    lbl.append(chk,info);
-    const del = node(document,'button',null,'bk-del');
-    del.type = 'button';
-    del.title = 'Remove ' + (book.path || book.name);
-    del.setAttribute('aria-label','Remove ' + (book.path || book.name));
-    del.append(icon('x'));
-    del.onclick = () => deleteContextLibraryFile(book.id);
-    row.append(lbl,del);
-    list.append(row);
-  }
-  if (shown.length > 250) {
-    list.append(node(document,'p','Showing first 250 of ' + exactInt(shown.length) + ' books — use the filter box above to search.','lib-empty'));
-  }
-}
 function renderContextLibrary() {
   const totalCount = Math.max(0,Number(state.library.file_count) || state.library.files.length);
-  const activeCount = Math.max(0,Number(state.library.active_file_count) || 0);
-  const tok = Math.max(0,Number(state.library.estimated_tokens) || 0);
-  const bytes = Math.max(0,Number(state.library.total_bytes) || 0);
-  const sel = state.library.active_selection || 'none';
-  const tag = $('libMenuTag');
-  if (tag) tag.textContent = activeCount > 0 ? exactInt(activeCount) : (sel === 'none' ? 'Off' : 'On');
-  syncConfigMenuButton();
-  const summary = $('libSummary');
-  if (summary) {
-    const parts = [
-      exactInt(activeCount) + ' / ' + exactInt(totalCount) + ' active',
-      exactInt(tok) + ' tokens'
-    ];
-    if (bytes > 0) parts.push(formatBytes(bytes));
-    summary.textContent = parts.join(' · ');
-  }
   const clearBtn = $('libClearBtn');
-  if (clearBtn) clearBtn.disabled = state.library.uploading || totalCount === 0;
-
-  // Render sections strip in expanded panel with hover ⋮ Included Books popup button
-  const secBar = $('libSectionsBar');
-  if (secBar) {
-    secBar.replaceChildren();
-    const makePill = (id, label, countText, active, showMore) => {
-      const wrap = node(document,'span',null,'lib-sec-pill' + (active ? ' active' : ''));
-      const pick = node(document,'button',null,'lib-pill-pick');
-      pick.type = 'button';
-      pick.append(node(document,'span',label));
-      if (countText) pick.append(node(document,'span',countText,'lib-pill-cnt'));
-      pick.onclick = () => selectLibrarySelection(id);
-      wrap.append(pick);
-      if (showMore) {
-        const more = node(document,'button',null,'lib-sec-more');
-        more.type = 'button';
-        more.title = 'Included books & options for ' + label;
-        more.setAttribute('aria-label','Included books for ' + label);
-        more.append(icon('more'));
-        more.onclick = event => {event.stopPropagation(); openLibraryBooksPopup(id);};
-        wrap.append(more);
-      }
-      return wrap;
-    };
-    secBar.append(makePill('none','None','',sel === 'none',false));
-    secBar.append(makePill('all','All Sections',exactInt(totalCount),sel === 'all',false));
-    for (const sec of librarySectionsList()) {
-      const inc = Number(sec.included_count) || 0;
-      const tot = Number(sec.book_count) || 0;
-      secBar.append(makePill(sec.id,sec.name,exactInt(inc) + '/' + exactInt(tot),sel === sec.id,true));
-    }
+  if (clearBtn) {
+    clearBtn.hidden = totalCount === 0;
+    clearBtn.disabled = state.library.uploading || totalCount === 0;
   }
-
-  const filter = $('libFilter');
-  const scopedFiles = (sel !== 'none' && sel !== 'all')
-    ? state.library.files.filter(f => f.section_id === sel)
-    : state.library.files;
-  if (filter) filter.hidden = scopedFiles.length < 8;
-  const list = $('libList');
-  if (list) {
-    list.replaceChildren();
-    if (!scopedFiles.length) {
-      const msg = sel === 'none'
-        ? 'Library off. Select a section to include books.'
-        : 'No books yet. Drop files or folders above.';
-      list.append(node(document,'p',msg,'lib-empty'));
-    } else {
-      const q = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
-      const shown = q ? scopedFiles.filter(f => String(f.path || f.name || '').toLowerCase().includes(q)) : scopedFiles;
-      if (!shown.length) {
-        list.append(node(document,'p','No library books match "' + q + '".','lib-empty'));
-      } else {
-        const limit = 250;
-        for (const item of shown.slice(0,limit)) {
-          const isInc = item.included !== false;
-          const row = node(document,'div',null,'lib-row' + (isInc ? '' : ' excluded'));
-          const chk = document.createElement('input');
-          chk.type = 'checkbox';
-          chk.className = 'lib-book-chk';
-          chk.checked = isInc;
-          chk.setAttribute('aria-label','Include ' + (item.path || item.name));
-          chk.onchange = () => toggleLibraryBook(item.id,chk.checked);
-          const pathEl = node(document,'span',item.path || item.name,'lib-path');
-          pathEl.title = item.path || item.name;
-          row.append(chk,pathEl);
-          if (sel === 'all' && item.section_name) row.append(node(document,'span',item.section_name,'lib-sec-tag'));
-          row.append(node(document,'span',formatBytes(item.bytes) + ' · ' + exactInt(item.estimated_tokens) + ' tok','lib-meta'));
-          const delBtn = node(document,'button');
-          delBtn.type = 'button';
-          delBtn.title = 'Remove ' + (item.path || item.name);
-          delBtn.setAttribute('aria-label','Remove ' + (item.path || item.name));
-          delBtn.append(icon('x'));
-          delBtn.onclick = () => deleteContextLibraryFile(item.id);
-          row.append(delBtn);
-          list.append(row);
-        }
-        if (shown.length > limit) {
-          list.append(node(document,'p','Showing first ' + limit + ' of ' + exactInt(shown.length) + ' books — use the filter box above to search.','lib-empty'));
-        }
-      }
-    }
-  }
+  syncAttachButton();
   renderLibraryDropdown();
-  renderLibraryBooksPopup();
 }
 async function refreshContextLibrary() {
   if (!state.identity || state.stale) return;
@@ -2799,11 +2670,10 @@ async function uploadContextLibraryFiles(fileEntries, targetSectionId) {
   state.library.uploading = true;
   renderContextLibrary();
   const setProg = msg => {
-    for (const el of [$('libProgress'),$('libPopProgress')]) {
-      if (!el) continue;
-      el.textContent = msg;
-      el.hidden = !msg;
-    }
+    const el = $('libProgress');
+    if (!el) return;
+    el.textContent = msg;
+    el.hidden = !msg;
   };
   const MAX_BATCH_BYTES = 16 * 1024 * 1024;
   const MAX_BATCH_FILES = 80;
@@ -2885,9 +2755,7 @@ async function clearContextLibrary() {
     const data = await api('/api/context-library/clear',{});
     applyContextLibraryData(data,true);
     postWmBus({type:'library-sync'});
-    for (const el of [$('libProgress'),$('libPopProgress')]) {
-      if (el) {el.textContent = ''; el.hidden = true;}
-    }
+    if ($('libProgress')) {$('libProgress').textContent = ''; $('libProgress').hidden = true;}
   } catch (error) {feedback(error.message || 'Could not clear context library.');}
 }
 function encodeImage(file) {
@@ -4693,6 +4561,50 @@ function stopStream() {
   }
   stream.controller.abort();
 }
+function createRateTracker(windowMs, alpha) {
+  const win = Math.max(200,Number(windowMs) || 700);
+  const k = Math.min(0.85,Math.max(0.1,Number(alpha) || 0.35));
+  const samples = [];
+  let ema = null;
+  let lastSampleAt = 0;
+  let total = 0;
+  let firstAt = 0;
+  function prune(now) {
+    const cutoff = now - win;
+    while (samples.length > 1 && samples[0].t < cutoff) samples.shift();
+  }
+  return {
+    push(now, count) {
+      const n = Math.max(1,Number(count) || 1);
+      if (!firstAt) firstAt = now;
+      total += n;
+      samples.push({t:now,n});
+      prune(now);
+    },
+    sample(now) {
+      if (!firstAt || total < 2) return null;
+      prune(now);
+      let winTok = 0;
+      for (let i = 1; i < samples.length; i++) winTok += samples[i].n;
+      let inst = null;
+      if (samples.length >= 2 && winTok > 0) {
+        const spanSec = Math.max(0.12,(now - samples[0].t) / 1000);
+        inst = winTok / spanSec;
+      } else if (samples.length === 1) {
+        const gapSec = (now - samples[0].t) / 1000;
+        if (gapSec >= 0.15) inst = samples[0].n / Math.max(0.15,gapSec);
+        else inst = (total - 1) / Math.max(0.05,(now - firstAt) / 1000);
+      }
+      if (!Number.isFinite(inst) || !(inst > 0)) return ema;
+      const dt = lastSampleAt > 0 ? Math.max(0,now - lastSampleAt) : 0;
+      const effK = ema === null ? 1 : (dt >= win ? 1 : (1 - Math.pow(1 - k,Math.max(1,dt / 150))));
+      ema = ema === null ? inst : (effK * inst + (1 - effK) * ema);
+      lastSampleAt = now;
+      return ema;
+    },
+    reset() {samples.length = 0; ema = null; lastSampleAt = 0; total = 0; firstAt = 0;}
+  };
+}
 function liveView() {
   const shell = turnShell('assistant');
   shell.turn.classList.add('live');
@@ -4704,7 +4616,13 @@ function liveView() {
   waiting.append(waitText,document.createTextNode(' '),waitTime);
   shell.body.append(waiting);
   const view = {shell,text:'',tokens:0,started:performance.now(),firstToken:0,phase:'wait',thoughts:null,tools:new Map(),
-    md:null,mdRoot:null,segmentText:'',dirty:false,frame:0,steps:0,reasoningChars:0,serverTokens:0};
+    md:null,mdRoot:null,segmentText:'',dirty:false,frame:0,steps:0,reasoningChars:0,serverTokens:0,
+    rateTracker:createRateTracker(700,0.35)};
+  view.noteToken = (count = 1) => {
+    const n = Math.max(1,Number(count) || 1);
+    view.tokens += n;
+    view.rateTracker.push(performance.now(),n);
+  };
   function begin() {
     if (!view.firstToken) {
       view.firstToken = performance.now();
@@ -4812,12 +4730,13 @@ function liveView() {
       if (card.box.classList.contains('run')) card.head.time.textContent = 'running · ' + duration(now - card.started);
     }
     if (view.firstToken && view.tokens > 1 && (view.phase === 'write' || view.phase === 'think')) {
-      const elapsedSec = Math.max(0.05,(now - view.firstToken) / 1000);
-      setRate((view.tokens - 1) / elapsedSec);
+      const liveTps = view.rateTracker.sample(now);
+      if (liveTps !== null && liveTps > 0) setRate(liveTps);
+      else setRate((view.tokens - 1) / Math.max(0.05,(now - view.firstToken) / 1000));
       state.telemetry.tokens = Math.max(view.tokens,view.serverTokens);
     }
   };
-  view.timer = setInterval(view.tick,250);
+  view.timer = setInterval(view.tick,120);
   view.done = () => {
     clearInterval(view.timer);
     sealText();
@@ -4834,9 +4753,9 @@ function liveView() {
 function showStats(view, info) {
   const usage = info.usage || {};
   const tokens = Number(info.tokens ?? usage.completion_tokens);
-  const seconds = Number(info.generation_seconds) || (view.firstToken ? (performance.now() - view.firstToken) / 1000 : 0);
+  const seconds = Number(info.decode_seconds ?? info.generation_seconds) || (view.firstToken ? (performance.now() - view.firstToken) / 1000 : 0);
   let rate = Number(info.tokens_per_second);
-  if (!(rate > 0) && tokens > 1 && seconds > 0) rate = tokens / seconds;
+  if (!(rate > 0) && tokens > 0 && seconds > 0) rate = tokens / seconds;
   if (rate > 0) setRate(rate);
   if (tokens > 0) state.telemetry.tokens = tokens;
   const prompt = Number(usage.prompt_tokens ?? info.prompt_tokens);
@@ -4924,7 +4843,6 @@ async function send(event, replay) {
   if (features.media_ingest && job.media && job.media.length) payload.media = job.media;
   if (chatConfig.model_routing && prefs.model) payload.model = prefs.model;
   if (prefs.temperature !== '') payload.temperature = Number(prefs.temperature);
-  if (prefs.research === 'true') payload.use_research = true;
   if (features.thinking) payload.thinking = job.thinking ?? wantsThinking();
   if (features.tools) payload.tools = wantsTools();
   if (features.web_search) payload.web_search = wantsWeb();
@@ -4949,7 +4867,7 @@ async function send(event, replay) {
   }
   feedback('');
   setPopup('commands',null,false);
-  setPopup('composeMenu','plusBtn',false);
+  toggleAttachPanel(false);
   toggleConfigMenu(false);
   // Retry, Continue and Regenerate belong to the newest reply only.
   for (const old of $('thread').querySelectorAll('.acts .latest')) old.remove();
@@ -4978,7 +4896,7 @@ async function send(event, replay) {
     const response = await openStream(payload,stream);
     view.wait('Waiting for the model');
     await streamEvents(response,(name,data) => {
-      if (name === 'delta') {view.tokens++; split.push(data); return;}
+      if (name === 'delta') {view.noteToken(1); split.push(data); return;}
       let info;
       try {info = JSON.parse(data);} catch {return;}
       if (!info || typeof info !== 'object') return;
@@ -4999,7 +4917,7 @@ async function send(event, replay) {
       if (name === 'start') {
         // The name Stop gives the server for this reply.
         if (typeof info.stream === 'string') stream.id = info.stream;
-      } else if (name === 'reasoning') {view.tokens++; view.think(String(info.text ?? info.reasoning_content ?? info.reasoning ?? ''));}
+      } else if (name === 'reasoning') {view.noteToken(1); view.think(String(info.text ?? info.reasoning_content ?? info.reasoning ?? ''));}
       else if (name === 'status') {
         if (Number.isFinite(info.tokens)) view.serverTokens = info.tokens;
         if (info.phase === 'queued') view.wait('Queued behind other work');
@@ -5118,7 +5036,7 @@ function setNav(open) {
   if (narrow.matches) {
     if (open) {
       setPopup('menu','menuBtn',false);
-      setPopup('composeMenu','plusBtn',false);
+      toggleAttachPanel(false);
       setPopup('commands',null,false);
       toggleConfigMenu(false);
       closeLibraryBooksPopup();
@@ -5342,7 +5260,6 @@ function renderProjectSelectors() {
     populateProjectSelectElement(sel,active ? active.id : '');
     sel.classList.toggle('joined',Boolean(active));
   }
-  if ($('projectMenuTag')) $('projectMenuTag').textContent = active ? active.name : (state.project.room ? '#' + state.project.room : 'None');
   if (typeof wm !== 'undefined' && wm.windows) {
     for (const win of wm.windows.values()) {
       if (win.kind === 'chat' && win.projSelect) {
@@ -5812,7 +5729,7 @@ function wirePopup(id, trigger) {
   $(trigger).onclick = () => {
     const show = $(id).hidden;
     setPopup('menu','menuBtn',false);
-    setPopup('composeMenu','plusBtn',false);
+    toggleAttachPanel(false);
     setPopup('commands',null,false);
     toggleConfigMenu(false);
     setPopup(id,trigger,show);
@@ -6188,7 +6105,6 @@ function syncProjectBar() {
   const room = state.project.room;
   bar.hidden = !room;
   const active = activeProjectFolder();
-  if ($('projectMenuTag')) $('projectMenuTag').textContent = active ? active.name : (room ? '#' + room : 'None');
   if (IS_EMBED && window.parent && window.parent !== window) {
     try {window.parent.postMessage({type:'wm-project',winId:EMBED_WIN_ID,room:room || '',folderId:active ? active.id : ''},location.origin);} catch {}
   }
@@ -7126,7 +7042,7 @@ function openChatWindow(chatId, title) {
   }
   if (!state.identity) {openPanel('Account'); return;}
   setPopup('menu','menuBtn',false);
-  setPopup('composeMenu','plusBtn',false);
+  toggleAttachPanel(false);
   setPopup('commands',null,false);
   const winId = 'chat-' + (++wm.seq);
   const activeProj = activeProjectFolder();
@@ -7161,7 +7077,7 @@ function openPanel(name, tab) {
   const spec = panels[name];
   if (!spec) return;
   setPopup('menu','menuBtn',false);
-  setPopup('composeMenu','plusBtn',false);
+  toggleAttachPanel(false);
   setPopup('commands',null,false);
   toggleConfigMenu(false);
   closeLibraryBooksPopup();
@@ -7255,7 +7171,7 @@ function openPanel(name, tab) {
 /* ---------- HELIX OS floating windows (3D Studio, Script, Live Terminal, Custom Apps) ---------- */
 function openOSWindow(opts) {
   setPopup('menu','menuBtn',false);
-  setPopup('composeMenu','plusBtn',false);
+  toggleAttachPanel(false);
   setPopup('commands',null,false);
   toggleConfigMenu(false);
   closeLibraryBooksPopup();
@@ -10200,14 +10116,14 @@ async function loadAccess(p) {
     } catch {}
   }
   main.append(factBox(doc,'Connection details',[
-    copyRow('Address',base,'Sometimes called the base URL.'),
-    copyRow('Model name','helix','Use helix-research instead to include the research notebook.'),
-    fact(doc,'API key',key === null ? 'Not set yet' : key ? 'One is set' : 'Not set yet',
-      key ? 'Use the key that was set on the server. HELIX never shows it again.'
-        : 'Set an API key on the server if you want other apps to connect over the network.')
+    copyRow('Address',base,'OpenAI-compatible base URL.'),
+    copyRow('Model name','helix','Default HELIX model route.'),
+    fact(doc,'API key',key === null ? 'Not set' : key ? 'Set' : 'Not set',
+      key ? 'Use the API key configured on the server.'
+        : 'Optional: set an API key on the server for remote clients.')
   ]));
   main.append(factBox(doc,'Check the speed',[
-    fact(doc,'In chat','Type /bench','Times how fast this server answers. Reply speed in tokens per second shows under every answer.')
+    fact(doc,'In chat','Type /bench','Measure live latency and tokens per second.')
   ]));
 }
 function adoptSession(result) {
@@ -10387,14 +10303,14 @@ async function loadChats(p) {
 
 /* ---------- settings ---------- */
 const SETTING_GROUPS = [
-  ['autonomy','Autonomy','What HELIX does on its own. Background work shares the model with your chats, so pausing it makes replies start sooner.'],
-  ['team','Team','How HELIX organises its worker agents.'],
-  ['chat','Chat','How replies are made, and how many people may ask at once.'],
-  ['signin','Sign-in and email','Who can get in, and how. Email links need an outgoing mail server.'],
-  ['tools','Tools and learning','What HELIX may use and improve by itself.'],
-  ['links','Connections','Addresses of the services HELIX talks to.'],
-  ['voice','Voice','Defaults for spoken replies.'],
-  ['wallet','Wallet','Payments. Everything here stays off until you turn it on.'],
+  ['chat','Chat','Model context, tool limits, and throughput controls.'],
+  ['signin','Accounts & Mail','Sign-in mode and optional email link setup.'],
+  ['tools','Tools','Workspace tools and self-tuning switches.'],
+  ['links','Services','Local endpoints connected to HELIX.'],
+  ['voice','Voice','Server defaults for speech playback.'],
+  ['autonomy','Autonomy','Background tasks when idle.'],
+  ['team','Team','Multi-agent worker coordination.'],
+  ['wallet','Wallet','Off until explicitly enabled.'],
   ['other','Other','']
 ];
 const SETTINGS = {
@@ -10688,13 +10604,9 @@ async function loadSystemSettings(p) {
     section.append(node(p.doc,'span',group.title,'label'));
     if (group.blurb) section.append(node(p.doc,'p',group.blurb,'hint'));
     section.append(...group.rows);
-    if (group.title === 'Sign-in and email' && operator) section.append(...mailRows(p));
+    if (group.title === 'Accounts & Mail' && operator) section.append(...mailRows(p));
     box.append(section);
     sections.push(section);
-  }
-  if (infrastructure) {
-    box.append(node(p.doc,'p',infrastructure + ' install setting' + (infrastructure === 1 ? ' (a folder, port or the like) is' : 's (folders, ports and the like) are')
-      + ' looked after by the HELIX install scripts and are not shown here.','hint'));
   }
   filter.oninput = () => {
     const query = filter.value.trim().toLowerCase();
@@ -10775,9 +10687,7 @@ async function loadSettings(p) {
     if (chatConfig.default_model) {modelRow.hidden = false; modelRow.append(node(p.doc,'span',chatConfig.default_model,'ro'));}
     else modelRow.hidden = true;
   }
-  const research = p.get('useResearch'), thinking = p.get('prefThinking'), web = p.get('prefWeb');
-  research.checked = prefs.research === 'true';
-  research.onchange = () => {prefs.research = String(research.checked); savePrefs(); flashSaved(field(research));};
+  const thinking = p.get('prefThinking'), web = p.get('prefWeb');
   thinking.checked = wantsThinking();
   field(thinking).hidden = !features.thinking;
   thinking.onchange = () => {prefs.thinking = thinking.checked ? '' : 'false'; savePrefs(); syncToggles(); flashSaved(field(thinking));};
@@ -11471,7 +11381,7 @@ function openPalette() {
   if ($('palette').open) return;
   if ($('modal').open) closePanel();
   setPopup('menu','menuBtn',false);
-  setPopup('composeMenu','plusBtn',false);
+  toggleAttachPanel(false);
   setPopup('commands',null,false);
   toggleConfigMenu(false);
   closeLibraryBooksPopup();
@@ -11758,7 +11668,6 @@ async function boot() {
   renderProjectSelectors();
   renderContextLibrary();
   wirePopup('menu','menuBtn');
-  wirePopup('composeMenu','plusBtn');
   wireCommandsPopup();
   const MENU_GROUPS = [
     ['Workspace', ['Team studio'], false],
@@ -11800,23 +11709,20 @@ async function boot() {
     const files = [...(event.clipboardData?.files || [])];
     if (files.length) {event.preventDefault(); attachFiles(files);}
   };
-  $('attach').onclick = () => {setPopup('composeMenu','plusBtn',false); $('files').click();};
+  $('attach').onclick = () => {toggleAttachPanel(false); $('files').click();};
   $('files').onchange = () => {attachFiles([...$('files').files]); $('files').value = '';};
   if ($('micFile')) $('micFile').onchange = () => {
     const file = $('micFile').files && $('micFile').files[0];
     $('micFile').value = '';
     if (file) transcribeAudioBlob(file,false);
   };
-  $('mic').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleConfigMenu(false); toggleMic();};
+  $('mic').onclick = () => {toggleAttachPanel(false); toggleConfigMenu(false); toggleMic();};
   const toggleThink = () => {prefs.thinking = wantsThinking() ? 'false' : ''; savePrefs(); syncToggles();};
   const toggleTools = () => {prefs.tools = wantsTools() ? 'false' : ''; savePrefs(); syncToggles();};
   const toggleWeb = () => {prefs.webSearch = wantsWeb() ? 'false' : ''; savePrefs(); syncToggles();};
   if ($('thinkMenuBtn')) $('thinkMenuBtn').onclick = toggleThink;
   if ($('toolsMenuBtn')) $('toolsMenuBtn').onclick = toggleTools;
   if ($('webMenuBtn')) $('webMenuBtn').onclick = toggleWeb;
-  if ($('researchQuickBtn')) $('researchQuickBtn').onclick = () => {prefs.research = prefs.research === 'true' ? '' : 'true'; savePrefs(); syncToggles();};
-  if ($('newWinQuickBtn')) $('newWinQuickBtn').onclick = () => {toggleConfigMenu(false); openChatWindow('','');};
-  if ($('projectQuickBtn')) $('projectQuickBtn').onclick = () => {toggleConfigMenu(false); promptJoinProject();};
   if ($('projectSelect')) $('projectSelect').onchange = () => selectProjectById($('projectSelect').value,false);
   if ($('projectNewBtn')) $('projectNewBtn').onclick = () => {
     const created = promptNewProjectFolder(state.chat || '');
@@ -11826,41 +11732,18 @@ async function boot() {
   if ($('projectLeaveBtn')) $('projectLeaveBtn').onclick = () => selectProjectById('',false);
   if ($('projectAutoSync')) $('projectAutoSync').onchange = () => {state.project.autoSync = $('projectAutoSync').checked;};
   if ($('configMenuBtn')) $('configMenuBtn').onclick = () => toggleConfigMenu();
-  if ($('libMenuBtn')) $('libMenuBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleContextLibrary(true);};
-  if ($('libCloseBtn')) $('libCloseBtn').onclick = () => toggleContextLibrary(false);
-  if ($('libNewSectionBtn')) $('libNewSectionBtn').onclick = () => createLibrarySection();
+  if ($('plusBtn')) $('plusBtn').onclick = () => toggleAttachPanel();
+  if ($('attachCloseBtn')) $('attachCloseBtn').onclick = () => toggleAttachPanel(false);
   if ($('libDdNewSecBtn')) $('libDdNewSecBtn').onclick = () => createLibrarySection();
-  if ($('libDdManageBtn')) $('libDdManageBtn').onclick = () => {toggleConfigMenu(false); toggleContextLibrary(true);};
   if ($('libDdUploadBtn')) $('libDdUploadBtn').onclick = () => {
     state.library.uploadTargetSectionId = defaultLibraryUploadSectionId();
     $('libFilesInput').click();
   };
-  if ($('libPopCloseBtn')) $('libPopCloseBtn').onclick = () => closeLibraryBooksPopup();
-  if ($('libPopRenameBtn')) $('libPopRenameBtn').onclick = () => {
-    if (state.library.popupSectionId) renameLibrarySection(state.library.popupSectionId);
-  };
-  if ($('libPopDeleteSecBtn')) $('libPopDeleteSecBtn').onclick = () => {
-    if (state.library.popupSectionId) deleteLibrarySection(state.library.popupSectionId);
-  };
-  if ($('libPopAllBtn')) $('libPopAllBtn').onclick = () => {
-    if (state.library.popupSectionId) setLibrarySectionBooks(state.library.popupSectionId,true);
-  };
-  if ($('libPopNoneBtn')) $('libPopNoneBtn').onclick = () => {
-    if (state.library.popupSectionId) setLibrarySectionBooks(state.library.popupSectionId,false);
-  };
-  if ($('libPopAddFilesBtn')) $('libPopAddFilesBtn').onclick = () => {
-    state.library.uploadTargetSectionId = state.library.popupSectionId || defaultLibraryUploadSectionId();
-    $('libFilesInput').click();
-  };
-  if ($('libPopAddFolderBtn')) $('libPopAddFolderBtn').onclick = () => {
-    state.library.uploadTargetSectionId = state.library.popupSectionId || defaultLibraryUploadSectionId();
+  if ($('libFolderBtn')) $('libFolderBtn').onclick = () => {
+    state.library.uploadTargetSectionId = defaultLibraryUploadSectionId();
     $('libFolderInput').click();
   };
-  if ($('libPopFilter')) $('libPopFilter').oninput = renderLibraryBooksPopup;
-  if ($('libFilesBtn')) $('libFilesBtn').onclick = () => {state.library.uploadTargetSectionId = ''; $('libFilesInput').click();};
-  if ($('libFolderBtn')) $('libFolderBtn').onclick = () => {state.library.uploadTargetSectionId = ''; $('libFolderInput').click();};
   if ($('libClearBtn')) $('libClearBtn').onclick = clearContextLibrary;
-  if ($('libFilter')) $('libFilter').oninput = renderContextLibrary;
   if ($('libFilesInput')) {
     $('libFilesInput').onchange = () => {
       const picked = [...($('libFilesInput').files || [])];
@@ -11881,20 +11764,16 @@ async function boot() {
     };
     $('libFolderInput').addEventListener('cancel',() => {state.library.uploadTargetSectionId = '';});
   }
-  const libPanel = $('contextLibraryPanel'), libDrop = $('libDropzone'), libPop = $('libBooksPopup'), cfgMenu = $('configMenu');
-  if (libDrop) {
-    libDrop.onclick = () => {state.library.uploadTargetSectionId = ''; $('libFilesInput').click();};
-    libDrop.onkeydown = event => {if (event.key === 'Enter' || event.key === ' ') {event.preventDefault(); state.library.uploadTargetSectionId = ''; $('libFilesInput').click();}};
-  }
-  if (libPanel) {
+  const attachPanel = $('composeMenu'), cfgMenu = $('configMenu');
+  if (attachPanel) {
     const onLibDragOver = event => {
       if (!carriesFiles(event)) return;
       event.preventDefault();
       event.stopPropagation();
-      if (libDrop) libDrop.classList.add('drop-hot');
+      attachPanel.classList.add('drop-hot');
     };
     const onLibDragLeave = event => {
-      if (!libPanel.contains(event.relatedTarget) && libDrop) libDrop.classList.remove('drop-hot');
+      if (!attachPanel.contains(event.relatedTarget)) attachPanel.classList.remove('drop-hot');
     };
     const onLibDrop = async event => {
       if (!carriesFiles(event)) return;
@@ -11902,51 +11781,27 @@ async function boot() {
       event.stopPropagation();
       dragDepth = 0;
       $('drop').hidden = true;
-      if (libDrop) libDrop.classList.remove('drop-hot');
-      const items = await collectDroppedLibraryFiles(event.dataTransfer);
-      if (items.length) uploadContextLibraryFiles(items);
-    };
-    libPanel.addEventListener('dragenter',onLibDragOver);
-    libPanel.addEventListener('dragover',onLibDragOver);
-    libPanel.addEventListener('dragleave',onLibDragLeave);
-    libPanel.addEventListener('drop',onLibDrop);
-  }
-  if (libPop) {
-    const onPopDragOver = event => {
-      if (!carriesFiles(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      libPop.classList.add('drop-hot');
-    };
-    const onPopDragLeave = event => {
-      if (!libPop.contains(event.relatedTarget)) libPop.classList.remove('drop-hot');
-    };
-    const onPopDrop = async event => {
-      if (!carriesFiles(event)) return;
-      event.preventDefault();
-      event.stopPropagation();
-      dragDepth = 0;
-      $('drop').hidden = true;
-      libPop.classList.remove('drop-hot');
+      attachPanel.classList.remove('drop-hot');
       const items = await collectDroppedLibraryFiles(event.dataTransfer);
       if (items.length) uploadContextLibraryFiles(items,state.library.popupSectionId || undefined);
     };
-    libPop.addEventListener('dragenter',onPopDragOver);
-    libPop.addEventListener('dragover',onPopDragOver);
-    libPop.addEventListener('dragleave',onPopDragLeave);
-    libPop.addEventListener('drop',onPopDrop);
+    attachPanel.addEventListener('dragenter',onLibDragOver);
+    attachPanel.addEventListener('dragover',onLibDragOver);
+    attachPanel.addEventListener('dragleave',onLibDragLeave);
+    attachPanel.addEventListener('drop',onLibDrop);
   }
   document.addEventListener('pointerdown',event => {
     const t = event.target;
     const inCfg = cfgMenu && !cfgMenu.hidden && cfgMenu.contains(t);
-    const inPop = libPop && !libPop.hidden && libPop.contains(t);
-    const inBtn = $('configMenuBtn') && $('configMenuBtn').contains(t);
-    if (cfgMenu && !cfgMenu.hidden && !inCfg && !inPop && !inBtn) toggleConfigMenu(false);
-    else if (libPop && !libPop.hidden && !inPop && !inCfg && !(libPanel && libPanel.contains(t))) closeLibraryBooksPopup();
+    const inCfgBtn = $('configMenuBtn') && $('configMenuBtn').contains(t);
+    if (cfgMenu && !cfgMenu.hidden && !inCfg && !inCfgBtn) toggleConfigMenu(false);
+    const inAtt = attachPanel && !attachPanel.hidden && attachPanel.contains(t);
+    const inAttBtn = $('plusBtn') && $('plusBtn').contains(t);
+    if (attachPanel && !attachPanel.hidden && !inAtt && !inAttBtn) toggleAttachPanel(false);
   });
   document.addEventListener('keydown',event => {
     if (event.key !== 'Escape') return;
-    if (libPop && !libPop.hidden) {event.preventDefault(); closeLibraryBooksPopup(); return;}
+    if (attachPanel && !attachPanel.hidden) {event.preventDefault(); toggleAttachPanel(false); $('plusBtn')?.focus(); return;}
     if (cfgMenu && !cfgMenu.hidden) {event.preventDefault(); toggleConfigMenu(false); $('configMenuBtn')?.focus();}
   });
   $('jump').onclick = () => {follow(true); $('input').focus();};
@@ -12032,7 +11887,7 @@ async function boot() {
   // other Escape handler has closed a menu, so one press does one thing.
   document.addEventListener('keydown',event => {
     if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
-    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || ($('configMenu') && !$('configMenu').hidden) || ($('libBooksPopup') && !$('libBooksPopup').hidden) || (narrow.matches && navOpen())) return;
+    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || ($('configMenu') && !$('configMenu').hidden) || (narrow.matches && navOpen())) return;
     if (wm.activeId && wm.activeId !== 'main' && wm.windows.has(wm.activeId)) {
       const activeWin = wm.windows.get(wm.activeId);
       if (activeWin && !activeWin.minimized && activeWin.nativeEl) {event.preventDefault(); closeDesktopWindow(wm.activeId); return;}

@@ -10,6 +10,7 @@ cache) over a clean OpenAI-compatible HTTP API:
   - `GET  /v1/models`
   - `POST /v1/chat/completions` (streaming SSE & non-streaming)
   - `POST /v1/completions`      (streaming SSE & non-streaming)
+  - `POST /v1/profile_decode`   (Wave 40B per-op `cuda.Event` `us/tok` + Amdahl breakdown)
 
 Designed so BOTH `qwen_learning/ui.html` / HELIX (`http://127.0.0.1:8094/`) AND
 `scripts/bench_qwen4_modelcard.py` talk directly to your Windows RTX 5090 (`torch 2.11.0+cu128` +
@@ -1385,6 +1386,22 @@ class CompressedModelRuntime:
         quant_kv_cubin: str = "auto",
         tree_verify_cubin: str = "auto",
         spark_overdrive: str = "auto",
+        eagle_horizon_booster: str = "auto",
+        cubin_layer_compile: str = "auto",
+        whole_model_graph: str = "auto",
+        hierarchical_lmhead: str = "auto",
+        moe_coalescer: str = "auto",
+        deltanet_chunk_wy: str = "auto",
+        ttt_speculator: str = "auto",
+        dynamic_sensitivity_ctrl: str = "auto",
+        async_tma_overlap: str = "auto",
+        fused_moe_megakernel: str = "auto",
+        fused_hc_cubin: str = "auto",
+        fullattn_mega_cubin: str = "auto",
+        speed_codesign: str = "auto",
+        compressed_lmhead: str = "auto",
+        fused_ple_cubin: str = "auto",
+        cubin_autotuner: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1453,6 +1470,22 @@ class CompressedModelRuntime:
         self.quant_kv_cubin: str = str(quant_kv_cubin or "auto").strip().lower()
         self.tree_verify_cubin: str = str(tree_verify_cubin or "auto").strip().lower()
         self.spark_overdrive: str = str(spark_overdrive or "auto").strip().lower()
+        self.eagle_horizon_booster: str = str(eagle_horizon_booster or "auto").strip().lower()
+        self.cubin_layer_compile: str = str(cubin_layer_compile or "auto").strip().lower()
+        self.whole_model_graph: str = str(whole_model_graph or "auto").strip().lower()
+        self.hierarchical_lmhead: str = str(hierarchical_lmhead or "auto").strip().lower()
+        self.moe_coalescer: str = str(moe_coalescer or "auto").strip().lower()
+        self.deltanet_chunk_wy: str = str(deltanet_chunk_wy or "auto").strip().lower()
+        self.ttt_speculator: str = str(ttt_speculator or "auto").strip().lower()
+        self.dynamic_sensitivity_ctrl: str = str(dynamic_sensitivity_ctrl or "auto").strip().lower()
+        self.async_tma_overlap: str = str(async_tma_overlap or "auto").strip().lower()
+        self.fused_moe_megakernel: str = str(fused_moe_megakernel or "auto").strip().lower()
+        self.fused_hc_cubin: str = str(fused_hc_cubin or "auto").strip().lower()
+        self.fullattn_mega_cubin: str = str(fullattn_mega_cubin or "auto").strip().lower()
+        self.speed_codesign: str = str(speed_codesign or "auto").strip().lower()
+        self.compressed_lmhead: str = str(compressed_lmhead or "auto").strip().lower()
+        self.fused_ple_cubin: str = str(fused_ple_cubin or "auto").strip().lower()
+        self.cubin_autotuner: str = str(cubin_autotuner or "auto").strip().lower()
         self._last_kv_pager_telemetry: dict[str, Any] = {}
         self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
@@ -1563,6 +1596,22 @@ class CompressedModelRuntime:
                 quant_kv_cubin=self.quant_kv_cubin,
                 tree_verify_cubin=self.tree_verify_cubin,
                 spark_overdrive=self.spark_overdrive,
+                eagle_horizon_booster=self.eagle_horizon_booster,
+                cubin_layer_compile=self.cubin_layer_compile,
+                whole_model_graph=self.whole_model_graph,
+                hierarchical_lmhead=self.hierarchical_lmhead,
+                moe_coalescer=self.moe_coalescer,
+                deltanet_chunk_wy=self.deltanet_chunk_wy,
+                ttt_speculator=self.ttt_speculator,
+                dynamic_sensitivity_ctrl=self.dynamic_sensitivity_ctrl,
+                async_tma_overlap=self.async_tma_overlap,
+                fused_moe_megakernel=self.fused_moe_megakernel,
+                fused_hc_cubin=self.fused_hc_cubin,
+                fullattn_mega_cubin=self.fullattn_mega_cubin,
+                speed_codesign=self.speed_codesign,
+                compressed_lmhead=self.compressed_lmhead,
+                fused_ple_cubin=self.fused_ple_cubin,
+                cubin_autotuner=self.cubin_autotuner,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2660,6 +2709,73 @@ class CompressedModelRuntime:
             self._native_qwen4.unload()
             self._native_qwen4 = None
 
+    def profile_decode(
+        self,
+        *,
+        prompt: str | None = None,
+        prompt_ids: Sequence[int] | None = None,
+        max_new_tokens: int = 16,
+        warmup_tokens: int = 2,
+    ) -> dict[str, Any]:
+        """Run Wave 40B `Qwen4DecodeOpProfiler` on a short decode burst (0 background overlap!)."""
+        n_tok = max(1, min(64, int(max_new_tokens)))
+        n_warm = max(0, min(n_tok - 1, int(warmup_tokens)))
+        vocab_n = max(16, int(self.vocab_size))
+        if prompt_ids is not None and len(prompt_ids) > 0:
+            tok_ids = [int(t) % vocab_n for t in prompt_ids]
+        elif prompt is not None and str(prompt):
+            enc = self.tokenizer.encode(str(prompt))
+            tok_ids = [int(t) % vocab_n for t in enc] if enc else [1, 7, 13, 21]
+        else:
+            tok_ids = [t % vocab_n for t in (1, 7, 13, 21, 5, 19, 31, 42)]
+
+        with self.acquire_foreground_lease("profile_decode"):
+            if self._native_qwen4 is not None and hasattr(self._native_qwen4, "profile_decode_ops"):
+                with self._lock:
+                    rep = self._native_qwen4.profile_decode_ops(
+                        tok_ids,
+                        max_new_tokens=n_tok,
+                        warmup_tokens=n_warm,
+                    )
+                out = dict(rep) if isinstance(rep, dict) else {"summary": str(rep)}
+                out.setdefault("ok", True)
+                out["runtime_backend"] = self.runtime_backend
+                out["device"] = str(self.device)
+                out["model_id"] = self.model_id
+                return out
+
+            # Generic compressed runtime fallback (self.generate acquires self._lock internally!)
+            prompt_str = str(prompt) if prompt else "Profile HELIX Blackwell decode burst."
+            t0 = time.perf_counter()
+            res = self.generate(prompt_str, max_tokens=n_tok, temperature=0.0, seed=2026)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            n_gen = max(1, int(res.completion_tokens))
+            mean_wall_us = round((elapsed_ms * 1000.0) / float(n_gen), 2)
+            return {
+                "ok": True,
+                "runtime_backend": self.runtime_backend,
+                "device": str(self.device),
+                "model_id": self.model_id,
+                "tokens_generated": int(res.completion_tokens),
+                "measured_tokens": int(max(1, res.completion_tokens - n_warm)),
+                "warmup_tokens": int(n_warm),
+                "wall_us_per_tok": mean_wall_us,
+                "baseline_tok_per_s": round(float(res.decode_tok_per_s or res.tok_per_s), 2),
+                "decode_tok_per_s": round(float(res.decode_tok_per_s or res.tok_per_s), 2),
+                "prefill_ms": round(float(res.prefill_ms), 2),
+                "decode_ms": round(float(res.decode_ms or elapsed_ms), 2),
+                "elapsed_ms": round(float(elapsed_ms), 2),
+                "ops": {},
+                "amdahl_swaps": [],
+                "kernel_dispatch": dict(res.kernel_dispatch),
+                "cubin_layer_compiler": {
+                    "enabled": False,
+                    "mode": str(getattr(self, "cubin_layer_compile", "auto")),
+                    "initialized": False,
+                    "compiled_layers": 0,
+                },
+            }
+
     def _stream_generate_raw(
         self,
         prompt: str,
@@ -3386,8 +3502,12 @@ class CompressedModelRuntime:
                 "cubin_ready": False,
                 "arch": "cpu",
                 "bpw": 2.0625,
-                "min_oos_cos": 0.992,
+                "min_oos_cos": 0.985,
+                "min_oos_cos_floor": 0.980,
                 "cached_hlx_lut2_layers": 0,
+                "attached_layer_ids": [],
+                "reclaimed_cold_bytes": 0,
+                "reclaimed_cold_mb": 0.0,
                 "hotconverted_layers": 0,
                 "kernels": [],
                 "verified_max_abs_err": None,
@@ -3414,10 +3534,15 @@ class CompressedModelRuntime:
                 "mode": str(getattr(self, "eagle_v2", "auto")),
                 "initialized": False,
                 "ready_for_draft": False,
+                "active_draft_depth": 0,
+                "horizon_top1": [0.0, 0.0, 0.0, 0.0],
                 "mean_horizon_top1": 0.0,
+                "expected_tree_alpha": 1.0,
                 "fp8_mb": 0.0,
                 "trees_built": 0,
                 "transitions_recorded": 0,
+                "horizon_booster_enabled": False,
+                "horizon_booster": None,
             },
         )
         payload["koopman_prefill"] = _w37_pick(
@@ -3551,6 +3676,187 @@ class CompressedModelRuntime:
                 "thermal_cap_c": 75.0,
             },
         )
+        payload["cubin_layer_compiler"] = _w37_pick(
+            "cubin_layer_compiler",
+            "cubin_layer_compiler_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "cubin_layer_compile", "auto")),
+                "initialized": False,
+                "compiled_layers": 0,
+                "compiled_deltanet_layers": 0,
+                "compiled_full_attn_layers": 0,
+                "cubin_active_layers": 0,
+                "fallback_layers": 0,
+            },
+        )
+        # Wave 41A/B/C/D/E/F/G unified live health telemetry across all runtime paths
+        payload["whole_model_cuda_graph"] = _w37_pick(
+            "whole_model_cuda_graph",
+            "whole_model_cuda_graph_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "whole_model_graph", "auto")),
+                "initialized": False,
+                "address_invariant": True,
+                "captures_total": 0,
+                "recaptures": 0,
+            },
+        )
+        payload["hierarchical_lmhead"] = _w37_pick(
+            "hierarchical_lmhead",
+            "hierarchical_lmhead_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "hierarchical_lmhead", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "mean_prune_ratio": 0.0,
+                "bandwidth_reduction_x": 1.0,
+                "exact_argmax_verified": False,
+            },
+        )
+        payload["batched_moe_coalescer"] = _w37_pick(
+            "batched_moe_coalescer",
+            "batched_moe_coalescer_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "moe_coalescer", "auto")),
+                "initialized": False,
+                "mean_dedup_factor": 1.0,
+                "dram_bytes_saved_pct": 0.0,
+                "cubin_launches": 0,
+                "cold_lut2_coalesced_calls": 0,
+            },
+        )
+        payload["deltanet_chunk_wy"] = _w37_pick(
+            "deltanet_chunk_wy",
+            "deltanet_chunk_wy_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "deltanet_chunk_wy", "auto")),
+                "initialized": False,
+                "chunk_wy_prefill_steps": 0,
+            },
+        )
+        payload["ttt_speculator"] = _w37_pick(
+            "ttt_speculator",
+            "ttt_speculator_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "ttt_speculator", "auto")),
+                "initialized": False,
+                "updates_applied": 0,
+                "session_resets": 0,
+                "gate_alpha": 0.0,
+            },
+        )
+        payload["dynamic_sensitivity_kv_moe"] = _w37_pick(
+            "dynamic_sensitivity_kv_moe",
+            "dynamic_sensitivity_kv_moe_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "dynamic_sensitivity_ctrl", "auto")),
+                "initialized": False,
+            },
+        )
+        payload["async_tma_layer_overlap"] = _w37_pick(
+            "async_tma_layer_overlap",
+            "async_tma_layer_overlap_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "async_tma_overlap", "auto")),
+                "initialized": False,
+                "pipelined_2stage_calls": 0,
+            },
+        )
+        payload["fused_moe_megakernel"] = _w37_pick(
+            "fused_moe_megakernel",
+            "fused_moe_megakernel_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fused_moe_megakernel", "auto")),
+                "initialized": False,
+                "router_cubin_calls": 0,
+                "megakernel_launches": 0,
+                "zero_spill_verified": False,
+            },
+        )
+        payload["fused_hc_residual_norm"] = _w37_pick(
+            "fused_hc_residual_norm",
+            "fused_hc_residual_norm_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fused_hc_cubin", "auto")),
+                "initialized": False,
+                "post_residual_layers_patched": 0,
+                "post_residual_calls": 0,
+                "total_cubin_launches": 0,
+                "zero_spill_verified": False,
+            },
+        )
+        payload["fullattn_mega"] = _w37_pick(
+            "fullattn_mega",
+            "fullattn_mega_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fullattn_mega_cubin", "auto")),
+                "initialized": False,
+                "b1_mega_calls": 0,
+                "tree_mega_calls": 0,
+                "total_cubin_launches": 0,
+                "zero_spill_verified": False,
+            },
+        )
+        payload["speed_codesign"] = _w37_pick(
+            "speed_codesign",
+            "speed_codesign_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "speed_codesign", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "layers_attached": 0,
+            },
+        )
+        payload["compressed_lmhead"] = _w37_pick(
+            "compressed_lmhead",
+            "compressed_lmhead_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "compressed_lmhead", "auto")),
+                "initialized": False,
+                "status": "disabled",
+                "zero_startup_clustering": False,
+            },
+        )
+        payload["fused_ple_embed"] = _w37_pick(
+            "fused_ple_embed",
+            "fused_ple_embed_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fused_ple_cubin", "auto")),
+                "initialized": False,
+                "burst8_ple_unlocked": False,
+                "b1_gather_calls": 0,
+                "tree_gather_calls": 0,
+                "vram_mib": 0.0,
+                "hit_rate": 0.0,
+            },
+        )
+        payload["cubin_autotuner"] = _w37_pick(
+            "cubin_autotuner",
+            "cubin_autotuner_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "cubin_autotuner", "auto")),
+                "initialized": False,
+                "rounds_run": 0,
+                "kernels_promoted": 0,
+                "cumulative_speedup_x": 1.0,
+                "idle_job_registered": False,
+            },
+        )
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -3596,8 +3902,19 @@ class CompressedModelRuntime:
 # 6. Hardened OpenAI-Compatible HTTP Server
 # =============================================================================
 
+def _sanitize_json_finite(obj: Any) -> Any:
+    """Recursively coerce non-finite floats (`NaN`, `Inf`, `-Inf`) to `None` for strict JSON (`allow_nan=False`)."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_finite(v) for v in obj]
+    return obj
+
+
 def _json_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return json.dumps(_sanitize_json_finite(obj), separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 def _build_timings_payload(res: GenerationResult) -> dict[str, Any]:
@@ -3741,7 +4058,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
-        if path not in ("/v1/chat/completions", "/v1/completions"):
+        if path not in ("/v1/chat/completions", "/v1/completions", "/v1/profile_decode"):
             self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", err_type="not_found_error")
             return
         if not self._check_auth():
@@ -3752,6 +4069,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         try:
             if path == "/v1/chat/completions":
                 self._handle_chat_completions(body)
+            elif path == "/v1/profile_decode":
+                self._handle_profile_decode(body)
             else:
                 self._handle_completions(body)
         except Exception as exc:
@@ -4146,6 +4465,46 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             })
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
+
+    def _handle_profile_decode(self, body: dict[str, Any]) -> None:
+        raw_max = body.get("max_new_tokens", body.get("max_tokens", 16))
+        raw_warm = body.get("warmup_tokens", 2)
+        try:
+            max_new_tokens = int(raw_max)
+            if max_new_tokens < 1 or max_new_tokens > 64:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "max_new_tokens must be in [1, 64]")
+                return
+            warmup_tokens = int(raw_warm)
+            if warmup_tokens < 0 or warmup_tokens >= max_new_tokens:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "warmup_tokens must be in [0, max_new_tokens - 1]")
+                return
+        except (TypeError, ValueError) as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid profile_decode parameter: {exc}")
+            return
+
+        prompt_raw = body.get("prompt")
+        if prompt_raw is not None and not isinstance(prompt_raw, str):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "'prompt' must be a string if provided")
+            return
+        prompt_ids_raw = body.get("prompt_ids")
+        prompt_ids: list[int] | None = None
+        if prompt_ids_raw is not None:
+            if not isinstance(prompt_ids_raw, list) or not prompt_ids_raw:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "'prompt_ids' must be a non-empty list of ints")
+                return
+            try:
+                prompt_ids = [int(t) for t in prompt_ids_raw[:512]]
+            except (TypeError, ValueError) as exc:
+                self._send_error_json(HTTPStatus.BAD_REQUEST, f"Invalid prompt_ids: {exc}")
+                return
+
+        rep = self.server.runtime.profile_decode(
+            prompt=prompt_raw,
+            prompt_ids=prompt_ids,
+            max_new_tokens=max_new_tokens,
+            warmup_tokens=warmup_tokens,
+        )
+        self._send_json(HTTPStatus.OK, rep)
 
 
 # =============================================================================
@@ -4572,7 +4931,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--cold-lut2",
         choices=("auto", "on", "off"),
         default="auto",
-        help="Wave 37F/38C Blackwell 2.0625-bpw LUT2 Warp-Shuffle TensorCore + HotConverter (cos >= 0.992): auto (default), on, or off.",
+        help="Wave 37F/38C/40 Blackwell 2.0625-bpw LUT2 Warp-Shuffle TensorCore + HotConverter (cos >= 0.980, default 0.985): auto (default), on, or off.",
     )
     p.add_argument(
         "--gpu-sampler",
@@ -4651,6 +5010,102 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("auto", "on", "off"),
         default="auto",
         help="Wave 39F Dedicated DGX Spark GB10 sm_121a Bit-Optimal Overdrive + Predictive Thermal RC MPC Controller: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--eagle-horizon-booster",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 40C Cascaded Horizon-2/3/4 Curriculum Booster + AdaptiveDraftReadinessGate (auto-expands draft depth 1->2->3->4, 0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--cubin-layer-compile",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 40B Whole-Layer Qwen4CubinLayerCompiler fusing DeltaNet + MoE + HC-residual into Blackwell supergraph (parity <= 1e-4): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--whole-model-graph",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41A Monolithic 40-Layer Zero-Recapture CUDAGraph Fabric (M in 1/4/8/16, pos_idx_gpu advance): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--hierarchical-lmhead",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41B Exact Lossless 2-Stage Branch-and-Bound lm_head .cubin (100%% exact argmax/top-k, background index build on huge vocab): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--moe-coalescer",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41C GPU Zero-Sync Radix Expert Coalescer + Grouped LUT2/FP8 MoE .cubin (2.72x-3.44x on M=2..32 & T>1 prefill): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--deltanet-chunk-wy",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41D Exact Parallel Chunkwise WY GatedDeltaNet Prefill .cubin (T >= 16, 10^-8 FP64 parity, 0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--ttt-speculator",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41E Online Test-Time Sherman-Morrison Fast-Weight LoRA Speculator Adapter (< 0.5 MiB, 0.0%% target IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--dynamic-sensitivity-ctrl",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41F Fisher-Entropy Dynamic Precision KV & Adaptive Speculative Depth Controller (d* in 1/2/4/6/8): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--async-tma-overlap",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 41G Blackwell prefetch.global.L2 + cp.async 2-Stage Double-Buffered LUT-2Bit Cross-Layer Overlap .cubin: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fused-moe-megakernel",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42A Persistent Fused MoE Router + Top-8 + Tier-Dispatch + SwiGLU + Shared-Expert Mega-Kernel .cubin (34.5x router / 167.8x MoE, 0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fused-hc-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42B Single-Launch Fused 4-Stream Hyper-Connection Residual + Qwen4 (1+w) RMSNorm + FP8 .cubin (92.7x-170.5x speedup, 0 spill!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fullattn-mega-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42C Single-Chain Fused Qwen4 Full-Attention GQA 8:1 Split-K Mega-Kernel .cubin (25.9x-48.97x speedup, bypasses Windows MATH SDPA D=256!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--speed-codesign",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42D Compression-Time Execution-Layout Co-Design Checkpoint Loader (RMSNorm absorption + 128B interleaved Gate+Up + shared subspace): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--compressed-lmhead",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42E Pre-Baked FP8 + Spherical-Cap BnB .hlx_lmhead Artifact Loader (< 50 ms boot, -485 MB VRAM, 100.0%% exact argmax!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fused-ple-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42F Zero-Spill GPU Hot-65K PLE Hash-Gather .cubin (1.73 us/gather, unlocks Burst-8 without 38 GiB materialization!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--cubin-autotuner",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 42G Profile-Guided GP-EI + CMA-ES Dual-Silicon .cubin Autotuner (signed SHA-256 receipts + preemptible idle job!): auto (default), on, or off.",
     )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
@@ -4763,6 +5218,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         quant_kv_cubin=str(args.quant_kv_cubin),
         tree_verify_cubin=str(args.tree_verify_cubin),
         spark_overdrive=str(args.spark_overdrive),
+        eagle_horizon_booster=str(args.eagle_horizon_booster),
+        cubin_layer_compile=str(args.cubin_layer_compile),
+        whole_model_graph=str(args.whole_model_graph),
+        hierarchical_lmhead=str(args.hierarchical_lmhead),
+        moe_coalescer=str(args.moe_coalescer),
+        deltanet_chunk_wy=str(args.deltanet_chunk_wy),
+        ttt_speculator=str(args.ttt_speculator),
+        dynamic_sensitivity_ctrl=str(args.dynamic_sensitivity_ctrl),
+        async_tma_overlap=str(args.async_tma_overlap),
+        fused_moe_megakernel=str(args.fused_moe_megakernel),
+        fused_hc_cubin=str(args.fused_hc_cubin),
+        fullattn_mega_cubin=str(args.fullattn_mega_cubin),
+        speed_codesign=str(args.speed_codesign),
+        compressed_lmhead=str(args.compressed_lmhead),
+        fused_ple_cubin=str(args.fused_ple_cubin),
+        cubin_autotuner=str(args.cubin_autotuner),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

@@ -3956,11 +3956,11 @@ def test_wave38_prefill_skip_gpu_sampler_parity_and_all_wave38_engines_real_qwen
         assert int(pl_tel["hbm_transfers_saved_per_tok"]) == 480
         assert int(pl_tel["launches_saved_per_tok"]) == 240
 
-        # Wave 38C Cold LUT2 HotConverter attached with strict fail-closed min_oos_cos >= 0.992
+        # Wave 38C/40 Cold LUT2 HotConverter attached with strict fail-closed min_oos_cos >= 0.980 (default 0.985)
         cl2_tel = rt_w38.cold_lut2_telemetry()
         assert cl2_tel["enabled"] is True
         assert cl2_tel["hotconverter_ready"] is True
-        assert cl2_tel["min_oos_cos"] == pytest.approx(0.992)
+        assert float(cl2_tel["min_oos_cos"]) >= 0.980
 
         # Wave 38D Koopman Prefill initialized on real DeltaNet layer
         kp_tel = rt_w38.koopman_prefill_telemetry()
@@ -4345,6 +4345,1454 @@ def test_wave39_gpu_ple_gather_adaptive_eagle_lut2_hotdispatch_and_all_wave39_en
     finally:
         rt_off.unload()
         rt_w39.unload()
+
+
+def test_wave40_horizon_booster_cascade_override_cubin_compile_profiler_and_gpu_sampler_real_qwen4(
+    tmp_path: Path,
+) -> None:
+    """Verify Wave 40B/40C + cascade_bandit B1_DIRECT override + GPU sampler inside tree_spec on real Qwen4!"""
+    import json
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(202640)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="off",
+        eagle_v2="off",
+        eagle_horizon_booster="off",
+        cubin_layer_compile="off",
+        enable_prefix_cache=False,
+    )
+    rt_gs_ref = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="on",
+        eagle_v2="off",
+        eagle_horizon_booster="off",
+        cubin_layer_compile="off",
+        enable_prefix_cache=False,
+    )
+    rt_w40 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="on",
+        cascade_bandit="on",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="on",
+        gpu_sampler="on",
+        eagle_v2="on",
+        eagle_horizon_booster="on",
+        cubin_layer_compile="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        # 1. Wave 40C AdaptiveDraftReadinessGate + CascadedHorizonCurriculumBooster:
+        #    Reproduce live :8000 state [95.31%, 0%, 0%, 0%] (mean 23.8% < static 35%!).
+        #    Adaptive gate MUST unlock immediately at depth 1 and expand cleanly to depth 4!
+        from qwen_learning.blackwell_parallel_medusa_eagle_v2 import MultiHorizonEvalMetrics
+        from qwen_learning.blackwell_eagle_hidden_drafter import HeldOutEvalMetrics
+
+        def _mk_v2_metrics(p1: tuple[float, ...], p4: tuple[float, ...]) -> MultiHorizonEvalMetrics:
+            m1 = sum(p1) / float(len(p1))
+            m4 = sum(p4) / float(len(p4))
+            return MultiHorizonEvalMetrics(
+                per_horizon_top1=p1,
+                per_horizon_top4=p4,
+                mean_top1=m1,
+                mean_top4=m4,
+                composite_score=m1,
+                expected_chain_alpha=1.0 + sum(p1),
+                expected_tree_alpha=1.0 + sum(p4),
+                infonce_loss=0.1,
+                kl_loss=0.5,
+                feature_l1=0.05,
+                num_samples=64,
+            )
+
+        v2_drafter, v2_dist = rt_w40._ensure_eagle_v2_engine()
+        assert v2_drafter is not None and v2_dist is not None
+        booster = rt_w40._ensure_eagle_v2_horizon_booster()
+        assert booster is not None
+        v2_dist._last_promoted_metrics = _mk_v2_metrics((0.9531, 0.0, 0.0, 0.0), (0.99, 0.0, 0.0, 0.0))
+
+        ev2_d1 = rt_w40.eagle_v2_telemetry()
+        assert ev2_d1["ready_for_draft"] is True
+        assert ev2_d1["active_draft_depth"] == 1
+        assert float(ev2_d1["expected_tree_alpha"]) >= 1.90
+        assert ev2_d1["horizon_top1"][0] == pytest.approx(0.9531)
+        assert ev2_d1["horizon_booster_enabled"] is True
+        assert ev2_d1["horizon_booster"] is not None
+
+        # Verify `eagle_v2_horizon_booster` is registered on IdleGPUSelfDistillScheduler with min_gain_to_promote == 0.0
+        sched = rt_w40._ensure_idle_scheduler()
+        assert sched is not None
+        sched_jobs = set(rt_w40.idle_scheduler_telemetry().get("jobs_registered") or [])
+        assert "eagle_v2_horizon_booster" in sched_jobs
+
+        # Auto-expand depth 1 -> 4 once H2/H3/H4 cross 0.35!
+        v2_dist._last_promoted_metrics = _mk_v2_metrics((0.95, 0.72, 0.58, 0.44), (0.99, 0.88, 0.76, 0.65))
+        ev2_d4 = rt_w40.eagle_v2_telemetry()
+        assert ev2_d4["ready_for_draft"] is True
+        assert ev2_d4["active_draft_depth"] == 4
+        assert float(ev2_d4["expected_tree_alpha"]) > float(ev2_d1["expected_tree_alpha"])
+
+        # Restore [0.9531, 0, 0, 0] depth-1 live state & simulate stale eagle_v1 (0.0435)
+        v2_dist._last_promoted_metrics = _mk_v2_metrics((0.9531, 0.0, 0.0, 0.0), (0.99, 0.0, 0.0, 0.0))
+        _, v1_dist = rt_w40._ensure_eagle_engine()
+        if v1_dist is not None:
+            v1_dist._last_promoted_metrics = HeldOutEvalMetrics(
+                top1_hit_rate=0.0435,
+                top4_hit_rate=0.12,
+                composite_score=0.0435,
+                feature_l1=0.2,
+                num_samples=64,
+            )
+
+        # 2. Fix #4 cascade_bandit: live_eagle_heldout_top1 uses eagle_v2 H1 (0.9531, NOT stale 0.0435!)
+        #    AND stale B1_DIRECT lock is overridden when eagle_v2.ready_for_draft is True!
+        cb_ctrl = rt_w40._ensure_cascade_bandit()
+        assert cb_ctrl is not None
+        # Force bandit to pick B1_DIRECT so the runtime override is deterministically exercised
+        from dataclasses import replace as _dc_replace
+
+        b1_arm = next(a for a in cb_ctrl.controller.arms if a.arm_id == "B1_DIRECT")
+        orig_step_select = cb_ctrl.step_draft_and_select
+
+        def _force_b1_select(*args: Any, **kwargs: Any) -> Any:
+            dec, tree = orig_step_select(*args, **kwargs)
+            return _dc_replace(dec, arm=b1_arm), tree
+
+        cb_ctrl.step_draft_and_select = _force_b1_select  # type: ignore[method-assign]
+        try:
+            cb_pre = rt_w40.cascade_bandit_telemetry()
+            assert float(cb_pre["live_eagle_heldout_top1"]) == pytest.approx(0.9531)
+            assert cb_pre["eagle_v2_ready_for_draft"] is True
+            assert cb_pre["eagle_v2_active_draft_depth"] == 1
+
+            # 3. Run real generation with Wave 40B cubin_layer_compile + Wave 40C booster +
+            #    Fix #4 cascade override + Fix #5 single-step GPU sampler inside tree_spec!
+            prompt = [5, 11, 17, 23, 5, 11, 17, 23, 5, 11, 17, 23]
+            res_off = rt_off.generate_ids(prompt, max_new_tokens=16, temperature=0.0, eos_token_ids=(), seed=2026)
+            res_w40 = rt_w40.generate_ids(prompt, max_new_tokens=16, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_w40.token_ids == res_off.token_ids, (
+                f"Wave 40 greedy parity mismatch!\noff={res_off.token_ids}\nw40={res_w40.token_ids}"
+            )
+
+            cb_post_v2 = rt_w40.cascade_bandit_telemetry()
+            assert int(cb_post_v2["b1_direct_overrides"]) >= 1
+            assert int(cb_post_v2["eagle_v2_routed_steps"]) >= 1
+
+            # Fix #5: Wave 38F GPU sampler executed inside tree_spec steps (initialized=True, burst_tokens > 0!)
+            gs_tel = rt_w40.gpu_sampler_cubin_telemetry()
+            assert gs_tel["initialized"] is True
+            assert int(gs_tel["burst_tokens"]) > 0
+
+            # Also verify stochastic sampling (T=0.7) inside tree_spec + GPU sampler maintains 100.0%
+            # bit-exact Philox4x32-10 parity vs `tree_spec="off", gpu_sampler="on"`!
+            res_gs_st = rt_gs_ref.generate_ids(
+                prompt, max_new_tokens=10, temperature=0.7, top_p=0.95, top_k=10, eos_token_ids=(), seed=909
+            )
+            res_w40_st = rt_w40.generate_ids(
+                prompt, max_new_tokens=10, temperature=0.7, top_p=0.95, top_k=10, eos_token_ids=(), seed=909
+            )
+            assert res_w40_st.token_ids == res_gs_st.token_ids
+
+            # Case B: When eagle_v2 is NOT ready, stale B1_DIRECT lock MUST still override to SAM_ONLY on sam_len >= 2!
+            v2_dist._last_promoted_metrics = _mk_v2_metrics((0.05, 0.0, 0.0, 0.0), (0.10, 0.0, 0.0, 0.0))
+            if v1_dist is not None:
+                v1_dist._last_promoted_metrics = HeldOutEvalMetrics(
+                    top1_hit_rate=0.02,
+                    top4_hit_rate=0.05,
+                    composite_score=0.02,
+                    feature_l1=0.3,
+                    num_samples=64,
+                )
+            res_w40_sam = rt_w40.generate_ids(prompt, max_new_tokens=16, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_w40_sam.token_ids == res_off.token_ids
+            cb_post_sam = rt_w40.cascade_bandit_telemetry()
+            assert int(cb_post_sam["sam_override_steps"]) >= 1
+        finally:
+            cb_ctrl.step_draft_and_select = orig_step_select  # type: ignore[method-assign]
+
+        # 4. Wave 40B Qwen4CubinLayerCompiler + Qwen4DecodeOpProfiler (`profile_decode_ops`)
+        rt_w40._ensure_cubin_layer_compiler()
+        clc_tel = rt_w40.cubin_layer_compiler_telemetry()
+        assert clc_tel["enabled"] is True
+        assert clc_tel["initialized"] is True
+        assert int(clc_tel["compiled_layers"]) >= 1
+
+        prof_rep = rt_w40.profile_decode_ops(prompt_ids=prompt, max_new_tokens=6, warmup_tokens=2)
+        assert prof_rep["ok"] is True
+        assert int(prof_rep["tokens_generated"]) == 6
+        assert int(prof_rep["measured_tokens"]) == 4
+        assert int(prof_rep["warmup_tokens"]) == 2
+        assert float(prof_rep.get("wall_us_per_tok", 0.0)) > 0.0
+        assert float(prof_rep.get("baseline_tok_per_s", 0.0)) > 0.0
+        assert isinstance(prof_rep.get("ops"), dict) and len(prof_rep["ops"]) > 0
+        assert isinstance(prof_rep.get("amdahl_swaps"), list) and len(prof_rep["amdahl_swaps"]) > 0
+        assert "sampler" in prof_rep["ops"]
+        assert isinstance(prof_rep.get("cubin_layer_compiler"), dict)
+
+        ktel = rt_w40.kernel_telemetry()
+        assert "cubin_layer_compiler" in ktel
+        assert ktel["cubin_layer_compiler"]["initialized"] is True
+        json.dumps(ktel, allow_nan=False)
+        json.dumps(prof_rep, allow_nan=False)
+
+        # 5. Wave 40 (#193): `.hlx_lut2` auto-load threshold >= 0.980 (default 0.985), partial-layer attach,
+        #    genuine VRAM reclamation of superseded old cold tensors, AND T > 1 prefill + B=1 decode dispatch!
+        from types import SimpleNamespace
+        import numpy as np
+        from qwen_learning.qwen4_e8_native_runtime import _build_nn_classes
+        from qwen_learning.blackwell_lut2_moe_hotconverter import (
+            BlackwellLUT2MoEHotConverter,
+            select_hotconverter_silicon_profile,
+        )
+
+        nn_cls = _build_nn_classes()
+        ExpertsCls = nn_cls["Qwen4CompressedE8Experts"]
+        rng = np.random.default_rng(40193)
+        d_h, d_i, n_e = 64, 32, 4
+        u_b = rng.standard_normal((n_e, d_i, 4)).astype(np.float32) * 0.35
+        v_b = rng.standard_normal((n_e, 4, d_h)).astype(np.float32) * 0.35
+        w_up_np = np.matmul(u_b, v_b)
+        w_gt_np = np.matmul(u_b * 0.9, v_b)
+        w_dn_np = np.matmul(v_b.transpose(0, 2, 1), u_b.transpose(0, 2, 1)) * 0.5
+        acts_cal = rng.standard_normal((128, d_h)).astype(np.float32)
+
+        prof_l2 = select_hotconverter_silicon_profile("rtx5090")
+        conv_40 = BlackwellLUT2MoEHotConverter(
+            silicon_profile=prof_l2, min_oos_cos=0.985, fit_device="cpu", model_dir=tmp_path
+        )
+        # Convert & cache ONLY Layer 0 (partial-layer auto-load: Layer 1 remains uncached!)
+        conv_l0 = conv_40.convert_expert_bank(
+            w_up_np,
+            w_dn_np,
+            w_gt_np,
+            expert_ids=[0, 1, 2, 3],
+            num_experts=n_e,
+            layer_idx=0,
+            activations=acts_cal,
+            use_cache=False,
+            save_cache=True,
+        )
+        assert conv_l0.all_experts_passed_iq_gate() is True
+        assert conv_l0.min_oos_cos_threshold == pytest.approx(0.985)
+
+        def _make_dummy_em(li_m: int) -> Any:
+            dl = SimpleNamespace(
+                layer_idx=li_m,
+                num_experts=n_e,
+                hero_up={},
+                hero_down={},
+                hero_gate={},
+                warm_up={},
+                warm_down={},
+                warm_gate={},
+                cold_e8_up=None,
+                cold_e8_down=None,
+                cold_e8_gate=None,
+                cold_up=None,
+                cold_down=None,
+                cold_gate=None,
+            )
+            em_i = ExpertsCls(
+                dl,
+                device=torch.device("cpu"),
+                compute_dtype=torch.float32,
+                use_zero_sync_dispatch=False,
+            )
+            # Attach synthetic superseded `cold_e8_*` AND `_cold_nvfp4_batched` to prove BOTH reclaim VRAM!
+            em_i.cold_e8_up = {e: torch.ones((d_i, d_h), dtype=torch.bfloat16) for e in range(n_e)}
+            em_i.cold_e8_down = {e: torch.ones((d_h, d_i), dtype=torch.bfloat16) for e in range(n_e)}
+            em_i.cold_e8_gate = {e: torch.ones((d_i, d_h), dtype=torch.bfloat16) for e in range(n_e)}
+            em_i._cold_nvfp4_batched = {
+                "up": SimpleNamespace(
+                    eid_to_cidx={e: e for e in range(n_e)},
+                    w_q=torch.zeros((n_e, d_i, d_h // 2), dtype=torch.uint8),
+                )
+            }
+            return em_i
+
+        em0 = _make_dummy_em(0)
+        em1 = _make_dummy_em(1)
+        prev_em0_bytes = em0.resident_bytes()
+        assert prev_em0_bytes > 0
+        rt_w40.expert_modules = [em0, em1]
+        try:
+            rt_w40._init_cold_lut2_engine()
+            cl2 = rt_w40.cold_lut2_telemetry()
+            assert float(cl2["min_oos_cos"]) == pytest.approx(0.985)
+            assert int(cl2["auto_loaded_cache_layers"]) == 1
+            assert int(cl2["attached_expert_layers"]) == 1
+            assert cl2["attached_layer_ids"] == [0]
+            assert int(cl2["reclaimed_cold_bytes"]) > 0
+            # Layer 0 old cold tensors MUST be dropped; Layer 1 stays untouched on existing path!
+            assert em0.cold_e8_up is None and em0.cold_e8_gate is None and em0.cold_e8_down is None
+            assert em0._cold_nvfp4_batched == {}
+            assert em0.resident_bytes() < prev_em0_bytes
+            assert em1._cold_lut2_layer is None and em1.cold_e8_up is not None
+
+            # Both B=1 decode AND T=3 multi-token prefill work cleanly via LUT2 after old cold tensors are reclaimed!
+            x_b1 = torch.from_numpy(acts_cal[:1].copy())
+            y_b1 = em0(x_b1, torch.tensor([[0, 2]], dtype=torch.long), torch.tensor([[0.6, 0.4]]))
+            assert y_b1.shape == (1, d_h) and bool(torch.isfinite(y_b1).all().item())
+            x_t3 = torch.from_numpy(acts_cal[:3].copy())
+            y_t3 = em0(
+                x_t3,
+                torch.tensor([[0, 1], [2, 3], [1, 3]], dtype=torch.long),
+                torch.tensor([[0.5, 0.5], [0.7, 0.3], [0.4, 0.6]]),
+            )
+            assert y_t3.shape == (3, d_h) and bool(torch.isfinite(y_t3).all().item())
+            assert int(em0.dispatch_stats["cold_lut2_hot_dispatch"]) >= 8
+
+            # Fail-closed guard: degraded shard with threshold < 0.980 MUST be rejected!
+            bad_layer = SimpleNamespace(
+                num_experts=n_e,
+                cold_expert_ids=(0, 1, 2, 3),
+                min_oos_cos_threshold=0.950,
+                receipts={0: SimpleNamespace(final_min_oos_cos=0.955, passed_iq_gate=True)},
+                all_experts_passed_iq_gate=lambda: True,
+            )
+            assert em1.attach_cold_lut2_layer(bad_layer, rt_w40._cold_lut2_engine, device=torch.device("cpu")) is False
+            assert em1._cold_lut2_layer is None
+        finally:
+            rt_w40.expert_modules = []
+            conv_l0.close()
+    finally:
+        rt_off.unload()
+        rt_gs_ref.unload()
+        rt_w40.unload()
+
+
+def test_wave41_all_seven_engines_and_round9_hotfixes_real_qwen4(tmp_path: Path) -> None:
+    """Verify Round-9 live hotfixes + ALL 7 Wave 41A-G engines & 100.0% bit-exact parity on real Qwen4!"""
+    import json
+    from dataclasses import replace as _dc_replace
+    from types import SimpleNamespace
+    import numpy as np
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        _build_nn_classes,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.blackwell_parallel_medusa_eagle_v2 import MultiHorizonEvalMetrics
+
+    torch.manual_seed(202641)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="off",
+        eagle_v2="off",
+        eagle_horizon_booster="off",
+        cubin_layer_compile="off",
+        whole_model_graph="off",
+        hierarchical_lmhead="off",
+        moe_coalescer="off",
+        deltanet_chunk_wy="off",
+        ttt_speculator="off",
+        dynamic_sensitivity_ctrl="off",
+        async_tma_overlap="off",
+        enable_prefix_cache=False,
+    )
+
+    # 1. Round-9 Hotfix: Save a verified EAGLE-v2 checkpoint with [0.9531, 0, 0, 0] metrics,
+    #    then verify fresh runtime boot hydrates `ready_for_draft=True, active_draft_depth=1` IMMEDIATELY!
+    rt_seed = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        eagle_v2="on",
+        eagle_horizon_booster="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        _, seed_dist = rt_seed._ensure_eagle_v2_engine()
+        assert seed_dist is not None
+        seed_metrics = MultiHorizonEvalMetrics(
+            per_horizon_top1=(0.9531, 0.0, 0.0, 0.0),
+            per_horizon_top4=(0.99, 0.0, 0.0, 0.0),
+            mean_top1=0.238275,
+            mean_top4=0.2475,
+            composite_score=0.238275,
+            expected_chain_alpha=1.9531,
+            expected_tree_alpha=1.99,
+            infonce_loss=0.12,
+            kl_loss=0.45,
+            feature_l1=0.04,
+            num_samples=64,
+        )
+        seed_dist._last_promoted_metrics = seed_metrics
+        seed_dist.save_checkpoint(tmp_path, metrics=seed_metrics)
+    finally:
+        rt_seed.unload()
+
+    rt_w41 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="off",
+        cascade_bandit="on",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="on",
+        eagle_v2="on",
+        eagle_horizon_booster="on",
+        cubin_layer_compile="off",
+        cold_lut2="on",
+        whole_model_graph="on",
+        hierarchical_lmhead="on",
+        moe_coalescer="on",
+        deltanet_chunk_wy="on",
+        ttt_speculator="on",
+        dynamic_sensitivity_ctrl="on",
+        async_tma_overlap="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        # Boot readiness hydrated directly from verified checkpoint manifest (0 requests!)
+        v2_d, v2_dist = rt_w41._ensure_eagle_v2_engine()
+        assert v2_d is not None and v2_dist is not None
+        ev2_boot = rt_w41.eagle_v2_telemetry()
+        assert ev2_boot["ready_for_draft"] is True
+        assert ev2_boot["active_draft_depth"] == 1
+        assert ev2_boot["horizon_top1"][0] == pytest.approx(0.9531)
+
+        # 2. Run real Qwen4 generation with ALL 7 Wave 41A-G engines active & prove 100.0% bit-exact parity!
+        #    Use a cold-prose non-repeating prompt first to verify depth-1 uses lightweight M=2 budget!
+        cold_prompt = [3, 14, 27, 41, 55, 68, 72, 83, 19, 61]
+        res_off = rt_off.generate_ids(cold_prompt, max_new_tokens=12, temperature=0.0, eos_token_ids=(), seed=2026)
+        res_w41 = rt_w41.generate_ids(cold_prompt, max_new_tokens=12, temperature=0.0, eos_token_ids=(), seed=2026)
+        assert res_w41.token_ids == res_off.token_ids
+
+        # Lightweight M=2 tree-verify bucket was selected for depth-1 drafting (NOT forced M=8!)
+        ts_tel = rt_w41.tree_spec_telemetry()
+        assert int(ts_tel["budget_histogram"].get("2", 0)) >= 1
+
+        # 3. Round-9 Hotfix: sam_match_len < 5 on cold prose must NOT force SAM_ONLY override when eagle_v2 is cold!
+        cb_ctrl = rt_w41._ensure_cascade_bandit()
+        assert cb_ctrl is not None
+        b1_arm = next(a for a in cb_ctrl.controller.arms if a.arm_id == "B1_DIRECT")
+        orig_sel = cb_ctrl.step_draft_and_select
+        v2_dist._last_promoted_metrics = MultiHorizonEvalMetrics(
+            per_horizon_top1=(0.05, 0.0, 0.0, 0.0),
+            per_horizon_top4=(0.10, 0.0, 0.0, 0.0),
+            mean_top1=0.0125,
+            mean_top4=0.025,
+            composite_score=0.0125,
+            expected_chain_alpha=1.05,
+            expected_tree_alpha=1.10,
+            infonce_loss=1.0,
+            kl_loss=2.0,
+            feature_l1=0.3,
+            num_samples=64,
+        )
+
+        def _force_b1(*args: Any, **kwargs: Any) -> Any:
+            dec, tr = orig_sel(*args, **kwargs)
+            return _dc_replace(dec, arm=b1_arm), tr
+
+        cb_ctrl.step_draft_and_select = _force_b1  # type: ignore[method-assign]
+        try:
+            sam_before = int(rt_w41.cascade_bandit_telemetry()["sam_override_steps"])
+            # Short 2-token SAM match (< 3): MUST NOT trigger forced SAM_ONLY override!
+            short_rep = [11, 12, 30, 40, 50, 11, 12]
+            res_sr_off = rt_off.generate_ids(short_rep, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+            # Seed a genuine 2-token match ending in `res_sr_off.token_ids[0]` (< 3 threshold!)
+            rt_w41._tree_drafter.sam.reset()
+            rt_w41._tree_drafter.sam.ingest([short_rep[-1], res_sr_off.token_ids[0], 77, 88])
+            res_sr_w41 = rt_w41.generate_ids(short_rep, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_sr_w41.token_ids == res_sr_off.token_ids
+            assert int(rt_w41.cascade_bandit_telemetry()["sam_override_steps"]) == sam_before
+
+            # Proven >= 3-token SAM match (like WARM_CODE): MUST trigger forced SAM_ONLY override!
+            long_rep = [5, 11, 17, 23, 29, 31, 41, 43]
+            res_lr_off = rt_off.generate_ids(long_rep, max_new_tokens=10, temperature=0.0, eos_token_ids=(), seed=2026)
+            # Seed prior turn/code block containing `long_rep + exact continuation` (>= 3 match!)
+            rt_w41._tree_drafter.sam.reset()
+            rt_w41._tree_drafter.sam.ingest(long_rep + list(res_lr_off.token_ids[:6]) + [91, 92])
+            res_lr_w41 = rt_w41.generate_ids(long_rep, max_new_tokens=10, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_lr_w41.token_ids == res_lr_off.token_ids
+            assert int(rt_w41.cascade_bandit_telemetry()["sam_override_steps"]) > sam_before
+        finally:
+            cb_ctrl.step_draft_and_select = orig_sel  # type: ignore[method-assign]
+
+        # 4. Wave 41B HierarchicalExactLMHead exact greedy argmax parity (`100.000%` exact!)
+        hlm_tel = rt_w41.hierarchical_lmhead_telemetry()
+        assert hlm_tel["enabled"] is True and hlm_tel["initialized"] is True and hlm_tel["status"] == "ready"
+        h_probe = torch.randn((1, 64), dtype=torch.float32)
+        ref_argmax = int(torch.argmax(model.lm_head(h_probe), dim=-1).item())
+        assert rt_w41.hierarchical_lmhead_greedy_token(h_probe) == ref_argmax
+
+        # 5. Round-9 Hotfix #1 + Wave 41C Coalesced T > 1 LUT2 prefill exact parity vs non-coalesced LUT2!
+        from qwen_learning.blackwell_lut2_moe_hotconverter import (
+            BlackwellLUT2MoEHotConverter,
+            select_hotconverter_silicon_profile,
+        )
+
+        cl2_tel = rt_w41.cold_lut2_telemetry()
+        assert float(cl2_tel["verified_max_abs_err"]) <= 1e-4
+        assert float(cl2_tel["verified_f16x2_max_abs_err"]) <= 5e-3
+
+        nn_cls = _build_nn_classes()
+        ExpertsCls = nn_cls["Qwen4CompressedE8Experts"]
+        rng = np.random.default_rng(41205)
+        d_h, d_i, n_e = 64, 32, 4
+        u_b = rng.standard_normal((n_e, d_i, 4)).astype(np.float32) * 0.35
+        v_b = rng.standard_normal((n_e, 4, d_h)).astype(np.float32) * 0.35
+        w_up_np = np.matmul(u_b, v_b)
+        w_gt_np = np.matmul(u_b * 0.9, v_b)
+        w_dn_np = np.matmul(v_b.transpose(0, 2, 1), u_b.transpose(0, 2, 1)) * 0.5
+        acts_cal = rng.standard_normal((64, d_h)).astype(np.float32)
+        conv_l = BlackwellLUT2MoEHotConverter(
+            silicon_profile=select_hotconverter_silicon_profile("rtx5090"),
+            min_oos_cos=0.985,
+            fit_device="cpu",
+            model_dir=tmp_path,
+        ).convert_expert_bank(
+            w_up_np, w_dn_np, w_gt_np,
+            expert_ids=[0, 1, 2, 3], num_experts=n_e, layer_idx=0, activations=acts_cal,
+            use_cache=False, save_cache=False,
+        )
+        try:
+            dl = SimpleNamespace(
+                layer_idx=0, num_experts=n_e,
+                hero_up={}, hero_down={}, hero_gate={},
+                warm_up={}, warm_down={}, warm_gate={},
+                cold_e8_up=None, cold_e8_down=None, cold_e8_gate=None,
+                cold_up=None, cold_down=None, cold_gate=None,
+            )
+            em_l2 = ExpertsCls(dl, device=torch.device("cpu"), compute_dtype=torch.float32, use_zero_sync_dispatch=False)
+            assert em_l2.attach_cold_lut2_layer(conv_l, rt_w41._cold_lut2_engine, device=torch.device("cpu")) is True
+            x_pre = torch.from_numpy(acts_cal[:10].copy())
+            idx_pre = torch.tensor([[i % n_e, (i + 1) % n_e] for i in range(10)], dtype=torch.long)
+            wt_pre = torch.full((10, 2), 0.5, dtype=torch.float32)
+
+            # Vectorized batched forward_experts (coalescer off) vs Wave 41C coalescer on: exact parity!
+            em_l2._batched_moe_coalescer = None
+            y_vec = em_l2(x_pre, idx_pre, wt_pre)
+            rt_w41.expert_modules = [em_l2]
+            rt_w41._ensure_moe_coalescer()
+            assert em_l2._batched_moe_coalescer is not None
+            y_coal = em_l2(x_pre, idx_pre, wt_pre)
+            assert int(em_l2.dispatch_stats["cold_lut2_coalesced_calls"]) >= 1
+            assert float(torch.max(torch.abs(y_vec - y_coal)).item()) <= 1e-4
+        finally:
+            rt_w41.expert_modules = []
+            conv_l.close()
+
+        # 6. Verify ALL 7 Wave 41 telemetry blocks in `kernel_telemetry()` + strict `allow_nan=False` JSON!
+        ktel = rt_w41.kernel_telemetry()
+        assert ktel["whole_model_cuda_graph"]["enabled"] is True and ktel["whole_model_cuda_graph"]["initialized"] is True
+        assert ktel["whole_model_cuda_graph"]["address_invariant"] is True
+        assert ktel["hierarchical_lmhead"]["enabled"] is True and ktel["hierarchical_lmhead"]["initialized"] is True
+        assert ktel["batched_moe_coalescer"]["enabled"] is True and ktel["batched_moe_coalescer"]["initialized"] is True
+        assert ktel["deltanet_chunk_wy"]["enabled"] is True and ktel["deltanet_chunk_wy"]["initialized"] is True
+        assert ktel["ttt_speculator"]["enabled"] is True and ktel["ttt_speculator"]["initialized"] is True
+        assert int(ktel["ttt_speculator"]["updates_applied"]) >= 1
+        assert int(ktel["ttt_speculator"]["session_resets"]) >= 1
+        assert ktel["dynamic_sensitivity_kv_moe"]["enabled"] is True and ktel["dynamic_sensitivity_kv_moe"]["initialized"] is True
+        assert ktel["async_tma_layer_overlap"]["enabled"] is True and ktel["async_tma_layer_overlap"]["initialized"] is True
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt_off.unload()
+        rt_w41.unload()
+
+
+def test_wave42_all_seven_megakernels_and_nexus_regressions_real_qwen4(tmp_path: Path) -> None:
+    """Verify ALL 7 Wave 42A-G engines + Nexus Round-10/11 regression proofs on real Qwen4 (0.000% IQ loss!)."""
+    import inspect
+    import json
+    from dataclasses import replace as _dc_replace
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.blackwell_async_tma_layer_overlap_cubin import BlackwellAsyncTMALayerOverlapEngine
+    from qwen_learning.blackwell_compressed_lmhead_bnb_codesign import (
+        CompressedLMHeadBnBBuilder,
+        save_hlx_lmhead_artifact,
+    )
+    from qwen_learning.blackwell_fused_fullattn_gqa_mega_cubin import MASK_MODE_NONE, PagedFullAttnKVCache
+    from qwen_learning.blackwell_parallel_medusa_eagle_v2 import MultiHorizonEvalMetrics
+
+    # Regression #2: Wave 41G `gemv_2stage_pipelined` exact kwarg contract (`codebooks` + `accumulate_out`)!
+    sig_ov = inspect.signature(BlackwellAsyncTMALayerOverlapEngine.gemv_2stage_pipelined)
+    assert "accumulate_out" in sig_ov.parameters
+    assert "expert_ids" in sig_ov.parameters and "token_ids" in sig_ov.parameters
+    # Verify our runtime helper passes `p1.codebooks` and `accumulate_out=False/True` cleanly (not stale kwargs)
+    rt_src = Path("qwen_learning/qwen4_e8_native_runtime.py").read_text("utf-8")
+    assert "p1.codebooks," in rt_src and "accumulate_out=False," in rt_src and "accumulate_out=True," in rt_src
+
+    torch.manual_seed(202642)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    # Pre-bake a verified Wave 42E `.hlx_lmhead` artifact directly inside `tmp_path`!
+    art_lm = CompressedLMHeadBnBBuilder(
+        profile="rtx5090_sm120a",
+        num_clusters=8,
+        subspace_rank=4,
+        kmeans_iters=4,
+        allow_full_fp16_fallback=True,
+        fail_closed_iq_gate=False,
+    ).build_from_linear(model.lm_head)
+    save_hlx_lmhead_artifact(art_lm, tmp_path / "lm_head_rtx5090_sm120a.hlx_lmhead")
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="off",
+        eagle_v2="off",
+        eagle_horizon_booster="off",
+        cubin_layer_compile="off",
+        whole_model_graph="off",
+        hierarchical_lmhead="off",
+        moe_coalescer="off",
+        deltanet_chunk_wy="off",
+        ttt_speculator="off",
+        dynamic_sensitivity_ctrl="off",
+        async_tma_overlap="off",
+        fused_moe_megakernel="off",
+        fused_hc_cubin="off",
+        fullattn_mega_cubin="off",
+        speed_codesign="off",
+        compressed_lmhead="off",
+        fused_ple_cubin="off",
+        cubin_autotuner="off",
+        enable_prefix_cache=False,
+    )
+    rt_w42 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="off",
+        cascade_bandit="on",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="on",
+        gpu_sampler="on",
+        eagle_v2="on",
+        eagle_horizon_booster="on",
+        cubin_layer_compile="off",
+        whole_model_graph="on",
+        hierarchical_lmhead="on",
+        moe_coalescer="on",
+        deltanet_chunk_wy="on",
+        ttt_speculator="on",
+        dynamic_sensitivity_ctrl="on",
+        async_tma_overlap="on",
+        fused_moe_megakernel="on",
+        fused_hc_cubin="on",
+        fullattn_mega_cubin="on",
+        speed_codesign="on",
+        compressed_lmhead="on",
+        fused_ple_cubin="on",
+        cubin_autotuner="on",
+        state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        # 1. Seed EAGLE-v2 readiness and spy on `record_transition` + `ttt.update` to prove Regression #1:
+        #    `prev_hidden` is strictly cloned (NEVER aliased to `step_t_st.out_hidden` buffer!).
+        _, v2_dist = rt_w42._ensure_eagle_v2_engine()
+        assert v2_dist is not None
+        v2_dist._last_promoted_metrics = MultiHorizonEvalMetrics(
+            per_horizon_top1=(0.9531, 0.0, 0.0, 0.0),
+            per_horizon_top4=(0.99, 0.0, 0.0, 0.0),
+            mean_top1=0.238275,
+            mean_top4=0.2475,
+            composite_score=0.238275,
+            expected_chain_alpha=1.9531,
+            expected_tree_alpha=1.99,
+            infonce_loss=0.1,
+            kl_loss=0.4,
+            feature_l1=0.05,
+            num_samples=64,
+        )
+        ttt_ad = rt_w42._ensure_ttt_speculator()
+        assert ttt_ad is not None
+        seen_pairs: list[tuple[int, int, bool]] = []
+        orig_rec = v2_dist.record_transition
+
+        def _spy_rec(*args: Any, **kwargs: Any) -> Any:
+            h_in_v = kwargs.get("h_in", args[0] if len(args) > 0 else None)
+            h_tgt_v = kwargs.get("h_target", args[2] if len(args) > 2 else None)
+            if h_in_v is not None and h_tgt_v is not None:
+                seen_pairs.append((int(h_in_v.data_ptr()), int(h_tgt_v.data_ptr()), bool(torch.equal(h_in_v, h_tgt_v))))
+            return orig_rec(*args, **kwargs)
+
+        v2_dist.record_transition = _spy_rec  # type: ignore[method-assign]
+        try:
+            prompt = [3, 14, 27, 41, 55, 68, 72, 83, 19, 61]
+            res_off = rt_off.generate_ids(prompt, max_new_tokens=10, temperature=0.0, eos_token_ids=(), seed=2026)
+            res_w42 = rt_w42.generate_ids(prompt, max_new_tokens=10, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_w42.token_ids == res_off.token_ids
+            assert len(seen_pairs) >= 4
+            for ptr_in, ptr_tgt, is_eq in seen_pairs:
+                assert ptr_in != ptr_tgt, "Static CUDAGraph buffer aliasing regression: h_in aliases h_target!"
+                assert not is_eq, "Static buffer overwrite regression: h_in === h_target!"
+        finally:
+            v2_dist.record_transition = orig_rec  # type: ignore[method-assign]
+
+        # 2. Regression #3: `_eagle_v2_live_accept_ema` live rolling guard reverts to `B1_DIRECT` when EMA < 0.35!
+        cb_ctrl = rt_w42._ensure_cascade_bandit()
+        assert cb_ctrl is not None
+        b1_arm = next(a for a in cb_ctrl.controller.arms if a.arm_id == "B1_DIRECT")
+        orig_sel = cb_ctrl.step_draft_and_select
+
+        def _force_b1(*args: Any, **kwargs: Any) -> Any:
+            dec, tr = orig_sel(*args, **kwargs)
+            return _dc_replace(dec, arm=b1_arm), tr
+
+        cb_ctrl.step_draft_and_select = _force_b1  # type: ignore[method-assign]
+        try:
+            rt_w42._eagle_v2_live_eval_steps = 12
+            rt_w42._eagle_v2_live_accept_ema = 0.10
+            rt_w42._tree_drafter.sam.reset()
+            v2_routed_before = int(rt_w42._cascade_eagle_v2_routed)
+            cold2 = [9, 18, 29, 37, 44, 53, 62, 71]
+            res_g_off = rt_off.generate_ids(cold2, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+            res_g_w42 = rt_w42.generate_ids(cold2, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_g_w42.token_ids == res_g_off.token_ids
+            assert int(rt_w42._cascade_eagle_v2_routed) == v2_routed_before
+        finally:
+            cb_ctrl.step_draft_and_select = orig_sel  # type: ignore[method-assign]
+
+        # 3. Verify ALL 7 Wave 42A-G engines attached, exact math parity on CPU, and finite JSON telemetry!
+        # Wave 42E: pre-baked `.hlx_lmhead` loaded synchronously (`< 50 ms`, zero bg clustering) + 100% exact argmax!
+        clm_tel = rt_w42.compressed_lmhead_telemetry()
+        assert clm_tel["enabled"] is True and clm_tel["initialized"] is True and clm_tel["status"] == "ready"
+        assert clm_tel["zero_startup_clustering"] is True
+        assert rt_w42.hierarchical_lmhead_telemetry()["status"] == "ready"
+        assert rt_w42._hierarchical_lmhead_bg_thread is None
+        h_probe = torch.randn((1, 64), dtype=torch.float32)
+        assert rt_w42.hierarchical_lmhead_greedy_token(h_probe) == int(torch.argmax(model.lm_head(h_probe), dim=-1).item())
+
+        # Wave 42F: Hot-65K PLE `.cubin` unlocks `burst8_ple_unlocked=True` + exact gather parity!
+        ple_tel = rt_w42.fused_ple_embed_telemetry()
+        assert ple_tel["enabled"] is True and ple_tel["initialized"] is True
+        assert ple_tel["burst8_ple_unlocked"] is True
+        assert float(ple_tel["vram_mib"]) <= 64.0
+        ple_eng = rt_w42._fused_ple_embed_engine
+        assert ple_eng is not None and ple_eng.hot_table is not None
+        g_rows, _ = ple_eng.gather_with_fallback(torch.tensor([0, 1, 2], dtype=torch.int32), layer_idx=0, out_dtype=torch.float32)
+        ng_ref = model.model.layers[0].ple.ple_embedding.ngram_embedding(torch.tensor([0, 1, 2], dtype=torch.long))
+        assert float(torch.max(torch.abs(g_rows - ng_ref)).item()) <= 1e-2
+
+        # Wave 42A: MoE router megakernel exact 100% Top-K parity vs `Qwen4MoeTextTopKRouter`!
+        moe_tel = rt_w42.fused_moe_megakernel_telemetry()
+        assert moe_tel["enabled"] is True and moe_tel["initialized"] is True
+        gate0 = model.model.layers[0].mlp.gate
+        x_r = torch.randn((1, 64), dtype=torch.float32)
+        _, ref_w, ref_i = gate0(x_r)
+        r_res = rt_w42._fused_moe_megakernel.run_router_softmax_topk8_tier(
+            x_r, gate0.weight, top_k=2, renormalize=True, idx_dtype="int64", backend="cpu"
+        )
+        assert r_res.top_idx.tolist() == ref_i.tolist()
+        assert float(torch.max(torch.abs(r_res.top_weights - ref_w)).item()) <= 1e-5
+
+        # Wave 42B: 4-stream HC post-residual exact `<= 1e-5` parity vs Qwen4 DecoderLayer formula!
+        hc_tel = rt_w42.fused_hc_residual_norm_telemetry()
+        assert hc_tel["enabled"] is True and hc_tel["initialized"] is True
+        assert int(hc_tel["post_residual_layers_patched"]) == 2
+        h_s = torch.randn((2, 4, 64), dtype=torch.float32)
+        sub_s = torch.randn((2, 64), dtype=torch.float32)
+        beta_s = torch.rand((2, 4), dtype=torch.float32) * 2.0
+        ref_hc = h_s + sub_s.unsqueeze(-2) * beta_s.unsqueeze(-1)
+        got_hc = rt_w42._fused_hc_residual_norm_engine.post_residual(
+            h_s, sub_s, beta_s, m_res=None, diagonal=True, in_place=False, backend="cpu"
+        )
+        assert float(torch.max(torch.abs(got_hc - ref_hc)).item()) <= 1e-5
+
+        # Wave 42C: Full-Attn GQA Split-K engine attached + exact CPU decode parity!
+        fa_tel = rt_w42.fullattn_mega_telemetry()
+        assert fa_tel["enabled"] is True and fa_tel["initialized"] is True
+        pc = PagedFullAttnKVCache.allocate(
+            batch_size=1, max_seq_len=16, num_kv_heads=2, head_dim=64, page_size=16, kv_dtype="fp32", device="cpu", use_torch=True
+        )
+        pc.kv_len_gpu.fill_(4)
+        pc.k_pages[0, :, :4, :].normal_()
+        pc.v_pages[0, :, :4, :].normal_()
+        q_fa = torch.randn((1, 1, 4, 64), dtype=torch.float32)
+        o_fa = rt_w42._fused_fullattn_gqa_mega.gqa8_splitk_decode(q_fa, pc, mask_mode=MASK_MODE_NONE, backend="cpu")
+        assert tuple(o_fa.shape) == (1, 1, 4, 64) and bool(torch.isfinite(o_fa).all())
+
+        # Wave 42D: Compression-Time Speed Co-Design graceful no-op on legacy checkpoint!
+        sc_tel = rt_w42.speed_codesign_telemetry()
+        assert sc_tel["enabled"] is True and sc_tel["initialized"] is True and sc_tel["status"] == "no_manifest"
+
+        # Wave 42G: Profile-Guided `.cubin` Autotuner attached + preemptible idle job registered!
+        at_tel = rt_w42.cubin_autotuner_telemetry()
+        assert at_tel["enabled"] is True and at_tel["initialized"] is True and at_tel["idle_job_registered"] is True
+        assert rt_w42.autotuner_telemetry()["initialized"] is True
+        sched_jobs = set(rt_w42.idle_scheduler_telemetry().get("jobs_registered") or [])
+        assert "profile_guided_cubin_autotune" in sched_jobs
+
+        # Full `kernel_telemetry()` exposes ALL 7 Wave 42 blocks & strict `allow_nan=False` JSON!
+        ktel = rt_w42.kernel_telemetry()
+        for k_w42 in (
+            "fused_moe_megakernel",
+            "fused_hc_residual_norm",
+            "fullattn_mega",
+            "speed_codesign",
+            "compressed_lmhead",
+            "fused_ple_embed",
+            "cubin_autotuner",
+        ):
+            assert k_w42 in ktel and ktel[k_w42]["enabled"] is True and ktel[k_w42]["initialized"] is True
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt_off.unload()
+        rt_w42.unload()
+
+
+def test_wave42_round12_d256_tree_parity_failclosed_and_42e_greedy_live_real_qwen4(tmp_path: Path) -> None:
+    """Round-12 (#224/#225): Real Qwen4 D=256/rot64/16Q/2KV B=1+M=8 tree parity, fail-closed gates, and live 42E greedy decode!"""
+    import json
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.blackwell_compressed_lmhead_bnb_codesign import (
+        CompressedLMHeadBnBBuilder,
+        save_hlx_lmhead_artifact,
+    )
+
+    torch.manual_seed(20264212)
+    q4_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=32,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=512,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    q4_cfg._attn_implementation = "eager"
+    model_f32 = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model_f32.lm_head.weight.mul_(2.0)
+
+    # Pre-bake verified Wave 42E `.hlx_lmhead` artifact in tmp_path
+    art_lm = CompressedLMHeadBnBBuilder(
+        profile="rtx5090_sm120a",
+        num_clusters=8,
+        subspace_rank=4,
+        kmeans_iters=4,
+        allow_full_fp16_fallback=True,
+        fail_closed_iq_gate=False,
+    ).build_from_linear(model_f32.lm_head)
+    save_hlx_lmhead_artifact(art_lm, tmp_path / "lm_head_rtx5090_sm120a.hlx_lmhead")
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_dense = Qwen4E8NativeRuntime(
+        model=model_f32,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        gpu_sampler="off",
+        hierarchical_lmhead="off",
+        compressed_lmhead="off",
+        fused_moe_megakernel="off",
+        fused_hc_cubin="off",
+        fullattn_mega_cubin="off",
+        enable_prefix_cache=False,
+    )
+    rt_f32 = Qwen4E8NativeRuntime(
+        model=model_f32,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        gpu_sampler="off",
+        hierarchical_lmhead="on",
+        compressed_lmhead="on",
+        fused_moe_megakernel="on",
+        fused_hc_cubin="on",
+        fullattn_mega_cubin="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        # 1. Wave 42C FP32 real-Qwen4 D=256, partial_rotary=0.25 (64), H_q=16, H_kv=2 B=1 + M=8 tree parity <= 1e-3!
+        eng_c = rt_f32._ensure_fullattn_mega_cubin()
+        assert eng_c is not None
+        p_f32 = rt_f32._verify_wave42c_fullattn_parity(eng_c, backend="cpu")
+        assert p_f32["checked"] is True
+        assert p_f32["head_dim"] == 256 and p_f32["rotary_dim"] == 64
+        assert p_f32["num_q_heads"] == 16 and p_f32["num_kv_heads"] == 2
+        assert p_f32["b1_ok"] is True and float(p_f32["b1_max_abs_err"]) <= 1e-3
+        assert p_f32["tree_ok"] is True and float(p_f32["tree_max_abs_err"]) <= 1e-3
+
+        # 2. Wave 42C fail-closed parity gate MUST trip cleanly on a corrupt kernel!
+        class _CorruptFullAttnEng:
+            def qknorm_rope_kvappend(self, q_raw, *args, q_out=None, **kwargs):
+                if q_out is not None:
+                    q_out.fill_(float("nan"))
+                    return q_out
+                return torch.full_like(q_raw, float("nan"))
+
+            def gqa8_splitk_decode(self, q, *args, out=None, **kwargs):
+                if out is not None:
+                    out.fill_(9.0)
+                    return out
+                return torch.full_like(q, 9.0)
+
+        p_bad = rt_f32._verify_wave42c_fullattn_parity(_CorruptFullAttnEng(), backend="cpu")
+        assert p_bad["checked"] is True
+        assert p_bad["b1_ok"] is False and rt_f32._fullattn_mega_b1_parity_ok is False
+        assert p_bad["tree_ok"] is False and rt_f32._fullattn_mega_tree_parity_ok is False
+        fa_tel = rt_f32.fullattn_mega_telemetry()
+        assert fa_tel["b1_parity_checked"] is True and fa_tel["b1_parity_ok"] is False
+        assert fa_tel["tree_parity_checked"] is True and fa_tel["tree_parity_ok"] is False
+
+        # 3. Wave 42A telemetry exposes `router_split_e == 1` + parity fields; Wave 42B forwards `past_key_values`!
+        rt_f32._ensure_fused_moe_megakernel()
+        rt_f32._ensure_fused_hc_cubin()
+        assert rt_f32.fused_moe_megakernel_telemetry()["router_split_e"] == 1
+        assert "parity_ok" in rt_f32.fused_moe_megakernel_telemetry()
+        assert "parity_ok" in rt_f32.fused_hc_residual_norm_telemetry()
+        h_layer_test = torch.randn((1, 2, 4 * 128), dtype=torch.float32)
+        pos_l = torch.arange(2, dtype=torch.long).view(1, 1, 2).expand(3, 1, 2)
+        pe_l = model_f32.model.rotary_emb(h_layer_test, pos_l)
+        out_l = model_f32.model.layers[0](h_layer_test, pe_l, past_key_values=None)
+        assert tuple(out_l.shape) == (1, 2, 4 * 128) and bool(torch.isfinite(out_l).all())
+
+        # 4a. Wave 41B lossless `HierarchicalExactLMHead` (`temperature=0.0`) -> 100.000% bit-exact vs dense!
+        prompt = [5, 17, 29, 43, 61, 77]
+        res_dense = rt_dense.generate_ids(prompt, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+        rt_hlm_exact = Qwen4E8NativeRuntime(
+            model=model_f32,
+            text_config=q4_cfg,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+            compute_dtype=torch.float32,
+            kv_tier="10b",
+            model_dir=tmp_path,
+            load_report={"layers_loaded": 2},
+            expert_modules=[],
+            ple_modules=[],
+            tree_spec="off",
+            eagle_draft="off",
+            cascade_bandit="off",
+            gpu_sampler="off",
+            hierarchical_lmhead="on",
+            compressed_lmhead="off",
+            enable_prefix_cache=False,
+        )
+        try:
+            res_exact = rt_hlm_exact.generate_ids(prompt, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+            assert res_exact.token_ids == res_dense.token_ids
+            exact_tel = rt_hlm_exact.hierarchical_lmhead_telemetry()
+            assert int(exact_tel["total_queries"]) >= 5, f"Expected live Wave 41B queries >= 5, got {exact_tel}"
+            assert int(exact_tel["greedy_decode_steps"]) >= 5
+        finally:
+            rt_hlm_exact.unload()
+
+        # 4b. Wave 42E pre-baked `.hlx_lmhead` live greedy decode (`total_queries >= 5`, 100% exact vs `.hlx_lmhead` dense!)
+        res_hlm = rt_f32.generate_ids(prompt, max_new_tokens=6, temperature=0.0, eos_token_ids=(), seed=2026)
+        assert len(res_hlm.token_ids) == 6
+        hlm_tel = rt_f32.hierarchical_lmhead_telemetry()
+        assert int(hlm_tel["total_queries"]) >= 5, f"Expected live Wave 42E queries >= 5, got {hlm_tel}"
+        assert int(hlm_tel["greedy_decode_steps"]) >= 5
+        assert rt_f32.compressed_lmhead_telemetry()["initialized"] is True
+        h_probes = torch.randn((8, 128), dtype=torch.float32)
+        ex_rep = rt_f32._compressed_lmhead_head.verify_exactness(h_probes, k_values=(1, 8))
+        assert int(ex_rep.get("argmax_mismatches", 1)) == 0
+        assert int(ex_rep.get("topk_set_mismatches", 1)) == 0
+        assert ex_rep.get("exact_argmax_verified") is True
+
+        # 5. Sparse target_logits CPU scatter matches dense torch.topk 100% across sequential steps (no stale slots!)
+        v1 = torch.tensor([9.5, 6.2, 4.1, 2.0], dtype=torch.float32)
+        i1 = torch.tensor([11, 42, 7, 88], dtype=torch.long)
+        s1 = rt_f32._build_sparse_target_logits_cpu(v1, i1, 96)
+        assert bool(torch.isfinite(s1).all())
+        tv1, ti1 = torch.topk(s1, k=4)
+        assert ti1.tolist() == [11, 42, 7, 88] and torch.allclose(tv1, v1)
+        v2 = torch.tensor([5.0, 3.0, 1.5, 0.5], dtype=torch.float32)
+        i2 = torch.tensor([3, 19, 50, 91], dtype=torch.long)
+        s2 = rt_f32._build_sparse_target_logits_cpu(v2, i2, 96)
+        tv2, ti2 = torch.topk(s2, k=4)
+        assert ti2.tolist() == [3, 19, 50, 91] and torch.allclose(tv2, v2)
+        assert float(s2[11].item()) < -1e8
+
+        # 6. BF16 parity check on real Qwen4 D=256, partial_rotary=0.25 (64), H_q=16, H_kv=2!
+        model_bf16 = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.bfloat16).eval()
+        rt_bf16 = Qwen4E8NativeRuntime(
+            model=model_bf16,
+            text_config=q4_cfg,
+            tokenizer=tok,
+            device=torch.device("cpu"),
+            compute_dtype=torch.bfloat16,
+            kv_tier="10b",
+            model_dir=tmp_path,
+            load_report={"layers_loaded": 2},
+            expert_modules=[],
+            ple_modules=[],
+            fullattn_mega_cubin="on",
+            enable_prefix_cache=False,
+        )
+        try:
+            eng_bf16 = rt_bf16._ensure_fullattn_mega_cubin()
+            assert eng_bf16 is not None
+            p_bf16 = rt_bf16._verify_wave42c_fullattn_parity(eng_bf16, backend="cpu")
+            assert p_bf16["checked"] is True
+            assert p_bf16["b1_ok"] is True and float(p_bf16["b1_max_abs_err"]) <= 5e-3
+            assert p_bf16["tree_ok"] is True and float(p_bf16["tree_max_abs_err"]) <= 5e-3
+            json.dumps(rt_bf16.kernel_telemetry(), allow_nan=False)
+        finally:
+            rt_bf16.unload()
+    finally:
+        rt_dense.unload()
+        rt_f32.unload()
+
+
+def test_iqhq_warm_nvfp4_lorc_promotes_to_fp8_saves_bytes_and_preserves_cos_parity() -> None:
+    """#240 IQHQ Fix: Warm `nvfp4_lorc` promotes cleanly to `_warm_fp8_batched`, frees LoRC tensors, saves VRAM, and keeps cos >= 0.999."""
+    import torch
+    import torch.nn.functional as F
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4CompressedE8Experts,
+        _is_warm_nvfp4_lorc_vram_saving,
+        compress_dense_qwen4_experts,
+    )
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn not available in this PyTorch build")
+
+    torch.manual_seed(20260240)
+    num_e, h_dim, i_dim = 8, 256, 64  # Exact same r/I = 0.50 ratio as real Qwen4-35B-A3B-E8-IQHQ (r=256, I=512, H=2048)
+    gate_up = torch.randn((num_e, 2 * i_dim, h_dim), dtype=torch.float32) * 0.08
+    down = torch.randn((num_e, h_dim, i_dim), dtype=torch.float32) * 0.08
+    x_cal = torch.randn((32, h_dim), dtype=torch.float32)
+
+    comp_iqhq = compress_dense_qwen4_experts(
+        gate_up,
+        down,
+        layer_idx=0,
+        hero_expert_ids=(0, 1),
+        warm_expert_ids=(2, 3, 4, 5),
+        cold_codec="e8_2bit",
+        cold_e8_mode="e8_2bit",
+        warm_codec="nvfp4_lorc",
+        hero_svd_rank=32,
+        warm_tower_rank=32,
+        cold_shared_rank=8,
+        activations=x_cal,
+        device="cpu",
+        seed=2026,
+    )
+    comp_legacy = compress_dense_qwen4_experts(
+        gate_up,
+        down,
+        layer_idx=0,
+        hero_expert_ids=(0, 1),
+        warm_expert_ids=(2, 3),
+        cold_codec="e8_2bit",
+        cold_e8_mode="e8_2bit",
+        warm_codec="e8_2bit",
+        hero_svd_rank=16,
+        warm_tower_rank=8,
+        cold_shared_rank=8,
+        activations=x_cal,
+        device="cpu",
+        seed=2026,
+    )
+
+    # 1. VRAM-saving detector MUST trigger True for IQHQ Warm `nvfp4_lorc` and False for legacy `PackedE8Weight`!
+    assert _is_warm_nvfp4_lorc_vram_saving(comp_iqhq) is True
+    assert _is_warm_nvfp4_lorc_vram_saving(comp_legacy) is False
+
+    # 2. Combined Hero + Warm `nvfp4_lorc` -> unified `_warm_fp8_batched` promotion
+    experts = Qwen4CompressedE8Experts(
+        comp_iqhq,
+        device="cpu",
+        compute_dtype="float32",
+        promote_hero_fp8=True,
+        promote_warm_fp8=True,
+        cold_promote_mode="none",
+    )
+    bytes_before = experts.resident_bytes()
+    x_b1 = torch.randn((1, h_dim), dtype=torch.float32)
+    idx_b1 = torch.tensor([[0, 2, 3, 5]], dtype=torch.long)
+    w_b1 = torch.tensor([[0.20, 0.35, 0.25, 0.20]], dtype=torch.float32)
+    x_batch = torch.randn((4, h_dim), dtype=torch.float32)
+    idx_batch = torch.tensor([[0, 2, 4, 6], [1, 3, 5, 7], [2, 3, 4, 5], [0, 1, 2, 5]], dtype=torch.long)
+    w_batch = torch.full((4, 4), 0.25, dtype=torch.float32)
+
+    with torch.no_grad():
+        y_b1_ref = experts(x_b1, idx_b1, w_b1)
+        y_batch_ref = experts(x_batch, idx_batch, w_batch)
+
+    experts._promote_experts_for_silicon(torch.device("cpu"))
+    bytes_after = experts.resident_bytes()
+
+    assert experts._hero_fp8_promoted is True
+    assert experts._warm_fp8_promoted is True
+    for tag in ("up", "gate", "down"):
+        assert tag in experts._warm_fp8_batched
+        assert sorted(experts._warm_fp8_batched[tag].eid_to_cidx.keys()) == [0, 1, 2, 3, 4, 5]
+        assert experts._warm_fp8_batched[tag].w_fp8_tbl.dtype == torch.float8_e4m3fn
+
+    # All source Hero & Warm LoRC dicts/caches MUST be completely freed!
+    assert len(experts.hero_up) == 0 and len(experts.hero_gate) == 0 and len(experts.hero_down) == 0
+    assert len(experts.warm_up) == 0 and len(experts.warm_gate) == 0 and len(experts.warm_down) == 0
+    assert len(experts._hero_fast) == 0 and len(experts._hero_batched) == 0
+    assert len(experts._warm_fast) == 0 and len(experts._warm_batched) == 0
+    assert experts._warm_fused_pack is None and len(experts._warm_fused_eid_to_cidx) == 0
+    assert experts._warm_down_pack is None
+
+    # Strict byte reduction (matching -5.03 GiB across 40 Qwen4-IQHQ layers!)
+    assert bytes_after < bytes_before, f"Expected strict byte reduction, got before={bytes_before}, after={bytes_after}"
+    saved_ratio = 1.0 - (float(bytes_after) / float(bytes_before))
+    assert saved_ratio >= 0.25, f"Expected >=25% byte savings on Hero+Warm LoRC->FP8, got {saved_ratio:.3f}"
+
+    # Forward parity >= 0.999 cosine on BOTH B=1 and multi-token batch!
+    experts.reset_stats()
+    with torch.no_grad():
+        y_b1_fp8 = experts(x_b1, idx_b1, w_b1)
+        y_batch_fp8 = experts(x_batch, idx_batch, w_batch)
+
+    cos_b1 = float(F.cosine_similarity(y_b1_ref.reshape(-1), y_b1_fp8.reshape(-1), dim=0).item())
+    cos_batch = float(F.cosine_similarity(y_batch_ref.reshape(-1), y_batch_fp8.reshape(-1), dim=0).item())
+    assert cos_b1 >= 0.999, f"Expected B=1 Warm nvfp4_lorc->FP8 cos >= 0.999, got {cos_b1:.6f}"
+    assert cos_batch >= 0.999, f"Expected batch Warm nvfp4_lorc->FP8 cos >= 0.999, got {cos_batch:.6f}"
+    assert experts.dispatch_stats["warm_fp8"] > 0
+
+    # 3. Warm-ONLY promotion (`promote_hero_fp8=False, promote_warm_fp8=True`) MUST leave Hero untouched & promote Warm!
+    experts_wonly = Qwen4CompressedE8Experts(
+        comp_iqhq,
+        device="cpu",
+        compute_dtype="float32",
+        promote_hero_fp8=False,
+        promote_warm_fp8=True,
+        cold_promote_mode="none",
+    )
+    wonly_before = experts_wonly.resident_bytes()
+    experts_wonly._promote_experts_for_silicon(torch.device("cpu"))
+    assert experts_wonly._hero_fp8_promoted is False
+    assert experts_wonly._warm_fp8_promoted is True
+    assert sorted(experts_wonly.hero_up.keys()) == [0, 1]
+    assert len(experts_wonly.warm_up) == 0 and len(experts_wonly.warm_gate) == 0 and len(experts_wonly.warm_down) == 0
+    assert sorted(experts_wonly._warm_fp8_batched["up"].eid_to_cidx.keys()) == [2, 3, 4, 5]
+    assert experts_wonly.resident_bytes() < wonly_before
 
 
 

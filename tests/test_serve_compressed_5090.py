@@ -2639,4 +2639,375 @@ def test_22_wave39_cli_flags_format_help_and_health_telemetry() -> None:
         th.join(timeout=5)
 
 
+def test_23_wave40_cli_flags_health_and_profile_decode_endpoint() -> None:
+    """Verify Wave 40B/40C CLI flags, `/health` telemetry, and live loopback `POST /v1/profile_decode` endpoint."""
+    parser = s5.build_arg_parser()
+    help_txt = parser.format_help()
+    assert "--eagle-horizon-booster" in help_txt
+    assert "--cubin-layer-compile" in help_txt
+
+    args_def = parser.parse_args([])
+    assert args_def.eagle_horizon_booster == "auto"
+    assert args_def.cubin_layer_compile == "auto"
+
+    args_on = parser.parse_args(["--eagle-horizon-booster", "on", "--cubin-layer-compile", "on"])
+    assert args_on.eagle_horizon_booster == "on"
+    assert args_on.cubin_layer_compile == "on"
+
+    args_off = parser.parse_args(["--eagle-horizon-booster", "off", "--cubin-layer-compile", "off"])
+    assert args_off.eagle_horizon_booster == "off"
+    assert args_off.cubin_layer_compile == "off"
+
+    class _MockWave40Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+            self.profile_calls: list[dict[str, Any]] = []
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "eagle_v2": self.eagle_v2_telemetry(),
+                "cubin_layer_compiler": self.cubin_layer_compiler_telemetry(),
+                "cascade_bandit": {
+                    "enabled": True,
+                    "initialized": True,
+                    "live_eagle_heldout_top1": 0.9531,
+                    "eagle_v2_ready_for_draft": True,
+                    "eagle_v2_active_draft_depth": 1,
+                    "b1_direct_overrides": 14,
+                    "eagle_v2_routed_steps": 14,
+                    "sam_override_steps": 3,
+                },
+                "gpu_sampler_cubin": {
+                    "enabled": True,
+                    "initialized": True,
+                    "burst_tokens": 32,
+                    "host_syncs": 32,
+                    "sync_reduction_x": 1.0,
+                },
+            }
+
+        def eagle_v2_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "ready_for_draft": True,
+                "active_draft_depth": 1,
+                "horizon_top1": [0.9531, 0.0, 0.0, 0.0],
+                "mean_horizon_top1": 0.2383,
+                "expected_tree_alpha": 1.9531,
+                "horizon_booster_enabled": True,
+                "horizon_booster": {
+                    "ready_for_draft": True,
+                    "active_draft_depth": 1,
+                    "rounds_run": 3,
+                    "promotions": 3,
+                },
+            }
+
+        def cubin_layer_compiler_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "on",
+                "initialized": True,
+                "compiled_layers": 40,
+                "compiled_deltanet_layers": 30,
+                "compiled_full_attn_layers": 10,
+                "cubin_active_layers": 40,
+                "fallback_layers": 0,
+            }
+
+        def profile_decode_ops(
+            self,
+            prompt_ids: Sequence[int] | None = None,
+            *,
+            max_new_tokens: int = 16,
+            warmup_tokens: int = 2,
+        ) -> dict[str, Any]:
+            self.profile_calls.append({
+                "prompt_ids": list(prompt_ids or []),
+                "max_new_tokens": int(max_new_tokens),
+                "warmup_tokens": int(warmup_tokens),
+            })
+            return {
+                "ok": True,
+                "tokens_generated": int(max_new_tokens),
+                "measured_tokens": int(max(0, max_new_tokens - warmup_tokens)),
+                "warmup_tokens": int(warmup_tokens),
+                "wall_us_per_tok": 7420.5,
+                "baseline_tok_per_s": 134.76,
+                "decode_tok_per_s": 134.76,
+                "prefill_ms": 11.2,
+                "decode_ms": 118.7,
+                "elapsed_ms": 129.9,
+                "ops": {
+                    "deltanet_step": {"mean_excl_us": 1820.0, "pct_of_wall": 24.5},
+                    "moe_cold": {"mean_excl_us": 2610.0, "pct_of_wall": 35.2},
+                    "sampler": {"mean_excl_us": 45.0, "pct_of_wall": 0.6},
+                },
+                "amdahl_swaps": [
+                    {"swap_name": "fused_deltanet_supergraph", "predicted_speedup_x": 1.28},
+                ],
+                "cubin_layer_compiler": self.cubin_layer_compiler_telemetry(),
+            }
+
+    native = _MockWave40Native()
+    rt = _make_stub_runtime(native)
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["eagle_v2"]["ready_for_draft"] is True
+        assert health["eagle_v2"]["active_draft_depth"] == 1
+        assert health["eagle_v2"]["horizon_top1"] == [0.9531, 0.0, 0.0, 0.0]
+        assert health["eagle_v2"]["horizon_booster"]["promotions"] == 3
+        assert health["cubin_layer_compiler"]["compiled_layers"] == 40
+        assert health["cubin_layer_compiler"]["compiled_deltanet_layers"] == 30
+        assert health["cascade_bandit"]["live_eagle_heldout_top1"] == pytest.approx(0.9531)
+        assert health["cascade_bandit"]["b1_direct_overrides"] == 14
+        assert health["gpu_sampler_cubin"]["initialized"] is True
+        assert health["gpu_sampler_cubin"]["burst_tokens"] == 32
+
+        # POST /v1/profile_decode happy path
+        st_p, _, prof = _http_json(
+            f"{base}/v1/profile_decode",
+            method="POST",
+            payload={"prompt_ids": [1, 7, 13, 21], "max_new_tokens": 16, "warmup_tokens": 2},
+        )
+        assert st_p == 200
+        assert prof["ok"] is True
+        assert prof["tokens_generated"] == 16
+        assert prof["measured_tokens"] == 14
+        assert prof["wall_us_per_tok"] == pytest.approx(7420.5)
+        assert prof["ops"]["deltanet_step"]["mean_excl_us"] == pytest.approx(1820.0)
+        assert prof["cubin_layer_compiler"]["compiled_layers"] == 40
+        assert len(native.profile_calls) == 1
+        assert native.profile_calls[0]["max_new_tokens"] == 16
+
+        # POST /v1/profile_decode invalid bounds -> HTTP 400
+        st_bad, _, err_body = _http_json(
+            f"{base}/v1/profile_decode",
+            method="POST",
+            payload={"max_new_tokens": 999},
+        )
+        assert st_bad == 400
+        assert "error" in err_body
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_24_wave41_cli_flags_format_help_and_health_telemetry() -> None:
+    """Verify ALL 7 Wave 41A-G CLI flags, clean `--help` formatting, and `/health` telemetry."""
+    parser = s5.build_arg_parser()
+    help_txt = parser.format_help()
+    for fl in (
+        "--whole-model-graph",
+        "--hierarchical-lmhead",
+        "--moe-coalescer",
+        "--deltanet-chunk-wy",
+        "--ttt-speculator",
+        "--dynamic-sensitivity-ctrl",
+        "--async-tma-overlap",
+    ):
+        assert fl in help_txt, f"Missing CLI flag {fl} in --help"
+
+    a_def = parser.parse_args([])
+    assert a_def.whole_model_graph == "auto"
+    assert a_def.hierarchical_lmhead == "auto"
+    assert a_def.moe_coalescer == "auto"
+    assert a_def.deltanet_chunk_wy == "auto"
+    assert a_def.ttt_speculator == "auto"
+    assert a_def.dynamic_sensitivity_ctrl == "auto"
+    assert a_def.async_tma_overlap == "auto"
+
+    a_on = parser.parse_args([
+        "--whole-model-graph", "on",
+        "--hierarchical-lmhead", "on",
+        "--moe-coalescer", "on",
+        "--deltanet-chunk-wy", "on",
+        "--ttt-speculator", "on",
+        "--dynamic-sensitivity-ctrl", "on",
+        "--async-tma-overlap", "on",
+    ])
+    assert a_on.whole_model_graph == "on"
+    assert a_on.hierarchical_lmhead == "on"
+    assert a_on.moe_coalescer == "on"
+    assert a_on.deltanet_chunk_wy == "on"
+    assert a_on.ttt_speculator == "on"
+    assert a_on.dynamic_sensitivity_ctrl == "on"
+    assert a_on.async_tma_overlap == "on"
+
+    class _MockWave41Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "whole_model_cuda_graph": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "address_invariant": True, "captures_total": 1, "recaptures": 0,
+                },
+                "hierarchical_lmhead": {
+                    "enabled": True, "mode": "on", "initialized": True, "status": "ready",
+                    "mean_prune_ratio": 0.94, "bandwidth_reduction_x": 14.2, "exact_argmax_verified": True,
+                },
+                "batched_moe_coalescer": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "mean_dedup_factor": 4.92, "dram_bytes_saved_pct": 79.69, "cubin_launches": 128,
+                },
+                "deltanet_chunk_wy": {
+                    "enabled": True, "mode": "on", "initialized": True, "chunk_wy_prefill_steps": 30,
+                },
+                "ttt_speculator": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "updates_applied": 64, "session_resets": 2, "gate_alpha": 0.85,
+                },
+                "dynamic_sensitivity_kv_moe": {
+                    "enabled": True, "mode": "on", "initialized": True, "details": {"decisions_count": 48},
+                },
+                "async_tma_layer_overlap": {
+                    "enabled": True, "mode": "on", "initialized": True, "pipelined_2stage_calls": 40,
+                },
+            }
+
+    rt = _make_stub_runtime(_MockWave41Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["whole_model_cuda_graph"]["initialized"] is True
+        assert health["whole_model_cuda_graph"]["recaptures"] == 0
+        assert health["hierarchical_lmhead"]["exact_argmax_verified"] is True
+        assert health["hierarchical_lmhead"]["bandwidth_reduction_x"] == pytest.approx(14.2)
+        assert health["batched_moe_coalescer"]["dram_bytes_saved_pct"] == pytest.approx(79.69)
+        assert health["deltanet_chunk_wy"]["chunk_wy_prefill_steps"] == 30
+        assert health["ttt_speculator"]["updates_applied"] == 64
+        assert health["dynamic_sensitivity_kv_moe"]["initialized"] is True
+        assert health["async_tma_layer_overlap"]["pipelined_2stage_calls"] == 40
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_25_wave42_cli_flags_format_help_and_health_telemetry() -> None:
+    """Verify ALL 7 Wave 42A-G CLI flags, clean `--help` formatting, and `/health` telemetry."""
+    parser = s5.build_arg_parser()
+    help_txt = parser.format_help()
+    for fl in (
+        "--fused-moe-megakernel",
+        "--fused-hc-cubin",
+        "--fullattn-mega-cubin",
+        "--speed-codesign",
+        "--compressed-lmhead",
+        "--fused-ple-cubin",
+        "--cubin-autotuner",
+    ):
+        assert fl in help_txt, f"Missing CLI flag {fl} in --help"
+
+    a_def = parser.parse_args([])
+    assert a_def.fused_moe_megakernel == "auto"
+    assert a_def.fused_hc_cubin == "auto"
+    assert a_def.fullattn_mega_cubin == "auto"
+    assert a_def.speed_codesign == "auto"
+    assert a_def.compressed_lmhead == "auto"
+    assert a_def.fused_ple_cubin == "auto"
+    assert a_def.cubin_autotuner == "auto"
+
+    a_on = parser.parse_args([
+        "--fused-moe-megakernel", "on",
+        "--fused-hc-cubin", "on",
+        "--fullattn-mega-cubin", "on",
+        "--speed-codesign", "on",
+        "--compressed-lmhead", "on",
+        "--fused-ple-cubin", "on",
+        "--cubin-autotuner", "on",
+    ])
+    assert a_on.fused_moe_megakernel == "on"
+    assert a_on.fused_hc_cubin == "on"
+    assert a_on.fullattn_mega_cubin == "on"
+    assert a_on.speed_codesign == "on"
+    assert a_on.compressed_lmhead == "on"
+    assert a_on.fused_ple_cubin == "on"
+    assert a_on.cubin_autotuner == "on"
+
+    class _MockWave42Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "fused_moe_megakernel": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "router_cubin_calls": 40, "megakernel_launches": 40, "zero_spill_verified": True,
+                },
+                "fused_hc_residual_norm": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "post_residual_layers_patched": 40, "post_residual_calls": 80,
+                    "total_cubin_launches": 80, "zero_spill_verified": True,
+                },
+                "fullattn_mega": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "b1_mega_calls": 10, "tree_mega_calls": 10,
+                    "total_cubin_launches": 20, "zero_spill_verified": True,
+                },
+                "speed_codesign": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "status": "no_manifest", "layers_attached": 0,
+                },
+                "compressed_lmhead": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "status": "ready", "zero_startup_clustering": True,
+                },
+                "fused_ple_embed": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "burst8_ple_unlocked": True, "b1_gather_calls": 16,
+                    "tree_gather_calls": 4, "vram_mib": 63.87, "hit_rate": 0.996,
+                },
+                "cubin_autotuner": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "rounds_run": 1, "kernels_promoted": 7,
+                    "cumulative_speedup_x": 2.6573, "idle_job_registered": True,
+                },
+            }
+
+    rt = _make_stub_runtime(_MockWave42Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["fused_moe_megakernel"]["zero_spill_verified"] is True
+        assert health["fused_moe_megakernel"]["router_cubin_calls"] == 40
+        assert health["fused_hc_residual_norm"]["post_residual_layers_patched"] == 40
+        assert health["fullattn_mega"]["b1_mega_calls"] == 10
+        assert health["speed_codesign"]["status"] == "no_manifest"
+        assert health["compressed_lmhead"]["zero_startup_clustering"] is True
+        assert health["fused_ple_embed"]["burst8_ple_unlocked"] is True
+        assert health["fused_ple_embed"]["vram_mib"] == pytest.approx(63.87)
+        assert health["cubin_autotuner"]["kernels_promoted"] == 7
+        assert health["cubin_autotuner"]["idle_job_registered"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
 

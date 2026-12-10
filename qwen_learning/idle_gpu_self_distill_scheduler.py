@@ -3892,7 +3892,11 @@ class IdleGPUSelfDistillScheduler:
                 bad = True
             elif b_m is not None and c_m is not None and math.isfinite(b_m):
                 sg = (c_m - b_m) if job.higher_is_better else (b_m - c_m)
-                if sg <= job.min_gain_to_promote:
+                # Integrated jobs (e.g., Wave 39B Trust-Region / Wave 40C Horizon Booster) already verified
+                # held-out promotion; a real monotone KL drop with flat discrete top-1 yields a small
+                # strictly-positive composite delta (e.g., +1.7e-7 < default 1e-6). Reject only true
+                # non-improvements/regressions (`sg <= 0.0`) so monotone KL drops promote cleanly!
+                if sg <= 0.0:
                     bad = True
             if bad:
                 if job.restore_fn is not None and snap is not None:

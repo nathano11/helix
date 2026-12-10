@@ -1630,6 +1630,96 @@ class TestAntiStarvationAndWatermarks(unittest.TestCase):
         self.assertEqual(tel_final["jobs"][ARTIFACT_CASCADE_BANDIT_REPLAY]["reason"], "no_new_receipts")
         self.assertTrue(scheduler.verify_ledger()["ok"])
 
+    def test_wave40_monotone_kl_drop_flat_top1_promotes_and_regression_rolls_back(self) -> None:
+        """Wave 40-WIRE live `:8000` regression guard: monotone KL drop (+1.7e-7 composite delta) MUST promote!"""
+        import math
+
+        clock = _FakeClock(1000.0)
+        state = {"kl": 3.7252, "ver": 0}
+        scheduler = IdleGPUSelfDistillScheduler(
+            silicon_profile="rtx5090",
+            clock=clock,
+            min_idle_seconds=0.0,
+            temp_provider=lambda: 50.0,
+        )
+
+        # 1) Exact live `:8000` case: KL drops 3.7252 -> 3.7215 with flat discrete top-1 (+1.7e-7 < 1e-6!)
+        def _run_kl_drop(ctx: IdleRoundContext) -> dict[str, Any]:
+            state["kl"] = 3.7215
+            state["ver"] += 1
+            return {
+                "status": "promoted",
+                "promoted": True,
+                "rolled_back": False,
+                "preempted": False,
+                "baseline_metric": 0.23849288,
+                "candidate_metric": 0.23849305,
+                "metric_delta": 1.7e-7,
+                "estimated_utility_gain": 0.06,
+                "elapsed_ms": 12.0,
+                "micro_steps_completed": 4,
+                "reason": "promoted_kl_drop_zero_acc_regression",
+                "artifact_metrics": {"eagle_kl_loss": 3.7215, "eagle_top1": 0.2384},
+            }
+
+        scheduler.register_job(
+            SelfOptJob(
+                name="eagle_v2_shadow_distill",
+                run_round=_run_kl_drop,
+                snapshot_fn=lambda: dict(state),
+                restore_fn=lambda s: state.update(s),
+                state_digest_fn=lambda: f"v{state['ver']}:{state['kl']:.6f}",
+                higher_is_better=True,
+                min_cooldown_seconds=0.0,
+            )
+        )
+        out_ok = scheduler.run_once(force_job="eagle_v2_shadow_distill")
+        self.assertIsNotNone(out_ok)
+        assert out_ok is not None
+        self.assertTrue(out_ok.promoted)
+        self.assertFalse(out_ok.rolled_back)
+        self.assertAlmostEqual(state["kl"], 3.7215, places=6)
+
+        # 2) True zero-gain OR negative regression STILL rolls back fail-closed with bit-identical restore!
+        for bad_name, bad_cand in (("flat_zero", 0.23849305), ("neg_reg", 0.23849200), ("nan_cand", float("nan"))):
+            snap_before = dict(state)
+
+            def _run_bad(ctx: IdleRoundContext, c_val: float = bad_cand) -> dict[str, Any]:
+                state["kl"] = 9.999
+                state["ver"] += 1
+                return {
+                    "status": "promoted",
+                    "promoted": True,
+                    "rolled_back": False,
+                    "preempted": False,
+                    "baseline_metric": 0.23849305,
+                    "candidate_metric": c_val,
+                    "metric_delta": (c_val - 0.23849305) if math.isfinite(c_val) else 0.0,
+                    "estimated_utility_gain": 0.1,
+                    "elapsed_ms": 5.0,
+                    "micro_steps_completed": 1,
+                    "reason": "bogus_claim",
+                }
+
+            scheduler.register_job(
+                SelfOptJob(
+                    name=f"bad_{bad_name}",
+                    run_round=_run_bad,
+                    snapshot_fn=lambda: dict(state),
+                    restore_fn=lambda s: state.update(s),
+                    state_digest_fn=lambda: f"v{state['ver']}:{state['kl']:.6f}",
+                    higher_is_better=True,
+                    min_cooldown_seconds=0.0,
+                )
+            )
+            out_bad = scheduler.run_once(force_job=f"bad_{bad_name}")
+            self.assertIsNotNone(out_bad)
+            assert out_bad is not None
+            self.assertFalse(out_bad.promoted)
+            self.assertTrue(out_bad.rolled_back)
+            self.assertEqual(out_bad.reason, "scheduler_fail_closed_rejected_regression")
+            self.assertEqual(state, snap_before)
+
 
 if __name__ == "__main__":
     unittest.main()

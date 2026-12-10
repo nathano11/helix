@@ -44,6 +44,175 @@ LOG_MASS_12: float = math.log(12.0)
 INV_13: float = 1.0 / 13.0
 INV_12: float = 1.0 / 12.0
 
+MIN_FRAME_SIZE: int = 5
+MAX_FRAME_SIZE: int = 33
+ADAPTIVE_FRAME_CANDIDATES: tuple[int, ...] = (5, 9, 13, 17, 25, 33)
+
+
+def validate_frame_size(frame_size: int) -> int:
+    """Validate `(K-1)+1` outlier shortcut frame size `K in [5..33]`."""
+    k = int(frame_size)
+    if k < MIN_FRAME_SIZE or k > MAX_FRAME_SIZE:
+        raise ValueError(
+            f"SIGIL (K-1)+1 frame_size must be in [{MIN_FRAME_SIZE}..{MAX_FRAME_SIZE}], got {frame_size!r}"
+        )
+    return k
+
+
+def log_mass_for_frame(frame_size: int) -> float:
+    """Exact Boltzmann softmax mass log-bias `ln(K - 1)` for a `(K-1)+1` frame."""
+    k = validate_frame_size(frame_size)
+    return math.log(float(k - 1))
+
+
+def select_adaptive_frame_size(
+    x: Any,
+    *,
+    candidates: Sequence[int] = ADAPTIVE_FRAME_CANDIDATES,
+    min_frame: int = MIN_FRAME_SIZE,
+    max_frame: int = MAX_FRAME_SIZE,
+    return_metrics: bool = False,
+) -> int | tuple[int, dict[str, float]]:
+    """Entropy/variance-adaptive `(K-1)+1` frame selector (`K in [5..33]`).
+
+    Uses robust median local step roughness + median adjacent cosine dissimilarity +
+    capped spectral entropy so that:
+      - High-entropy / dense / rapidly changing regions pick tighter frames (`K = 5..9`,
+        `2.5x..4.5x` 1-level) to preserve rich local variation.
+      - Smooth / redundant regions (even WITH sharp sparse outliers!) pick wider frames
+        (`K = 13..33`, up to `16.5x` 1-level!) because median step metrics ignore isolated
+        outlier spikes that `(K-1)+1` preserves verbatim anyway.
+    """
+    np = _np()
+    lo = validate_frame_size(min_frame)
+    hi = validate_frame_size(max_frame)
+    if lo > hi:
+        raise ValueError(f"min_frame ({lo}) must be <= max_frame ({hi})")
+
+    valid_cands = sorted({validate_frame_size(c) for c in candidates if lo <= int(c) <= hi})
+    if not valid_cands:
+        valid_cands = [lo, hi] if lo != hi else [lo]
+
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1, arr.shape[-1])
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D array for adaptive frame selection, got shape {arr.shape}")
+
+    t_len = int(arr.shape[0])
+    if t_len < 2:
+        chosen = valid_cands[0]
+        if return_metrics:
+            return chosen, {
+                "score": 1.0,
+                "median_rel_step": 1.0,
+                "median_cos_dissim": 1.0,
+                "spectral_entropy": 1.0,
+                "compression_ratio_1lvl": round(float(chosen) / 2.0, 4),
+            }
+        return chosen
+
+    # Subsample deterministically to <= 256 rows for O(1) microsecond overhead on huge sequences
+    if t_len > 256:
+        idx = np.linspace(0, t_len - 1, 256, dtype=np.int64)
+        sample = arr[idx].astype(np.float64, copy=False)
+    else:
+        sample = arr.astype(np.float64, copy=False)
+
+    # 1. Robust local step roughness (scale-invariant, outlier-spike-resistant via median)
+    norms = np.linalg.norm(sample, axis=1)
+    diffs = sample[1:] - sample[:-1]
+    diff_norms = np.linalg.norm(diffs, axis=1)
+    pair_scale = 0.5 * (norms[1:] + norms[:-1]) + 1e-8
+    rel_steps = diff_norms / pair_scale
+    med_rel_step = float(np.median(rel_steps))
+    roughness = min(1.0, max(0.0, med_rel_step / math.sqrt(2.0)))
+
+    # 2. Robust adjacent cosine dissimilarity (0 for identical directions, 1 for orthogonal)
+    dots = np.sum(sample[1:] * sample[:-1], axis=1)
+    cos_sim = dots / (norms[1:] * norms[:-1] + 1e-8)
+    cos_dissim = np.clip(1.0 - cos_sim, 0.0, 2.0)
+    med_cos_dissim = float(np.median(cos_dissim))
+    cos_score = min(1.0, max(0.0, med_cos_dissim))
+
+    # 3. Normalized spectral entropy on centered rows (outlier-trimmed by 90th-pct norm)
+    centered = sample - np.median(sample, axis=0, keepdims=True)
+    row_r = np.linalg.norm(centered, axis=1)
+    if len(row_r) >= 4:
+        cap = float(np.percentile(row_r, 90.0))
+        keep = centered[row_r <= max(cap, 1e-12)]
+        if keep.shape[0] < 2:
+            keep = centered
+    else:
+        keep = centered
+    # Cap columns for fast O(1) Gram eigenvalues
+    if keep.shape[1] > 64:
+        keep_sub = keep[:, :64]
+    else:
+        keep_sub = keep
+    gram = keep_sub @ keep_sub.T
+    eigvals = np.linalg.eigvalsh(gram)
+    pos = eigvals[eigvals > 1e-12]
+    if pos.size <= 1:
+        spec_ent = 0.0
+    else:
+        probs = pos / float(np.sum(pos))
+        max_ent = math.log(float(min(keep_sub.shape[0], keep_sub.shape[1])))
+        if max_ent <= 1e-12:
+            spec_ent = 0.0
+        else:
+            ent = -float(np.sum(probs * np.log(probs + 1e-15)))
+            spec_ent = min(1.0, max(0.0, ent / max_ent))
+
+    # Composite entropy/variance score in [0.0 (ultra-smooth) .. 1.0 (dense high-entropy)]
+    # Local roughness & cosine dissimilarity dominate so smooth drifting sequences still widen!
+    local_score = 0.55 * roughness + 0.45 * cos_score
+    score = min(1.0, max(0.0, 0.80 * local_score + 0.20 * (local_score * spec_ent + 0.25 * spec_ent * (local_score > 0.12))))
+
+    # Map score monotonically to candidate frame size (low score -> widest K, high score -> tightest K)
+    # Prefer candidates <= t_len when t_len >= valid_cands[0] so at least 1 full frame is formed.
+    usable = [c for c in valid_cands if c <= t_len] if t_len >= valid_cands[0] else list(valid_cands)
+    if not usable:
+        usable = list(valid_cands)
+
+    # Smoothness = 1 - score; map smoothly across usable candidates
+    smoothness = 1.0 - score
+    # Use calibrated thresholds so:
+    #   score >= 0.62 -> tightest (K=5)
+    #   0.42..0.62    -> tight (K=9)
+    #   0.26..0.42    -> medium (K=13)
+    #   0.15..0.26    -> wide (K=17)
+    #   0.07..0.15    -> wider (K=25)
+    #   < 0.07        -> widest (K=33, 16.5x 1-level!)
+    if score >= 0.62:
+        target_k = 5
+    elif score >= 0.42:
+        target_k = 9
+    elif score >= 0.26:
+        target_k = 13
+    elif score >= 0.15:
+        target_k = 17
+    elif score >= 0.07:
+        target_k = 25
+    else:
+        target_k = 33
+
+    # Pick closest usable candidate (biased slightly tighter on ties to protect accuracy)
+    chosen = min(usable, key=lambda c: (abs(c - target_k), c))
+
+    if return_metrics:
+        return int(chosen), {
+            "score": round(score, 6),
+            "smoothness": round(smoothness, 6),
+            "median_rel_step": round(med_rel_step, 6),
+            "median_cos_dissim": round(med_cos_dissim, 6),
+            "spectral_entropy": round(spec_ent, 6),
+            "compression_ratio_1lvl": round(float(chosen) / 2.0, 4),
+        }
+    return int(chosen)
+
 _WORD_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
 _CODE_OR_NUM_RE = re.compile(r"(?:`[^`]+`|0x[0-9a-fA-F]+|\b\d+(?:\.\d+)?(?:ms|us|s|GiB|MiB|MB|GB|KB|%|x|tok/s)?\b|[/\\][\w.-]+)")
 _NP: Any = None
@@ -64,94 +233,109 @@ def _f32_hex(val: float) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 1. Pure-PTX 8.7 / 8.8 Zero-Spill Blackwell `12+1` Kernels (`sm_120a` / `sm_121a`)
+# 1. Pure-PTX 8.7 / 8.8 Zero-Spill Blackwell `(K-1)+1` Kernels (`sm_120a` / `sm_121a`)
 # ---------------------------------------------------------------------------
 
-def emit_ptx_sigil_12plus1_fold_f32(arch: str = ARCH_RTX5090) -> str:
-    """Emit warp-convergent, zero-SMEM, 0 B-spill Blackwell PTX for SIGIL opcode `z` (`12+1`).
+def emit_ptx_sigil_k_outlier_fold_f32(
+    arch: str = ARCH_RTX5090,
+    frame_size: int = FRAME_SIZE,
+    *,
+    kernel_name: str | None = None,
+) -> str:
+    """Emit warp-convergent, zero-SMEM, 0 B-spill Blackwell PTX for SIGIL `(K-1)+1` (`K in [5..33]`).
 
-    Grid: `(n_frames, 1, 1)`, Block: `(32, 1, 1)` (1 full warp per 13-token frame).
+    Uses a register-lean two-sweep Pass 1 (only `%d0..%d{K-1}` + scalar `%tmp`, zero `%v0..%v{K-1}`
+    register array) so even `K = 33` (`32+1`, `16.5x` 1-level!) compiles with `0 B` spill on both
+    `sm_120a` (RTX 5090) and `sm_121a` (DGX Spark GB10).
+
+    Grid: `(n_frames, 1, 1)`, Block: `(32, 1, 1)` (1 full warp per `K`-token frame).
     Inputs:
-      - `x_ptr`: FP32 `[n_frames * 13, dim]`
+      - `x_ptr`: FP32 `[n_frames * K, dim]`
     Outputs:
-      - `out_vec_ptr`: FP32 `[n_frames * 2, dim]` (`2*f` = 12-similar centroid, `2*f+1` = verbatim outlier)
-      - `out_idx_ptr`: U32 `[n_frames]` (exact `j* in 0..12`, deterministic smallest-j tie-break)
-      - `out_res_ptr`: FP32 `[n_frames]` (`||x_{j*} - mean_13||_2`)
-      - `out_bias_ptr`: FP32 `[n_frames * 2]` (`[ln(12), 0.0]` per frame)
+      - `out_vec_ptr`: FP32 `[n_frames * 2, dim]` (`2*f` = `(K-1)`-similar centroid, `2*f+1` = verbatim outlier)
+      - `out_idx_ptr`: U32 `[n_frames]` (exact `j* in 0..K-1`, deterministic smallest-j tie-break)
+      - `out_res_ptr`: FP32 `[n_frames]` (`||x_{j*} - mean_K||_2`)
+      - `out_bias_ptr`: FP32 `[n_frames * 2]` (`[ln(K-1), 0.0]` per frame)
     """
+    k = validate_frame_size(frame_size)
+    sim_n = k - 1
+    k_name = kernel_name or f"taurus_sigil_k{k}_outlier_fold_f32"
     ptx_ver = select_ptx_version(arch)
-    inv13_hex = _f32_hex(INV_13)
-    inv12_hex = _f32_hex(INV_12)
-    log12_hex = _f32_hex(LOG_MASS_12)
+    inv_k_hex = _f32_hex(1.0 / float(k))
+    inv_sim_hex = _f32_hex(1.0 / float(sim_n))
+    log_mass_hex = _f32_hex(math.log(float(sim_n)))
 
-    init_d = "\n".join(f"    mov.f32 %d{j}, 0f00000000;" for j in range(FRAME_SIZE))
+    init_d = "\n".join(f"    mov.f32 %d{j}, 0f00000000;" for j in range(k))
 
-    # Strip load + mean13 + residual squared accumulation (13 coalesced row loads per strip)
-    load_pass1_lines: list[str] = []
-    for j in range(FRAME_SIZE):
-        if j == 0:
-            load_pass1_lines.append("    mov.u64 %p, %col_in_ptr;")
-        else:
-            load_pass1_lines.append("    add.u64 %p, %p, %row_bytes;")
-        load_pass1_lines.append(f"    @%p_col ld.global.f32 %v{j}, [%p];")
-        load_pass1_lines.append(f"    @!%p_col mov.f32 %v{j}, 0f00000000;")
+    # Pass 1a: compute strip sum_k -> mean_k (0 vector register array; L1-hot for Pass 1b!)
+    sum_pass1_lines: list[str] = [
+        "    mov.f32 %sum_k, 0f00000000;",
+        "    mov.u64 %p, %col_in_ptr;",
+    ]
+    for j in range(k):
+        if j > 0:
+            sum_pass1_lines.append("    add.u64 %p, %p, %row_bytes;")
+        sum_pass1_lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
+        sum_pass1_lines.append("    @%p_col add.f32 %sum_k, %sum_k, %tmp;")
+    sum_pass1_lines.append(f"    mul.f32 %mean_k, %sum_k, {inv_k_hex};")
 
-    sum_pass1_lines: list[str] = ["    mov.f32 %sum13, %v0;"]
-    for j in range(1, FRAME_SIZE):
-        sum_pass1_lines.append(f"    add.f32 %sum13, %sum13, %v{j};")
-    sum_pass1_lines.append(f"    mul.f32 %mean13, %sum13, {inv13_hex};")
-    for j in range(FRAME_SIZE):
-        sum_pass1_lines.append(f"    sub.f32 %diff, %v{j}, %mean13;")
-        sum_pass1_lines.append(f"    fma.rn.f32 %d{j}, %diff, %diff, %d{j};")
+    # Pass 1b: accumulate squared residuals against mean_k into %d0..%d{K-1}
+    dist_pass1_lines: list[str] = ["    mov.u64 %p, %col_in_ptr;"]
+    for j in range(k):
+        if j > 0:
+            dist_pass1_lines.append("    add.u64 %p, %p, %row_bytes;")
+        dist_pass1_lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
+        dist_pass1_lines.append("    @!%p_col mov.f32 %tmp, 0f00000000;")
+        dist_pass1_lines.append("    sub.f32 %diff, %tmp, %mean_k;")
+        dist_pass1_lines.append(f"    fma.rn.f32 %d{j}, %diff, %diff, %d{j};")
 
     # Convergent full-warp butterfly sum across all 32 lanes (0xffffffff, outside per-lane branches!)
     reduce_lines: list[str] = []
-    for j in range(FRAME_SIZE):
+    for j in range(k):
         for offset in (16, 8, 4, 2, 1):
             reduce_lines.append(f"    shfl.sync.bfly.b32 %shf, %d{j}, {offset}, 0x1f, 0xffffffff;")
             reduce_lines.append(f"    add.f32 %d{j}, %d{j}, %shf;")
 
-    # Deterministic strict-gt argmax across j = 0..12
+    # Deterministic strict-gt argmax across j = 0..K-1
     argmax_lines: list[str] = [
         "    mov.f32 %best_d, %d0;",
         "    mov.u32 %best_j, 0;",
     ]
-    for j in range(1, FRAME_SIZE):
+    for j in range(1, k):
         argmax_lines.append(f"    setp.gt.f32 %p_gt, %d{j}, %best_d;")
         argmax_lines.append(f"    selp.f32 %best_d, %d{j}, %best_d, %p_gt;")
         argmax_lines.append(f"    selp.u32 %best_j, {j}, %best_j, %p_gt;")
 
-    # Pass 2: coalesced write of mu_12 and exact outlier x_{j*} (L1/L2 hot!)
+    # Pass 2: coalesced write of mu_{K-1} and exact verbatim outlier x_{j*}
     pass2_lines: list[str] = [
-        "    mov.f32 %sum13, 0f00000000;",
+        "    mov.f32 %sum_k, 0f00000000;",
         "    mov.u64 %p, %col_in_ptr;",
     ]
-    for j in range(FRAME_SIZE):
+    for j in range(k):
         if j > 0:
             pass2_lines.append("    add.u64 %p, %p, %row_bytes;")
         pass2_lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
-        pass2_lines.append("    @%p_col add.f32 %sum13, %sum13, %tmp;")
+        pass2_lines.append("    @%p_col add.f32 %sum_k, %sum_k, %tmp;")
     pass2_lines.extend([
         "    mul.wide.u32 %off_best, %best_j, %row_bytes_u32;",
         "    add.u64 %p_best, %col_in_ptr, %off_best;",
         "    @%p_col ld.global.f32 %v_out, [%p_best];",
-        "    sub.f32 %tmp, %sum13, %v_out;",
-        f"    mul.f32 %mu12, %tmp, {inv12_hex};",
+        "    sub.f32 %tmp, %sum_k, %v_out;",
+        f"    mul.f32 %mu_sim, %tmp, {inv_sim_hex};",
         "    add.u64 %p_o0, %out_mu_base, %col_bytes;",
         "    add.u64 %p_o1, %out_ex_base, %col_bytes;",
-        "    @%p_col st.global.f32 [%p_o0], %mu12;",
+        "    @%p_col st.global.f32 [%p_o0], %mu_sim;",
         "    @%p_col st.global.f32 [%p_o1], %v_out;",
     ])
 
-    d_regs = ", ".join(f"%d{j}" for j in range(FRAME_SIZE))
-    v_regs = ", ".join(f"%v{j}" for j in range(FRAME_SIZE))
+    d_regs = ", ".join(f"%d{j}" for j in range(k))
 
-    return f"""// SIGIL z (12+1 Outlier Shortcut) - Zero-Torch Blackwell PTX ({arch})
+    return f"""// SIGIL z ({sim_n}+1 Outlier Shortcut, K={k}) - Zero-Torch Blackwell PTX ({arch})
 .version {ptx_ver}
 .target {arch}
 .address_size 64
 
-.visible .entry taurus_sigil_12plus1_fold_f32(
+.visible .entry {k_name}(
     .param .u64 x_ptr,
     .param .u64 out_vec_ptr,
     .param .u64 out_idx_ptr,
@@ -162,13 +346,12 @@ def emit_ptx_sigil_12plus1_fold_f32(arch: str = ARCH_RTX5090) -> str:
 )
 {{
     .reg .pred %p_ok, %p_loop, %p_col, %p_gt, %p_lane0;
-    .reg .u32 %fid, %nf, %dim, %lane, %d_base, %col, %best_j, %row_bytes_u32, %f13, %f2;
+    .reg .u32 %fid, %nf, %dim, %lane, %d_base, %col, %best_j, %row_bytes_u32, %fk, %f2;
     .reg .u64 %x_base, %o_base, %idx_base, %res_base, %bias_base;
     .reg .u64 %row_bytes, %frame_in_base, %out_mu_base, %out_ex_base;
     .reg .u64 %col_bytes, %col_in_ptr, %p, %off_best, %p_best, %p_o0, %p_o1, %off_meta;
     .reg .f32 {d_regs};
-    .reg .f32 {v_regs};
-    .reg .f32 %sum13, %mean13, %diff, %shf, %best_d, %tmp, %v_out, %mu12, %res_norm;
+    .reg .f32 %sum_k, %mean_k, %diff, %shf, %best_d, %tmp, %v_out, %mu_sim, %res_norm;
 
     mov.u32 %fid, %ctaid.x;
     ld.param.u32 %nf, [n_frames];
@@ -188,8 +371,8 @@ def emit_ptx_sigil_12plus1_fold_f32(arch: str = ARCH_RTX5090) -> str:
     shl.b32 %row_bytes_u32, %dim, 2;
     cvt.u64.u32 %row_bytes, %row_bytes_u32;
 
-    mul.lo.u32 %f13, %fid, 13;
-    mul.wide.u32 %off_meta, %f13, %row_bytes_u32;
+    mul.lo.u32 %fk, %fid, {k};
+    mul.wide.u32 %off_meta, %fk, %row_bytes_u32;
     add.u64 %frame_in_base, %x_base, %off_meta;
 
     shl.b32 %f2, %fid, 1;
@@ -207,8 +390,8 @@ PASS1_LOOP:
     setp.lt.u32 %p_col, %col, %dim;
     mul.wide.u32 %col_bytes, %col, 4;
     add.u64 %col_in_ptr, %frame_in_base, %col_bytes;
-{chr(10).join(load_pass1_lines)}
 {chr(10).join(sum_pass1_lines)}
+{chr(10).join(dist_pass1_lines)}
     add.u32 %d_base, %d_base, 32;
     bra PASS1_LOOP;
 PASS1_END:
@@ -241,7 +424,7 @@ PASS2_END:
     st.global.f32 [%p], %res_norm;
     mul.wide.u32 %off_meta, %f2, 4;
     add.u64 %p, %bias_base, %off_meta;
-    st.global.f32 [%p], {log12_hex};
+    st.global.f32 [%p], {log_mass_hex};
     add.u64 %p, %p, 4;
     st.global.f32 [%p], 0f00000000;
 
@@ -253,38 +436,49 @@ DONE:
 """
 
 
-def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
-    """Emit joint `(K, V)` `12+1` Outlier Shortcut Blackwell PTX (`0 B` spill, PDL-safe).
+def emit_ptx_sigil_k_outlier_kv_fold_f32(
+    arch: str = ARCH_RTX5090,
+    frame_size: int = FRAME_SIZE,
+    *,
+    kernel_name: str | None = None,
+) -> str:
+    """Emit joint `(K, V)` `(K-1)+1` Outlier Shortcut Blackwell PTX (`K in [5..33]`, `0 B` spill, PDL-safe).
 
     Selects exact outlier `j*` by Key L2 residual and jointly folds BOTH Keys and Values into
-    `[n_frames * 2, dim]` (`(mu_12^K, K_{j*})`, `(mu_12^V, V_{j*})`) + `[ln(12), 0.0]` mass bias.
+    `[n_frames * 2, dim]` (`(mu_{K-1}^K, K_{j*})`, `(mu_{K-1}^V, V_{j*})`) + `[ln(K-1), 0.0]` mass bias.
     """
+    k = validate_frame_size(frame_size)
+    sim_n = k - 1
+    k_name = kernel_name or f"taurus_sigil_k{k}_outlier_kv_fold_f32"
     ptx_ver = select_ptx_version(arch)
-    inv13_hex = _f32_hex(INV_13)
-    inv12_hex = _f32_hex(INV_12)
-    log12_hex = _f32_hex(LOG_MASS_12)
+    inv_k_hex = _f32_hex(1.0 / float(k))
+    inv_sim_hex = _f32_hex(1.0 / float(sim_n))
+    log_mass_hex = _f32_hex(math.log(float(sim_n)))
 
-    init_d = "\n".join(f"    mov.f32 %d{j}, 0f00000000;" for j in range(FRAME_SIZE))
+    init_d = "\n".join(f"    mov.f32 %d{j}, 0f00000000;" for j in range(k))
 
-    load_k_lines: list[str] = []
-    for j in range(FRAME_SIZE):
-        if j == 0:
-            load_k_lines.append("    mov.u64 %p, %col_k_ptr;")
-        else:
-            load_k_lines.append("    add.u64 %p, %p, %row_bytes;")
-        load_k_lines.append(f"    @%p_col ld.global.f32 %v{j}, [%p];")
-        load_k_lines.append(f"    @!%p_col mov.f32 %v{j}, 0f00000000;")
+    sum_k_lines: list[str] = [
+        "    mov.f32 %sum_k, 0f00000000;",
+        "    mov.u64 %p, %col_k_ptr;",
+    ]
+    for j in range(k):
+        if j > 0:
+            sum_k_lines.append("    add.u64 %p, %p, %row_bytes;")
+        sum_k_lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
+        sum_k_lines.append("    @%p_col add.f32 %sum_k, %sum_k, %tmp;")
+    sum_k_lines.append(f"    mul.f32 %mean_k, %sum_k, {inv_k_hex};")
 
-    sum_k_lines: list[str] = ["    mov.f32 %sum13, %v0;"]
-    for j in range(1, FRAME_SIZE):
-        sum_k_lines.append(f"    add.f32 %sum13, %sum13, %v{j};")
-    sum_k_lines.append(f"    mul.f32 %mean13, %sum13, {inv13_hex};")
-    for j in range(FRAME_SIZE):
-        sum_k_lines.append(f"    sub.f32 %diff, %v{j}, %mean13;")
-        sum_k_lines.append(f"    fma.rn.f32 %d{j}, %diff, %diff, %d{j};")
+    dist_k_lines: list[str] = ["    mov.u64 %p, %col_k_ptr;"]
+    for j in range(k):
+        if j > 0:
+            dist_k_lines.append("    add.u64 %p, %p, %row_bytes;")
+        dist_k_lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
+        dist_k_lines.append("    @!%p_col mov.f32 %tmp, 0f00000000;")
+        dist_k_lines.append("    sub.f32 %diff, %tmp, %mean_k;")
+        dist_k_lines.append(f"    fma.rn.f32 %d{j}, %diff, %diff, %d{j};")
 
     reduce_lines: list[str] = []
-    for j in range(FRAME_SIZE):
+    for j in range(k):
         for offset in (16, 8, 4, 2, 1):
             reduce_lines.append(f"    shfl.sync.bfly.b32 %shf, %d{j}, {offset}, 0x1f, 0xffffffff;")
             reduce_lines.append(f"    add.f32 %d{j}, %d{j}, %shf;")
@@ -293,42 +487,41 @@ def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
         "    mov.f32 %best_d, %d0;",
         "    mov.u32 %best_j, 0;",
     ]
-    for j in range(1, FRAME_SIZE):
+    for j in range(1, k):
         argmax_lines.append(f"    setp.gt.f32 %p_gt, %d{j}, %best_d;")
         argmax_lines.append(f"    selp.f32 %best_d, %d{j}, %best_d, %p_gt;")
         argmax_lines.append(f"    selp.u32 %best_j, {j}, %best_j, %p_gt;")
 
     def _emit_fold_write(src_col_reg: str, out_mu_reg: str, out_ex_reg: str) -> str:
         lines = [
-            "    mov.f32 %sum13, 0f00000000;",
+            "    mov.f32 %sum_k, 0f00000000;",
             f"    mov.u64 %p, {src_col_reg};",
         ]
-        for j in range(FRAME_SIZE):
+        for j in range(k):
             if j > 0:
                 lines.append("    add.u64 %p, %p, %row_bytes;")
             lines.append("    @%p_col ld.global.f32 %tmp, [%p];")
-            lines.append("    @%p_col add.f32 %sum13, %sum13, %tmp;")
+            lines.append("    @%p_col add.f32 %sum_k, %sum_k, %tmp;")
         lines.extend([
             f"    add.u64 %p_best, {src_col_reg}, %off_best;",
             "    @%p_col ld.global.f32 %v_out, [%p_best];",
-            "    sub.f32 %tmp, %sum13, %v_out;",
-            f"    mul.f32 %mu12, %tmp, {inv12_hex};",
+            "    sub.f32 %tmp, %sum_k, %v_out;",
+            f"    mul.f32 %mu_sim, %tmp, {inv_sim_hex};",
             f"    add.u64 %p_o0, {out_mu_reg}, %col_bytes;",
             f"    add.u64 %p_o1, {out_ex_reg}, %col_bytes;",
-            "    @%p_col st.global.f32 [%p_o0], %mu12;",
+            "    @%p_col st.global.f32 [%p_o0], %mu_sim;",
             "    @%p_col st.global.f32 [%p_o1], %v_out;",
         ])
         return "\n".join(lines)
 
-    d_regs = ", ".join(f"%d{j}" for j in range(FRAME_SIZE))
-    v_regs = ", ".join(f"%v{j}" for j in range(FRAME_SIZE))
+    d_regs = ", ".join(f"%d{j}" for j in range(k))
 
-    return f"""// SIGIL zw (Joint KV 12+1 Outlier Shortcut) - Zero-Torch Blackwell PTX ({arch})
+    return f"""// SIGIL zw (Joint KV {sim_n}+1 Outlier Shortcut, K={k}) - Zero-Torch Blackwell PTX ({arch})
 .version {ptx_ver}
 .target {arch}
 .address_size 64
 
-.visible .entry taurus_sigil_12plus1_kv_fold_f32(
+.visible .entry {k_name}(
     .param .u64 k_ptr,
     .param .u64 v_ptr,
     .param .u64 out_k_ptr,
@@ -340,13 +533,12 @@ def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
 )
 {{
     .reg .pred %p_ok, %p_loop, %p_col, %p_gt, %p_lane0;
-    .reg .u32 %fid, %nf, %dim, %lane, %d_base, %col, %best_j, %row_bytes_u32, %f13, %f2;
+    .reg .u32 %fid, %nf, %dim, %lane, %d_base, %col, %best_j, %row_bytes_u32, %fk, %f2;
     .reg .u64 %k_base, %v_base, %ok_base, %ov_base, %idx_base, %bias_base;
     .reg .u64 %row_bytes, %frame_k_base, %frame_v_base, %ok_mu, %ok_ex, %ov_mu, %ov_ex;
     .reg .u64 %col_bytes, %col_k_ptr, %col_v_ptr, %p, %off_best, %p_best, %p_o0, %p_o1, %off_meta;
     .reg .f32 {d_regs};
-    .reg .f32 {v_regs};
-    .reg .f32 %sum13, %mean13, %diff, %shf, %best_d, %tmp, %v_out, %mu12;
+    .reg .f32 %sum_k, %mean_k, %diff, %shf, %best_d, %tmp, %v_out, %mu_sim;
 
     mov.u32 %fid, %ctaid.x;
     ld.param.u32 %nf, [n_frames];
@@ -367,8 +559,8 @@ def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
     shl.b32 %row_bytes_u32, %dim, 2;
     cvt.u64.u32 %row_bytes, %row_bytes_u32;
 
-    mul.lo.u32 %f13, %fid, 13;
-    mul.wide.u32 %off_meta, %f13, %row_bytes_u32;
+    mul.lo.u32 %fk, %fid, {k};
+    mul.wide.u32 %off_meta, %fk, %row_bytes_u32;
     add.u64 %frame_k_base, %k_base, %off_meta;
     add.u64 %frame_v_base, %v_base, %off_meta;
 
@@ -389,8 +581,8 @@ PASS1_LOOP:
     setp.lt.u32 %p_col, %col, %dim;
     mul.wide.u32 %col_bytes, %col, 4;
     add.u64 %col_k_ptr, %frame_k_base, %col_bytes;
-{chr(10).join(load_k_lines)}
 {chr(10).join(sum_k_lines)}
+{chr(10).join(dist_k_lines)}
     add.u32 %d_base, %d_base, 32;
     bra PASS1_LOOP;
 PASS1_END:
@@ -423,7 +615,7 @@ PASS2_END:
     st.global.u32 [%p], %best_j;
     mul.wide.u32 %off_meta, %f2, 4;
     add.u64 %p, %bias_base, %off_meta;
-    st.global.f32 [%p], {log12_hex};
+    st.global.f32 [%p], {log_mass_hex};
     add.u64 %p, %p, 4;
     st.global.f32 [%p], 0f00000000;
 
@@ -435,19 +627,41 @@ DONE:
 """
 
 
+def emit_ptx_sigil_12plus1_fold_f32(arch: str = ARCH_RTX5090) -> str:
+    """Backwards-compatible `12+1` (`K=13`) PTX emitter (`taurus_sigil_12plus1_fold_f32`)."""
+    return emit_ptx_sigil_k_outlier_fold_f32(
+        arch=arch,
+        frame_size=FRAME_SIZE,
+        kernel_name="taurus_sigil_12plus1_fold_f32",
+    )
+
+
+def emit_ptx_sigil_12plus1_kv_fold_f32(arch: str = ARCH_RTX5090) -> str:
+    """Backwards-compatible joint `(K, V)` `12+1` (`K=13`) PTX emitter."""
+    return emit_ptx_sigil_k_outlier_kv_fold_f32(
+        arch=arch,
+        frame_size=FRAME_SIZE,
+        kernel_name="taurus_sigil_12plus1_kv_fold_f32",
+    )
+
+
 # ---------------------------------------------------------------------------
 # 2. CPU NumPy Exact Reference & Zero-Torch TAURUS Runtime Wrapper
 # ---------------------------------------------------------------------------
 
-def sigil_12plus1_fold_cpu(x: Any) -> dict[str, Any]:
-    """Exact FP32 NumPy reference for SIGIL `z` (`12 similar + 13th outlier`)."""
+def sigil_k_outlier_fold_cpu(x: Any, frame_size: int | None = None) -> dict[str, Any]:
+    """Exact FP32 NumPy reference for generalized SIGIL `(K-1)+1` (`K in [5..33]` or adaptive)."""
     np = _np()
     arr = np.ascontiguousarray(x, dtype=np.float32)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D [T, D] array, got shape {arr.shape}")
+    k = select_adaptive_frame_size(arr) if frame_size is None else validate_frame_size(frame_size)
+    inv_sim = np.float32(1.0 / float(k - 1))
+    log_mass = np.float32(math.log(float(k - 1)))
+
     t_len, dim = int(arr.shape[0]), int(arr.shape[1])
-    n_frames = t_len // FRAME_SIZE
-    tail_n = t_len % FRAME_SIZE
+    n_frames = t_len // k
+    tail_n = t_len % k
     if n_frames == 0:
         return {
             "vectors": arr.copy(),
@@ -456,26 +670,28 @@ def sigil_12plus1_fold_cpu(x: Any) -> dict[str, Any]:
             "mass_log_bias": np.zeros((t_len,), dtype=np.float32),
             "n_frames": 0,
             "tail_tokens": tail_n,
+            "frame_size": k,
+            "log_mass": float(log_mass),
             "compression_ratio": 1.0,
         }
-    framed = arr[: n_frames * FRAME_SIZE].reshape(n_frames, FRAME_SIZE, dim)
-    mean13 = framed.mean(axis=1, keepdims=True)
-    diff = framed - mean13
-    dist2 = np.sum(diff * diff, axis=2)  # [n_frames, 13]
+    framed = arr[: n_frames * k].reshape(n_frames, k, dim)
+    mean_k = framed.mean(axis=1, keepdims=True)
+    diff = framed - mean_k
+    dist2 = np.sum(diff * diff, axis=2)  # [n_frames, K]
     best_j = np.argmax(dist2, axis=1).astype(np.uint32)
     best_res = np.sqrt(dist2[np.arange(n_frames), best_j]).astype(np.float32)
     outliers = framed[np.arange(n_frames), best_j, :]
-    sum13 = framed.sum(axis=1)
-    mu12 = ((sum13 - outliers) * np.float32(INV_12)).astype(np.float32)
+    sum_k = framed.sum(axis=1)
+    mu_sim = ((sum_k - outliers) * inv_sim).astype(np.float32)
 
     out_vecs = np.empty((n_frames * 2 + tail_n, dim), dtype=np.float32)
-    out_vecs[0 : n_frames * 2 : 2] = mu12
+    out_vecs[0 : n_frames * 2 : 2] = mu_sim
     out_vecs[1 : n_frames * 2 : 2] = outliers
     out_bias = np.empty((n_frames * 2 + tail_n,), dtype=np.float32)
-    out_bias[0 : n_frames * 2 : 2] = np.float32(LOG_MASS_12)
+    out_bias[0 : n_frames * 2 : 2] = log_mass
     out_bias[1 : n_frames * 2 : 2] = np.float32(0.0)
     if tail_n > 0:
-        out_vecs[n_frames * 2 :] = arr[n_frames * FRAME_SIZE :]
+        out_vecs[n_frames * 2 :] = arr[n_frames * k :]
         out_bias[n_frames * 2 :] = np.float32(0.0)
 
     return {
@@ -485,20 +701,26 @@ def sigil_12plus1_fold_cpu(x: Any) -> dict[str, Any]:
         "mass_log_bias": out_bias,
         "n_frames": n_frames,
         "tail_tokens": tail_n,
+        "frame_size": k,
+        "log_mass": float(log_mass),
         "compression_ratio": round(float(t_len) / float(max(1, out_vecs.shape[0])), 4),
     }
 
 
-def sigil_12plus1_kv_fold_cpu(k: Any, v: Any) -> dict[str, Any]:
-    """Exact FP32 NumPy reference for joint KV SIGIL `zw` (`12+1` with Key-residual outlier)."""
+def sigil_k_outlier_kv_fold_cpu(k: Any, v: Any, frame_size: int | None = None) -> dict[str, Any]:
+    """Exact FP32 NumPy reference for joint KV SIGIL `zw` (`(K-1)+1`, `K in [5..33]` or adaptive)."""
     np = _np()
     ka = np.ascontiguousarray(k, dtype=np.float32)
     va = np.ascontiguousarray(v, dtype=np.float32)
     if ka.shape != va.shape or ka.ndim != 2:
         raise ValueError(f"Expected matching 2D [T, D] K and V, got {ka.shape} vs {va.shape}")
+    fs = select_adaptive_frame_size(ka) if frame_size is None else validate_frame_size(frame_size)
+    inv_sim = np.float32(1.0 / float(fs - 1))
+    log_mass = np.float32(math.log(float(fs - 1)))
+
     t_len, dim = int(ka.shape[0]), int(ka.shape[1])
-    n_frames = t_len // FRAME_SIZE
-    tail_n = t_len % FRAME_SIZE
+    n_frames = t_len // fs
+    tail_n = t_len % fs
     if n_frames == 0:
         return {
             "k": ka.copy(),
@@ -507,31 +729,33 @@ def sigil_12plus1_kv_fold_cpu(k: Any, v: Any) -> dict[str, Any]:
             "mass_log_bias": np.zeros((t_len,), dtype=np.float32),
             "n_frames": 0,
             "tail_tokens": tail_n,
+            "frame_size": fs,
+            "log_mass": float(log_mass),
             "compression_ratio": 1.0,
         }
-    kf = ka[: n_frames * FRAME_SIZE].reshape(n_frames, FRAME_SIZE, dim)
-    vf = va[: n_frames * FRAME_SIZE].reshape(n_frames, FRAME_SIZE, dim)
+    kf = ka[: n_frames * fs].reshape(n_frames, fs, dim)
+    vf = va[: n_frames * fs].reshape(n_frames, fs, dim)
     k_mean = kf.mean(axis=1, keepdims=True)
     dist2 = np.sum((kf - k_mean) ** 2, axis=2)
     best_j = np.argmax(dist2, axis=1).astype(np.uint32)
     idx_ar = np.arange(n_frames)
     k_out_ex = kf[idx_ar, best_j, :]
     v_out_ex = vf[idx_ar, best_j, :]
-    k_mu12 = ((kf.sum(axis=1) - k_out_ex) * np.float32(INV_12)).astype(np.float32)
-    v_mu12 = ((vf.sum(axis=1) - v_out_ex) * np.float32(INV_12)).astype(np.float32)
+    k_mu_sim = ((kf.sum(axis=1) - k_out_ex) * inv_sim).astype(np.float32)
+    v_mu_sim = ((vf.sum(axis=1) - v_out_ex) * inv_sim).astype(np.float32)
 
     out_k = np.empty((n_frames * 2 + tail_n, dim), dtype=np.float32)
     out_v = np.empty((n_frames * 2 + tail_n, dim), dtype=np.float32)
-    out_k[0 : n_frames * 2 : 2] = k_mu12
+    out_k[0 : n_frames * 2 : 2] = k_mu_sim
     out_k[1 : n_frames * 2 : 2] = k_out_ex
-    out_v[0 : n_frames * 2 : 2] = v_mu12
+    out_v[0 : n_frames * 2 : 2] = v_mu_sim
     out_v[1 : n_frames * 2 : 2] = v_out_ex
     out_bias = np.empty((n_frames * 2 + tail_n,), dtype=np.float32)
-    out_bias[0 : n_frames * 2 : 2] = np.float32(LOG_MASS_12)
+    out_bias[0 : n_frames * 2 : 2] = log_mass
     out_bias[1 : n_frames * 2 : 2] = np.float32(0.0)
     if tail_n > 0:
-        out_k[n_frames * 2 :] = ka[n_frames * FRAME_SIZE :]
-        out_v[n_frames * 2 :] = va[n_frames * FRAME_SIZE :]
+        out_k[n_frames * 2 :] = ka[n_frames * fs :]
+        out_v[n_frames * 2 :] = va[n_frames * fs :]
         out_bias[n_frames * 2 :] = np.float32(0.0)
 
     return {
@@ -541,8 +765,20 @@ def sigil_12plus1_kv_fold_cpu(k: Any, v: Any) -> dict[str, Any]:
         "mass_log_bias": out_bias,
         "n_frames": n_frames,
         "tail_tokens": tail_n,
+        "frame_size": fs,
+        "log_mass": float(log_mass),
         "compression_ratio": round(float(t_len) / float(max(1, out_k.shape[0])), 4),
     }
+
+
+def sigil_12plus1_fold_cpu(x: Any) -> dict[str, Any]:
+    """Exact FP32 NumPy reference for SIGIL `z` (`12 similar + 13th outlier`)."""
+    return sigil_k_outlier_fold_cpu(x, frame_size=FRAME_SIZE)
+
+
+def sigil_12plus1_kv_fold_cpu(k: Any, v: Any) -> dict[str, Any]:
+    """Exact FP32 NumPy reference for joint KV SIGIL `zw` (`12+1` with Key-residual outlier)."""
+    return sigil_k_outlier_kv_fold_cpu(k, v, frame_size=FRAME_SIZE)
 
 
 @dataclass
@@ -561,10 +797,11 @@ class Taurus12Plus1Receipt:
     registers: int
     spill_bytes: int
     physical_vram_bytes: int
+    frame_size: int = FRAME_SIZE
 
 
 class TaurusSigil12Plus1Engine:
-    """Zero-Torch TAURUS executor for SIGIL opcode `z` / `zw` (`12+1` Outlier Shortcut)."""
+    """Zero-Torch TAURUS executor for SIGIL opcode `z` / `zw` (`(K-1)+1` Outlier Shortcut, `K in [5..33]`)."""
 
     def __init__(self, *, rt: SigilRuntime | None = None, arch: str | None = None) -> None:
         self._owns_rt = rt is None
@@ -583,6 +820,7 @@ class TaurusSigil12Plus1Engine:
         self._modules: dict[str, tuple[ctypes.c_void_p, ctypes.c_void_p]] = {}
         self.fold_compile_stats: dict[str, int] = {"registers": 0, "spill_bytes": 0}
         self.kv_compile_stats: dict[str, int] = {"registers": 0, "spill_bytes": 0}
+        self.compile_stats_by_key: dict[str, dict[str, int]] = {}
 
     def close(self) -> None:
         if self.gpu_active and self._modules:
@@ -596,94 +834,196 @@ class TaurusSigil12Plus1Engine:
         if self._owns_rt:
             self.rt.close()
 
-    def _ensure_fold_kernel(self) -> None:
-        if not self.gpu_active or "fold" in self._modules:
-            return
-        ptx = emit_ptx_sigil_12plus1_fold_f32(self.arch)
-        verify_ptx_warp_safety(ptx, kernel_name="taurus_sigil_12plus1_fold_f32")
+    def _ensure_fold_kernel(self, frame_size: int = FRAME_SIZE) -> tuple[ctypes.c_void_p, ctypes.c_void_p] | None:
+        k = validate_frame_size(frame_size)
+        key = "fold" if k == FRAME_SIZE else f"fold_k{k}"
+        if not self.gpu_active:
+            return None
+        if key in self._modules:
+            return self._modules[key]
+        k_name = "taurus_sigil_12plus1_fold_f32" if k == FRAME_SIZE else f"taurus_sigil_k{k}_outlier_fold_f32"
+        ptx = emit_ptx_sigil_k_outlier_fold_f32(self.arch, frame_size=k, kernel_name=k_name)
+        verify_ptx_warp_safety(ptx, kernel_name=k_name)
         cubin, st = assemble_ptx_to_cubin(
             ptx,
-            kernel_name="taurus_sigil_12plus1_fold_f32",
+            kernel_name=k_name,
             arch=self.arch,
             source_bytes=len(SIGIL_SRC_OUTLIER_12PLUS1),
             enforce_zero_spill=True,
         )
-        self.fold_compile_stats = {
+        stats_dict = {
             "registers": int(st.registers),
             "spill_bytes": int(st.spill_stores_bytes + st.spill_loads_bytes),
         }
-        self._modules["fold"] = self.rt.driver.load_cubin(cubin, "taurus_sigil_12plus1_fold_f32")
+        self.compile_stats_by_key[key] = stats_dict
+        self.fold_compile_stats = stats_dict
+        self._modules[key] = self.rt.driver.load_cubin(cubin, k_name)
+        return self._modules[key]
 
-    def _ensure_kv_kernel(self) -> None:
-        if not self.gpu_active or "kv" in self._modules:
-            return
-        ptx = emit_ptx_sigil_12plus1_kv_fold_f32(self.arch)
-        verify_ptx_warp_safety(ptx, kernel_name="taurus_sigil_12plus1_kv_fold_f32")
+    def _ensure_kv_kernel(self, frame_size: int = FRAME_SIZE) -> tuple[ctypes.c_void_p, ctypes.c_void_p] | None:
+        k = validate_frame_size(frame_size)
+        key = "kv" if k == FRAME_SIZE else f"kv_k{k}"
+        if not self.gpu_active:
+            return None
+        if key in self._modules:
+            return self._modules[key]
+        k_name = "taurus_sigil_12plus1_kv_fold_f32" if k == FRAME_SIZE else f"taurus_sigil_k{k}_outlier_kv_fold_f32"
+        ptx = emit_ptx_sigil_k_outlier_kv_fold_f32(self.arch, frame_size=k, kernel_name=k_name)
+        verify_ptx_warp_safety(ptx, kernel_name=k_name)
         cubin, st = assemble_ptx_to_cubin(
             ptx,
-            kernel_name="taurus_sigil_12plus1_kv_fold_f32",
+            kernel_name=k_name,
             arch=self.arch,
             source_bytes=len("sgl_12plus1_kv_shortcut: k,v -> @>zw>!"),
             enforce_zero_spill=True,
         )
-        self.kv_compile_stats = {
+        stats_dict = {
             "registers": int(st.registers),
             "spill_bytes": int(st.spill_stores_bytes + st.spill_loads_bytes),
         }
-        self._modules["kv"] = self.rt.driver.load_cubin(cubin, "taurus_sigil_12plus1_kv_fold_f32")
+        self.compile_stats_by_key[key] = stats_dict
+        self.kv_compile_stats = stats_dict
+        self._modules[key] = self.rt.driver.load_cubin(cubin, k_name)
+        return self._modules[key]
 
-    def fold(self, x: Any, *, levels: int = 1, use_uva: bool = True) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
-        """Run 1-level (`z`, `6.5x`) or 2-level (`z2`, `42.25x`) SIGIL `12+1` fold."""
+    def launch_fold_on_stream(
+        self,
+        x_t: Any,
+        out_v: Any,
+        out_idx: Any,
+        out_res: Any,
+        out_bias: Any,
+        *,
+        n_frames: int,
+        dim: int,
+        frame_size: int = FRAME_SIZE,
+        use_pdl: bool = False,
+    ) -> None:
+        """Enqueue `(K-1)+1` fold kernel on active CUDA stream (graph-capturable, 0 host sync!)."""
+        k = validate_frame_size(frame_size)
+        if not self.gpu_active:
+            out = sigil_k_outlier_fold_cpu(x_t.to_numpy()[: n_frames * k], frame_size=k)
+            out_v.copy_from_numpy(out["vectors"])
+            out_idx.copy_from_numpy(out["outlier_indices"])
+            out_res.copy_from_numpy(out["outlier_residuals"])
+            out_bias.copy_from_numpy(out["mass_log_bias"])
+            return
+        mod_fn = self._ensure_fold_kernel(frame_size=k)
+        assert mod_fn is not None
+        _, fn = mod_fn
+        args = [
+            ctypes.c_uint64(x_t.device_ptr),
+            ctypes.c_uint64(out_v.device_ptr),
+            ctypes.c_uint64(out_idx.device_ptr),
+            ctypes.c_uint64(out_res.device_ptr),
+            ctypes.c_uint64(out_bias.device_ptr),
+            ctypes.c_uint32(int(n_frames)),
+            ctypes.c_uint32(int(dim)),
+        ]
+        self.rt.driver.launch(fn, grid=(int(n_frames), 1, 1), block=(32, 1, 1), args=args, use_pdl=use_pdl)
+
+    def launch_kv_fold_on_stream(
+        self,
+        k_t: Any,
+        v_t: Any,
+        ok_t: Any,
+        ov_t: Any,
+        idx_t: Any,
+        bias_t: Any,
+        *,
+        n_frames: int,
+        dim: int,
+        frame_size: int = FRAME_SIZE,
+        use_pdl: bool = False,
+    ) -> None:
+        """Enqueue joint `(K, V)` `(K-1)+1` fold kernel on active CUDA stream (graph-capturable!)."""
+        fs = validate_frame_size(frame_size)
+        if not self.gpu_active:
+            out = sigil_k_outlier_kv_fold_cpu(
+                k_t.to_numpy()[: n_frames * fs],
+                v_t.to_numpy()[: n_frames * fs],
+                frame_size=fs,
+            )
+            ok_t.copy_from_numpy(out["k"])
+            ov_t.copy_from_numpy(out["v"])
+            idx_t.copy_from_numpy(out["outlier_indices"])
+            bias_t.copy_from_numpy(out["mass_log_bias"])
+            return
+        mod_fn = self._ensure_kv_kernel(frame_size=fs)
+        assert mod_fn is not None
+        _, fn = mod_fn
+        args = [
+            ctypes.c_uint64(k_t.device_ptr),
+            ctypes.c_uint64(v_t.device_ptr),
+            ctypes.c_uint64(ok_t.device_ptr),
+            ctypes.c_uint64(ov_t.device_ptr),
+            ctypes.c_uint64(idx_t.device_ptr),
+            ctypes.c_uint64(bias_t.device_ptr),
+            ctypes.c_uint32(int(n_frames)),
+            ctypes.c_uint32(int(dim)),
+        ]
+        self.rt.driver.launch(fn, grid=(int(n_frames), 1, 1), block=(32, 1, 1), args=args, use_pdl=use_pdl)
+
+    def _resolve_frame_size(self, arr: Any, frame_size: int | str | None) -> int:
+        if frame_size is None or (isinstance(frame_size, str) and frame_size.lower() == "adaptive"):
+            return select_adaptive_frame_size(arr)
+        return validate_frame_size(int(frame_size))
+
+    def fold(
+        self,
+        x: Any,
+        *,
+        levels: int = 1,
+        use_uva: bool = True,
+        frame_size: int | str | None = FRAME_SIZE,
+    ) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
+        """Run 1..3-level SIGIL `(K-1)+1` fold (default `K=13` = `12+1`; pass `frame_size=None` for adaptive)."""
         np = _np()
         cur = np.ascontiguousarray(x, dtype=np.float32)
         if cur.ndim != 2:
             raise ValueError(f"Expected 2D [T, D] array, got {cur.shape}")
         orig_t, dim = int(cur.shape[0]), int(cur.shape[1])
         lvls = max(1, min(int(levels), 3))
+        chosen_k = self._resolve_frame_size(cur, frame_size)
 
         last_out: dict[str, Any] = {}
         total_us = 0.0
         total_frames = 0
-        for _ in range(lvls):
+        used_k = chosen_k
+        for lvl_i in range(lvls):
             t_len = int(cur.shape[0])
-            n_frames = t_len // FRAME_SIZE
-            tail_n = t_len % FRAME_SIZE
+            k_lvl = chosen_k if (lvl_i == 0 or (frame_size is not None and frame_size != "adaptive")) else select_adaptive_frame_size(cur)
+            used_k = k_lvl
+            n_frames = t_len // k_lvl
+            tail_n = t_len % k_lvl
             if n_frames == 0:
-                last_out = sigil_12plus1_fold_cpu(cur)
+                last_out = sigil_k_outlier_fold_cpu(cur, frame_size=k_lvl)
                 break
             total_frames += n_frames
             if not self.gpu_active:
                 t0 = time.perf_counter()
-                last_out = sigil_12plus1_fold_cpu(cur)
+                last_out = sigil_k_outlier_fold_cpu(cur, frame_size=k_lvl)
                 total_us += (time.perf_counter() - t0) * 1e6
                 cur = last_out["vectors"]
                 continue
 
-            self._ensure_fold_kernel()
+            self._ensure_fold_kernel(frame_size=k_lvl)
             drv = self.rt.driver
-            _, fn = self._modules["fold"]
             alloc_in = self.rt.arena.alloc_uva if use_uva else self.rt.arena.alloc_vram
             out_bytes = n_frames * 2 * dim * 4
             alloc_out = self.rt.arena.alloc_uva if (use_uva and out_bytes > 12 * 1024 * 1024) else self.rt.arena.alloc_vram
             bump_before = int(getattr(self.rt.arena, "_vram_offset", 0))
-            x_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=cur[: n_frames * FRAME_SIZE])
+            x_t = alloc_in((n_frames * k_lvl, dim), "fp32", init_numpy=cur[: n_frames * k_lvl])
             out_v = alloc_out((n_frames * 2, dim), "fp32")
             out_idx = self.rt.arena.alloc_vram((n_frames,), "u32")
             out_res = self.rt.arena.alloc_vram((n_frames,), "fp32")
             out_bias = self.rt.arena.alloc_vram((n_frames * 2,), "fp32")
 
-            args = [
-                ctypes.c_uint64(x_t.device_ptr),
-                ctypes.c_uint64(out_v.device_ptr),
-                ctypes.c_uint64(out_idx.device_ptr),
-                ctypes.c_uint64(out_res.device_ptr),
-                ctypes.c_uint64(out_bias.device_ptr),
-                ctypes.c_uint32(n_frames),
-                ctypes.c_uint32(dim),
-            ]
             drv.synchronize()
             t0 = time.perf_counter()
-            drv.launch(fn, grid=(n_frames, 1, 1), block=(32, 1, 1), args=args, use_pdl=False)
+            self.launch_fold_on_stream(
+                x_t, out_v, out_idx, out_res, out_bias, n_frames=n_frames, dim=dim, frame_size=k_lvl, use_pdl=False
+            )
             drv.synchronize()
             total_us += (time.perf_counter() - t0) * 1e6
 
@@ -692,7 +1032,7 @@ class TaurusSigil12Plus1Engine:
             res_gpu = out_res.to_numpy()
             bias_gpu = out_bias.to_numpy()
             if tail_n > 0:
-                vecs_full = np.concatenate([vecs_gpu, cur[n_frames * FRAME_SIZE :]], axis=0)
+                vecs_full = np.concatenate([vecs_gpu, cur[n_frames * k_lvl :]], axis=0)
                 bias_full = np.concatenate([bias_gpu, np.zeros((tail_n,), dtype=np.float32)], axis=0)
             else:
                 vecs_full = vecs_gpu
@@ -704,6 +1044,8 @@ class TaurusSigil12Plus1Engine:
                 "mass_log_bias": bias_full,
                 "n_frames": n_frames,
                 "tail_tokens": tail_n,
+                "frame_size": k_lvl,
+                "log_mass": math.log(float(k_lvl - 1)),
                 "compression_ratio": round(float(t_len) / float(max(1, vecs_full.shape[0])), 4),
             }
             cur = vecs_full
@@ -711,6 +1053,8 @@ class TaurusSigil12Plus1Engine:
 
         out_t = int(last_out["vectors"].shape[0]) if last_out else orig_t
         tps = (float(orig_t) / max(1e-9, total_us / 1e6)) if total_us > 0.0 else 0.0
+        key = "fold" if used_k == FRAME_SIZE else f"fold_k{used_k}"
+        st_info = self.compile_stats_by_key.get(key, self.fold_compile_stats)
         receipt = Taurus12Plus1Receipt(
             backend=("taurus_cubin" if self.gpu_active else "cpu_numpy"),
             arch=self.arch,
@@ -723,26 +1067,41 @@ class TaurusSigil12Plus1Engine:
             compression_ratio=round(float(orig_t) / float(max(1, out_t)), 4),
             elapsed_us=round(total_us, 3),
             tokens_per_sec=round(tps, 1),
-            registers=int(self.fold_compile_stats.get("registers", 0)),
-            spill_bytes=int(self.fold_compile_stats.get("spill_bytes", 0)),
+            registers=int(st_info.get("registers", 0)),
+            spill_bytes=int(st_info.get("spill_bytes", 0)),
             physical_vram_bytes=int(getattr(self.rt.arena, "vram_used_bytes", 0)),
+            frame_size=chosen_k,
         )
         return last_out, receipt
 
-    def fold_kv(self, k: Any, v: Any, *, use_uva: bool = True) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
-        """Run joint `(K, V)` SIGIL `zw` (`12+1`) fold preserving `(K_{j*}, V_{j*})` verbatim."""
+    def fold_adaptive(
+        self, x: Any, *, levels: int = 1, use_uva: bool = True
+    ) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
+        """Run entropy/variance-adaptive `(K-1)+1` fold selecting optimal `K in [5..33]`."""
+        return self.fold(x, levels=levels, use_uva=use_uva, frame_size="adaptive")
+
+    def fold_kv(
+        self,
+        k: Any,
+        v: Any,
+        *,
+        use_uva: bool = True,
+        frame_size: int | str | None = FRAME_SIZE,
+    ) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
+        """Run joint `(K, V)` SIGIL `zw` (`(K-1)+1`) fold preserving `(K_{j*}, V_{j*})` verbatim."""
         np = _np()
         ka = np.ascontiguousarray(k, dtype=np.float32)
         va = np.ascontiguousarray(v, dtype=np.float32)
         if ka.shape != va.shape or ka.ndim != 2:
             raise ValueError(f"Expected matching 2D [T, D] K and V, got {ka.shape} vs {va.shape}")
+        fs = self._resolve_frame_size(ka, frame_size)
         t_len, dim = int(ka.shape[0]), int(ka.shape[1])
-        n_frames = t_len // FRAME_SIZE
-        tail_n = t_len % FRAME_SIZE
+        n_frames = t_len // fs
+        tail_n = t_len % fs
 
         if not self.gpu_active or n_frames == 0:
             t0 = time.perf_counter()
-            out = sigil_12plus1_kv_fold_cpu(ka, va)
+            out = sigil_k_outlier_kv_fold_cpu(ka, va, frame_size=fs)
             us = (time.perf_counter() - t0) * 1e6
             out_t = int(out["k"].shape[0])
             return out, Taurus12Plus1Receipt(
@@ -760,35 +1119,27 @@ class TaurusSigil12Plus1Engine:
                 registers=0,
                 spill_bytes=0,
                 physical_vram_bytes=0,
+                frame_size=fs,
             )
 
-        self._ensure_kv_kernel()
+        self._ensure_kv_kernel(frame_size=fs)
         drv = self.rt.driver
-        _, fn = self._modules["kv"]
         alloc_in = self.rt.arena.alloc_uva if use_uva else self.rt.arena.alloc_vram
         out_bytes = n_frames * 2 * dim * 4 * 2
         alloc_out = self.rt.arena.alloc_uva if (use_uva and out_bytes > 12 * 1024 * 1024) else self.rt.arena.alloc_vram
         bump_before = int(getattr(self.rt.arena, "_vram_offset", 0))
-        k_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=ka[: n_frames * FRAME_SIZE])
-        v_t = alloc_in((n_frames * FRAME_SIZE, dim), "fp32", init_numpy=va[: n_frames * FRAME_SIZE])
+        k_t = alloc_in((n_frames * fs, dim), "fp32", init_numpy=ka[: n_frames * fs])
+        v_t = alloc_in((n_frames * fs, dim), "fp32", init_numpy=va[: n_frames * fs])
         ok_t = alloc_out((n_frames * 2, dim), "fp32")
         ov_t = alloc_out((n_frames * 2, dim), "fp32")
         idx_t = self.rt.arena.alloc_vram((n_frames,), "u32")
         bias_t = self.rt.arena.alloc_vram((n_frames * 2,), "fp32")
 
-        args = [
-            ctypes.c_uint64(k_t.device_ptr),
-            ctypes.c_uint64(v_t.device_ptr),
-            ctypes.c_uint64(ok_t.device_ptr),
-            ctypes.c_uint64(ov_t.device_ptr),
-            ctypes.c_uint64(idx_t.device_ptr),
-            ctypes.c_uint64(bias_t.device_ptr),
-            ctypes.c_uint32(n_frames),
-            ctypes.c_uint32(dim),
-        ]
         drv.synchronize()
         t0 = time.perf_counter()
-        drv.launch(fn, grid=(n_frames, 1, 1), block=(32, 1, 1), args=args, use_pdl=False)
+        self.launch_kv_fold_on_stream(
+            k_t, v_t, ok_t, ov_t, idx_t, bias_t, n_frames=n_frames, dim=dim, frame_size=fs, use_pdl=False
+        )
         drv.synchronize()
         us = (time.perf_counter() - t0) * 1e6
 
@@ -797,13 +1148,15 @@ class TaurusSigil12Plus1Engine:
         idx_np = idx_t.to_numpy()
         bias_np = bias_t.to_numpy()
         if tail_n > 0:
-            ok_np = np.concatenate([ok_np, ka[n_frames * FRAME_SIZE :]], axis=0)
-            ov_np = np.concatenate([ov_np, va[n_frames * FRAME_SIZE :]], axis=0)
+            ok_np = np.concatenate([ok_np, ka[n_frames * fs :]], axis=0)
+            ov_np = np.concatenate([ov_np, va[n_frames * fs :]], axis=0)
             bias_np = np.concatenate([bias_np, np.zeros((tail_n,), dtype=np.float32)], axis=0)
 
         self.rt.arena.reset_bump(bump_before)
 
         out_t = int(ok_np.shape[0])
+        key = "kv" if fs == FRAME_SIZE else f"kv_k{fs}"
+        st_info = self.compile_stats_by_key.get(key, self.kv_compile_stats)
         return {
             "k": ok_np,
             "v": ov_np,
@@ -811,6 +1164,8 @@ class TaurusSigil12Plus1Engine:
             "mass_log_bias": bias_np,
             "n_frames": n_frames,
             "tail_tokens": tail_n,
+            "frame_size": fs,
+            "log_mass": math.log(float(fs - 1)),
             "compression_ratio": round(float(t_len) / float(max(1, out_t)), 4),
         }, Taurus12Plus1Receipt(
             backend="taurus_cubin",
@@ -824,10 +1179,20 @@ class TaurusSigil12Plus1Engine:
             compression_ratio=round(float(t_len) / float(max(1, out_t)), 4),
             elapsed_us=round(us, 3),
             tokens_per_sec=round(float(t_len) / max(1e-9, us / 1e6), 1),
-            registers=int(self.kv_compile_stats.get("registers", 0)),
-            spill_bytes=int(self.kv_compile_stats.get("spill_bytes", 0)),
+            registers=int(st_info.get("registers", 0)),
+            spill_bytes=int(st_info.get("spill_bytes", 0)),
             physical_vram_bytes=int(getattr(self.rt.arena, "vram_used_bytes", 0)),
+            frame_size=fs,
         )
+
+    def fold_kv_adaptive(
+        self, k: Any, v: Any, *, use_uva: bool = True
+    ) -> tuple[dict[str, Any], Taurus12Plus1Receipt]:
+        """Run entropy/variance-adaptive joint `(K, V)` `(K-1)+1` fold selecting optimal `K in [5..33]`."""
+        return self.fold_kv(k, v, use_uva=use_uva, frame_size="adaptive")
+
+
+TaurusSigilKOutlierEngine = TaurusSigil12Plus1Engine
 
 
 # ---------------------------------------------------------------------------

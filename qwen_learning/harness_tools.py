@@ -243,46 +243,52 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
               "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"}},
              ["sub"]),
-        tool("harness_generate_image", "Generate an image from a text prompt (uses live ComfyUI SD 1.5 + LCM when available, falling back to HELIX's native UnifiedOmni image head) and render it inline in chat.",
+        tool("harness_generate_image", "Generate a high-resolution image from a text prompt using HELIX's separate compressed image specialist (HunyuanImage-3.0 / FLUX via LRU VRAM manager) or live ComfyUI, enforcing the anti-64x64 dummy gate and opening Media Inspector.",
              {"prompt": {"type": "string", "description": "Visual description of the image to generate."},
               "negative_prompt": {"type": "string", "description": "Optional elements to avoid."},
-              "width": {"type": "integer", "minimum": 256, "maximum": 1024},
-              "height": {"type": "integer", "minimum": 256, "maximum": 1024},
+              "width": {"type": "integer", "minimum": 512, "maximum": 1024},
+              "height": {"type": "integer", "minimum": 512, "maximum": 1024},
               "steps": {"type": "integer", "minimum": 1, "maximum": 50},
               "seed": {"type": "integer"},
-              "prefer_native": {"type": "boolean", "description": "Use the native UnifiedOmni image head directly."}},
+              "prefer_native": {"type": "boolean", "description": "Skip ComfyUI HTTP bridge and dispatch directly to local compressed image specialist."},
+              "allow_procedural_fallback": {"type": "boolean", "description": "Explicitly allow a labeled high-res procedural preview when real weights are not yet staged."}},
              ["prompt"]),
-        tool("harness_generate_video", "Generate a short animated video clip from a text prompt (checks ComfyUI video weights first, cleanly falling back to HELIX's native UnifiedOmni video head) and render it inline in chat.",
+        tool("harness_generate_video", "Generate a video clip from a text prompt using HELIX's separate compressed video specialist (Wan2.2-T2V-A14B via LRU VRAM manager), enforcing the anti-dummy gate and opening Media Inspector.",
              {"prompt": {"type": "string", "description": "Visual description of the motion/scene to generate."},
               "frames": {"type": "integer", "minimum": 4, "maximum": 32},
               "fps": {"type": "integer", "minimum": 4, "maximum": 24},
               "motion": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-              "prefer_native": {"type": "boolean"}},
+              "prefer_native": {"type": "boolean"},
+              "allow_procedural_fallback": {"type": "boolean"}},
              ["prompt"]),
-        tool("harness_generate_music", "Generate music audio (WAV) from a text prompt (uses live MusicGen on helix-music when available, falling back to HELIX's native UnifiedOmni music head) and render an inline audio player in chat.",
+        tool("harness_generate_music", "Generate music audio (WAV) from a text prompt using HELIX's separate compressed music specialist (ACE-Step-1.5) or live helix-music, enforcing anti-silent verification and opening Audio Deck.",
              {"prompt": {"type": "string", "description": "Musical style, instruments, mood, and tempo description."},
               "duration_s": {"type": "number", "minimum": 1.0, "maximum": 30.0, "description": "Clip length in seconds (default 5.0)."},
               "bpm": {"type": "number", "minimum": 40.0, "maximum": 200.0},
               "stereo": {"type": "boolean"},
-              "prefer_native": {"type": "boolean"}},
+              "prefer_native": {"type": "boolean"},
+              "allow_procedural_fallback": {"type": "boolean"}},
              ["prompt"]),
-        tool("harness_generate_3d", "Generate a watertight 3D mesh (.glb + .obj + optional 3D Gaussian Splat .ply) from a text prompt via HELIX's native Omni3DCortex and render an interactive 3D preview & download card inline in chat.",
+        tool("harness_generate_3d", "Generate a watertight 3D mesh (.obj/.stl/.glb) from a text prompt using HELIX's separate compressed 3D specialist (Hunyuan3D-2.1 / TRELLIS.2-4B) and open 3D Studio.",
              {"prompt": {"type": "string", "description": "3D object, sculpture, or geometry description to generate."},
               "surface_mode": {"type": "string", "enum": ["triplane_sdf", "displaced_icosphere"], "description": "Surface extraction mode (default triplane_sdf)."},
               "format": {"type": "string", "enum": ["glb", "obj", "stl", "ply"], "description": "Preferred primary export format (default glb)."},
-              "resolution": {"type": "integer", "minimum": 8, "maximum": 24, "description": "Marching-tetrahedra grid resolution (8..24, default 16)."},
+              "resolution": {"type": "integer", "minimum": 8, "maximum": 24, "description": "Grid resolution (8..24, default 16)."},
               "seed": {"type": "integer"},
-              "prefer_native": {"type": "boolean"}},
+              "prefer_native": {"type": "boolean"},
+              "allow_procedural_fallback": {"type": "boolean"}},
              ["prompt"]),
-        tool("harness_speak", "Synthesize spoken audio (WAV) from text using HELIX's live Piper/local TTS (falling back to native UnifiedOmni voice) and render an inline audio player in chat.",
+        tool("harness_speak", "Synthesize spoken audio (WAV) from text using HELIX's separate compressed voice specialist (Qwen3-TTS-1.7B) or live Piper/local TTS, enforcing anti-silent verification and opening Audio Deck.",
              {"text": {"type": "string", "description": "Text to speak aloud (max 2000 characters)."},
               "voice": {"type": "string", "description": "Optional voice name (e.g. amy, lessac)."},
-              "rate": {"type": "integer", "minimum": 50, "maximum": 300, "description": "Optional speaking rate (50..300)."}},
+              "rate": {"type": "integer", "minimum": 50, "maximum": 300, "description": "Optional speaking rate (50..300)."},
+              "allow_procedural_fallback": {"type": "boolean"}},
              ["text"]),
-        tool("harness_omni_generate", "Generate one or more modalities simultaneously from HELIX's single linked UnifiedOmni brain (picture, video, music, voice, spatial_3d, model_3d) and render them inline in chat.",
-             {"prompt": {"type": "string", "description": "Prompt for native UnifiedOmni generation."},
+        tool("harness_omni_generate", "Generate one or more modalities through HELIX's separate compressed specialist fleet (image, video, music, voice, 3d) while keeping the core reasoning LLM 100% pure.",
+             {"prompt": {"type": "string", "description": "Prompt for multi-modal specialist generation."},
               "modalities": {"type": "array", "items": {"type": "string", "enum": ["picture", "video", "music", "voice", "spatial_3d", "model_3d", "3d"]}},
-              "omni_controls": {"type": "object", "description": "Optional fine-tuning controls (OmniGenerationControls)."}},
+              "omni_controls": {"type": "object", "description": "Optional generation controls."},
+              "allow_procedural_fallback": {"type": "boolean"}},
              ["prompt"]),
         tool("harness_coding_bench", "Open-book coding benchmark: status/selftest or check one solution against a task. Writes confined to sandbox; network/subprocess denied.",
              {"sub": {"type": "string", "enum": ["status", "selftest", "check"]},
@@ -408,8 +414,146 @@ def _record_tool_voice_receipt(state_dir, *, ok: bool, elapsed_ms: float, detail
         pass
 
 
+def _detect_media_silicon_id(explicit_silicon_id: str | None = None) -> str:
+    """Select DGX Spark (24 GiB co-residency) on ARM64 Linux or RTX 5090 (<= 6 GiB LRU) otherwise."""
+    if isinstance(explicit_silicon_id, str) and explicit_silicon_id.strip():
+        low = explicit_silicon_id.strip().lower()
+        return "dgx_spark" if ("spark" in low or "gb10" in low or "121" in low) else "rtx_5090"
+    import platform
+    import sys
+
+    mach = platform.machine().lower()
+    if sys.platform.startswith("linux") and mach in ("aarch64", "arm64"):
+        return "dgx_spark"
+    return "rtx_5090"
+
+
+def _build_specialist_orchestrator_for_tool(
+    state_dir,
+    *,
+    specialist_runtime=None,
+    model_root=None,
+    silicon_id=None,
+):
+    """Lazily build/wrap a `SpecialistModelOrchestrator` backed by `CompressedMediaSpecialistsRuntime`."""
+    from .specialist_model_orchestrator import SpecialistModelOrchestrator
+
+    if isinstance(specialist_runtime, SpecialistModelOrchestrator):
+        specialist_runtime.get_media_runtime()
+        return specialist_runtime
+
+    eff_silicon = _detect_media_silicon_id(silicon_id)
+    hw_id = "dgx_spark_128gb" if eff_silicon == "dgx_spark" else "rtx_5090_32gb"
+    core_id = "qwen4-35b-a3b-e8"
+    include_host = model_root is None and specialist_runtime is None
+    orch = SpecialistModelOrchestrator(
+        hardware_id=hw_id,
+        core_llm=core_id,
+        state_dir=state_dir,
+        model_root=model_root,
+        silicon_id=eff_silicon,
+        allow_local_http_engines=False,
+        include_host_search_roots=include_host,
+    )
+    if specialist_runtime is not None:
+        orch.attach_media_runtime(specialist_runtime, wire_backends=False)
+    else:
+        orch.get_media_runtime()
+    return orch
+
+
+def _verify_and_enrich_legacy_media_result(
+    role: str,
+    res: dict,
+    *,
+    model_used: str,
+    title: str | None = None,
+) -> dict:
+    """Enforce Anti-64x64-Dummy & anti-silent-audio gate on legacy backend outputs and emit window_event."""
+    from .compressed_media_specialists_runtime import SpecialistDummyArtifactError
+    from .specialist_model_orchestrator import MediaArtifactVerifier, emit_media_window_event
+
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res
+
+    verifier = MediaArtifactVerifier()
+    first_item = None
+    media_list = res.get("media")
+    if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict):
+        first_item = media_list[0]
+    elif isinstance(res.get("artifacts"), dict):
+        for art_val in res["artifacts"].values():
+            if isinstance(art_val, dict) and isinstance(art_val.get("data_uri"), str):
+                first_item = art_val
+                break
+
+    if not isinstance(first_item, dict):
+        return res
+
+    uri = str(first_item.get("data_uri") or first_item.get("url") or "").strip()
+    if not uri.lower().startswith("data:") or ";base64," not in uri:
+        return res
+
+    try:
+        raw_bytes, mime_from_uri = verifier.decode_data_uri(uri)
+        mime = str(first_item.get("mime_type") or mime_from_uri or "")
+        ver = verifier.check_legacy_bytes_not_dummy_stub(role, raw_bytes, mime_type=mime)
+    except SpecialistDummyArtifactError as exc:
+        return {
+            "ok": False,
+            "status": "rejected_dummy_artifact",
+            "checkpoint_pending": True,
+            "is_real_generation": False,
+            "role": role,
+            "model_used": model_used,
+            "error": str(exc),
+            "media": [],
+            "window_event": None,
+        }
+    except Exception:
+        return res
+
+    out = dict(res)
+    out.pop("error", None)
+    sha256_hex = str(ver.get("sha256") or "")
+    width_val = ver.get("width")
+    height_val = ver.get("height")
+    duration_val = ver.get("duration_s")
+    peaks_val = ver.get("peaks") if isinstance(ver.get("peaks"), list) else None
+
+    out["sha256"] = sha256_hex
+    out["model_used"] = model_used
+    if not uri.lower().startswith("data:") or len(uri) <= 256:
+        out["artifact_url"] = uri
+    if width_val is not None:
+        out["width"] = int(width_val)
+    if height_val is not None:
+        out["height"] = int(height_val)
+    if duration_val is not None:
+        out["duration_s"] = float(duration_val)
+
+    if ver.get("verified") and not isinstance(out.get("window_event"), dict):
+        filename = str(first_item.get("filename") or f"helix-{role}")
+        out["window_event"] = emit_media_window_event(
+            role,
+            artifact_url=uri,
+            filename=filename,
+            mime_type=mime,
+            model_used=model_used,
+            sha256=sha256_hex,
+            width=int(width_val) if width_val is not None else None,
+            height=int(height_val) if height_val is not None else None,
+            duration_s=float(duration_val) if duration_val is not None else None,
+            peaks=peaks_val,
+            title=title or str(first_item.get("label") or model_used),
+        )
+    return out
+
+
 def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
-                         actor_session=None, omni_factory=None) -> dict:
+                         actor_session=None, omni_factory=None,
+                         specialist_runtime=None, model_root=None,
+                         silicon_id=None) -> dict:
     """Dispatch one harness tool call through the same gated functions the
     commands use. Returns a JSON-safe result dict; honest errors on
     unknown names or bad arguments (never a crash).
@@ -430,6 +574,8 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
     if not name.startswith("harness_"):
         return {"error": f"unknown harness tool {name!r}"}
     short = name[len("harness_"):]
+    if short == "generate_voice":
+        short = "speak"
     if short not in SAFE_KINDS:
         return {"error": f"unknown harness tool {name!r}"}
     if not isinstance(arguments, dict):
@@ -1027,6 +1173,14 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             from .omni_harness import OmniHarnessOrchestrator
             return OmniHarnessOrchestrator(state_dir or Path("state"))
 
+        def _get_specialist_orch():
+            return _build_specialist_orchestrator_for_tool(
+                state_dir,
+                specialist_runtime=specialist_runtime,
+                model_root=model_root,
+                silicon_id=silicon_id,
+            )
+
         if short == "generate_image":
             from . import comfyui
             prompt_text = str(arguments.get("prompt", "")).strip()
@@ -1035,6 +1189,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             if len(prompt_text) > 2000:
                 prompt_text = prompt_text[:2000]
             prefer_native = bool(arguments.get("prefer_native", False))
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
             width = int(arguments.get("width", 512))
             height = int(arguments.get("height", 512))
             steps_arg = arguments.get("steps")
@@ -1042,6 +1197,24 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             seed_arg = arguments.get("seed")
             seed = int(seed_arg) if seed_arg is not None else None
             neg = str(arguments.get("negative_prompt", "") or "")
+
+            # 1. Separate Compressed Image Specialist (HunyuanImage-3.0 / FLUX via LRU VRAM manager)
+            spec_payload = {"prompt": prompt_text, "width": max(512, width), "height": max(512, height)}
+            if neg:
+                spec_payload["negative_prompt"] = neg
+            if steps is not None:
+                spec_payload["steps"] = max(1, min(50, steps))
+            if seed is not None:
+                spec_payload["seed"] = seed
+            spec_res = _get_specialist_orch().dispatch_media_specialist(
+                "image",
+                spec_payload,
+                allow_procedural_fallback=False,
+            )
+            if spec_res.get("ok") or spec_res.get("status") == "rejected_dummy_artifact":
+                return spec_res
+
+            # 2. Live ComfyUI bridge (verified against Anti-64x64-Dummy Gate!)
             comfy_err = None
             if not prefer_native:
                 res = comfyui.generate_image(
@@ -1053,22 +1226,46 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                     seed=seed,
                 )
                 if res.get("ok"):
-                    return res
+                    return _verify_and_enrich_legacy_media_result(
+                        "image",
+                        res,
+                        model_used=str(res.get("checkpoint") or "comfyui"),
+                        title=f"Generated image ({prompt_text[:48]})",
+                    )
                 comfy_err = str(res.get("error") or "ComfyUI unavailable")
-            try:
-                orch = _get_omni()
-                ctrl = {"image_size": max(32, min(1024, width))}
-                if steps is not None:
-                    ctrl["image_steps"] = max(1, min(50, steps))
-                if seed is not None:
-                    ctrl["image_seed"] = seed
-                gen = orch.generate_media(prompt_text, modalities=("picture",), omni_controls=ctrl)
-                out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
-                if comfy_err:
-                    out["comfyui_note"] = comfy_err
-                return out
-            except Exception as exc:  # noqa: BLE001
-                return {"error": f"Image generation unavailable ({comfy_err or 'native failed'}): {str(exc)[:180]}"}
+
+            # 3. Explicit injected omni_factory (test doubles / legacy callers only; anti-64x64 checked!)
+            if callable(omni_factory):
+                try:
+                    orch = _get_omni()
+                    ctrl = {"image_size": max(32, min(1024, width))}
+                    if steps is not None:
+                        ctrl["image_steps"] = max(1, min(50, steps))
+                    if seed is not None:
+                        ctrl["image_seed"] = seed
+                    gen = orch.generate_media(prompt_text, modalities=("picture",), omni_controls=ctrl)
+                    out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
+                    if comfy_err:
+                        out["comfyui_note"] = comfy_err
+                    return _verify_and_enrich_legacy_media_result(
+                        "image",
+                        out,
+                        model_used="unified_omni_native",
+                        title=f"Generated image ({prompt_text[:48]})",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return {"error": f"Image generation unavailable ({comfy_err or 'native failed'}): {str(exc)[:180]}"}
+
+            # 4. Production default: explicit opt-in high-res procedural OR honest checkpoint_pending (NEVER 64x64 dummy!)
+            if allow_proc:
+                return _get_specialist_orch().dispatch_media_specialist(
+                    "image",
+                    spec_payload,
+                    allow_procedural_fallback=True,
+                )
+            if comfy_err:
+                spec_res["comfyui_note"] = comfy_err
+            return spec_res
 
         if short == "generate_video":
             from . import comfyui
@@ -1081,28 +1278,51 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             fps = max(4, min(24, int(arguments.get("fps", 8))))
             motion = max(0.0, min(1.0, float(arguments.get("motion", 0.45))))
             prefer_native = bool(arguments.get("prefer_native", False))
-            video_models = [] if prefer_native else comfyui.discover_video_models()
-            try:
-                orch = _get_omni()
-                ctrl = {"video_frames": frames, "video_fps": fps, "video_motion": motion}
-                gen = orch.generate_media(prompt_text, modalities=("video",), omni_controls=ctrl)
-                return {
-                    "ok": True,
-                    "backend": "unified_omni_native",
-                    "comfyui_video_models": video_models,
-                    "note": (
-                        "Synthesized via native UnifiedOmni video lobe"
-                        + (" (no ComfyUI video diffusion weights staged)." if not video_models and not prefer_native else ".")
-                    ),
-                    **gen,
-                }
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "error": (
-                        "No video diffusion weights staged on ComfyUI and native UnifiedOmni video fallback failed: "
-                        + str(exc)[:180]
-                    )
-                }
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
+
+            # 1. Separate Compressed Video Specialist (Wan2.2-T2V-A14B)
+            spec_payload = {"prompt": prompt_text, "frames": frames, "fps": fps, "motion": motion}
+            spec_res = _get_specialist_orch().dispatch_media_specialist(
+                "video",
+                spec_payload,
+                allow_procedural_fallback=False,
+            )
+            if spec_res.get("ok") or spec_res.get("status") == "rejected_dummy_artifact":
+                return spec_res
+
+            # 2. Explicit injected omni_factory (test doubles / legacy callers only)
+            if callable(omni_factory):
+                video_models = [] if prefer_native else comfyui.discover_video_models()
+                try:
+                    orch = _get_omni()
+                    ctrl = {"video_frames": frames, "video_fps": fps, "video_motion": motion}
+                    gen = orch.generate_media(prompt_text, modalities=("video",), omni_controls=ctrl)
+                    out = {
+                        "ok": True,
+                        "backend": "unified_omni_native",
+                        "comfyui_video_models": video_models,
+                        "note": (
+                            "Synthesized via native UnifiedOmni video lobe"
+                            + (" (no ComfyUI video diffusion weights staged)." if not video_models and not prefer_native else ".")
+                        ),
+                        **gen,
+                    }
+                    return _verify_and_enrich_legacy_media_result("video", out, model_used="unified_omni_native")
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "error": (
+                            "No video diffusion weights staged on ComfyUI and native UnifiedOmni video fallback failed: "
+                            + str(exc)[:180]
+                        )
+                    }
+
+            if allow_proc:
+                return _get_specialist_orch().dispatch_media_specialist(
+                    "video",
+                    spec_payload,
+                    allow_procedural_fallback=True,
+                )
+            return spec_res
 
         if short == "generate_music":
             from . import comfyui
@@ -1113,26 +1333,61 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 prompt_text = prompt_text[:2000]
             duration_s = max(1.0, min(30.0, float(arguments.get("duration_s", 5.0))))
             prefer_native = bool(arguments.get("prefer_native", False))
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
+
+            # 1. Separate Compressed Music Specialist (ACE-Step-1.5)
+            spec_payload = {"prompt": prompt_text, "duration_s": duration_s}
+            if arguments.get("bpm") is not None:
+                spec_payload["bpm"] = max(40.0, min(200.0, float(arguments["bpm"])))
+            if arguments.get("stereo") is not None:
+                spec_payload["stereo"] = bool(arguments["stereo"])
+            spec_res = _get_specialist_orch().dispatch_media_specialist(
+                "music",
+                spec_payload,
+                allow_procedural_fallback=False,
+            )
+            if spec_res.get("ok") or spec_res.get("status") == "rejected_dummy_artifact":
+                return spec_res
+
+            # 2. Live helix-music HTTP service
             music_err = None
             if not prefer_native:
                 res = comfyui.generate_music(prompt_text, duration_s=duration_s, timeout_s=180.0)
                 if res.get("ok"):
-                    return res
+                    return _verify_and_enrich_legacy_media_result(
+                        "music",
+                        res,
+                        model_used=str(res.get("backend") or "helix-music"),
+                        title=f"Generated music ({prompt_text[:48]})",
+                    )
                 music_err = str(res.get("error") or "helix-music unavailable")
-            try:
-                orch = _get_omni()
-                ctrl = {"music_duration_s": duration_s}
-                if arguments.get("bpm") is not None:
-                    ctrl["music_bpm"] = max(40.0, min(200.0, float(arguments["bpm"])))
-                if arguments.get("stereo") is not None:
-                    ctrl["music_stereo"] = bool(arguments["stereo"])
-                gen = orch.generate_media(prompt_text, modalities=("music",), omni_controls=ctrl)
-                out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
-                if music_err:
-                    out["music_service_note"] = music_err
-                return out
-            except Exception as exc:  # noqa: BLE001
-                return {"error": f"Music generation unavailable ({music_err or 'native failed'}): {str(exc)[:180]}"}
+
+            # 3. Explicit injected omni_factory (test doubles / legacy callers only)
+            if callable(omni_factory):
+                try:
+                    orch = _get_omni()
+                    ctrl = {"music_duration_s": duration_s}
+                    if arguments.get("bpm") is not None:
+                        ctrl["music_bpm"] = max(40.0, min(200.0, float(arguments["bpm"])))
+                    if arguments.get("stereo") is not None:
+                        ctrl["music_stereo"] = bool(arguments["stereo"])
+                    gen = orch.generate_media(prompt_text, modalities=("music",), omni_controls=ctrl)
+                    out = {"ok": True, "backend": "unified_omni_native", "fallback_used": not prefer_native, **gen}
+                    if music_err:
+                        out["music_service_note"] = music_err
+                    return _verify_and_enrich_legacy_media_result("music", out, model_used="unified_omni_native")
+                except Exception as exc:  # noqa: BLE001
+                    return {"error": f"Music generation unavailable ({music_err or 'native failed'}): {str(exc)[:180]}"}
+
+            if allow_proc:
+                return _get_specialist_orch().dispatch_media_specialist(
+                    "music",
+                    spec_payload,
+                    allow_procedural_fallback=True,
+                )
+            if music_err:
+                spec_res["music_service_note"] = music_err
+            return spec_res
 
         if short == "generate_3d":
             import base64
@@ -1152,87 +1407,108 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             iso_res = max(8, min(24, int(res_raw))) if res_raw is not None else 16
             seed_arg = arguments.get("seed")
             seed = int(seed_arg) if seed_arg is not None else int(hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:8], 16)
-            ctrl: dict[str, Any] = {"image_seed": seed}
-            native_err = None
-            try:
-                orch = _get_omni()
-                gen = orch.generate_media(prompt_text, modalities=("3d",), omni_controls=ctrl)
-                if isinstance(gen, dict):
-                    arts = gen.get("artifacts") if isinstance(gen.get("artifacts"), dict) else {}
-                    m3d = arts.get("model_3d") if isinstance(arts.get("model_3d"), dict) else None
-                    if m3d and isinstance(m3d.get("data_uri"), str) and m3d["data_uri"].strip():
-                        return {
-                            "ok": True,
-                            "backend": "unified_omni_3d_cortex",
-                            "prompt": prompt_text,
-                            "surface_mode": m3d.get("surface_mode", surface_mode),
-                            "format": fmt,
-                            **gen,
-                        }
-                    if isinstance(gen.get("media"), list) and gen["media"]:
-                        return {"ok": True, "backend": "unified_omni_3d_cortex", "prompt": prompt_text, **gen}
-            except Exception as exc:  # noqa: BLE001
-                native_err = str(exc)[:180]
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
 
-            # Zero-torch deterministic conformal SDF fallback (pure NumPy Marching Tetrahedra -> watertight .glb + .obj!)
-            try:
-                import numpy as np
-                from .omni_3d_cortex import (
-                    compute_geometry_stats,
-                    export_mesh_glb,
-                    export_mesh_obj,
-                    export_mesh_stl,
-                    marching_tetrahedra,
-                )
-                rng = np.random.default_rng(seed & 0xFFFFFFFF)
-                lin = np.linspace(-1.15, 1.15, iso_res, dtype=np.float32)
-                gx, gy, gz = np.meshgrid(lin, lin, lin, indexing="ij")
-                r = np.sqrt(gx * gx + gy * gy + gz * gz)
-                f1, f2, f3 = rng.uniform(2.0, 4.2, size=3)
-                p1, p2, p3 = rng.uniform(0.0, 6.28318, size=3)
-                warp = 0.16 * np.sin(f1 * gx + p1) * np.cos(f2 * gy + p2) + 0.10 * np.cos(f3 * gz + p3)
-                sdf = (r - 0.72) + warp
-                # Smooth prompt-seeded RGB palette across the mesh surface
-                base_col = rng.uniform(0.28, 0.82, size=(1, 1, 1, 3)).astype(np.float32)
-                accent_col = rng.uniform(0.35, 0.95, size=(1, 1, 1, 3)).astype(np.float32)
-                blend = np.clip(0.5 + 0.45 * np.sin(2.4 * gy + p2), 0.0, 1.0)[..., None].astype(np.float32)
-                rgb_grid = np.clip(base_col * (1.0 - blend) + accent_col * blend, 0.0, 1.0).astype(np.float32)
-                mesh = marching_tetrahedra(sdf, bounds=(-1.15, 1.15), iso_level=0.0, color_grid=rgb_grid)
-                stats_d = compute_geometry_stats(
-                    vertices=mesh.vertices, faces=mesh.faces, normals=mesh.normals,
-                    colors=mesh.colors, source_format="procedural_sdf",
-                ).to_dict()
-                glb_b = export_mesh_glb(mesh, name="helix_3d")
-                obj_b = export_mesh_obj(mesh, name="helix_3d")
-                glb_uri = "data:model/gltf-binary;base64," + base64.b64encode(glb_b).decode("ascii")
-                obj_uri = "data:model/obj;base64," + base64.b64encode(obj_b).decode("ascii")
-                downloads = [{"label": "OBJ", "filename": "helix-model.obj", "mime_type": "model/obj", "data_uri": obj_uri}]
-                if fmt == "stl":
-                    stl_b = export_mesh_stl(mesh, binary=True, name="helix_3d")
-                    stl_uri = "data:model/stl;base64," + base64.b64encode(stl_b).decode("ascii")
-                    downloads.append({"label": "STL", "filename": "helix-model.stl", "mime_type": "model/stl", "data_uri": stl_uri})
-                out = {
-                    "ok": True,
-                    "backend": "omni_3d_procedural_fallback",
-                    "prompt": prompt_text,
-                    "surface_mode": surface_mode,
-                    "format": fmt,
-                    "stats": stats_d,
-                    "media": [{
-                        "kind": "model_3d",
-                        "label": f"3D Model ({prompt_text[:48]})",
-                        "filename": "helix-model.glb",
-                        "mime_type": "model/gltf-binary",
-                        "data_uri": glb_uri,
-                        "downloads": downloads,
+            # 1. Separate Compressed 3D Specialist (Hunyuan3D-2.1 / TRELLIS.2-4B)
+            spec_payload = {"prompt": prompt_text, "format": fmt, "resolution": iso_res, "seed": seed}
+            spec_res = _get_specialist_orch().dispatch_media_specialist(
+                "3d",
+                spec_payload,
+                allow_procedural_fallback=False,
+            )
+            if spec_res.get("ok") or spec_res.get("status") == "rejected_dummy_artifact":
+                return spec_res
+
+            # 2. Explicit injected omni_factory (preserves test_omni_3d_integration & legacy Omni3DCortex callers)
+            if callable(omni_factory):
+                ctrl = {"image_seed": seed}
+                native_err = None
+                try:
+                    orch = _get_omni()
+                    gen = orch.generate_media(prompt_text, modalities=("3d",), omni_controls=ctrl)
+                    if isinstance(gen, dict):
+                        arts = gen.get("artifacts") if isinstance(gen.get("artifacts"), dict) else {}
+                        m3d = arts.get("model_3d") if isinstance(arts.get("model_3d"), dict) else None
+                        if m3d and isinstance(m3d.get("data_uri"), str) and m3d["data_uri"].strip():
+                            return {
+                                "ok": True,
+                                "backend": "unified_omni_3d_cortex",
+                                "prompt": prompt_text,
+                                "surface_mode": m3d.get("surface_mode", surface_mode),
+                                "format": fmt,
+                                **gen,
+                            }
+                        if isinstance(gen.get("media"), list) and gen["media"]:
+                            return {"ok": True, "backend": "unified_omni_3d_cortex", "prompt": prompt_text, **gen}
+                except Exception as exc:  # noqa: BLE001
+                    native_err = str(exc)[:180]
+
+                # Zero-torch deterministic conformal SDF fallback for explicit omni_factory failure
+                try:
+                    import numpy as np
+                    from .omni_3d_cortex import (
+                        compute_geometry_stats,
+                        export_mesh_glb,
+                        export_mesh_obj,
+                        export_mesh_stl,
+                        marching_tetrahedra,
+                    )
+                    rng = np.random.default_rng(seed & 0xFFFFFFFF)
+                    lin = np.linspace(-1.15, 1.15, iso_res, dtype=np.float32)
+                    gx, gy, gz = np.meshgrid(lin, lin, lin, indexing="ij")
+                    r = np.sqrt(gx * gx + gy * gy + gz * gz)
+                    f1, f2, f3 = rng.uniform(2.0, 4.2, size=3)
+                    p1, p2, p3 = rng.uniform(0.0, 6.28318, size=3)
+                    warp = 0.16 * np.sin(f1 * gx + p1) * np.cos(f2 * gy + p2) + 0.10 * np.cos(f3 * gz + p3)
+                    sdf = (r - 0.72) + warp
+                    base_col = rng.uniform(0.28, 0.82, size=(1, 1, 1, 3)).astype(np.float32)
+                    accent_col = rng.uniform(0.35, 0.95, size=(1, 1, 1, 3)).astype(np.float32)
+                    blend = np.clip(0.5 + 0.45 * np.sin(2.4 * gy + p2), 0.0, 1.0)[..., None].astype(np.float32)
+                    rgb_grid = np.clip(base_col * (1.0 - blend) + accent_col * blend, 0.0, 1.0).astype(np.float32)
+                    mesh = marching_tetrahedra(sdf, bounds=(-1.15, 1.15), iso_level=0.0, color_grid=rgb_grid)
+                    stats_d = compute_geometry_stats(
+                        vertices=mesh.vertices, faces=mesh.faces, normals=mesh.normals,
+                        colors=mesh.colors, source_format="procedural_sdf",
+                    ).to_dict()
+                    glb_b = export_mesh_glb(mesh, name="helix_3d")
+                    obj_b = export_mesh_obj(mesh, name="helix_3d")
+                    glb_uri = "data:model/gltf-binary;base64," + base64.b64encode(glb_b).decode("ascii")
+                    obj_uri = "data:model/obj;base64," + base64.b64encode(obj_b).decode("ascii")
+                    downloads = [{"label": "OBJ", "filename": "helix-model.obj", "mime_type": "model/obj", "data_uri": obj_uri}]
+                    if fmt == "stl":
+                        stl_b = export_mesh_stl(mesh, binary=True, name="helix_3d")
+                        stl_uri = "data:model/stl;base64," + base64.b64encode(stl_b).decode("ascii")
+                        downloads.append({"label": "STL", "filename": "helix-model.stl", "mime_type": "model/stl", "data_uri": stl_uri})
+                    out = {
+                        "ok": True,
+                        "backend": "omni_3d_procedural_fallback",
+                        "prompt": prompt_text,
+                        "surface_mode": surface_mode,
+                        "format": fmt,
                         "stats": stats_d,
-                    }],
-                }
-                if native_err:
-                    out["native_note"] = native_err
-                return out
-            except Exception as exc2:  # noqa: BLE001
-                return {"error": f"3D generation unavailable ({native_err or 'failed'}): {str(exc2)[:180]}"}
+                        "media": [{
+                            "kind": "model_3d",
+                            "label": f"3D Model ({prompt_text[:48]})",
+                            "filename": "helix-model.glb",
+                            "mime_type": "model/gltf-binary",
+                            "data_uri": glb_uri,
+                            "downloads": downloads,
+                            "stats": stats_d,
+                        }],
+                    }
+                    if native_err:
+                        out["native_note"] = native_err
+                    return out
+                except Exception as exc2:  # noqa: BLE001
+                    return {"error": f"3D generation unavailable ({native_err or 'failed'}): {str(exc2)[:180]}"}
+
+            if allow_proc:
+                return _get_specialist_orch().dispatch_media_specialist(
+                    "3d",
+                    spec_payload,
+                    allow_procedural_fallback=True,
+                )
+            return spec_res
 
         if short == "speak":
             import base64
@@ -1251,24 +1527,58 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 if isinstance(r_arg, bool) or not isinstance(r_arg, int) or not 50 <= r_arg <= 300:
                     return {"error": "rate must be an integer from 50 through 300"}
                 rate_val = r_arg
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
             opts = {}
             if voice_name is not None:
                 opts["voice"] = voice_name
             if rate_val is not None:
                 opts["rate"] = rate_val
+
+            # 1. Separate Compressed Voice Specialist (Qwen3-TTS-1.7B)
             started_s = _t.perf_counter()
-            try:
-                audio = voice_mod.speak(text, **opts)
+            spec_payload = {"text": text}
+            if voice_name is not None:
+                spec_payload["voice"] = voice_name
+            if rate_val is not None:
+                spec_payload["rate"] = rate_val
+            spec_res = _get_specialist_orch().dispatch_media_specialist(
+                "voice",
+                spec_payload,
+                allow_procedural_fallback=False,
+            )
+            if spec_res.get("ok"):
                 elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
-                detail = {"text_chars": len(text), "audio_bytes": len(audio), "format": "wav", "source": "chat_tool"}
+                detail = {
+                    "text_chars": len(text),
+                    "audio_bytes": int(spec_res.get("bytes") or 0),
+                    "format": "wav",
+                    "source": "chat_tool_specialist",
+                    "model_used": spec_res.get("model_used", "qwen3-tts"),
+                }
                 if voice_name is not None:
                     detail["voice"] = voice_name
                 if rate_val is not None:
                     detail["rate"] = rate_val
                 _record_tool_voice_receipt(state_dir, ok=True, elapsed_ms=elapsed_ms, detail=detail)
+                return spec_res
+            if spec_res.get("status") == "rejected_dummy_artifact":
+                elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
+                _record_tool_voice_receipt(
+                    state_dir,
+                    ok=False,
+                    elapsed_ms=elapsed_ms,
+                    detail={"text_chars": len(text), "audio_bytes": 0, "format": "wav", "source": "chat_tool_specialist", "error": str(spec_res.get("error", ""))[:160]},
+                )
+                return spec_res
+
+            # 2. Live Piper / local voice.speak fallback
+            started_s = _t.perf_counter()
+            try:
+                audio = voice_mod.speak(text, **opts)
+                elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
                 data_uri = "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")
                 label = f"Speech ({voice_name})" if voice_name else "Generated speech"
-                return {
+                raw_out = {
                     "ok": True,
                     "backend": "voice_tts",
                     "voice": voice_name or "default",
@@ -1282,6 +1592,27 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                         "data_uri": data_uri,
                     }],
                 }
+                verified_out = _verify_and_enrich_legacy_media_result(
+                    "voice",
+                    raw_out,
+                    model_used="voice_tts",
+                    title=label,
+                )
+                if not verified_out.get("ok"):
+                    _record_tool_voice_receipt(
+                        state_dir,
+                        ok=False,
+                        elapsed_ms=elapsed_ms,
+                        detail={"text_chars": len(text), "audio_bytes": len(audio), "format": "wav", "source": "chat_tool", "error": str(verified_out.get("error", ""))[:160]},
+                    )
+                    return verified_out
+                detail = {"text_chars": len(text), "audio_bytes": len(audio), "format": "wav", "source": "chat_tool"}
+                if voice_name is not None:
+                    detail["voice"] = voice_name
+                if rate_val is not None:
+                    detail["rate"] = rate_val
+                _record_tool_voice_receipt(state_dir, ok=True, elapsed_ms=elapsed_ms, detail=detail)
+                return verified_out
             except RuntimeError as exc:
                 elapsed_ms = (_t.perf_counter() - started_s) * 1000.0
                 _record_tool_voice_receipt(
@@ -1290,12 +1621,22 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                     elapsed_ms=elapsed_ms,
                     detail={"text_chars": len(text), "audio_bytes": 0, "format": "wav", "source": "chat_tool", "error": str(exc)[:160]},
                 )
-                try:
-                    orch = _get_omni()
-                    gen = orch.generate_media(text, modalities=("voice",))
-                    return {"ok": True, "backend": "unified_omni_native", "fallback_used": True, "tts_note": str(exc)[:160], **gen}
-                except Exception as exc2:  # noqa: BLE001
-                    return {"error": f"TTS unavailable: {str(exc)[:160]} (native fallback failed: {str(exc2)[:120]})"}
+                if callable(omni_factory):
+                    try:
+                        orch = _get_omni()
+                        gen = orch.generate_media(text, modalities=("voice",))
+                        out = {"ok": True, "backend": "unified_omni_native", "fallback_used": True, "tts_note": str(exc)[:160], **gen}
+                        return _verify_and_enrich_legacy_media_result("voice", out, model_used="unified_omni_native")
+                    except Exception as exc2:  # noqa: BLE001
+                        return {"error": f"TTS unavailable: {str(exc)[:160]} (native fallback failed: {str(exc2)[:120]})"}
+                if allow_proc:
+                    return _get_specialist_orch().dispatch_media_specialist(
+                        "voice",
+                        spec_payload,
+                        allow_procedural_fallback=True,
+                    )
+                spec_res["tts_note"] = str(exc)[:160]
+                return spec_res
 
         if short == "omni_generate":
             prompt_text = str(arguments.get("prompt", "")).strip()
@@ -1312,8 +1653,50 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             else:
                 mods = ("picture",)
             ctrl = arguments.get("omni_controls") if isinstance(arguments.get("omni_controls"), dict) else None
-            orch = _get_omni()
-            return orch.generate_media(prompt_text, modalities=mods, omni_controls=ctrl)
+            if callable(omni_factory):
+                orch = _get_omni()
+                return orch.generate_media(prompt_text, modalities=mods, omni_controls=ctrl)
+
+            # Separate compressed specialist fan-out (core LLM remains 100% pure!)
+            allow_proc = bool(arguments.get("allow_procedural_fallback", False))
+            spec_orch = _get_specialist_orch()
+            per_mod: dict[str, dict] = {}
+            all_media: list[dict] = []
+            win_events: list[dict] = []
+            unavailable: list[str] = []
+            for mod in mods:
+                req_payload = {"text": prompt_text} if mod == "voice" else {"prompt": prompt_text}
+                if isinstance(ctrl, dict):
+                    req_payload.update(ctrl)
+                res_m = spec_orch.dispatch_media_specialist(
+                    mod,
+                    req_payload,
+                    allow_procedural_fallback=allow_proc,
+                )
+                per_mod[mod] = res_m
+                if res_m.get("ok"):
+                    all_media.extend(res_m.get("media") or [])
+                    if isinstance(res_m.get("window_event"), dict):
+                        win_events.append(res_m["window_event"])
+                else:
+                    unavailable.append(mod)
+            any_ok = len(all_media) > 0
+            omni_res = {
+                "ok": any_ok,
+                "status": "ok" if any_ok else "unavailable",
+                "checkpoint_pending": bool(unavailable),
+                "backend": "separate_compressed_specialists",
+                "core_llm_untouched": True,
+                "modalities": list(mods),
+                "unavailable_modalities": unavailable,
+                "results": per_mod,
+                "media": all_media,
+                "window_event": win_events[0] if win_events else None,
+                "window_events": win_events,
+            }
+            if not any_ok:
+                omni_res["error"] = f"Specialist checkpoints unavailable for: {', '.join(unavailable)}"
+            return omni_res
 
         if short == "coding_bench":
             from .coding_bench import RULES, TASKS, check_solution, selftest as coding_selftest

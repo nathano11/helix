@@ -50,9 +50,11 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
+import base64
 import hashlib
 import json
 import math
+from pathlib import Path
 import re
 import threading
 import time
@@ -1140,6 +1142,12 @@ class SpecialistModelOrchestrator:
         os_runtime_gib: float | None = None,
         specialist_budget_gib: float | None = None,
         load_defaults: bool = True,
+        media_runtime: Any | None = None,
+        state_dir: str | Path | None = None,
+        model_root: str | Path | None = None,
+        silicon_id: str | None = None,
+        allow_local_http_engines: bool = False,
+        include_host_search_roots: bool = True,
     ) -> None:
         hw = HARDWARE_PROFILES.get(hardware_id)
         if core_llm is None:
@@ -1169,10 +1177,19 @@ class SpecialistModelOrchestrator:
         self._dispatch_history: list[dict[str, Any]] = []
         self._upgrade_history: list[dict[str, Any]] = []
         self._request_seq: int = 0
+        self._state_dir: Path | None = Path(state_dir) if state_dir is not None else None
+        self._model_root: Path | None = Path(model_root) if model_root is not None else None
+        self._silicon_id: str = _resolve_media_silicon_id(hardware_id, silicon_id)
+        self._allow_local_http_engines: bool = bool(allow_local_http_engines)
+        self._include_host_search_roots: bool = bool(include_host_search_roots)
+        self._media_runtime: Any | None = None
 
         if load_defaults:
             for spec in build_wave24a_specialist_specs():
                 self.register_specialist(spec)
+
+        if media_runtime is not None:
+            self.attach_media_runtime(media_runtime, wire_backends=False)
 
     # -------------------------------------------------------------------------
     # Core LLM Purity Enforcement
@@ -1565,6 +1582,215 @@ class SpecialistModelOrchestrator:
             raise SpecialistDispatchError("No valid Qwen4 <tool_call><function=...> block found.")
         return [self.dispatch_tool_call(call["name"], call["arguments"]) for call in parsed]
 
+    # -------------------------------------------------------------------------
+    # Wave 35D-WIRE: Real Compressed Media Specialists Runtime Integration
+    # -------------------------------------------------------------------------
+
+    def attach_media_runtime(
+        self,
+        runtime: Any | None = None,
+        *,
+        state_dir: str | Path | None = None,
+        model_root: str | Path | None = None,
+        silicon_id: str | None = None,
+        allow_local_http_engines: bool | None = None,
+        allow_procedural_fallback: bool = False,
+        include_host_search_roots: bool | None = None,
+        wire_backends: bool = True,
+    ) -> Any:
+        """Attach (or lazily construct) a Wave 35D `CompressedMediaSpecialistsRuntime`."""
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            CompressedMediaSpecialistsRuntime,
+        )
+
+        with self._lock:
+            if state_dir is not None:
+                self._state_dir = Path(state_dir)
+            if model_root is not None:
+                self._model_root = Path(model_root)
+            if silicon_id is not None:
+                self._silicon_id = _resolve_media_silicon_id(self.vram_manager.hardware_id, silicon_id)
+            if allow_local_http_engines is not None:
+                self._allow_local_http_engines = bool(allow_local_http_engines)
+            if include_host_search_roots is not None:
+                self._include_host_search_roots = bool(include_host_search_roots)
+
+            if runtime is None:
+                roots = build_media_search_roots(
+                    state_dir=self._state_dir,
+                    model_root=self._model_root,
+                    include_host_defaults=self._include_host_search_roots,
+                )
+                runtime = CompressedMediaSpecialistsRuntime(
+                    silicon_id=self._silicon_id,
+                    search_roots=roots,
+                    allow_local_http_engines=self._allow_local_http_engines,
+                )
+            self._media_runtime = runtime
+            if wire_backends and hasattr(runtime, "wire_into_orchestrator"):
+                runtime.wire_into_orchestrator(
+                    self,
+                    allow_procedural_fallback=allow_procedural_fallback,
+                )
+            return runtime
+
+    def get_media_runtime(self) -> Any:
+        """Return the attached `CompressedMediaSpecialistsRuntime`, creating it lazily if needed."""
+        with self._lock:
+            if self._media_runtime is None:
+                return self.attach_media_runtime(wire_backends=False)
+            return self._media_runtime
+
+    def media_runtime_status(self, *, temp_c: float | None = None, probe_http: bool = False) -> dict[str, Any]:
+        """Return silicon residency, thermal gate, and discovered checkpoint status."""
+        rt = self.get_media_runtime()
+        purity = self.assert_core_purity()
+        st = rt.status(temp_c=temp_c, probe_http=probe_http)
+        st["core_llm_pure"] = purity["pure"]
+        st["core_purity_fingerprint"] = purity["purity_fingerprint"]
+        return st
+
+    def dispatch_media_specialist(
+        self,
+        modality_or_role: str,
+        payload: Mapping[str, Any],
+        *,
+        allow_procedural_fallback: bool = False,
+        temp_c: float | None = None,
+        api_media_url: str | None = None,
+        compare_src: str = "",
+        title: str | None = None,
+        open_mode: str = "auto",
+        autoplay: bool = False,
+    ) -> dict[str, Any]:
+        """Route a real media tool call through `CompressedMediaSpecialistsRuntime` + Anti-64x64 Gate.
+
+        Guarantees:
+          1. Core reasoning LLM stays 100% pure (`core_llm_untouched == True`).
+          2. Strict `<= 6.0 GiB` RTX 5090 LRU offload / `24.0 GiB` DGX Spark co-residency.
+          3. Fail-closed Anti-64x64-Dummy & silent-audio validation (`MediaArtifactVerifier`).
+          4. Honest `status="unavailable"` + `checkpoint_pending=True` with remediation commands
+             when real weights are not yet staged — NEVER fakes a `64x64` dummy success.
+          5. Rich verified OS window event (`audio_deck`, `media_inspector`, `studio_3d`) carrying
+             `artifact_url`, `width`, `height`, `duration_s`, `sha256`, `model_used`.
+        """
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            MODE_UNAVAILABLE_NEEDS_CHECKPOINT,
+            SpecialistDummyArtifactError,
+            render_specialist_result_for_ui,
+        )
+
+        purity_before = self.assert_core_purity()
+        role_target = normalize_media_role_or_model(modality_or_role)
+        rt = self.get_media_runtime()
+        adapter = rt.get_adapter(role_target)
+        clean_payload = dict(payload or {})
+
+        try:
+            exec_res = adapter.execute(
+                clean_payload,
+                allow_procedural_fallback=allow_procedural_fallback,
+                temp_c=temp_c,
+            )
+        except SpecialistDummyArtifactError as exc:
+            purity_after = self.assert_core_purity()
+            return {
+                "ok": False,
+                "status": "rejected_dummy_artifact",
+                "checkpoint_pending": False,
+                "mode": MODE_UNAVAILABLE_NEEDS_CHECKPOINT,
+                "is_real_generation": False,
+                "role": adapter.descriptor.role,
+                "model_id": adapter.descriptor.model_id,
+                "model_used": adapter.descriptor.model_id,
+                "display_name": adapter.descriptor.display_name,
+                "error": str(exc),
+                "core_llm_untouched": purity_before["purity_fingerprint"] == purity_after["purity_fingerprint"],
+                "core_purity_fingerprint": purity_after["purity_fingerprint"],
+                "media": [],
+                "window_event": None,
+            }
+
+        ui_out = render_specialist_result_for_ui(
+            exec_res,
+            api_media_url=api_media_url,
+            compare_src=compare_src,
+            title=title,
+            open_mode=open_mode,
+            autoplay=autoplay,
+        )
+        purity_after = self.assert_core_purity()
+        core_untouched = purity_before["purity_fingerprint"] == purity_after["purity_fingerprint"]
+
+        if not exec_res.ok or exec_res.mode == MODE_UNAVAILABLE_NEEDS_CHECKPOINT:
+            ui_out["ok"] = False
+            ui_out["status"] = "unavailable"
+            ui_out["checkpoint_pending"] = True
+            ui_out["model_used"] = exec_res.model_id
+            ui_out["core_llm_untouched"] = core_untouched
+            ui_out["core_purity_fingerprint"] = purity_after["purity_fingerprint"]
+            return ui_out
+
+        # Double-verify artifact bytes via MediaArtifactVerifier and stamp rich telemetry fields
+        verifier = MediaArtifactVerifier()
+        ver = verifier.verify_bytes(
+            exec_res.role,
+            exec_res.raw_bytes,
+            mime_type=exec_res.mime_type,
+        )
+        first_media = ui_out["media"][0] if ui_out.get("media") else {}
+        artifact_url = str(first_media.get("data_uri") or first_media.get("uri") or "")
+        width_val = ver.get("width")
+        height_val = ver.get("height")
+        duration_val = ver.get("duration_s")
+        sha256_hex = str(ver["sha256"])
+
+        # Enrich window_event with explicit Wave 35D-WIRE metadata fields
+        win_evt = ui_out.get("window_event")
+        if isinstance(win_evt, dict):
+            win_evt = dict(win_evt)
+            win_evt["artifact_url"] = artifact_url
+            win_evt["sha256"] = sha256_hex
+            win_evt["model_used"] = exec_res.model_id
+            if width_val is not None:
+                win_evt["width"] = int(width_val)
+            if height_val is not None:
+                win_evt["height"] = int(height_val)
+            if duration_val is not None:
+                win_evt["duration_s"] = float(duration_val)
+            ui_out["window_event"] = win_evt
+
+        if first_media:
+            first_media["sha256"] = sha256_hex
+            first_media["model_used"] = exec_res.model_id
+            if width_val is not None:
+                first_media["width"] = int(width_val)
+            if height_val is not None:
+                first_media["height"] = int(height_val)
+            if duration_val is not None:
+                first_media["duration_s"] = float(duration_val)
+
+        ui_out.pop("error", None)
+        ui_out.update(
+            {
+                "ok": True,
+                "status": "ok",
+                "checkpoint_pending": False,
+                "backend": exec_res.backend_name or f"specialist_{exec_res.model_id}",
+                "model_used": exec_res.model_id,
+                "artifact_url": artifact_url,
+                "sha256": sha256_hex,
+                "width": int(width_val) if width_val is not None else None,
+                "height": int(height_val) if height_val is not None else None,
+                "duration_s": float(duration_val) if duration_val is not None else None,
+                "bytes": len(exec_res.raw_bytes),
+                "artifact_verification": ver,
+                "core_llm_untouched": core_untouched,
+                "core_purity_fingerprint": purity_after["purity_fingerprint"],
+            }
+        )
+        return ui_out
+
     def verify_checkpoint_compression_gate(
         self,
         checkpoint_metrics: Mapping[str, Any],
@@ -1919,6 +2145,370 @@ def verify_checkpoint_compression_gate(
     }
 
 
+# =============================================================================
+# Section 5: Wave 35D-WIRE Media Runtime Facades & Anti-64x64-Dummy Gate
+# =============================================================================
+
+_MEDIA_ROLE_ALIAS_MAP: dict[str, str] = {
+    "image": "image",
+    "picture": "image",
+    "image_gen": "image",
+    "t2i": "image",
+    "text_to_image": "image",
+    "generate_image": "image",
+    "image_generation_80b_moe": "image",
+    "specialist_image": "hunyuan-image-3.0",
+    "video": "video",
+    "t2v": "video",
+    "text_to_video": "video",
+    "video_gen": "video",
+    "generate_video": "video",
+    "text_to_video_moe_dit": "video",
+    "specialist_video": "wan2.2-t2v-a14b",
+    "music": "music",
+    "song": "music",
+    "audio_music": "music",
+    "generate_music": "music",
+    "music_generation": "music",
+    "specialist_music": "ace-step-1.5",
+    "voice": "voice",
+    "tts": "voice",
+    "speech": "voice",
+    "audio": "voice",
+    "audio_tts": "voice",
+    "speak": "voice",
+    "generate_voice": "voice",
+    "speech_tts_audio": "voice",
+    "specialist_tts": "qwen3-tts",
+    "3d": "3d",
+    "mesh_3d": "3d",
+    "model_3d": "3d",
+    "spatial_3d": "3d",
+    "3d_pbr": "3d",
+    "3d_mesh": "3d",
+    "generate_3d": "3d",
+    "3d_shape_and_pbr_texture": "hunyuan3d-2.1",
+    "specialist_3d_pbr": "hunyuan3d-2.1",
+    "3d_ovoxel": "trellis-2-4b",
+    "ovoxel": "trellis-2-4b",
+    "trellis": "trellis-2-4b",
+    "3d_structured_ovoxel_flow": "trellis-2-4b",
+    "specialist_3d_ovoxel": "trellis-2-4b",
+    "vision": "vision",
+    "vlm": "vision",
+    "inspect_image": "vision",
+}
+
+
+def normalize_media_role_or_model(modality_or_role: str) -> str:
+    """Normalize harness/orchestrator modality aliases to Wave 35D role or model_id."""
+    key = str(modality_or_role or "").strip().lower()
+    if not key:
+        raise SpecialistDispatchError("modality_or_role must be a non-empty string")
+    return _MEDIA_ROLE_ALIAS_MAP.get(key, key)
+
+
+def _resolve_media_silicon_id(hardware_id: str, explicit_silicon_id: str | None = None) -> str:
+    if explicit_silicon_id is not None and str(explicit_silicon_id).strip():
+        low = str(explicit_silicon_id).strip().lower()
+        if "spark" in low or "gb10" in low or "121" in low:
+            return "dgx_spark"
+        return "rtx_5090"
+    hw = str(hardware_id or "").strip().lower()
+    if "spark" in hw or "gb10" in hw or "128" in hw:
+        return "dgx_spark"
+    return "rtx_5090"
+
+
+def build_media_search_roots(
+    *,
+    state_dir: str | Path | None = None,
+    model_root: str | Path | None = None,
+    include_host_defaults: bool = True,
+) -> list[Path]:
+    """Build ordered specialist checkpoint search roots (`<state_dir>/specialists`, `<model_root>`, etc.)."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            roots.append(p)
+
+    if state_dir is not None:
+        sd = Path(state_dir)
+        _add(sd / "specialists")
+        _add(sd / "compressed")
+    if model_root is not None:
+        mr = Path(model_root)
+        _add(mr)
+        _add(mr / "specialists")
+    if include_host_defaults:
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            _default_model_search_roots,
+        )
+
+        for host_root in _default_model_search_roots():
+            _add(host_root)
+    return roots
+
+
+class MediaArtifactVerifier:
+    """Anti-64x64-Dummy, anti-silent-audio, and anti-degenerate-3D media artifact gate."""
+
+    def decode_data_uri(self, uri: str) -> tuple[bytes, str]:
+        """Decode a `data:<mime>;base64,<payload>` URI into `(raw_bytes, mime_type)`."""
+        text = str(uri or "").strip()
+        if not text.lower().startswith("data:") or ";base64," not in text:
+            raise ValueError("Expected base64 data URI")
+        header, b64_part = text.split(";base64,", 1)
+        mime_type = header[5:].strip().lower()
+        return base64.b64decode(b64_part), mime_type
+
+    def verify_bytes(
+        self,
+        role: str,
+        raw_bytes: bytes,
+        *,
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        """Verify raw media bytes fail-closed; raises `SpecialistDummyArtifactError` on dummy stubs."""
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            validate_media_artifact_not_dummy,
+        )
+
+        norm_role = normalize_media_role_or_model(role)
+        if norm_role in ("hunyuan-image-3.0",):
+            norm_role = "image"
+        elif norm_role in ("wan2.2-t2v-a14b",):
+            norm_role = "video"
+        elif norm_role in ("ace-step-1.5",):
+            norm_role = "music"
+        elif norm_role in ("qwen3-tts",):
+            norm_role = "voice"
+        elif norm_role in ("hunyuan3d-2.1", "trellis-2-4b"):
+            norm_role = "3d"
+
+        data = bytes(raw_bytes)
+        metrics = validate_media_artifact_not_dummy(norm_role, data, mime_type=mime_type)
+        sha256_hex = hashlib.sha256(data).hexdigest()
+        return {
+            **dict(metrics),
+            "verified": True,
+            "role": norm_role,
+            "bytes": len(data),
+            "sha256": sha256_hex,
+        }
+
+    def check_legacy_bytes_not_dummy_stub(
+        self,
+        role: str,
+        raw_bytes: bytes,
+        *,
+        mime_type: str = "",
+    ) -> dict[str, Any]:
+        """Inspect legacy backend bytes: rejects real-header 64x64 / flat image stubs & silent PCM WAVs."""
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            MIN_REAL_AUDIO_DURATION_S,
+            MIN_REAL_IMAGE_BYTES,
+            MIN_REAL_IMAGE_HEIGHT,
+            MIN_REAL_IMAGE_WIDTH,
+            SpecialistDummyArtifactError,
+            extract_wav_metrics_and_peaks,
+            inspect_image_bytes,
+        )
+
+        data = bytes(raw_bytes)
+        sha256_hex = hashlib.sha256(data).hexdigest()
+        norm_role = normalize_media_role_or_model(role)
+
+        if norm_role in ("image", "video"):
+            info = inspect_image_bytes(data)
+            if info.get("valid"):
+                w = int(info.get("width") or 0)
+                h = int(info.get("height") or 0)
+                if w < MIN_REAL_IMAGE_WIDTH or h < MIN_REAL_IMAGE_HEIGHT:
+                    raise SpecialistDummyArtifactError(
+                        f"Rejected dummy {norm_role} placeholder ({w}x{h} < "
+                        f"{MIN_REAL_IMAGE_WIDTH}x{MIN_REAL_IMAGE_HEIGHT}, {len(data)} B)."
+                    )
+                if len(data) < MIN_REAL_IMAGE_BYTES:
+                    raise SpecialistDummyArtifactError(
+                        f"Rejected tiny {norm_role} placeholder ({len(data)} B < {MIN_REAL_IMAGE_BYTES} B)."
+                    )
+                if not info.get("non_trivial"):
+                    raise SpecialistDummyArtifactError(
+                        f"Rejected flat/zero-variance dummy {norm_role} stub ({w}x{h})."
+                    )
+                return {
+                    **info,
+                    "verified": True,
+                    "sha256": sha256_hex,
+                }
+            # Non-standard mock header (e.g., synthetic test blob): still return sha256 metadata
+            return {"verified": False, "bytes": len(data), "sha256": sha256_hex}
+
+        if norm_role in ("voice", "music"):
+            try:
+                wav = extract_wav_metrics_and_peaks(data)
+            except Exception:
+                return {"verified": False, "bytes": len(data), "sha256": sha256_hex}
+            if int(wav.get("num_frames") or 0) > 0 and (
+                float(wav.get("max_amplitude") or 0.0) <= 1e-4
+                or float(wav.get("duration_s") or 0.0) < MIN_REAL_AUDIO_DURATION_S
+            ):
+                raise SpecialistDummyArtifactError(
+                    f"Rejected silent/degenerate {norm_role} WAV artifact "
+                    f"(dur={wav.get('duration_s')}s, max_amp={wav.get('max_amplitude')})."
+                )
+            return {
+                **wav,
+                "verified": bool(wav.get("valid")),
+                "sha256": sha256_hex,
+            }
+
+        return {"verified": len(data) > 0, "bytes": len(data), "sha256": sha256_hex}
+
+
+class VRAMSpecialistLRU:
+    """Silicon-aware specialist VRAM/RAM LRU manager (`<= 6.0 GiB` RTX 5090 vs `24.0 GiB` Spark)."""
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            SpecialistResidencyManager,
+        )
+
+        return SpecialistResidencyManager(*args, **kwargs)
+
+
+class MediaSpecialistRegistry:
+    """Discovery and registry facade for Wave 24A compressed & HF specialist checkpoints."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: str | Path | None = None,
+        model_root: str | Path | None = None,
+        include_host_defaults: bool = True,
+    ) -> None:
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.model_root = Path(model_root) if model_root is not None else None
+        self.include_host_defaults = bool(include_host_defaults)
+
+    def search_roots(self) -> list[Path]:
+        return build_media_search_roots(
+            state_dir=self.state_dir,
+            model_root=self.model_root,
+            include_host_defaults=self.include_host_defaults,
+        )
+
+    def discover(self, *, verify_compressed: bool = True) -> dict[str, Any]:
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            discover_specialist_checkpoints,
+        )
+
+        found = discover_specialist_checkpoints(
+            search_roots=self.search_roots(),
+            verify_compressed=verify_compressed,
+        )
+        return {mid: item.to_dict() for mid, item in found.items()}
+
+    def list_catalog(self) -> list[dict[str, Any]]:
+        from .compressed_media_specialists_runtime import (  # noqa: PLC0415
+            DEFAULT_SPECIALIST_CATALOG,
+        )
+
+        return [desc.to_dict() for desc in DEFAULT_SPECIALIST_CATALOG]
+
+
+def emit_media_window_event(
+    role: str,
+    *,
+    artifact_url: str,
+    filename: str,
+    mime_type: str,
+    model_used: str,
+    sha256: str,
+    width: int | None = None,
+    height: int | None = None,
+    duration_s: float | None = None,
+    peaks: Sequence[float] | None = None,
+    fps: float | None = None,
+    obj_text: str | None = None,
+    stl_text: str | None = None,
+    mesh_metrics: Mapping[str, Any] | None = None,
+    title: str | None = None,
+    open_mode: str = "auto",
+    autoplay: bool = False,
+) -> dict[str, Any]:
+    """Emit a verified Wave 32/35D `helix.window_event.v1` envelope (`audio_deck`, `media_inspector`, `studio_3d`)."""
+    from .agent_app_builder import (  # noqa: PLC0415
+        build_audio_deck_window_event,
+        build_media_inspector_window_event,
+        build_studio_3d_window_event,
+        describe_3d_mesh,
+    )
+
+    norm_role = normalize_media_role_or_model(role)
+    resolved_title = (title or f"{model_used} ({norm_role})")[:100]
+
+    if norm_role in ("voice", "music", "qwen3-tts", "ace-step-1.5"):
+        evt = build_audio_deck_window_event(
+            src=artifact_url,
+            title=resolved_title,
+            filename=filename or f"helix-{norm_role}.wav",
+            mime_type=mime_type or "audio/wav",
+            playback_rate=1.0,
+            autoplay=autoplay,
+            duration_s=duration_s,
+            peaks=list(peaks or ()),
+            open_mode=open_mode,
+        )
+    elif norm_role in ("3d", "hunyuan3d-2.1", "trellis-2-4b"):
+        raw_obj = str(obj_text or "")
+        metrics = dict(mesh_metrics) if isinstance(mesh_metrics, Mapping) else (describe_3d_mesh(raw_obj) if raw_obj else {})
+        slug = re.sub(r"[^a-z0-9_-]+", "-", f"mesh-{model_used}-{sha256[:8]}".lower()).strip("-")[:48]
+        model_record = {
+            "model_id": slug or "mesh-specialist",
+            "title": resolved_title,
+            "obj": raw_obj,
+            "stl": str(stl_text or ""),
+            "parts": [],
+            "metrics": metrics,
+        }
+        evt = build_studio_3d_window_event(
+            model_record,
+            title=resolved_title,
+            open_mode=open_mode,
+        )
+        evt["src"] = artifact_url
+    else:
+        mtype = "gif" if mime_type == "image/gif" else ("video" if norm_role in ("video", "wan2.2-t2v-a14b") else "image")
+        evt = build_media_inspector_window_event(
+            src=artifact_url,
+            media_type=mtype,
+            title=resolved_title,
+            filename=filename or f"helix-{norm_role}.png",
+            width_px=width,
+            height_px=height,
+            fps=fps,
+            open_mode=open_mode,
+        )
+
+    evt = dict(evt)
+    evt["artifact_url"] = artifact_url
+    evt["sha256"] = sha256
+    evt["model_used"] = model_used
+    if width is not None:
+        evt["width"] = int(width)
+    if height is not None:
+        evt["height"] = int(height)
+    if duration_s is not None:
+        evt["duration_s"] = float(duration_s)
+    return evt
+
+
 def benchmark_specialist_orchestrator() -> dict[str, Any]:
     """Self-contained zero-torch verification benchmark covering RTX 5090, DGX Spark & LRU pressure."""
     # 1. RTX 5090 32 GB with pure Qwen4-35B-A3B-E8 + ALL 6 Wave 24A specialists simultaneously resident
@@ -1981,6 +2571,8 @@ __all__ = [
     "MIN_SAFE_CALIBRATION_TOKENS",
     "MIN_VERIFIED_COSINE_FIDELITY",
     "MIN_WEIGHT_SPACE_COSINE",
+    "MediaArtifactVerifier",
+    "MediaSpecialistRegistry",
     "REPORT_SCHEMA",
     "ResidencySnapshot",
     "SIMULTANEOUS_FLEET_VRAM_CEILING_GIB",
@@ -1993,12 +2585,16 @@ __all__ = [
     "VERSION",
     "VRAMBudgetError",
     "VRAMBudgetedLRUManager",
+    "VRAMSpecialistLRU",
     "WAVE24A_SPECIALIST_SPECS",
     "benchmark_specialist_orchestrator",
     "build_default_core_llm",
+    "build_media_search_roots",
     "build_wave24a_specialist_specs",
+    "emit_media_window_event",
     "format_qwen4_tool_call",
     "format_qwen4_tool_response",
+    "normalize_media_role_or_model",
     "parse_qwen4_tool_calls",
     "verify_checkpoint_compression_gate",
 ]

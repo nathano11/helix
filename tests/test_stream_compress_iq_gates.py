@@ -1460,3 +1460,392 @@ def test_10_wave35c_turbo_codec_lazy_import_parity_and_cli(
     assert abs(m_iq_t["min_layer_output_cosine"] - m_iq_r["min_layer_output_cosine"]) <= 0.005
     assert scm.verify_compressed_checkpoint(dst_iq_turbo)["ok"] is True
     assert "stage=cold_compress" in iq_out_txt and "turbo=True" in iq_out_txt, iq_out_txt
+
+
+def test_11_wave37c_turbo_voronoi_batched_heal_tans_compat_and_lazy_import(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 37C regression test: lazy BlackwellTurboVoronoiHealer (`--turbo-voronoi`), `+0 B` OOS heal, & Cold tANS."""
+    import subprocess
+    import sys
+
+    # A. Fresh subprocess verifies strictly lazy imports of ALL Wave 37C/36A/35C/31A/29B modules + CLI flags
+    repo_root = Path(__file__).resolve().parents[1]
+    chk = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; from scripts import stream_compress_hf_model as scm; "
+                "assert scm.VERSION == '2.7.0'; "
+                "assert 'qwen_learning.blackwell_turbo_voronoi_healer' not in sys.modules; "
+                "assert 'qwen_learning.blackwell_speed_codesign_compressor' not in sys.modules; "
+                "assert 'qwen_learning.blackwell_turbo_e8_codec' not in sys.modules; "
+                "assert 'qwen_learning.optimal_transport_expert_aligner' not in sys.modules; "
+                "assert 'qwen_learning.lattice_voronoi_kl_healer' not in sys.modules; "
+                "p = scm._build_arg_parser(); "
+                "assert p.parse_args([]).turbo_voronoi is None; "
+                "assert p.parse_args(['--turbo-voronoi']).turbo_voronoi is True; "
+                "assert p.parse_args(['--no-turbo-voronoi']).turbo_voronoi is False; "
+                "assert p.parse_args([]).speed_codesign == 'off'; "
+                "assert p.parse_args(['--speed-codesign', 'rtx5090']).speed_codesign == 'rtx5090'; "
+                "assert p.parse_args(['--speed-codesign', 'spark']).speed_codesign == 'spark'"
+            ),
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
+    # B. Batched `--voronoi-heal --turbo-voronoi` on `--iq-hq` (`e8_2bit`) via CLI + verbose status line receipt
+    src = tmp_path / "src_turbo_vh"
+    built = _make_semantic_embed_moe_checkpoint(src, e_cnt=8, d_model=128, h_inter=64, seed=3701)
+
+    dst_tv = tmp_path / "dst_turbo_vh"
+    rc_tv = scm.main([
+        "--model-dir", str(src),
+        "--output-dir", str(dst_tv),
+        "--iq-hq",
+        "--voronoi-heal",
+        "--turbo-voronoi",
+        "--voronoi-heal-passes", "2",
+        "--top-m-hero", "0",
+        "--top-m-warm", "2",
+        "--warm-tower-rank", "0",
+        "--cold-shared-rank", "4",
+        "--cal-tokens", "256",
+        "--heldout-eval-tokens", "64",
+        "--min-warm-cosine", "0.75",
+        "--min-cold-cosine", "0.75",
+        "--min-layer-output-cosine", "0.75",
+        "--device", "cpu",
+    ])
+    assert rc_tv == 0
+    out_tv = capsys.readouterr().out
+    assert "stage=voronoi_heal" in out_tv, out_tv
+    assert "turbo_voronoi=True" in out_tv, out_tv
+    assert "elapsed=" in out_tv, out_tv
+    assert "flips_accepted=" in out_tv, out_tv
+    assert "experts_accepted=" in out_tv, out_tv
+    assert "oos_mse=" in out_tv, out_tv
+    assert "extra_bytes=0" in out_tv, out_tv
+
+    m_tv = json.loads((dst_tv / "helix_compression_manifest.json").read_text(encoding="utf-8"))
+    assert m_tv["version"] == "2.7.0"
+    assert m_tv["voronoi_heal_enabled"] is True
+    assert m_tv["voronoi_turbo_enabled"] is True
+    assert m_tv["voronoi_turbo_used"] is True
+    assert m_tv["voronoi_flips_accepted"] > 0
+    assert m_tv["voronoi_experts_accepted"] > 0
+    assert m_tv["voronoi_layers_rolled_back"] == 0
+    assert m_tv["voronoi_extra_bytes"] == 0
+    assert m_tv["voronoi_oos_mse_after"] < m_tv["voronoi_oos_mse_before"] * 0.98
+    assert m_tv["voronoi_oos_cos_after"] > m_tv["voronoi_oos_cos_before"] + 0.001
+    assert scm.verify_compressed_checkpoint(dst_tv)["ok"] is True
+
+    # `--no-turbo-voronoi` fallback keeps identical `config_fingerprint` for seamless Spark `--resume`!
+    dst_leg = tmp_path / "dst_legacy_vh"
+    m_leg = scm.compress_hf_model_streaming(
+        src,
+        dst_leg,
+        iq_hq=True,
+        voronoi_heal=True,
+        turbo_voronoi=False,
+        voronoi_heal_passes=2,
+        top_m_hero=0,
+        top_m_warm=2,
+        warm_tower_rank=0,
+        cold_shared_rank=4,
+        cal_tokens=256,
+        heldout_eval_tokens=64,
+        min_warm_cosine=0.75,
+        min_cold_cosine=0.75,
+        min_layer_output_cosine=0.75,
+        device="cpu",
+        verbose=False,
+    )
+    assert m_leg["voronoi_turbo_enabled"] is False
+    assert m_leg["voronoi_turbo_used"] is False
+    assert m_tv["config_fingerprint"] == m_leg["config_fingerprint"]
+    assert m_tv["packed_bytes"] == m_leg["packed_bytes"]
+
+    # C. Batched `--voronoi-heal --turbo-voronoi` on Cold `PackedColdTANSE8MoEGroup` (`--codec e8_tans_ldlq`)!
+    g_t = torch.Generator(device="cpu").manual_seed(3712)
+    basis_t = built["semantic_basis"]
+    x_cal_t = torch.randn((256, 24), generator=g_t) @ basis_t + torch.randn((256, 128), generator=g_t) * 0.12
+
+    dst_tans_vh = tmp_path / "dst_tans_vh"
+    m_tans = scm.compress_hf_model_streaming(
+        src,
+        dst_tans_vh,
+        codec="e8_tans_ldlq",
+        cold_e8_mode="e8_1p6bit",
+        voronoi_heal=True,
+        turbo_voronoi=True,
+        voronoi_heal_passes=2,
+        top_m_hero=0,
+        top_m_warm=0,
+        cold_shared_rank=4,
+        calibration_activations=x_cal_t,
+        min_cold_cosine=0.70,
+        min_layer_output_cosine=0.70,
+        device="cpu",
+        verbose=True,
+    )
+    out_tans = capsys.readouterr().out
+    assert "stage=voronoi_heal" in out_tans and "turbo_voronoi=True" in out_tans, out_tans
+    assert m_tans["voronoi_turbo_used"] is True
+    assert m_tans["voronoi_flips_accepted"] > 0
+    assert m_tans["voronoi_experts_accepted"] > 0
+    assert m_tans["voronoi_layers_rolled_back"] == 0
+    assert m_tans["voronoi_oos_mse_after"] < m_tans["voronoi_oos_mse_before"]
+    assert m_tans["voronoi_oos_cos_after"] > m_tans["voronoi_oos_cos_before"]
+    assert scm.verify_compressed_checkpoint(dst_tans_vh)["ok"] is True
+
+    # Reload healed `e8_tans_ldlq` shard & verify bit-clean forward execution
+    rel_tans, _, _ = scm.load_compressed_layer_from_shard(dst_tans_vh / "model-00001-of-00002.safetensors")
+    y_tans, _ = rel_tans.forward_moe(x_cal_t[:16], router=None, top_k=4)
+    assert torch.isfinite(y_tans).all()
+
+    # Also verify fused-3D `e8_tans_ldlq` + `--ot-align` + `--turbo-voronoi` runs crash-free with fail-closed OOS gate!
+    src_tans_f3d = tmp_path / "src_tans_f3d"
+    _make_fused_3d_permuted_moe_checkpoint(src_tans_f3d, e_cnt=8, d_model=128, h_inter=64, seed=3711)
+    dst_tans_f3d = tmp_path / "dst_tans_f3d"
+    m_tans_f3d = scm.compress_hf_model_streaming(
+        src_tans_f3d,
+        dst_tans_f3d,
+        codec="e8_tans_ldlq",
+        cold_e8_mode="e8_1p6bit",
+        ot_align=True,
+        voronoi_heal=True,
+        turbo_voronoi=True,
+        voronoi_heal_passes=1,
+        top_m_hero=1,
+        top_m_warm=0,
+        cold_shared_rank=4,
+        calibration_activations=x_cal_t,
+        min_cold_cosine=0.80,
+        min_layer_output_cosine=0.80,
+        device="cpu",
+        verbose=False,
+    )
+    assert m_tans_f3d["voronoi_turbo_used"] is True
+    assert m_tans_f3d["voronoi_oos_mse_after"] <= m_tans_f3d["voronoi_oos_mse_before"]
+    assert scm.verify_compressed_checkpoint(dst_tans_f3d)["ok"] is True
+
+
+def test_12_wave36a_speed_codesign_rtx5090_and_spark_cli_and_gates(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Wave 36A regression test: `--speed-codesign {rtx5090,spark}` RMSNorm+Rot folding, L2 ordering, & fail-closed 2:4."""
+    src = tmp_path / "src_speed_codesign"
+    src.mkdir(parents=True, exist_ok=True)
+
+    d_model = 128
+    h_inter = 64
+    e_cnt = 12
+    top_k = 3
+    g = torch.Generator(device="cpu").manual_seed(3601)
+
+    # 4 clusters of 3 co-activating experts placed at maximally distant slot indices to stress L2 ordering!
+    # Clusters: (0, 4, 8), (1, 5, 9), (2, 6, 10), (3, 7, 11)
+    cluster_dirs = F.normalize(torch.randn((4, d_model), generator=g), dim=-1)
+    router_w = torch.zeros((e_cnt, d_model), dtype=torch.float32)
+    for c_idx in range(4):
+        for slot_off in range(3):
+            eid = c_idx + 4 * slot_off
+            router_w[eid] = cluster_dirs[c_idx] * 4.5 + torch.randn((d_model,), generator=g) * 0.15
+
+    # Clustered calibration activations matching the 4 router directions
+    x_chunks: list[torch.Tensor] = []
+    for c_idx in range(4):
+        z_c = cluster_dirs[c_idx].unsqueeze(0).expand(48, -1) + torch.randn((48, d_model), generator=g) * 0.25
+        x_chunks.append(z_c)
+    x_clustered = torch.cat(x_chunks, dim=0)
+    perm_t = torch.randperm(int(x_clustered.shape[0]), generator=g)
+    x_clustered = x_clustered[perm_t].contiguous()
+
+    # Non-trivial Qwen4 `1 + w` pre-MoE RMSNorm weight (`gamma = 1 + w` in ~[0.75, 1.35])
+    norm_w = (torch.randn((d_model,), generator=g) * 0.15).clamp(-0.25, 0.35).to(torch.bfloat16)
+
+    # Direct linear pair (`q_a_proj` -> `q_b_proj`) to test exact `<1e-12` orthogonal rotation folding
+    q_a = (torch.randn((64, d_model), generator=g) * 0.04).to(torch.bfloat16)
+    q_b = (torch.randn((d_model, 64), generator=g) * 0.04).to(torch.bfloat16)
+
+    # Naturally 2:4 sparse-friendly projection (`o_proj`: exact 2 nonzeros per 4 cols -> OOS cos ~ 1.0 >= 0.995!)
+    o_raw = torch.randn((d_model, d_model), generator=g) * 0.05
+    o_mask = torch.zeros_like(o_raw)
+    o_mask[:, 0::4] = 1.0
+    o_mask[:, 2::4] = 1.0
+    o_proj = (o_raw * o_mask).to(torch.bfloat16)
+
+    # Dense uniform Gaussian projection (`v_proj`: 2:4 pruning drops OOS cos << 0.995 -> MUST keep dense fail-closed!)
+    v_proj = (torch.randn((d_model, d_model), generator=g) * 0.05).to(torch.bfloat16)
+
+    # Shared-structure MoE experts
+    u_base = torch.randn((h_inter, d_model), generator=g) * 0.03
+    g_base = torch.randn((h_inter, d_model), generator=g) * 0.03
+    d_base = torch.randn((d_model, h_inter), generator=g) * 0.03
+    gate_up_3d = torch.empty((e_cnt, 2 * h_inter, d_model), dtype=torch.bfloat16)
+    down_3d = torch.empty((e_cnt, d_model, h_inter), dtype=torch.bfloat16)
+    for e in range(e_cnt):
+        w_g = (g_base + torch.randn((h_inter, d_model), generator=g) * 0.004).to(torch.bfloat16)
+        w_u = (u_base + torch.randn((h_inter, d_model), generator=g) * 0.004).to(torch.bfloat16)
+        w_d = (d_base + torch.randn((d_model, h_inter), generator=g) * 0.004).to(torch.bfloat16)
+        gate_up_3d[e, :h_inter, :] = w_g
+        gate_up_3d[e, h_inter:, :] = w_u
+        down_3d[e] = w_d
+
+    tensors = {
+        "model.embed_tokens.weight": (torch.randn((256, d_model), generator=g) * 0.04).to(torch.bfloat16),
+        "model.layers.0.post_attention_layernorm.weight": norm_w,
+        "model.layers.0.self_attn.q_a_proj.weight": q_a,
+        "model.layers.0.self_attn.q_b_proj.weight": q_b,
+        "model.layers.0.self_attn.o_proj.weight": o_proj,
+        "model.layers.0.self_attn.v_proj.weight": v_proj,
+        "model.layers.0.mlp.gate.weight": router_w.to(torch.bfloat16),
+        "model.layers.0.mlp.experts.gate_up_proj": gate_up_3d,
+        "model.layers.0.mlp.experts.down_proj": down_3d,
+    }
+    save_file(tensors, str(src / "model.safetensors"))
+    (src / "config.json").write_text(
+        json.dumps({
+            "model_type": "qwen4_moe",
+            "num_hidden_layers": 1,
+            "hidden_size": d_model,
+            "intermediate_size": h_inter,
+            "moe_intermediate_size": h_inter,
+            "num_experts": e_cnt,
+            "num_experts_per_tok": top_k,
+            "vocab_size": 256,
+        }),
+        encoding="utf-8",
+    )
+
+    manifests: dict[str, dict[str, Any]] = {}
+    for sc_mode, expected_bp, expected_arch in (
+        ("rtx5090", "rtx5090_sm120a", "sm_120a"),
+        ("spark", "spark_sm121a", "sm_121a"),
+    ):
+        dst = tmp_path / f"dst_sc_{sc_mode}"
+        rc = scm.main([
+            "--model-dir", str(src),
+            "--output-dir", str(dst),
+            "--speed-codesign", sc_mode,
+            "--warm-codec", "e8_2bit",
+            "--cold-codec", "e8_2bit",
+            "--stack-shared-basis",
+            "--top-m-hero", "2",
+            "--top-m-warm", "2",
+            "--warm-tower-rank", "0",
+            "--cold-shared-rank", "4",
+            "--cal-tokens", "128",
+            "--heldout-eval-tokens", "48",
+            "--min-warm-cosine", "0.85",
+            "--min-cold-cosine", "0.85",
+            "--min-layer-output-cosine", "0.85",
+            "--device", "cpu",
+        ])
+        assert rc == 0, f"--speed-codesign {sc_mode} failed"
+        out_txt = capsys.readouterr().out
+        assert f"stage=speed_codesign ({sc_mode}/{expected_arch})" in out_txt, out_txt
+
+        m = json.loads((dst / "helix_compression_manifest.json").read_text(encoding="utf-8"))
+        manifests[sc_mode] = m
+        sc = m["speed_codesign"]
+        assert m["speed_codesign_mode"] == sc_mode
+        assert sc is not None and sc["enabled"] is True
+        assert sc["blueprint"] == expected_bp
+        assert sc["arch"] == expected_arch
+        # 1. Exact RMSNorm folding (<1e-12 FP64 algebra) + identity folded norm saved in shard!
+        assert sc["rmsnorm_folded_total"] == 1
+        assert sc["rmsnorm_fold_max_err"] < 1e-12
+        # 2. Exact orthogonal rotation pair folding (<1e-12 orthogonality) + SwiGLU gauge balancing!
+        assert sc["rotation_pairs_folded_total"] == 1
+        assert sc["rotation_ortho_max_err"] < 1e-12
+        assert sc["swiglu_gauge_balanced_total"] == 4  # 2 Hero + 2 Warm experts
+        # 3. Spectral L2 Expert Ordering (+0 B, 0 runtime ops)
+        assert sc["l2_layers_ordered"] == 1
+        assert sc["extra_storage_bytes"] == 0
+        assert sc["extra_runtime_ops"] == 0
+        # 4. Fail-closed Blackwell 2:4 Sparsity gate (>= 0.995 accepted on o_proj; kept dense on v_proj!)
+        assert sc["sparsity_24_accepted_total"] >= 1
+        assert sc["sparsity_24_kept_dense_total"] >= 1
+        assert scm.verify_compressed_checkpoint(dst)["ok"] is True
+
+        # Verify persisted shard has exact identity Qwen4 folded norm (`0.0` so `1 + 0 = 1`) and matches original RMSNorm+MoE!
+        rel_sc, passthrough_sc, _ = scm.load_compressed_layer_from_shard(dst / "model-00001-of-00002.safetensors")
+        folded_nw = passthrough_sc["model.layers.0.post_attention_layernorm.weight"]
+        assert float(folded_nw.float().abs().max().item()) == 0.0
+
+        # End-to-end RMSNorm -> MoE functional check against original unpermuted, unfolded BF16 checkpoint!
+        g_ev = torch.Generator(device="cpu").manual_seed(3699)
+        z_raw = torch.randn((32, d_model), generator=g_ev)
+        rms_z = z_raw * torch.rsqrt(z_raw.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        h_orig = rms_z * (1.0 + norm_w.float()).unsqueeze(0)
+        h_folded = rms_z * (1.0 + folded_nw.float()).unsqueeze(0)
+
+        # Original BF16 reference MoE on h_orig
+        r_probs = F.softmax(F.linear(h_orig, router_w.to(torch.bfloat16).float()), dim=-1)
+        sv, si = torch.topk(r_probs, k=top_k, dim=-1, sorted=True)
+        sw = sv / sv.sum(dim=-1, keepdim=True)
+        y_orig_ref = torch.zeros_like(h_orig)
+        for ti in range(int(h_orig.shape[0])):
+            for sl in range(top_k):
+                eid_o = int(si[ti, sl].item())
+                w_g_o = gate_up_3d[eid_o, :h_inter, :].float()
+                w_u_o = gate_up_3d[eid_o, h_inter:, :].float()
+                w_d_o = down_3d[eid_o].float()
+                h_mid = F.silu(F.linear(h_orig[ti : ti + 1], w_g_o)) * F.linear(h_orig[ti : ti + 1], w_u_o)
+                y_orig_ref[ti : ti + 1] += F.linear(h_mid, w_d_o) * float(sw[ti, sl].item())
+
+        y_sc_out, _ = rel_sc.forward_moe(h_folded, router=None, top_k=top_k)
+        assert torch.isfinite(y_sc_out).all()
+        assert _cosine_flat(y_sc_out, y_orig_ref) >= 0.90
+
+    # Clustered co-activation run proves real L2 span reduction (> 15%) + `--resume` blocks mode switch fail-closed!
+    dst_l2 = tmp_path / "dst_sc_l2_clustered"
+    m_l2 = scm.compress_hf_model_streaming(
+        src,
+        dst_l2,
+        speed_codesign="rtx5090",
+        warm_codec="e8_2bit",
+        cold_codec="e8_2bit",
+        stack_shared_basis=True,
+        top_m_hero=2,
+        top_m_warm=2,
+        warm_tower_rank=0,
+        cold_shared_rank=4,
+        calibration_activations=x_clustered,
+        min_warm_cosine=0.85,
+        min_cold_cosine=0.85,
+        min_layer_output_cosine=0.85,
+        device="cpu",
+        verbose=False,
+    )
+    assert m_l2["speed_codesign"]["l2_mean_span_reduction_pct"] >= 15.0
+    assert manifests["rtx5090"]["config_fingerprint"] != manifests["spark"]["config_fingerprint"]
+    with pytest.raises(ValueError, match="compression settings changed"):
+        scm.compress_hf_model_streaming(
+            src,
+            dst_l2,
+            speed_codesign="off",
+            warm_codec="e8_2bit",
+            cold_codec="e8_2bit",
+            stack_shared_basis=True,
+            top_m_hero=2,
+            top_m_warm=2,
+            warm_tower_rank=0,
+            cold_shared_rank=4,
+            calibration_activations=x_clustered,
+            min_warm_cosine=0.85,
+            min_cold_cosine=0.85,
+            min_layer_output_cosine=0.85,
+            resume=True,
+            device="cpu",
+            verbose=False,
+        )

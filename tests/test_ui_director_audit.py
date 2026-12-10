@@ -252,18 +252,28 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     assert "function deriveCustomThemeVars(" in js_part and "function applyThemeToDoc(" in js_part
     assert '"Oswald"' not in html_part and '"Arial Narrow"' not in html_part
 
-    # 4. Desktop Window Manager ("Mini Windows OS") + Aero Snap + Multi-Window Joint-Project Bus
-    for dom_id in ("wmLayer", "wmSnapGhost", "wmDock", "newChatWinBtn", "projectBar", "projectName", "projectPeers", "projectAutoSync", "projectShareBtn", "projectLeaveBtn"):
+    # 4. Desktop Window Manager ("Mini Windows OS") + Aero Snap + Multi-Window Joint-Project Bus (bottom #wmDock removed!)
+    assert 'id="wmDock"' not in html_part, "Bottom settings/chat #wmDock must be removed"
+    assert "renderWmDock" not in js_part, "renderWmDock must be removed"
+    for dom_id in (
+        "wmLayer", "wmSnapGhost", "topWinStrip", "canvasHost", "blankCanvas",
+        "restoreMainChatBtn", "canvasNewWinBtn", "mainWinBar", "mainWinTitle",
+        "mainWinMinBtn", "mainWinMaxBtn", "mainWinCloseBtn", "newChatWinBtn",
+        "projectPickerBar", "projectSelect", "projectNewBtn",
+        "projectBar", "projectName", "projectPeers", "projectAutoSync", "projectShareBtn", "projectLeaveBtn",
+    ):
         assert f'id="{dom_id}"' in html_part, f"Missing Desktop WM / Joint Project element #{dom_id}"
     for token in (
         "function useDesktopWM(", "function openDesktopWindow(", "function openChatWindow(",
-        "function computeSnapZone(", "function wireWindowDragAndResize(", "function renderWmDock(",
+        "function computeSnapZone(", "function wireWindowDragAndResize(", "function renderTopWinStrip(",
+        "function wireMainWindowControls(", "function minimizeMainWindow(", "function toggleMainWindowMax(",
+        "function closeMainWindow(", "function openMainWindow(",
         "BroadcastChannel('helix.wm.bus')", "function joinProject(", "function shareToProject(",
         "op:'join_session'", "op:'create_channel'", "op:'send'", "embed:'1'",
     ):
         assert token in js_part, f"Missing Desktop WM / Bus token: {token}"
-    for cmd in ("/window", "/project", "/relay"):
-        assert f"['{cmd}'" in js_part, f"Missing WM slash command: {cmd}"
+    for cmd in ("/window", "/project", "/relay", "/library"):
+        assert f"['{cmd}'" in js_part, f"Missing WM/library slash command: {cmd}"
 
     # 5. Mic HTTP LAN fallback, inline chat tool media rendering, tactile WM drag grip & sidebar Projects/Team folders
     assert 'id="micFile"' in html_part and 'capture="microphone"' in html_part and "async function transcribeAudioBlob(" in js_part
@@ -330,3 +340,215 @@ def test_end_to_end_ui_wiring_dom_ids_apis_commands_tools_and_syntax() -> None:
             assert res.returncode == 0, res.stderr
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def test_exact_ctx_meter_context_library_zero_admin_locks_main_window_and_unified_projects() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Exact comma-formatted integer context counter (NO percents, NO 10B abbreviation!)
+    assert "function exactInt(" in js_part
+    assert "function setContext(" in js_part
+    node = shutil.which("node")
+    if node:
+        exact_fn = re.search(r"function exactInt\(value\) \{.*?\n\}", js_part, re.S)
+        ctx_fn = re.search(r"function setContext\(used, max, estimate\) \{.*?\n\}", js_part, re.S)
+        assert exact_fn is not None and ctx_fn is not None
+        harness = f"""
+const assert = require('node:assert/strict');
+const els = {{
+  ctxText: {{ textContent: '' }},
+  ctxFill: {{ style: {{ width: '' }} }},
+  ctxCell: {{ dataset: {{}}, title: '' }},
+}};
+const $ = id => els[id];
+const state = {{ context: {{ used: 0, max: 0, estimate: false }} }};
+{exact_fn.group(0)}
+{ctx_fn.group(0)}
+setContext(0, 10000000000, false);
+assert.equal(els.ctxText.textContent, '0 / 10,000,000,000');
+assert.equal(els.ctxCell.title, 'Context: 0 / 10,000,000,000 tokens');
+assert.equal(els.ctxText.textContent.includes('%'), false);
+assert.equal(els.ctxCell.title.includes('%'), false);
+assert.equal(els.ctxFill.style.width, '0.0%');
+
+setContext(1420, 10000000000, false);
+assert.equal(els.ctxText.textContent, '1,420 / 10,000,000,000');
+assert.equal(els.ctxCell.title, 'Context: 1,420 / 10,000,000,000 tokens');
+assert.equal(els.ctxText.textContent.includes('%'), false);
+assert.equal(els.ctxCell.title.includes('%'), false);
+assert.equal(els.ctxFill.style.width, '2.0%');
+
+setContext(1420, 10000000000, true);
+assert.equal(els.ctxText.textContent, '~1,420 / 10,000,000,000');
+"""
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+    # 2. Unlimited multi-file & folder Context Library panel + reasoning drawer
+    for dom_id in (
+        "contextLibraryPanel", "libSummary", "libFilesBtn", "libFolderBtn", "libClearBtn",
+        "libCloseBtn", "libFilesInput", "libFolderInput", "libDropzone", "libProgress",
+        "libFilter", "libList", "libBtn", "libCountBadge", "libMenuBtn", "libMenuTag",
+    ):
+        assert f'id="{dom_id}"' in html_part, f"Missing Context Library element #{dom_id}"
+    assert "webkitdirectory" in html_part and 'id="libFilesInput" hidden multiple' in html_part
+    for tok in (
+        "function uploadContextLibraryFiles(", "function deleteContextLibraryFile(",
+        "function clearContextLibrary(", "function collectDroppedLibraryFiles(",
+        "function syncLibraryContext(", "/api/context-library", "/api/context-library/upload",
+        "/api/context-library/clear", "apiDelete(", "info.reasoning_content", "meta.reasoning_content",
+    ):
+        assert tok in js_part, f"Missing Context Library / reasoning token: {tok}"
+
+    # 3. Bottom settings/chat dock removed cleanly
+    assert 'id="wmDock"' not in html_part
+    assert "renderWmDock" not in js_part
+
+    # 4. Zero admin locks (local user IS their own admin!)
+    assert "function hasFullAccess() {return true;}" in js_part
+    assert "} else if (me.logged_in) {" in js_part
+    assert "me.logged_in && !me.legacy" not in js_part
+    assert "Only an operator can change these. You can look, but the controls are locked." not in js_part
+    assert "part.remove()" not in js_part
+
+    # 5. Main chat window starts fullscreen with full drag/resize/min/max/close -> blank canvas + clean bar layout
+    assert 'id="panel-chat" class="empty main-win max"' in html_part
+    assert 'id="mainWinBar"' in html_part and 'id="blankCanvas"' in html_part and 'id="canvasEmpty"' in html_part
+    assert "#panel-chat.empty{justify-content:center}" not in html_part, (
+        "justify-content:center on #panel-chat.empty pushes #mainWinBar into the middle of the screen"
+    )
+    assert "#panel-chat{position:relative;display:flex;flex:1;min-width:0;min-height:0;flex-direction:column;justify-content:flex-start}" in html_part
+    assert "#mainWinBar{height:38px;" in html_part
+    assert "#panel-chat.empty #hero{display:flex;margin-top:auto}" in html_part
+    assert "#panel-chat.empty .compose-wrap{margin-bottom:auto}" in html_part
+    assert "#wmLayer{position:fixed;inset:0;pointer-events:none}" in html_part
+    assert "#wmSnapGhost{position:fixed;z-index:450;" in html_part
+    assert "-moz-appearance:none" in html_part and "select::-ms-expand{display:none}" in html_part
+    assert "font:500 11.5px/24px var(--f-body)" in html_part
+    assert "font:500 11px/24px var(--f-mono)" in html_part
+    assert "visibility:hidden;pointer-events:none" in html_part
+    assert "function desktopTopY(" in js_part and "function nextWinZ(" in js_part
+
+    # 6. Inline editable chat labels on Main Chat + every floating chat window (persisted + synced across windows)
+    assert 'id="mainWinRenameBtn"' in html_part and 'id="mainNewWinBtn"' in html_part
+    for tok in (
+        "chatLabels:'helix.chatLabels'", "function readChatLabels(", "function writeChatLabels(",
+        "function setChatLabel(", "function getMainWindowLabel(", "function startInlineTitleEdit(",
+        "function editMainWinTitle(", "labels-sync", "wm-chat-id", "wm-edit-btn", "wm-title-input",
+    ):
+        assert tok in js_part, f"Missing inline editable chat label token: {tok}"
+
+    # 7. Unified Project Selector inside window titlebars (no extra stacked composer bar) + no reload popout bug
+    assert 'id="projectSelect"' in html_part and 'id="projectNewBtn"' in html_part
+    m_main_bar = re.search(r'<header id="mainWinBar"[^>]*>(.*?)</header>', html_part, re.S)
+    assert m_main_bar is not None and 'id="projectPickerBar"' in m_main_bar.group(1) and 'id="projectSelect"' in m_main_bar.group(1)
+    assert "function populateProjectSelectElement(" in js_part
+    assert "function renderProjectSelectors(" in js_part
+    assert "function selectProjectById(" in js_part
+    assert "wm-proj-select" in js_part and "projects-sync" in js_part and "wm-select-project" in js_part
+    m_open_chat = re.search(r"function openChatWindow\(chatId, title\) \{.*?\n\}", js_part, re.S)
+    assert m_open_chat is not None and "popoutUrl" not in m_open_chat.group(0), (
+        "Floating chat windows must not carry popoutUrl:'/' which reloads the page and destroys open windows"
+    )
+    assert "Open an additional floating chat window" in js_part
+
+
+def test_sections_books_included_popup_unlimited_all_format_uploads_and_zero_stale_4m_copy() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Library Sections selector dropdown + hover ⋮ Included Books popup
+    for dom_id in (
+        "libBtn", "libBtnLabel", "libDropdown", "libDropdownList", "libDdSummary",
+        "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn",
+        "libBooksPopup", "libPopTitle", "libPopStats", "libPopRenameBtn", "libPopDeleteSecBtn",
+        "libPopCloseBtn", "libPopAllBtn", "libPopNoneBtn", "libPopAddFilesBtn",
+        "libPopAddFolderBtn", "libPopFilter", "libPopProgress", "libPopList",
+        "libSectionsBar", "libNewSectionBtn",
+    ):
+        assert f'id="{dom_id}"' in html_part, f"Missing Library Sections/Popup element #{dom_id}"
+    assert '<symbol id="i-more"' in html_part and "icon('more')" in js_part
+    assert ".lib-sec-more" in html_part and ".lib-books-popup" in html_part
+    for tok in (
+        "/api/context-library/manage", "function toggleLibraryDropdown(", "function openLibraryBooksPopup(",
+        "function closeLibraryBooksPopup(", "function renderLibraryDropdown(", "function renderLibraryBooksPopup(",
+        "function selectLibrarySelection(", "function createLibrarySection(", "function renameLibrarySection(",
+        "function deleteLibrarySection(", "function toggleLibraryBook(", "function setLibrarySectionBooks(",
+    ):
+        assert tok in js_part, f"Missing Library Sections/Popup JS token: {tok}"
+
+    # 2. Unlimited multi-format file uploads: EXACT SAME broad set of 69+ file types in BOTH #files and #libFilesInput
+    m_chat_files = re.search(r'<input[^>]*id="files"[^>]*>', html_part)
+    m_lib_files = re.search(r'<input[^>]*id="libFilesInput"[^>]*>', html_part)
+    assert m_chat_files is not None and m_lib_files is not None
+    chat_accept = re.search(r'accept="([^"]+)"', m_chat_files.group(0))
+    lib_accept = re.search(r'accept="([^"]+)"', m_lib_files.group(0))
+    assert chat_accept is not None and lib_accept is not None
+    assert chat_accept.group(1) == lib_accept.group(1), "Chat and Library file inputs must accept the exact same broad format set"
+    accepted_tokens = set(chat_accept.group(1).split(","))
+    required_exts = (
+        ".txt", ".md", ".markdown", ".rst", ".rtf", ".log", ".csv", ".tsv", ".json", ".jsonl",
+        ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml", ".html", ".htm", ".css", ".scss",
+        ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".hpp", ".cu", ".cuh",
+        ".rs", ".go", ".java", ".kt", ".swift", ".cs", ".rb", ".php", ".lua", ".sql", ".sh",
+        ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".tex", ".hlx", ".pdf", ".docx",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+        ".wav", ".mp3", ".ogg", ".flac", ".mp4", ".webm", ".glb", ".obj", ".stl", ".ply",
+    )
+    missing_exts = [ext for ext in required_exts if ext not in accepted_tokens]
+    assert missing_exts == [], f"Missing required upload extensions: {missing_exts}"
+
+    # Zero artificial chat attachment count or 500 KiB / 4 MiB caps
+    for old_cap in ("Attach up to 4", "Attach up to 8", "totaling 500 KiB", "totaling 4 MiB"):
+        assert old_cap not in js_part, f"Stale artificial attachment limit still present: {old_cap}"
+    assert "/api/upload" in js_part and "function decodeTextBuffer(" in js_part
+
+    # Execute decodeTextBuffer() under Node on UTF-8, UTF-8 BOM, UTF-16 LE/BE BOM, Windows-1252, and NUL binary
+    node = shutil.which("node")
+    if node:
+        fn_match = re.search(r"function decodeTextBuffer\(buf\) \{.*?\n\}", js_part, re.S)
+        assert fn_match is not None
+        harness = f"""
+const assert = require('node:assert/strict');
+{fn_match.group(0)}
+assert.equal(decodeTextBuffer(Buffer.from('Hello UTF-8\\n', 'utf8')), 'Hello UTF-8\\n');
+assert.equal(decodeTextBuffer(Buffer.concat([Buffer.from([0xEF,0xBB,0xBF]), Buffer.from('BOM text', 'utf8')])), 'BOM text');
+assert.equal(decodeTextBuffer(Buffer.concat([Buffer.from([0xFF,0xFE]), Buffer.from('UTF16 LE', 'utf16le')])), 'UTF16 LE');
+assert.equal(decodeTextBuffer(Buffer.from([0x43,0x61,0x66,0xE9])), 'Caf\\u00e9');
+assert.equal(decodeTextBuffer(Buffer.from([0x00,0x01,0x02,0x03])), null);
+"""
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+    # 3. Zero stale "4M" context user-facing copy + live Settings context banner + clean 2-col color targets
+    for stale in ("4M Context", "4,000,000", "cortical/4M", "Text/4M"):
+        assert stale not in txt, f"Stale 4M context string still present in ui.html: {stale}"
+    for dom_id in ("settingsLiveBanner", "settingsLiveModel", "settingsLiveCtx", "settingsLiveLib", "omniTextCtxSummary"):
+        assert f'id="{dom_id}"' in html_part, f"Missing live Settings banner element #{dom_id}"
+    assert ".color-targets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))" in html_part
+
+    # 4. Section drawer "New Section" button looks clearly enabled (solid border, crisp ink — NO dashed/muted styling)
+    m_new_sec_css = re.search(r"#libNewSectionBtn\{[^}]+\}", html_part)
+    assert m_new_sec_css is not None
+    assert "dashed" not in m_new_sec_css.group(0) and "dotted" not in m_new_sec_css.group(0)
+    assert "color:var(--ink)" in m_new_sec_css.group(0) and "border:1px solid" in m_new_sec_css.group(0)
+    assert "#libDdNewSecBtn{" in html_part and "color:var(--ink)" in html_part.split("#libDdNewSecBtn{", 1)[1].split("}", 1)[0]
+
+    # 5. Clicking ANY tab/window always focuses & brings it to front (zero stuck tabs!)
+    assert "#panel-chat.main-win.max{background:var(--bg)" in html_part
+    assert "#topWinStrip button.active{" in html_part
+    assert "function focusMainWindow(focusInput)" in js_part
+    assert "function focusDesktopWindow(winId, focusContent)" in js_part
+    assert "panel.style.zIndex = String(nextWinZ());" in js_part
+    assert "panel.inert = false;" in js_part
+    assert "document.body.classList.remove('wm-dragging');" in js_part
+    assert "wm-focus-input" in js_part
+    assert "panel.addEventListener('pointerdown',() => focusMainWindow(false),true);" in js_part
+    assert "focusDesktopWindow(win.id,true)" in js_part

@@ -65,7 +65,8 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "team_vote", "team_run", "tool_policy_summary", "frontier",
               "learner_artifacts", "mersenne", "self_improve", "coding_bench",
               "comfyui", "generate_image", "generate_video", "generate_music",
-              "generate_3d", "speak", "omni_generate")
+              "generate_3d", "speak", "omni_generate", "self_inspect",
+              "self_edit_env")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -329,6 +330,9 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
         tool("harness_ui_panel_list", "List the sanitized agent-declared dashboard panels.",
              {}, []),
     ]
+    from .self_awareness import SelfEnvEditTool, SelfInspectTool
+    schemas.append(SelfInspectTool.schema(use_harness_name=True))
+    schemas.append(SelfEnvEditTool.schema(use_harness_name=True))
     if state_dir is not None:
         try:
             from .extensions import tools as declared_tools
@@ -1363,6 +1367,31 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             except ImportError:
                 return {"error": "the tool policy is not installed"}
             return tool_policy.summary(state_dir)
+        if short in ("self_inspect", "self_edit_env"):
+            from .self_awareness import SelfEnvEditTool, SelfInspectTool
+            wf_client = getattr(workflow, "client", None) if workflow is not None else None
+            wf_base = getattr(wf_client, "base_url", None) if wf_client is not None else None
+            req_base = arguments.get("base_url")
+            eff_base = wf_base
+            if isinstance(req_base, str) and req_base.strip():
+                parsed_req = urllib.parse.urlsplit(req_base.strip())
+                host_req = (parsed_req.hostname or "").lower()
+                if parsed_req.scheme in ("http", "https") and host_req in ("127.0.0.1", "localhost", "::1"):
+                    eff_base = req_base.strip()
+                else:
+                    return {"ok": False, "error": "self-awareness base_url override must be loopback (127.0.0.1/localhost/::1)"}
+            safe_args = dict(arguments)
+            safe_args.pop("repo_root", None)
+            safe_args.pop("state_dir", None)
+            safe_args.pop("actor", None)
+            safe_args["base_url"] = eff_base
+            if short == "self_inspect":
+                return SelfInspectTool(base_url=eff_base, state_dir=state_dir)(safe_args)
+            return SelfEnvEditTool(
+                state_dir=state_dir,
+                base_url=eff_base,
+                actor=actor_session or "agent",
+            )(safe_args)
         return {"error": "unhandled harness tool"}
     except (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError) as exc:
         return {"error": str(exc)[:200]}

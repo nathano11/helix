@@ -1,18 +1,25 @@
 """Optional loopback web interface. It never manages the upstream model process."""
 
+import base64
 import hmac
+import io
 import json
+import mimetypes
 import os
 import queue
 import secrets
 import socket
 import sqlite3
+import struct
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 from .client import MAX_PROMPT_CHARS
@@ -20,12 +27,496 @@ from .research_scheduler import ResearchBusy, ResearchScheduler
 
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
 MAX_INGEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB JSON body for up to 16 MiB audio/video uploads on /api/omni/ingest
+MAX_LIBRARY_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB per upload batch for /api/context-library/upload, /api/upload & chat attachments
 import re as _re
 _CHAT_ID_RE = _re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_LIB_ID_RE = _re.compile(r"^[a-f0-9]{16}$")
+_SECTION_ID_RE = _re.compile(r"^(?:default|[a-f0-9]{16})$")
+_WIN_DRIVE_RE = _re.compile(r"^[A-Za-z]:")
 # A chat message is a command only when it starts (after any leading spaces)
 # with a slash and a lower-case word. A file path or a fraction also starts
 # with a slash, and those are ordinary messages for the model.
 _COMMAND_RE = _re.compile(r"\s*/[a-z]+(?:\s|$)")
+
+SUPPORTED_TEXT_EXTS = frozenset({
+    ".txt", ".md", ".markdown", ".rst", ".rtf", ".log", ".csv", ".tsv",
+    ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml",
+    ".html", ".htm", ".css", ".scss", ".py", ".js", ".mjs", ".ts", ".tsx",
+    ".jsx", ".c", ".h", ".cpp", ".hpp", ".cu", ".cuh", ".rs", ".go", ".java",
+    ".kt", ".swift", ".cs", ".rb", ".php", ".lua", ".sql", ".sh", ".bash",
+    ".zsh", ".ps1", ".bat", ".cmd", ".tex", ".hlx", ".svg",
+})
+SUPPORTED_DOC_EXTS = frozenset({".pdf", ".docx"})
+SUPPORTED_RASTER_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+SUPPORTED_IMAGE_EXTS = SUPPORTED_RASTER_IMAGE_EXTS | {".svg"}
+SUPPORTED_AUDIO_EXTS = frozenset({".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac"})
+SUPPORTED_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov", ".mkv"})
+SUPPORTED_3D_EXTS = frozenset({".glb", ".obj", ".stl", ".ply"})
+SUPPORTED_MEDIA_EXTS = SUPPORTED_AUDIO_EXTS | SUPPORTED_VIDEO_EXTS | SUPPORTED_3D_EXTS
+SUPPORTED_UPLOAD_EXTS = (
+    SUPPORTED_TEXT_EXTS | SUPPORTED_DOC_EXTS | SUPPORTED_IMAGE_EXTS | SUPPORTED_MEDIA_EXTS
+)
+
+
+def _body_limit_for_path(path):
+    if path == "/api/omni/ingest":
+        return MAX_INGEST_BODY_BYTES
+    if path in (
+        "/api/context-library/upload",
+        "/api/upload",
+        "/api/chat",
+        "/api/chat-stream",
+        "/api/omni/chat",
+    ):
+        return MAX_LIBRARY_BODY_BYTES
+    return MAX_BODY_BYTES
+
+
+def _sanitize_section_name(raw_name):
+    if not isinstance(raw_name, str):
+        raise ValueError("Section name must be a non-empty string")
+    clean = " ".join(raw_name.strip().split())
+    if not clean or len(clean) > 80:
+        raise ValueError("Section name must be between 1 and 80 characters")
+    if "\x00" in clean or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise ValueError("Section name cannot contain control characters")
+    return clean
+
+
+def _decode_text_bytes(raw_bytes):
+    """Decode bytes into text supporting UTF-8, UTF-8 BOM, UTF-16/32 BOM, and Windows-1252/Latin-1 fallback."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        return None
+    data = bytes(raw_bytes)
+    if not data:
+        return ""
+    if data.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = data.decode("utf-8-sig")
+            return None if "\x00" in text else text
+        except UnicodeDecodeError:
+            pass
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            return data.decode("utf-32").replace("\x00", "")
+        except UnicodeDecodeError:
+            pass
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16").replace("\x00", "")
+        except UnicodeDecodeError:
+            pass
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in ("cp1252", "latin-1"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _strip_rtf_to_text(raw_text):
+    """Extract readable plain text from an RTF document without external dependencies."""
+    if not isinstance(raw_text, str) or not raw_text.lstrip().startswith("{\\rtf"):
+        return raw_text
+    cleaned = _re.sub(
+        r"\{\\\*?(?:fonttbl|colortbl|stylesheet|info|pict|object|header|footer)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}",
+        "",
+        raw_text,
+        flags=_re.S,
+    )
+    cleaned = _re.sub(
+        r"\\'([0-9a-fA-F]{2})",
+        lambda m: bytes([int(m.group(1), 16)]).decode("cp1252", errors="replace"),
+        cleaned,
+    )
+    cleaned = _re.sub(r"\\(?:par|line)\b\s?", "\n", cleaned)
+    cleaned = _re.sub(r"\\tab\b\s?", "\t", cleaned)
+    cleaned = _re.sub(r"\\[a-zA-Z]+-?\d*\s?", "", cleaned)
+    cleaned = cleaned.replace("{", "").replace("}", "")
+    cleaned = _re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned or raw_text
+
+
+def _extract_docx_text(raw_bytes, name):
+    """Extract clean paragraph and table text from a .docx archive using pure stdlib zipfile + ElementTree."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            xml_targets = [p for p in ("word/document.xml", "word/header1.xml", "word/footer1.xml") if p in zf.namelist()]
+            if not xml_targets:
+                return f"[DOCX document: {name} | {len(raw_bytes):,} bytes | no word/document.xml found]"
+            paragraphs = []
+            for target in xml_targets:
+                root = ET.fromstring(zf.read(target))
+                for elem in root.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1]
+                    if tag == "p":
+                        runs = []
+                        for child in elem.iter():
+                            ctag = child.tag.rsplit("}", 1)[-1]
+                            if ctag == "t" and child.text:
+                                runs.append(child.text)
+                            elif ctag == "tab":
+                                runs.append("\t")
+                            elif ctag == "br":
+                                runs.append("\n")
+                        line = "".join(runs).strip()
+                        if line:
+                            paragraphs.append(line)
+            if paragraphs:
+                return "\n".join(paragraphs)
+            return f"[DOCX document: {name} | {len(raw_bytes):,} bytes | no extractable text]"
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError, ValueError) as exc:
+        return f"[DOCX extraction note for {name}: {str(exc)[:160]}]"
+
+
+def _extract_pdf_text(raw_bytes, name):
+    """Extract text from PDF bytes using pypdf when installed, with a pure-stdlib fallback."""
+    try:
+        from pypdf import PdfReader  # type: ignore[import-not-found]
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages = []
+        for idx, page in enumerate(reader.pages[:200]):
+            txt = (page.extract_text() or "").strip()
+            if txt:
+                pages.append(f"[Page {idx + 1}]\n{txt}")
+        if pages:
+            body = "\n\n".join(pages)
+            if len(reader.pages) > 200:
+                body += f"\n\n[Showing first 200 of {len(reader.pages)} pages]"
+            return body
+        return f"[PDF document: {name} | {len(reader.pages)} page(s) | {len(raw_bytes):,} bytes | no embedded text layer]"
+    except ImportError:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        return f"[PDF extraction failed for {name}: {str(exc)[:160]}]"
+
+    # Pure-stdlib fallback: scan PDF text operators in plain and FlateDecode streams
+    chunks = []
+    streams = [raw_bytes]
+    for match in _re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes, flags=_re.S):
+        blob = match.group(1)
+        try:
+            streams.append(zlib.decompress(blob))
+        except zlib.error:
+            streams.append(blob)
+    for stream_data in streams:
+        for bt_match in _re.finditer(rb"(?:^|[\s\r\n])BT\b(.*?)\bET(?=$|[\s\r\n])", stream_data, flags=_re.S):
+            seg = bt_match.group(1)
+            for lit in _re.finditer(rb"\(((?:\\.|[^\\()])*)\)", seg):
+                raw_s = lit.group(1)
+                raw_s = raw_s.replace(rb"\n", b"\n").replace(rb"\r", b"\r").replace(rb"\t", b"\t")
+                raw_s = raw_s.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+                txt = raw_s.decode("latin-1", errors="ignore").strip()
+                if txt and sum(ch.isprintable() for ch in txt) >= max(1, len(txt) // 2):
+                    chunks.append(txt)
+    page_count = len(_re.findall(rb"/Type\s*/Page\b", raw_bytes))
+    if chunks:
+        return " ".join(chunks)[:200_000]
+    page_note = f"{page_count} page(s)" if page_count else "PDF"
+    return f"[PDF document: {name} | {page_note} | {len(raw_bytes):,} bytes | binary/scanned content]"
+
+
+def _inspect_raster_image(raw_bytes, name, ext):
+    """Validate and summarize a raster image (PNG, JPEG, WEBP, GIF) without torch."""
+    fmt = ""
+    width = 0
+    height = 0
+    mode = ""
+    frames = 1
+    meta_notes = []
+    try:
+        from PIL import Image
+        from PIL.Image import DecompressionBombError
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                fmt = (img.format or "").upper()
+                if fmt not in {"PNG", "JPEG", "WEBP", "GIF"}:
+                    raise ValueError(f"Unsupported image format {fmt!r}")
+                width, height = int(img.width), int(img.height)
+                if width * height > 64_000_000:
+                    raise ValueError("Image exceeds 64 million pixels")
+                mode = str(img.mode or "")
+                frames = int(getattr(img, "n_frames", 1) or 1)
+                img.load()
+                if isinstance(img.info, dict):
+                    for k, v in img.info.items():
+                        if isinstance(k, str) and isinstance(v, str) and k.lower() in {"title", "description", "comment", "author", "parameters"}:
+                            clean_v = v.strip()[:240]
+                            if clean_v:
+                                meta_notes.append(f"{k}: {clean_v}")
+        except (OSError, DecompressionBombError) as exc:
+            raise ValueError(f"Invalid image {name}: {exc}") from None
+    except ImportError:
+        # Pure-stdlib header sniff fallback when Pillow is absent
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(raw_bytes) >= 24:
+            fmt = "PNG"
+            width, height = struct.unpack(">II", raw_bytes[16:24])
+        elif raw_bytes.startswith(b"\xff\xd8\xff"):
+            fmt = "JPEG"
+        elif raw_bytes.startswith((b"GIF87a", b"GIF89a")) and len(raw_bytes) >= 10:
+            fmt = "GIF"
+            width, height = struct.unpack("<HH", raw_bytes[6:10])
+        elif raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+            fmt = "WEBP"
+        else:
+            raise ValueError(f"Unrecognized image header for {name}")
+
+    mime = "image/" + ("jpeg" if fmt == "JPEG" else fmt.lower())
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    dim_part = f"{width}x{height}" if width and height else "image"
+    parts = [f"Image: {name}", f"{fmt} {dim_part}" + (f" {mode}" if mode else "")]
+    if frames > 1:
+        parts.append(f"{frames} frames")
+    parts.append(f"{len(raw_bytes):,} bytes")
+    summary = "[" + " | ".join(parts) + "]"
+    if meta_notes:
+        summary += "\n" + "\n".join(meta_notes)
+    return {
+        "mime_type": mime,
+        "format": fmt,
+        "width": width,
+        "height": height,
+        "frames": frames,
+        "image_base64": b64,
+        "data_uri": f"data:{mime};base64,{b64}",
+        "text_summary": summary,
+    }
+
+
+def _decode_uploaded_file(name, rel_path, *, content=None, content_base64=None, mime_type=None, allow_media_ingest=True):
+    """Unified multi-format decoder shared by /api/upload, chat attachments, and Context Library books."""
+    ext = Path(name or rel_path or "").suffix.lower()
+    guessed_mime = (mime_type or mimetypes.guess_type(name or rel_path or "")[0] or "").strip().lower()
+    is_raster = ext in SUPPORTED_RASTER_IMAGE_EXTS or guessed_mime in {"image/png", "image/jpeg", "image/webp", "image/gif"}
+    is_svg = ext == ".svg" or guessed_mime == "image/svg+xml"
+    is_doc = ext in SUPPORTED_DOC_EXTS or guessed_mime in {
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+    is_media = ext in SUPPORTED_MEDIA_EXTS or guessed_mime.startswith(("audio/", "video/", "model/"))
+
+    if content is not None and content_base64 is None:
+        if type(content) is not str:
+            raise ValueError(f"{rel_path}: content must be a string")
+        if "\x00" in content:
+            return None, "binary_nul_byte"
+        text = _strip_rtf_to_text(content) if ext == ".rtf" else content
+        raw_bytes = content.encode("utf-8")
+        chars = len(text)
+        return {
+            "name": name,
+            "path": rel_path,
+            "ext": ext,
+            "kind": "image" if is_svg else "text",
+            "mime_type": guessed_mime or ("image/svg+xml" if is_svg else "text/plain"),
+            "bytes": len(raw_bytes),
+            "text": text,
+            "chars": chars,
+            "estimated_tokens": max(1, (chars + 3) // 4) if chars > 0 else 0,
+            "image_base64": None,
+            "data_uri": None,
+            "width": 0,
+            "height": 0,
+            "media_images": [],
+        }, None
+
+    if content_base64 is None:
+        raise ValueError(f"{rel_path}: content or content_base64 is required")
+    if type(content_base64) is not str:
+        raise ValueError(f"{rel_path}: content_base64 must be a base64 string")
+    b64_clean = content_base64.strip()
+    if b64_clean.startswith("data:") and "," in b64_clean:
+        header_part, b64_clean = b64_clean.split(",", 1)
+        if not guessed_mime and ";" in header_part:
+            guessed_mime = header_part[5:].split(";", 1)[0].strip().lower()
+    try:
+        raw_bytes = base64.b64decode(b64_clean, validate=True)
+    except (ValueError, TypeError):
+        return None, "invalid_base64"
+
+    if is_raster:
+        info = _inspect_raster_image(raw_bytes, name, ext)
+        text = info["text_summary"]
+        chars = len(text)
+        return {
+            "name": name,
+            "path": rel_path,
+            "ext": ext,
+            "kind": "image",
+            "mime_type": info["mime_type"],
+            "bytes": len(raw_bytes),
+            "text": text,
+            "chars": chars,
+            "estimated_tokens": max(1, (chars + 3) // 4) if chars > 0 else 0,
+            "image_base64": info["image_base64"],
+            "data_uri": info["data_uri"],
+            "width": info["width"],
+            "height": info["height"],
+            "media_images": [],
+        }, None
+
+    if is_doc:
+        if ext == ".docx" or "wordprocessingml" in guessed_mime:
+            text = _extract_docx_text(raw_bytes, name)
+            doc_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else:
+            text = _extract_pdf_text(raw_bytes, name)
+            doc_mime = "application/pdf"
+        chars = len(text)
+        return {
+            "name": name,
+            "path": rel_path,
+            "ext": ext,
+            "kind": "document",
+            "mime_type": guessed_mime or doc_mime,
+            "bytes": len(raw_bytes),
+            "text": text,
+            "chars": chars,
+            "estimated_tokens": max(1, (chars + 3) // 4) if chars > 0 else 0,
+            "image_base64": None,
+            "data_uri": None,
+            "width": 0,
+            "height": 0,
+            "media_images": [],
+        }, None
+
+    if is_media:
+        media_kind = (
+            "model_3d" if (ext in SUPPORTED_3D_EXTS or guessed_mime.startswith("model/"))
+            else ("video" if (ext in SUPPORTED_VIDEO_EXTS or guessed_mime.startswith("video/")) else "audio")
+        )
+        summary = ""
+        media_images = []
+        if allow_media_ingest:
+            try:
+                from .omni_media_ingest import ingest_media_bytes
+                ing = ingest_media_bytes(raw_bytes, filename=name, mime_type=guessed_mime or None, kind=media_kind, max_frames=4, transcribe=False)
+                summary = str(ing.get("summary") or ing.get("prompt_context") or "").strip()
+                media_images = [str(u) for u in (ing.get("chat_images") or []) if isinstance(u, str)][:4]
+            except Exception:  # noqa: BLE001
+                summary = ""
+        if not summary:
+            # ASCII 3D meshes (.obj/.stl/.ply) decode cleanly as text when ingest isn't applicable
+            if ext in {".obj", ".stl", ".ply"}:
+                decoded_mesh = _decode_text_bytes(raw_bytes)
+                if decoded_mesh:
+                    summary = decoded_mesh
+            if not summary:
+                summary = f"[{media_kind.upper()} file: {rel_path} | {ext or guessed_mime or 'media'} | {len(raw_bytes):,} bytes]"
+        chars = len(summary)
+        return {
+            "name": name,
+            "path": rel_path,
+            "ext": ext,
+            "kind": media_kind,
+            "mime_type": guessed_mime or f"application/octet-stream",
+            "bytes": len(raw_bytes),
+            "text": summary,
+            "chars": chars,
+            "estimated_tokens": max(1, (chars + 3) // 4) if chars > 0 else 0,
+            "image_base64": None,
+            "data_uri": None,
+            "width": 0,
+            "height": 0,
+            "media_images": media_images,
+        }, None
+
+    text = _decode_text_bytes(raw_bytes)
+    if text is None:
+        return None, "binary_nul_byte"
+    if ext == ".rtf":
+        text = _strip_rtf_to_text(text)
+    chars = len(text)
+    return {
+        "name": name,
+        "path": rel_path,
+        "ext": ext,
+        "kind": "image" if is_svg else "text",
+        "mime_type": guessed_mime or ("image/svg+xml" if is_svg else "text/plain"),
+        "bytes": len(raw_bytes),
+        "text": text,
+        "chars": chars,
+        "estimated_tokens": max(1, (chars + 3) // 4) if chars > 0 else 0,
+        "image_base64": None,
+        "data_uri": None,
+        "width": 0,
+        "height": 0,
+        "media_images": [],
+    }, None
+
+
+def _extract_context_tokens(payload):
+    """Extract a positive integer context window from an upstream /health, /props, or /v1/models JSON object."""
+    if not isinstance(payload, dict):
+        return 0
+    for key in ("max_context_tokens", "context_tokens", "n_ctx"):
+        val = payload.get(key)
+        if type(val) is int and val > 0:
+            return val
+    kv_p = payload.get("kv_pyramid")
+    if isinstance(kv_p, dict):
+        val = kv_p.get("max_context_tokens")
+        if type(val) is int and val > 0:
+            return val
+    dgs = payload.get("default_generation_settings")
+    if isinstance(dgs, dict):
+        val = dgs.get("n_ctx")
+        if type(val) is int and val > 0:
+            return val
+    data = payload.get("data")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        for key in ("max_context_tokens", "context_tokens", "n_ctx"):
+            val = data[0].get(key)
+            if type(val) is int and val > 0:
+                return val
+        helix = data[0].get("helix")
+        if isinstance(helix, dict):
+            val = helix.get("max_context_tokens")
+            if type(val) is int and val > 0:
+                return val
+    return 0
+
+
+def _sanitize_library_path(raw_path, raw_name=""):
+    """Validate and normalize a relative file path for the persistent context library.
+
+    Rejects NUL/control characters, absolute paths, Windows drive letters, and
+    any `..` traversal segment so uploaded metadata can never escape containment.
+    """
+    candidate = raw_path if isinstance(raw_path, str) and raw_path.strip() else raw_name
+    if not isinstance(candidate, str) or not candidate.strip():
+        raise ValueError("Each library file must include a non-empty name or path")
+    raw = candidate.strip()
+    if "\x00" in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("Invalid library file path: control characters are not allowed")
+    if raw.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(raw):
+        raise ValueError("Invalid library file path: absolute paths are not allowed")
+    normalized = raw.replace("\\", "/")
+    raw_parts = [part.strip() for part in normalized.split("/")]
+    parts = []
+    for part in raw_parts:
+        if not part or part == ".":
+            continue
+        if part == ".." or ".." in part.split():
+            raise ValueError("Invalid library file path: path traversal is not allowed")
+        if ":" in part:
+            raise ValueError("Invalid library file path: colons are not allowed")
+        parts.append(part)
+    if not parts:
+        raise ValueError("Invalid library file path")
+    rel_path = "/".join(parts)
+    if len(rel_path) > 240:
+        rel_path = rel_path[-240:].lstrip("/")
+    name = parts[-1][:120]
+    if not name or name in (".", ".."):
+        raise ValueError("Invalid library file name")
+    return rel_path, name
 
 
 def _env_context_tokens():
@@ -40,7 +531,7 @@ def _env_context_tokens():
 
 def _chat_limits():
     # No practical message/character cap: the measured /tokenize budget in
-    # client.py is authoritative and the Spark advertises the full 1M context.
+    # client.py is authoritative and the live server advertises max_context_tokens.
     return 100_000, 100_000_000
 
 
@@ -51,7 +542,8 @@ def _script_json(value):
 LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/register", "/api/user/logout",
                              "/api/chats", "/api/voice/speak", "/api/voice/transcribe", "/api/voice/identity", "/api/comfyui",
                              "/api/omni/generate", "/api/omni/ingest", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
-                             "/api/chat-stop", "/api/autonomy", "/api/team",
+                             "/api/chat-stop", "/api/autonomy", "/api/team", "/api/upload",
+                             "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear",
                              "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
 
 # The page token is printed into the page, so everyone who can open the page
@@ -62,16 +554,17 @@ LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/regi
 # an operator. Handlers that check the role themselves keep doing so.
 OPEN_PATHS = frozenset({"/api/user/me", "/api/user/login", "/api/user/register", "/api/user/logout",
                         "/api/user/magic"})
-MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/metrics", "/api/tools", "/api/learned",
+MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/health", "/api/metrics", "/api/tools", "/api/learned",
                          "/api/adapters", "/api/ui-extensions", "/api/extensions", "/api/projects",
                          "/api/company", "/api/team", "/api/team/feed", "/api/team/transcript",
                          "/api/team/stream", "/api/autonomy", "/api/tool-policy", "/api/research",
                          "/api/memory/stats", "/api/omni/status", "/api/omni/controls",
-                         "/api/voice/identity"})
+                         "/api/voice/identity", "/api/context-library"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
                           "/api/company", "/api/team", "/api/autonomy", "/api/tool-policy", "/api/geometry",
-                          "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest"})
+                          "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest", "/api/upload",
+                          "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
 MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
@@ -89,7 +582,8 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/backup", "/api/restore", "/api/schedule", "/api/game-study",
                "/api/projects", "/api/wallet",
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
-              "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest",
+              "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest", "/api/upload",
+              "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear",
               "/api/settings", "/api/company", "/api/team", "/api/autonomy", "/api/research", "/api/tool-policy"}
 
 
@@ -178,6 +672,9 @@ class ServiceApp:
         self._live_turns = {}
         self._live_turns_lock = threading.Lock()
         self._memory_lock = threading.Lock()
+        self._context_library_lock = threading.Lock()
+        self._upstream_ctx_lock = threading.Lock()
+        self._upstream_ctx_cache = {}
         self._omni_orchestrator = None
         self._omni_lock = threading.Lock()
         self._foreground_token = None
@@ -202,7 +699,10 @@ class ServiceApp:
         host = headers.get("host", "")
         if not self.remote_ok and host not in {f"127.0.0.1:{self.port}", f"localhost:{self.port}"}:
             return self._json(403, {"error": "Invalid local Host"})
-        if headers.get("origin") not in {None, f"http://{host}"}:
+        allowed_origins = {None, f"http://{host}"}
+        if self.remote_ok:
+            allowed_origins.add(f"https://{host}")
+        if headers.get("origin") not in allowed_origins:
             return self._json(403, {"error": "Cross-origin requests are disabled"})
         if headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
             return self._json(403, {"error": "Cross-site requests are disabled"})
@@ -214,11 +714,14 @@ class ServiceApp:
             count, chars = _chat_limits()
             model = getattr(self._inference_client, "model", "")
             feats = self._chat_features()
-            limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_BODY_BYTES,
+            max_ctx = self._resolve_max_context_tokens()
+            limits = {"max_messages": count, "max_chars": chars, "max_body_bytes": MAX_LIBRARY_BODY_BYTES,
                       "default_model": model if isinstance(model, str) else "",
                       "model_routing": self._router is not None,
                       "omni_chat": bool(feats.get("omni_chat")),
-                      "context_tokens": _env_context_tokens(),
+                      "context_tokens": max_ctx,
+                      "max_context_tokens": max_ctx,
+                      "supported_extensions": sorted(SUPPORTED_UPLOAD_EXTS),
                       "features": feats}
             page = UI_PATH.read_text(encoding="utf-8").replace("__CHAT_LIMITS__", _script_json(limits))
             return 200, "text/html; charset=utf-8", page.replace("__TOKEN__", _script_json(self.token)).encode()
@@ -229,7 +732,9 @@ class ServiceApp:
             from . import team_api
             return 200, "text/html; charset=utf-8", team_api.render_team_ui(self.token).encode()
         if method == "GET" and path == "/health":
-            return self._json(200, {"status": "ok", "upstream_status": "not_checked", "native_weights_changed": False})
+            return self._json(200, {"status": "ok", "upstream_status": "not_checked",
+                                    "max_context_tokens": self._resolve_max_context_tokens(),
+                                    "native_weights_changed": False})
         if not hmac.compare_digest(
             headers.get("x-qwen-token", "").encode("utf-8", "surrogatepass"),
             self.token.encode("utf-8"),
@@ -454,22 +959,60 @@ class ServiceApp:
                 return self._json(200, tool_policy.summary(Path(self.workflow.state_dir)))
             except (ImportError, OSError, ValueError, TypeError):
                 return self._json(503, {"error": "Tool policy unavailable."})
+        if method == "GET" and clean_route == "/api/health":
+            live_ctx, upstream_info = self._probe_upstream_health()
+            max_ctx = live_ctx if live_ctx > 0 else self._resolve_max_context_tokens()
+            client = self._inference_client or getattr(self.workflow, "client", None)
+            base_url = getattr(client, "base_url", "")
+            return self._json(200, {
+                "status": "ok",
+                "max_context_tokens": max_ctx,
+                "context_tokens": max_ctx,
+                "upstream": base_url if isinstance(base_url, str) else "",
+                "upstream_status": "ok" if upstream_info else "unreachable",
+                "upstream_health": upstream_info,
+                "native_weights_changed": False,
+            })
+        if method == "GET" and clean_route == "/api/context-library":
+            try:
+                return self._json(200, self._context_library_list(headers))
+            except _LoginRequired:
+                return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
+            except (OSError, ValueError) as exc:
+                return self._json(503, {"error": f"Context library unavailable: {str(exc)[:200]}"})
+        if method == "DELETE" and clean_route.startswith("/api/context-library/"):
+            item_id = unquote(clean_route[len("/api/context-library/"):])
+            try:
+                return self._json(200, self._context_library_delete(headers, item_id))
+            except _LoginRequired:
+                return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)[:300]})
+            except KeyError:
+                return self._json(404, {"error": "Library file not found"})
+            except OSError:
+                return self._json(503, {"error": "Context library could not be updated."})
         if method == "GET" and path == "/api/status":
             try:
                 from .arms import registered_kinds
                 memory = vars(self.workflow).get("_memory") or vars(self.workflow).get("memory")
+                max_ctx = self._resolve_max_context_tokens()
+                lib_summary = self._context_library_summary(self._identity(headers))
                 return self._json(200, {"learning": self.workflow.learner.snapshot(),
                                        "memory": memory.stats() if memory is not None else None,
                                        "model": self.workflow.client.model,
                                        "upstream": self.workflow.client.base_url,
                                        "upstream_status": "not_checked",
+                                       "max_context_tokens": max_ctx,
+                                       "context_tokens": max_ctx,
+                                       "context_library": lib_summary,
                                        "capabilities": list(registered_kinds()),
                                        "service": {"streaming": True, "vision": True,
                                                    "voice": True, "mcp": True,
                                                    "omni_chat": self._omni_chat_enabled(self._state_path()),
                                                    "omni_gateway_configured": bool(self._omni_gateway_url(self._state_path())),
                                                    "live_ab": bool(os.environ.get("HELIX_AB_EXPERIMENT")),
-                                                   "max_context_tokens": _env_context_tokens(),
+                                                   "max_context_tokens": max_ctx,
                                                    "rate_limit_per_min": int(os.environ.get("HELIX_RATE_LIMIT_PER_MIN", "60"))},
                                         "activity": self._activity_snapshot(),
                                        "native_weights_changed": False})
@@ -484,7 +1027,7 @@ class ServiceApp:
             return self._json(404, {"error": "Unknown endpoint"})
         if headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
             return self._json(415, {"error": "Use application/json"})
-        body_limit = MAX_INGEST_BODY_BYTES if path == "/api/omni/ingest" else MAX_BODY_BYTES
+        body_limit = _body_limit_for_path(path)
         if len(body) > body_limit:
             return self._json(413, {"error": "Request body too large"})
         # Research controls have their own lock and must work while a chat
@@ -564,9 +1107,9 @@ class ServiceApp:
                    "/api/job-stream": {"job", "learn", "explore", "meta"},
                    "/api/solve": {"prompt", "learn", "explore", "meta", "cache_prompt"},
                    "/api/auto": {"prompt", "learn", "explore", "use_memory", "meta", "cache_prompt"},
-                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "media", "use_research",
+                   "/api/chat": {"messages", "model", "chat_id", "temperature", "images", "media", "attachments", "use_research",
                                  "omni_controls", "spark_profile", "web_search"},
-                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "media", "use_research",
+                   "/api/chat-stream": {"messages", "model", "chat_id", "temperature", "images", "media", "attachments", "use_research",
                                         "thinking", "tools", "web_search", "omni_controls", "spark_profile"},
                    "/api/chat-stop": {"stream"},
                    "/api/omni/chat": {"prompt", "messages", "attachments", "media", "model", "chat_id", "temperature",
@@ -576,6 +1119,12 @@ class ServiceApp:
                                       "omni_controls"},
                    "/api/omni/generate": {"prompt", "modalities", "omni_controls", "context_tokens_used"},
                    "/api/omni/ingest": {"filename", "mime_type", "data_base64", "kind", "max_frames", "transcribe"},
+                   "/api/upload": {"files", "name", "path", "content", "content_base64", "mime_type"},
+                   "/api/context-library/upload": {"files", "name", "path", "content", "content_base64", "mime_type",
+                                                   "section_id", "section_name", "included"},
+                   "/api/context-library/manage": {"op", "selection", "section_id", "name", "book_id", "book_ids",
+                                                   "included", "target_section_id"},
+                   "/api/context-library/clear": {"section_id"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -820,6 +1369,14 @@ class ServiceApp:
             return self._omni_generate_request(payload, headers, remote)
         if path == "/api/omni/ingest":
             return self._omni_ingest_request(payload, headers, remote)
+        if path == "/api/upload":
+            return self._upload_files_request(headers, payload)
+        if path == "/api/context-library/upload":
+            return self._context_library_upload(headers, payload)
+        if path == "/api/context-library/manage":
+            return self._context_library_manage(headers, payload)
+        if path == "/api/context-library/clear":
+            return self._context_library_clear(headers, payload)
         return self._chat_request(path, payload, headers, remote)
 
     @staticmethod
@@ -849,6 +1406,8 @@ class ServiceApp:
                 return None  # the handler still asks for a session where it always did
             return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
         if identity.get("role") == "operator":
+            return None
+        if method == "DELETE" and path.startswith("/api/context-library/"):
             return None
         if path in (MEMBER_GETS if method == "GET" else MEMBER_POSTS):
             return None
@@ -895,6 +1454,157 @@ class ServiceApp:
             raise ValueError(f"Unknown spark_profile: {prof}")
         return prof
 
+    @staticmethod
+    def _build_unlimited_image_parts(images, prompt):
+        """Validate an unlimited list of base64/data-URI images into OpenAI-style multimodal parts (zero artificial 4-image cap)."""
+        if not isinstance(images, list) or not images:
+            raise ValueError("images must be a non-empty list of base64 strings")
+        parts = [{"type": "text", "text": prompt}]
+        for idx_num, encoded in enumerate(images):
+            if not isinstance(encoded, str) or not encoded.strip():
+                raise ValueError(f"images[{idx_num}] must be a non-empty base64 string")
+            b64_clean = encoded.strip()
+            if b64_clean.startswith("data:") and "," in b64_clean:
+                b64_clean = b64_clean.split(",", 1)[1]
+            try:
+                raw = base64.b64decode(b64_clean, validate=True)
+            except (ValueError, TypeError):
+                raise ValueError(f"Invalid base64 in images[{idx_num}]") from None
+            info = _inspect_raster_image(raw, f"image_{idx_num}", "")
+            parts.append({"type": "image_url", "image_url": {"url": info["data_uri"], "detail": "auto"}})
+        return parts
+
+    @staticmethod
+    def _build_unlimited_media_items(media_items):
+        """Validate an unlimited list of ingested media items for chat (zero artificial 4-item cap)."""
+        if not isinstance(media_items, list) or not media_items:
+            raise ValueError("media must be a non-empty list of ingested media items")
+        from .omni_media_ingest import build_media_summary
+        summaries = []
+        image_parts = []
+        for idx_num, item in enumerate(media_items):
+            if not isinstance(item, dict):
+                raise ValueError(f"media[{idx_num}] must be a JSON object")
+            summary = str(item.get("summary") or item.get("prompt_context") or "").strip()
+            if not summary:
+                summary = build_media_summary(item)
+            summaries.append(summary[:8000])
+            raw_frames = []
+            if isinstance(item.get("keyframes_base64"), list):
+                raw_frames = [str(x) for x in item["keyframes_base64"] if isinstance(x, str)]
+            elif isinstance(item.get("chat_images"), list):
+                raw_frames = [str(x) for x in item["chat_images"] if isinstance(x, str)]
+            elif isinstance(item.get("video"), dict) and isinstance(item["video"].get("keyframes"), list):
+                for kf in item["video"]["keyframes"]:
+                    if isinstance(kf, dict) and isinstance(kf.get("data_uri") or kf.get("base64"), str):
+                        raw_frames.append(str(kf.get("data_uri") or kf.get("base64")))
+            for enc in raw_frames:
+                b64_part = enc.split(",", 1)[1] if enc.startswith("data:") and "," in enc else enc
+                try:
+                    img_bytes = base64.b64decode(b64_part.strip(), validate=True)
+                    info = _inspect_raster_image(img_bytes, f"keyframe_{idx_num}", "")
+                    image_parts.append({"type": "image_url", "image_url": {"url": info["data_uri"], "detail": "auto"}})
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"Invalid video keyframe attachment: {exc}") from None
+        return "\n\n".join(summaries), image_parts
+
+    @staticmethod
+    def _decode_chat_attachments(raw_attachments):
+        """Decode an unlimited list of chat attachments (any supported format) into text blocks and image parts."""
+        if not isinstance(raw_attachments, list):
+            raise ValueError("attachments must be a list of file objects")
+        text_blocks = []
+        image_parts = []
+        names = []
+        for idx_num, item in enumerate(raw_attachments):
+            if not isinstance(item, dict):
+                raise ValueError(f"attachments[{idx_num}] must be a JSON object")
+            allowed_keys = {"name", "path", "content", "content_base64", "mime_type", "text", "kind"}
+            if set(item) - allowed_keys:
+                raise ValueError("Unexpected fields in chat attachment entry")
+            rel_path, name = _sanitize_library_path(item.get("path"), item.get("name"))
+            content_val = item.get("content")
+            if content_val is None and isinstance(item.get("text"), str):
+                content_val = item.get("text")
+            decoded, skip_reason = _decode_uploaded_file(
+                name,
+                rel_path,
+                content=content_val,
+                content_base64=item.get("content_base64"),
+                mime_type=item.get("mime_type"),
+                allow_media_ingest=True,
+            )
+            if decoded is None:
+                raise ValueError(f"Could not decode attachment {name}: {skip_reason}")
+            names.append(name)
+            if decoded["kind"] == "image" and decoded.get("data_uri"):
+                text_blocks.append(f"[Image: {name}]")
+                image_parts.append({"type": "image_url", "image_url": {"url": decoded["data_uri"], "detail": "auto"}})
+            elif decoded["kind"] in {"audio", "video", "model_3d"}:
+                tag = "3D" if decoded["kind"] == "model_3d" else decoded["kind"].capitalize()
+                text_blocks.append(f"[{tag}: {name}]\n{decoded['text']}")
+                for uri in decoded.get("media_images") or []:
+                    image_parts.append({"type": "image_url", "image_url": {"url": uri, "detail": "auto"}})
+            else:
+                text_blocks.append(f"[Attachment: {name}]\n{decoded['text']}")
+        return text_blocks, image_parts, names
+
+    def _upload_files_request(self, headers, payload):
+        """POST /api/upload — decode unlimited multi-format files cleanly for chat attachments or inspection."""
+        identity = self._require_identity(headers)
+        if "files" in payload:
+            raw_files = payload["files"]
+            if not isinstance(raw_files, list) or not raw_files:
+                raise ValueError("files must be a non-empty list of file objects")
+        else:
+            raw_files = [payload]
+        decoded_list = []
+        skipped = []
+        for idx_num, item in enumerate(raw_files):
+            if not isinstance(item, dict):
+                raise ValueError(f"files[{idx_num}] must be a JSON object")
+            allowed_item_keys = {"name", "path", "content", "content_base64", "mime_type"}
+            if set(item) - allowed_item_keys:
+                raise ValueError("Unexpected fields in upload file entry")
+            rel_path, name = _sanitize_library_path(item.get("path"), item.get("name"))
+            decoded, skip_reason = _decode_uploaded_file(
+                name,
+                rel_path,
+                content=item.get("content"),
+                content_base64=item.get("content_base64"),
+                mime_type=item.get("mime_type"),
+                allow_media_ingest=True,
+            )
+            if decoded is None:
+                skipped.append({"path": rel_path, "name": name, "reason": skip_reason or "unsupported"})
+                continue
+            out_rec = {
+                "name": decoded["name"],
+                "path": decoded["path"],
+                "ext": decoded["ext"],
+                "kind": decoded["kind"],
+                "mime_type": decoded["mime_type"],
+                "bytes": decoded["bytes"],
+                "chars": decoded["chars"],
+                "estimated_tokens": decoded["estimated_tokens"],
+                "text": decoded["text"],
+            }
+            if decoded.get("image_base64"):
+                out_rec["image_base64"] = decoded["image_base64"]
+                out_rec["width"] = decoded["width"]
+                out_rec["height"] = decoded["height"]
+            if decoded.get("media_images"):
+                out_rec["media_images"] = decoded["media_images"]
+            decoded_list.append(out_rec)
+        return {
+            "ok": True,
+            "user": identity["name"],
+            "count": len(decoded_list),
+            "files": decoded_list,
+            "skipped": skipped,
+            "supported_extensions": sorted(SUPPORTED_UPLOAD_EXTS),
+        }
+
     def _chat_request(self, path, payload, headers, remote):
         identity = self._require_identity(headers)
         messages = self._validate_messages(payload["messages"])
@@ -918,24 +1628,31 @@ class ServiceApp:
         submitted = latest["content"] if latest["role"] == "user" else ""
         self._enforce_chat_rate(identity, remote)
         has_media = "media" in payload and payload["media"] is not None
-        if "images" in payload or has_media:
+        has_attachments = "attachments" in payload and payload["attachments"] is not None and len(payload["attachments"]) > 0
+        if "images" in payload or has_media or has_attachments:
             if latest["role"] != "user":
-                raise ValueError("Media and image attachments require a final user message")
-            media_summary = ""
-            media_image_parts = []
+                raise ValueError("File, media, and image attachments require a final user message")
+            extra_text_chunks = []
+            extra_image_parts = []
+            if has_attachments:
+                att_blocks, att_images, _att_names = self._decode_chat_attachments(payload["attachments"])
+                extra_text_chunks.extend(att_blocks)
+                extra_image_parts.extend(att_images)
             if has_media:
-                from .omni_media_ingest import validate_chat_media_items
-                media_summary, media_image_parts = validate_chat_media_items(payload["media"])
-            combined_text = (submitted + "\n\n" + media_summary) if (submitted and media_summary) else (media_summary or submitted)
+                media_summary, media_image_parts = self._build_unlimited_media_items(payload["media"])
+                if media_summary:
+                    extra_text_chunks.append(media_summary)
+                extra_image_parts.extend(media_image_parts)
+            combined_parts_text = "\n\n".join(extra_text_chunks)
+            combined_text = (submitted + "\n\n" + combined_parts_text) if (submitted and combined_parts_text) else (combined_parts_text or submitted)
+            submitted = combined_text
             parts = []
             if "images" in payload:
-                from .vision import chat_image_parts
-                parts = chat_image_parts(payload["images"], combined_text)
-            if media_image_parts:
+                parts = self._build_unlimited_image_parts(payload["images"], combined_text)
+            if extra_image_parts:
                 if not parts:
                     parts = [{"type": "text", "text": combined_text}]
-                max_extra = max(0, 8 - max(0, len(parts) - 1))
-                parts.extend(media_image_parts[:max_extra])
+                parts.extend(extra_image_parts)
             if parts:
                 messages = [*messages[:-1], {"role": "user", "content": parts}]
             else:
@@ -957,7 +1674,7 @@ class ServiceApp:
         state_dir = self._state_path()
         # Feature flag: when `omni_chat` (HELIX_OMNI_CHAT) is enabled, route UI/gateway chat turns
         # through the dedicated Omni inference service (/api/omni/chat)!
-        if self._omni_chat_enabled(state_dir) and "images" not in payload and not has_media:
+        if self._omni_chat_enabled(state_dir) and "images" not in payload and not has_media and not has_attachments:
             omni_payload = {
                 "messages": messages,
                 "chat_id": chat_id,
@@ -1052,6 +1769,7 @@ class ServiceApp:
                 "serving_profile": spark_profile or "spark_balanced_1m",
                 "omni_controls": parsed_oc.to_dict(),
             }
+        messages = self._inject_context_library(identity, messages)
         try:
             response = client.chat(messages, max_tokens=max_toks_req, **options)
         except TypeError:
@@ -1161,6 +1879,9 @@ class ServiceApp:
                 "chat_id": result.get("chat_id"),
             }))
             return
+        reasoning_text = str(result.get("reasoning_content") or result.get("reasoning") or "")
+        if reasoning_text:
+            yield format_sse(event="reasoning", data=json.dumps({"text": reasoning_text}))
         reply = str(result.get("content") or "")
         if reply:
             yield format_sse(event="delta", data=reply)
@@ -1223,11 +1944,31 @@ class ServiceApp:
         if isinstance(payload.get("prompt"), str) and payload["prompt"].strip():
             prompt_text = payload["prompt"].strip()
         media_image_parts = []
+        raw_atts_all = payload.get("attachments") or []
+        if raw_atts_all is not None and not isinstance(raw_atts_all, list):
+            raise ValueError("attachments must be a list")
+        inline_atts = [
+            a for a in (raw_atts_all or [])
+            if isinstance(a, dict) and ("content" in a or "content_base64" in a or "text" in a) and "uri" not in a
+        ]
+        uri_atts = [
+            a for a in (raw_atts_all or [])
+            if isinstance(a, dict) and a not in inline_atts
+        ]
+        if inline_atts:
+            att_blocks, att_imgs, _att_names = self._decode_chat_attachments(inline_atts)
+            if att_blocks:
+                att_joined = "\n\n".join(att_blocks)
+                prompt_text = (prompt_text + "\n\n" + att_joined) if prompt_text else att_joined
+            media_image_parts.extend(att_imgs)
+        if "images" in payload and payload["images"] is not None:
+            img_parts = self._build_unlimited_image_parts(payload["images"], "")
+            media_image_parts.extend(img_parts[1:])
         if "media" in payload and payload["media"] is not None:
-            from .omni_media_ingest import validate_chat_media_items
-            media_summary, media_image_parts = validate_chat_media_items(payload["media"])
+            media_summary, m_imgs = self._build_unlimited_media_items(payload["media"])
             if media_summary:
                 prompt_text = (prompt_text + "\n\n" + media_summary) if prompt_text else media_summary
+            media_image_parts.extend(m_imgs)
         if not prompt_text:
             raise ValueError("prompt or user message is required")
 
@@ -1254,7 +1995,11 @@ class ServiceApp:
                 "prefer_local_omni": bool(payload.get("prefer_local_omni", False)),
             }
             if validated_msgs is not None:
-                fwd["messages"] = validated_msgs
+                fwd["messages"] = self._inject_context_library(identity, validated_msgs)
+            else:
+                lib_injected = self._inject_context_library(identity, [{"role": "user", "content": prompt_text}])
+                if len(lib_injected) > 1:
+                    fwd["messages"] = lib_injected
             if user_temp is not None:
                 fwd["temperature"] = user_temp
             if raw_oc is not None:
@@ -1288,9 +2033,6 @@ class ServiceApp:
             _LLAMA_NATIVE_EXTRA_KEYS,
         )
 
-        raw_atts = payload.get("attachments") or []
-        if not isinstance(raw_atts, list):
-            raise ValueError("attachments must be a list")
         atts = [
             OmniAttachment(
                 kind=str(a.get("kind") or ""),
@@ -1298,7 +2040,7 @@ class ServiceApp:
                 mime_type=a.get("mime_type"),
                 metadata=dict(a.get("metadata") or {}),
             )
-            for a in raw_atts
+            for a in uri_atts
             if isinstance(a, dict)
         ]
 
@@ -1328,6 +2070,7 @@ class ServiceApp:
         base_messages = list(plan["openai_request"]["messages"])
         if validated_msgs is not None and len(validated_msgs) > 1:
             base_messages = [base_messages[0], *validated_msgs[:-1], base_messages[-1]]
+        base_messages = self._inject_context_library(identity, base_messages)
 
         controlled_payload, controls_applied = apply_planner_controls_to_request(
             plan,
@@ -1357,6 +2100,7 @@ class ServiceApp:
 
         tool_trace = []
         reply = ""
+        reasoning_text = ""
         response = {}
         for _round in range(max_rounds):
             chat_kwargs = {
@@ -1383,6 +2127,9 @@ class ServiceApp:
 
             choices = response.get("choices") if isinstance(response, dict) else None
             msg = (choices[0].get("message") or {}) if (isinstance(choices, list) and choices and isinstance(choices[0], dict)) else {}
+            r_chunk = msg.get("reasoning_content") or msg.get("reasoning")
+            if isinstance(r_chunk, str) and r_chunk.strip():
+                reasoning_text = (reasoning_text + "\n\n" + r_chunk.strip()) if reasoning_text else r_chunk.strip()
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
                 reply = str(msg.get("content") or "")
@@ -1414,6 +2161,7 @@ class ServiceApp:
         out = {
             "ok": True,
             "content": reply,
+            **({"reasoning_content": reasoning_text} if reasoning_text else {}),
             "choices": response.get("choices") if isinstance(response, dict) else None,
             "usage": response.get("usage") if isinstance(response, dict) else None,
             "elapsed_seconds": round(elapsed, 3),
@@ -1447,7 +2195,7 @@ class ServiceApp:
         else:
             raise ValueError("modalities must be a list of 1..5 supported media names")
         raw_oc, _parsed_oc = self._validate_omni_controls(payload.get("omni_controls"))
-        ctx_used = self._integer(payload.get("context_tokens_used", 4096), "context_tokens_used", 0, 4_194_304)
+        ctx_used = self._integer(payload.get("context_tokens_used", 4096), "context_tokens_used", 0, 10_000_000_000)
 
         state_dir = self._state_path()
         gw_url = self._omni_gateway_url(state_dir)
@@ -1575,11 +2323,9 @@ class ServiceApp:
                 pass  # Rolling context is best-effort, just like saved history.
 
     def _validate_messages(self, messages):
-        """Shared chat/chat-stream validation. The 32-message / 600k-char
-        caps are the honest defaults; when HELIX_MODEL_MAX_CONTEXT_TOKENS
-        is set (the Spark advertises 1M), the caps widen to 64 messages
-        and tokens*3.5 characters (the chars/4 estimate with margin). The
-        measured /tokenize budget in client.py remains authoritative."""
+        """Shared chat/chat-stream validation. Uses wide message/char limits;
+        the measured /tokenize budget in client.py and live max_context_tokens
+        from the upstream server remain authoritative."""
         if not isinstance(messages, list):
             raise ValueError("Chat needs a list of messages")
         max_messages, max_chars = _chat_limits()
@@ -1668,6 +2414,9 @@ class ServiceApp:
             "omni_generate": True,
             "media_ingest": True,
             "media_ingest_max_bytes": 16 * 1024 * 1024,
+            "context_library": True,
+            "library_sections": True,
+            "unlimited_uploads": True,
             "omni_gateway_configured": omni_gw,
         }
 
@@ -1767,7 +2516,7 @@ class ServiceApp:
             plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
                         state_dir=state_dir,
                         rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 12),
-                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 4_194_304) or None,
+                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 10_000_000_000) or None,
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))
@@ -1845,6 +2594,7 @@ class ServiceApp:
                 }
         except Exception:  # noqa: BLE001 - tools are an extra; chat itself must keep working
             pass
+        plan["messages"] = self._inject_context_library(identity, plan["messages"])
         return plan
 
     def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted, plan=None,
@@ -2045,6 +2795,7 @@ class ServiceApp:
 
         stream_id = secrets.token_hex(8)
         reply_parts = []
+        reasoning_parts = []
         steps = []
         usage = None
         finish = None
@@ -2058,6 +2809,7 @@ class ServiceApp:
         thinking_seconds = generation_seconds = 0.0
         timings = None
         slot_tokens = None
+        resolved_max_ctx = self._resolve_max_context_tokens()
         budget_sent = False
         spoke = False
         complete = stopped = False
@@ -2176,8 +2928,9 @@ class ServiceApp:
                             slot_tokens = budget["slot_tokens"]
                         if not budget_sent:
                             budget_sent = True
+                            effective_ctx = slot_tokens or resolved_max_ctx or None
                             yield format_sse(event="budget", data=json.dumps(
-                                dict(budget, context_tokens=slot_tokens)))
+                                dict(budget, context_tokens=effective_ctx, max_context_tokens=effective_ctx)))
                     reasoning = event.get("reasoning")
                     delta = event.get("delta") or ""
                     if event.get("stream_used") is not None or reasoning or delta:
@@ -2196,6 +2949,8 @@ class ServiceApp:
                         thinking_last = now
                         phase = "thinking"
                         reasoning_chars += len(reasoning)
+                        if reasoning_chars <= 4096:
+                            reasoning_parts.append(reasoning)
                         yield format_sse(event="reasoning", data=json.dumps({"text": reasoning}))
                     elif event.get("tool_call_delta"):
                         close_thinking(now)  # the model has moved on to writing a tool call
@@ -2269,6 +3024,16 @@ class ServiceApp:
                     meta["tools"] = steps[:24]
                 if thinking_seconds >= 0.05:
                     meta["thought_seconds"] = round(thinking_seconds, 1)
+                if reasoning_parts:
+                    raw_reason = "".join(reasoning_parts).strip()
+                    if raw_reason:
+                        base_len = len(json.dumps(meta))
+                        room = 1800 - base_len
+                        if room >= 64:
+                            trimmed = raw_reason[:room]
+                            cand = dict(meta, reasoning_content=trimmed)
+                            if len(json.dumps(cand)) <= 1900:
+                                meta = cand
                 chat_id = self._persist_chat(identity, chat_id, "assistant", reply_text, meta=meta or None,
                                              create=not chat_saved)
         rate = None
@@ -2279,6 +3044,7 @@ class ServiceApp:
             # them, tool calls included; a round with no measured time is
             # left out of both.
             rate = (rated_tokens if rated_tokens > 1 else tokens) / generation_seconds
+        effective_ctx = slot_tokens or resolved_max_ctx or None
         stats = {
             "tokens": tokens, "chars": total_chars,
             "elapsed_seconds": round(elapsed, 3),
@@ -2289,7 +3055,8 @@ class ServiceApp:
             "thinking_seconds": round(thinking_seconds, 2),
             "generation_seconds": round(generation_seconds, 3),
             "first_token_seconds": round(first_token - started, 3) if first_token is not None else None,
-            "prompt_tokens": prompt_tokens or None, "context_tokens": slot_tokens,
+            "prompt_tokens": prompt_tokens or None, "context_tokens": effective_ctx,
+            "max_context_tokens": effective_ctx,
             "tool_calls": len(steps), "tool_errors": sum(1 for step in steps if not step["ok"])}
         if stopped:
             stats["stopped"] = True
@@ -2930,8 +3697,9 @@ class ServiceApp:
         """The workflow state dir, or None for test doubles without a real
         filesystem path (Path(Mock) must not become a chat failure)."""
         try:
-            return Path(self.workflow.state_dir)
-        except (TypeError, ValueError):
+            raw = getattr(self.workflow, "state_dir", None)
+            return Path(raw) if raw is not None else None
+        except (AttributeError, TypeError, ValueError):
             return None
 
     def _get_research(self):
@@ -3107,6 +3875,669 @@ class ServiceApp:
                 except (OSError, ValueError, TypeError):
                     return base
         return base
+
+    def _probe_upstream_health(self):
+        """Query the live upstream server (/health, /props, /v1/models) for max_context_tokens.
+
+        Uses a short TTL cache and a direct ProxyHandler({}) opener so it never calls
+        workflow.client.request() and never stalls on unreachable mock ports.
+        """
+        client = self._inference_client or getattr(self.workflow, "client", None)
+        if client is not None:
+            direct = getattr(client, "max_context_tokens", None)
+            if type(direct) is int and direct > 0:
+                return direct, {"max_context_tokens": direct, "source": "client"}
+        base_url = getattr(client, "base_url", None) if client is not None else None
+        if not isinstance(base_url, str) or not base_url.startswith(("http://", "https://")):
+            return 0, None
+        clean_base = base_url.rstrip("/")
+        parsed = urlsplit(clean_base)
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port == self.port:
+            return 0, None
+        now = time.monotonic()
+        with self._upstream_ctx_lock:
+            cached = self._upstream_ctx_cache.get(clean_base)
+            if cached is not None:
+                ts, tokens, info = cached
+                ttl = 5.0 if tokens > 0 else 2.0
+                if now - ts < ttl:
+                    return tokens, info
+        from urllib.request import ProxyHandler, Request, build_opener
+        opener = build_opener(ProxyHandler({}))
+        tokens = 0
+        summary = None
+        for probe_path in ("/health", "/props", "/v1/models"):
+            try:
+                req = Request(clean_base + probe_path, headers={"Accept": "application/json"}, method="GET")
+                with opener.open(req, timeout=0.35) as resp:
+                    raw = resp.read(65536)
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    continue
+                found = _extract_context_tokens(data)
+                if probe_path == "/health":
+                    summary = {
+                        k: data[k]
+                        for k in ("status", "model_id", "kv_mode", "kv_tier", "kv_engine", "max_context_tokens")
+                        if k in data
+                    }
+                if found > 0:
+                    tokens = found
+                    if summary is None:
+                        summary = {"status": "ok", "max_context_tokens": found}
+                    elif "max_context_tokens" not in summary:
+                        summary["max_context_tokens"] = found
+                    break
+            except Exception:  # noqa: BLE001
+                if probe_path == "/health":
+                    break  # unreachable upstream: skip follow-up probes
+                continue
+        with self._upstream_ctx_lock:
+            self._upstream_ctx_cache[clean_base] = (now, tokens, summary)
+        return tokens, summary
+
+    def _resolve_max_context_tokens(self):
+        """Return the live authoritative context window (upstream /health -> env -> settings -> 0)."""
+        live_tokens, _ = self._probe_upstream_health()
+        if live_tokens > 0:
+            return live_tokens
+        env_tokens = _env_context_tokens()
+        if env_tokens > 0:
+            return env_tokens
+        state_dir = self._state_path()
+        if state_dir is not None and state_dir.is_dir():
+            try:
+                from .settings import get as setting_get
+                val = setting_get("model_max_context_tokens", state_dir)
+                if type(val) is int and val > 0:
+                    return val
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
+
+    def _context_library_dir(self, identity):
+        base = self._chat_state_dir(identity)
+        if base is None:
+            return None
+        return Path(base) / "context_library"
+
+    @staticmethod
+    def _default_section(created_at=0.0):
+        return {"id": "default", "name": "General", "created_at": float(created_at or 0.0)}
+
+    @classmethod
+    def _read_library_index(cls, lib_dir):
+        index_path = lib_dir / "index.json"
+        if not index_path.is_file():
+            return {
+                "version": 2,
+                "updated_at": 0.0,
+                "active_selection": "all",
+                "sections": [cls._default_section(0.0)],
+                "files": [],
+            }
+        try:
+            raw = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {
+                "version": 2,
+                "updated_at": 0.0,
+                "active_selection": "all",
+                "sections": [cls._default_section(0.0)],
+                "files": [],
+            }
+        updated_at = float(raw.get("updated_at") or 0.0) if isinstance(raw, dict) else 0.0
+        raw_sections = raw.get("sections") if isinstance(raw, dict) and isinstance(raw.get("sections"), list) else []
+        sections = []
+        seen_sec_ids = set()
+        for sec in raw_sections:
+            if not isinstance(sec, dict):
+                continue
+            sid = sec.get("id")
+            if not isinstance(sid, str) or not _SECTION_ID_RE.fullmatch(sid) or sid in seen_sec_ids:
+                continue
+            sname = str(sec.get("name") or "").strip()[:80]
+            if not sname:
+                sname = "General" if sid == "default" else f"Section {sid[:6]}"
+            seen_sec_ids.add(sid)
+            sections.append({
+                "id": sid,
+                "name": sname,
+                "created_at": float(sec.get("created_at") or updated_at or 0.0),
+            })
+        if not sections:
+            sections.append(cls._default_section(updated_at))
+            seen_sec_ids.add("default")
+        fallback_sec_id = "default" if "default" in seen_sec_ids else sections[0]["id"]
+
+        files = raw.get("files") if isinstance(raw, dict) and isinstance(raw.get("files"), list) else []
+        cleaned = []
+        for item in files:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not _LIB_ID_RE.fullmatch(item_id):
+                continue
+            sec_id = item.get("section_id")
+            if not isinstance(sec_id, str) or sec_id not in seen_sec_ids:
+                sec_id = fallback_sec_id
+            inc = item.get("included")
+            included = bool(inc) if type(inc) is bool else True
+            cleaned.append({
+                "id": item_id,
+                "section_id": sec_id,
+                "name": str(item.get("name") or "")[:120],
+                "path": str(item.get("path") or item.get("name") or "")[:240],
+                "mime_type": str(item.get("mime_type") or "text/plain")[:120],
+                "kind": str(item.get("kind") or "text")[:24],
+                "included": included,
+                "bytes": max(0, int(item.get("bytes") or 0)),
+                "chars": max(0, int(item.get("chars") or 0)),
+                "estimated_tokens": max(0, int(item.get("estimated_tokens") or 0)),
+                "uploaded_at": float(item.get("uploaded_at") or 0.0),
+            })
+        raw_sel = raw.get("active_selection") if isinstance(raw, dict) else None
+        if raw_sel in ("none", "all") or (isinstance(raw_sel, str) and raw_sel in seen_sec_ids):
+            active_selection = raw_sel
+        else:
+            active_selection = "all"
+        return {
+            "version": 2,
+            "updated_at": updated_at,
+            "active_selection": active_selection,
+            "sections": sections,
+            "files": cleaned,
+        }
+
+    @staticmethod
+    def _active_library_files(index):
+        selection = index.get("active_selection", "all")
+        if selection == "none":
+            return []
+        files = index.get("files") or []
+        if selection == "all":
+            return [f for f in files if f.get("included", True)]
+        return [f for f in files if f.get("section_id") == selection and f.get("included", True)]
+
+    @staticmethod
+    def _write_library_index(lib_dir, index):
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        index_path = lib_dir / "index.json"
+        tmp_path = lib_dir / f"index.json.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, index_path)
+
+    def _context_library_summary(self, identity):
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None or not (lib_dir / "index.json").is_file():
+            return {
+                "file_count": 0,
+                "active_file_count": 0,
+                "section_count": 1,
+                "active_selection": "all",
+                "total_bytes": 0,
+                "total_chars": 0,
+                "estimated_tokens": 0,
+                "total_estimated_tokens": 0,
+            }
+        with self._context_library_lock:
+            idx = self._read_library_index(lib_dir)
+        files = idx["files"]
+        active_files = self._active_library_files(idx)
+        return {
+            "file_count": len(files),
+            "active_file_count": len(active_files),
+            "section_count": len(idx["sections"]),
+            "active_selection": idx["active_selection"],
+            "total_bytes": sum(f["bytes"] for f in files),
+            "total_chars": sum(f["chars"] for f in files),
+            "active_bytes": sum(f["bytes"] for f in active_files),
+            "active_chars": sum(f["chars"] for f in active_files),
+            "estimated_tokens": sum(f["estimated_tokens"] for f in active_files),
+            "total_estimated_tokens": sum(f["estimated_tokens"] for f in files),
+        }
+
+    def _context_library_payload(self, identity, extra=None):
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None:
+            idx = {
+                "version": 2,
+                "updated_at": 0.0,
+                "active_selection": "all",
+                "sections": [self._default_section(0.0)],
+                "files": [],
+            }
+        else:
+            with self._context_library_lock:
+                idx = self._read_library_index(lib_dir)
+        sec_names = {s["id"]: s["name"] for s in idx["sections"]}
+        files = sorted(idx["files"], key=lambda f: (f["path"], f["id"]))
+        enriched_files = [{**f, "section_name": sec_names.get(f["section_id"], "General")} for f in files]
+        active_files = self._active_library_files(idx)
+        active_sel = idx["active_selection"]
+
+        sections_out = []
+        for sec in idx["sections"]:
+            sid = sec["id"]
+            books = [f for f in enriched_files if f["section_id"] == sid]
+            inc_books = [b for b in books if b.get("included", True)]
+            is_selected = (active_sel == "all") or (active_sel == sid)
+            sections_out.append({
+                "id": sid,
+                "name": sec["name"],
+                "created_at": sec["created_at"],
+                "book_count": len(books),
+                "included_count": len(inc_books),
+                "total_bytes": sum(b["bytes"] for b in books),
+                "estimated_tokens": sum(b["estimated_tokens"] for b in inc_books),
+                "total_estimated_tokens": sum(b["estimated_tokens"] for b in books),
+                "active_tokens": sum(b["estimated_tokens"] for b in inc_books) if is_selected else 0,
+                "books": books,
+            })
+
+        active_tokens = sum(f["estimated_tokens"] for f in active_files)
+        total_tokens = sum(f["estimated_tokens"] for f in files)
+        out = {
+            "version": 2,
+            "active_selection": active_sel,
+            "sections": sections_out,
+            "files": enriched_files,
+            "file_count": len(files),
+            "active_file_count": len(active_files),
+            "total_bytes": sum(f["bytes"] for f in files),
+            "total_chars": sum(f["chars"] for f in files),
+            "active_bytes": sum(f["bytes"] for f in active_files),
+            "active_chars": sum(f["chars"] for f in active_files),
+            "estimated_tokens": active_tokens,
+            "active_estimated_tokens": active_tokens,
+            "total_estimated_tokens": total_tokens,
+            "max_context_tokens": self._resolve_max_context_tokens(),
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    def _context_library_list(self, headers):
+        identity = self._require_identity(headers)
+        return self._context_library_payload(identity)
+
+    def _context_library_upload(self, headers, payload):
+        identity = self._require_identity(headers)
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None:
+            raise ValueError("Context library requires a writable state directory")
+        req_section_id = payload.get("section_id")
+        req_section_name = payload.get("section_name")
+        default_included = payload.get("included")
+        if default_included is not None and type(default_included) is not bool:
+            raise ValueError("included must be true or false")
+        if req_section_id is not None and (not isinstance(req_section_id, str) or not _SECTION_ID_RE.fullmatch(req_section_id)):
+            raise ValueError("Invalid section_id")
+        if req_section_name is not None:
+            req_section_name = _sanitize_section_name(req_section_name)
+
+        if "files" in payload:
+            raw_files = payload["files"]
+            if not isinstance(raw_files, list) or not raw_files:
+                raise ValueError("files must be a non-empty list of file objects")
+        else:
+            raw_files = [{k: v for k, v in payload.items() if k in {"name", "path", "content", "content_base64", "mime_type", "included"}}]
+
+        parsed_items = []
+        skipped = []
+        for idx_num, item in enumerate(raw_files):
+            if not isinstance(item, dict):
+                raise ValueError(f"files[{idx_num}] must be a JSON object")
+            allowed_item_keys = {"name", "path", "content", "content_base64", "mime_type", "included", "section_id"}
+            if set(item) - allowed_item_keys:
+                raise ValueError("Unexpected fields in library file entry")
+            item_inc = item.get("included")
+            if item_inc is not None and type(item_inc) is not bool:
+                raise ValueError(f"files[{idx_num}].included must be true or false")
+            item_sec = item.get("section_id")
+            if item_sec is not None and (not isinstance(item_sec, str) or not _SECTION_ID_RE.fullmatch(item_sec)):
+                raise ValueError(f"files[{idx_num}].section_id is invalid")
+            rel_path, name = _sanitize_library_path(item.get("path"), item.get("name"))
+            decoded, skip_reason = _decode_uploaded_file(
+                name,
+                rel_path,
+                content=item.get("content"),
+                content_base64=item.get("content_base64"),
+                mime_type=item.get("mime_type"),
+                allow_media_ingest=True,
+            )
+            if decoded is None:
+                skipped.append({"path": rel_path, "reason": skip_reason or "unsupported"})
+                continue
+            parsed_items.append((decoded, item_sec, item_inc))
+
+        blobs_dir = lib_dir / "blobs"
+        added = []
+        updated = []
+        now = time.time()
+        with self._context_library_lock:
+            blobs_dir.mkdir(parents=True, exist_ok=True)
+            blobs_root = blobs_dir.resolve()
+            index = self._read_library_index(lib_dir)
+            sec_by_id = {s["id"]: s for s in index["sections"]}
+            target_sec_id = None
+            if req_section_id is not None:
+                if req_section_id not in sec_by_id:
+                    raise KeyError(req_section_id)
+                target_sec_id = req_section_id
+            elif req_section_name is not None:
+                match = next((s for s in index["sections"] if s["name"].lower() == req_section_name.lower()), None)
+                if match is not None:
+                    target_sec_id = match["id"]
+                else:
+                    new_sec = {"id": secrets.token_hex(8), "name": req_section_name, "created_at": round(now, 3)}
+                    index["sections"].append(new_sec)
+                    sec_by_id[new_sec["id"]] = new_sec
+                    target_sec_id = new_sec["id"]
+            else:
+                target_sec_id = "default" if "default" in sec_by_id else index["sections"][0]["id"]
+
+            by_key = {(entry["section_id"], entry["path"]): entry for entry in index["files"]}
+            for decoded, item_sec, item_inc in parsed_items:
+                sec_id = item_sec if (item_sec and item_sec in sec_by_id) else target_sec_id
+                rel_path = decoded["path"]
+                name = decoded["name"]
+                text = decoded["text"]
+                existing = by_key.get((sec_id, rel_path))
+                file_id = existing["id"] if existing is not None else secrets.token_hex(8)
+                blob_path = blobs_dir / f"{file_id}.txt"
+                if blob_path.resolve().parent != blobs_root:
+                    raise ValueError("Unsafe blob storage path")
+                tmp_blob = blobs_dir / f"{file_id}.tmp.{os.getpid()}.{threading.get_ident()}"
+                tmp_blob.write_bytes(text.encode("utf-8"))
+                os.replace(tmp_blob, blob_path)
+                inc_val = (
+                    item_inc if item_inc is not None
+                    else (default_included if default_included is not None
+                          else (existing["included"] if existing is not None else True))
+                )
+                record = {
+                    "id": file_id,
+                    "section_id": sec_id,
+                    "name": name,
+                    "path": rel_path,
+                    "mime_type": decoded["mime_type"],
+                    "kind": decoded["kind"],
+                    "included": bool(inc_val),
+                    "bytes": decoded["bytes"],
+                    "chars": decoded["chars"],
+                    "estimated_tokens": decoded["estimated_tokens"],
+                    "uploaded_at": round(now, 3),
+                }
+                if existing is not None:
+                    by_key[(sec_id, rel_path)] = record
+                    updated.append(record)
+                else:
+                    by_key[(sec_id, rel_path)] = record
+                    added.append(record)
+            index["files"] = sorted(by_key.values(), key=lambda f: (f["path"], f["id"]))
+            index["updated_at"] = round(now, 3)
+            self._write_library_index(lib_dir, index)
+        return self._context_library_payload(identity, {
+            "added": added,
+            "updated": updated,
+            "skipped": skipped,
+            "section_id": target_sec_id,
+        })
+
+    def _context_library_manage(self, headers, payload):
+        """POST /api/context-library/manage — manage Sections, active selection, and per-Book inclusion."""
+        identity = self._require_identity(headers)
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None:
+            raise ValueError("Context library requires a writable state directory")
+        op = payload.get("op")
+        if type(op) is not str or op not in {
+            "select", "create_section", "rename_section", "delete_section",
+            "toggle_book", "set_section_books", "move_book", "delete_book",
+        }:
+            raise ValueError("Unsupported context library op")
+        now = round(time.time(), 3)
+        extra = {"op": op}
+        blobs_dir = lib_dir / "blobs"
+        with self._context_library_lock:
+            index = self._read_library_index(lib_dir)
+            sec_by_id = {s["id"]: s for s in index["sections"]}
+
+            if op == "select":
+                sel = payload.get("selection")
+                if type(sel) is not str or (sel not in ("none", "all") and sel not in sec_by_id):
+                    raise ValueError("selection must be 'none', 'all', or an existing section_id")
+                index["active_selection"] = sel
+
+            elif op == "create_section":
+                name = _sanitize_section_name(payload.get("name"))
+                if any(s["name"].lower() == name.lower() for s in index["sections"]):
+                    raise ValueError(f"Section '{name}' already exists")
+                new_sec = {"id": secrets.token_hex(8), "name": name, "created_at": now}
+                index["sections"].append(new_sec)
+                extra["section"] = new_sec
+
+            elif op == "rename_section":
+                sec_id = payload.get("section_id")
+                if not isinstance(sec_id, str) or sec_id not in sec_by_id:
+                    raise KeyError(str(sec_id))
+                name = _sanitize_section_name(payload.get("name"))
+                if any(s["id"] != sec_id and s["name"].lower() == name.lower() for s in index["sections"]):
+                    raise ValueError(f"Section '{name}' already exists")
+                sec_by_id[sec_id]["name"] = name
+                extra["section"] = sec_by_id[sec_id]
+
+            elif op == "delete_section":
+                sec_id = payload.get("section_id")
+                if not isinstance(sec_id, str) or sec_id not in sec_by_id:
+                    raise KeyError(str(sec_id))
+                removed_books = [f for f in index["files"] if f["section_id"] == sec_id]
+                if blobs_dir.is_dir():
+                    blobs_root = blobs_dir.resolve()
+                    for book in removed_books:
+                        bp = blobs_dir / f"{book['id']}.txt"
+                        if bp.resolve().parent == blobs_root and bp.is_file():
+                            bp.unlink(missing_ok=True)
+                index["files"] = [f for f in index["files"] if f["section_id"] != sec_id]
+                index["sections"] = [s for s in index["sections"] if s["id"] != sec_id]
+                if not index["sections"]:
+                    index["sections"] = [self._default_section(now)]
+                if index["active_selection"] == sec_id:
+                    index["active_selection"] = "none"
+                extra["deleted_section_id"] = sec_id
+                extra["deleted_books"] = len(removed_books)
+
+            elif op == "toggle_book":
+                included = payload.get("included")
+                if type(included) is not bool:
+                    raise ValueError("included must be true or false")
+                book_ids = payload.get("book_ids")
+                if book_ids is not None:
+                    if not isinstance(book_ids, list) or not book_ids or not all(isinstance(x, str) and _LIB_ID_RE.fullmatch(x) for x in book_ids):
+                        raise ValueError("book_ids must be a non-empty list of valid book IDs")
+                    id_set = set(book_ids)
+                else:
+                    bid = payload.get("book_id")
+                    if not isinstance(bid, str) or not _LIB_ID_RE.fullmatch(bid):
+                        raise ValueError("Invalid book_id")
+                    id_set = {bid}
+                matched = 0
+                for book in index["files"]:
+                    if book["id"] in id_set:
+                        book["included"] = included
+                        matched += 1
+                if matched == 0:
+                    raise KeyError(next(iter(id_set)))
+                extra["updated_count"] = matched
+
+            elif op == "set_section_books":
+                sec_id = payload.get("section_id")
+                included = payload.get("included")
+                if type(included) is not bool:
+                    raise ValueError("included must be true or false")
+                if not isinstance(sec_id, str) or sec_id not in sec_by_id:
+                    raise KeyError(str(sec_id))
+                matched = 0
+                for book in index["files"]:
+                    if book["section_id"] == sec_id:
+                        book["included"] = included
+                        matched += 1
+                extra["updated_count"] = matched
+
+            elif op == "move_book":
+                bid = payload.get("book_id")
+                target_sid = payload.get("target_section_id")
+                if not isinstance(bid, str) or not _LIB_ID_RE.fullmatch(bid):
+                    raise ValueError("Invalid book_id")
+                if not isinstance(target_sid, str) or target_sid not in sec_by_id:
+                    raise ValueError("Invalid target_section_id")
+                book = next((f for f in index["files"] if f["id"] == bid), None)
+                if book is None:
+                    raise KeyError(bid)
+                book["section_id"] = target_sid
+
+            elif op == "delete_book":
+                bid = payload.get("book_id")
+                if not isinstance(bid, str) or not _LIB_ID_RE.fullmatch(bid):
+                    raise ValueError("Invalid book_id")
+                before = len(index["files"])
+                index["files"] = [f for f in index["files"] if f["id"] != bid]
+                if len(index["files"]) == before:
+                    raise KeyError(bid)
+                if blobs_dir.is_dir():
+                    bp = blobs_dir / f"{bid}.txt"
+                    if bp.resolve().parent == blobs_dir.resolve() and bp.is_file():
+                        bp.unlink(missing_ok=True)
+                extra["deleted"] = True
+                extra["id"] = bid
+
+            index["updated_at"] = now
+            self._write_library_index(lib_dir, index)
+        return self._context_library_payload(identity, extra)
+
+    def _context_library_delete(self, headers, item_id):
+        identity = self._require_identity(headers)
+        if not isinstance(item_id, str) or not _LIB_ID_RE.fullmatch(item_id):
+            raise ValueError("Invalid library file id")
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None:
+            raise KeyError(item_id)
+        blobs_dir = lib_dir / "blobs"
+        with self._context_library_lock:
+            index = self._read_library_index(lib_dir)
+            before = len(index["files"])
+            remaining = [f for f in index["files"] if f["id"] != item_id]
+            if len(remaining) == before:
+                raise KeyError(item_id)
+            if blobs_dir.is_dir():
+                blob_path = blobs_dir / f"{item_id}.txt"
+                if blob_path.resolve().parent == blobs_dir.resolve() and blob_path.is_file():
+                    blob_path.unlink(missing_ok=True)
+            index["files"] = remaining
+            index["updated_at"] = round(time.time(), 3)
+            self._write_library_index(lib_dir, index)
+        return self._context_library_payload(identity, {"deleted": True, "id": item_id})
+
+    def _context_library_clear(self, headers, payload=None):
+        identity = self._require_identity(headers)
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None:
+            return self._context_library_payload(identity, {"cleared": 0})
+        target_sec = (payload or {}).get("section_id") if isinstance(payload, dict) else None
+        if target_sec is not None and (not isinstance(target_sec, str) or not _SECTION_ID_RE.fullmatch(target_sec)):
+            raise ValueError("Invalid section_id")
+        blobs_dir = lib_dir / "blobs"
+        with self._context_library_lock:
+            index = self._read_library_index(lib_dir)
+            if target_sec is not None:
+                to_remove = [f for f in index["files"] if f["section_id"] == target_sec]
+                cleared = len(to_remove)
+                if blobs_dir.is_dir():
+                    blobs_root = blobs_dir.resolve()
+                    for book in to_remove:
+                        bp = blobs_dir / f"{book['id']}.txt"
+                        if bp.resolve().parent == blobs_root and bp.is_file():
+                            bp.unlink(missing_ok=True)
+                index["files"] = [f for f in index["files"] if f["section_id"] != target_sec]
+                index["updated_at"] = round(time.time(), 3)
+                self._write_library_index(lib_dir, index)
+            else:
+                cleared = len(index["files"])
+                if blobs_dir.is_dir():
+                    blobs_root = blobs_dir.resolve()
+                    for child in list(blobs_dir.iterdir()):
+                        try:
+                            if child.is_file() and child.resolve().parent == blobs_root:
+                                child.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                if cleared > 0 or (lib_dir / "index.json").is_file():
+                    self._write_library_index(lib_dir, {
+                        "version": 2,
+                        "updated_at": round(time.time(), 3),
+                        "active_selection": index.get("active_selection", "all"),
+                        "sections": index.get("sections") or [self._default_section(time.time())],
+                        "files": [],
+                    })
+        return self._context_library_payload(identity, {"cleared": cleared})
+
+    def _format_context_library_prompt(self, identity):
+        lib_dir = self._context_library_dir(identity)
+        if lib_dir is None or not (lib_dir / "index.json").is_file():
+            return ""
+        blobs_dir = lib_dir / "blobs"
+        with self._context_library_lock:
+            index = self._read_library_index(lib_dir)
+            if index.get("active_selection") == "none":
+                return ""
+            sec_names = {s["id"]: s["name"] for s in index["sections"]}
+            active_entries = self._active_library_files(index)
+            entries = sorted(active_entries, key=lambda f: (sec_names.get(f["section_id"], ""), f["path"], f["id"]))
+            if not entries:
+                return ""
+            blobs_root = blobs_dir.resolve() if blobs_dir.is_dir() else None
+            blocks = []
+            total_tokens = 0
+            for entry in entries:
+                if blobs_root is None:
+                    continue
+                blob_path = blobs_dir / f"{entry['id']}.txt"
+                try:
+                    if blob_path.resolve().parent != blobs_root or not blob_path.is_file():
+                        continue
+                    text = blob_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                blocks.append(f"--- FILE: {entry['path']} ---\n{text}\n--- END FILE: {entry['path']} ---")
+                total_tokens += entry["estimated_tokens"]
+            active_sel = index.get("active_selection", "all")
+            sec_label = f" · Section: {sec_names[active_sel]}" if active_sel in sec_names else ""
+        if not blocks:
+            return ""
+        header = (
+            f"[CONTEXT LIBRARY: {len(blocks)} file{'s' if len(blocks) != 1 else ''}{sec_label}, "
+            f"~{total_tokens:,} estimated tokens]\n"
+            "The following files are loaded into your persistent session context. "
+            "Use them directly when answering questions or performing tasks."
+        )
+        return header + "\n\n" + "\n\n".join(blocks)
+
+    def _inject_context_library(self, identity, messages):
+        """Inject the user's loaded context library deterministically into the system prompt.
+
+        Leaves `messages` completely untouched when no library files are loaded so KV
+        prefix invariance and plain chat behavior stay bit-for-bit identical.
+        """
+        lib_prompt = self._format_context_library_prompt(identity)
+        if not lib_prompt:
+            return messages
+        out = [dict(m) if isinstance(m, dict) else m for m in messages]
+        if out and isinstance(out[0], dict) and out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+            existing = out[0]["content"]
+            out[0]["content"] = (existing + "\n\n" + lib_prompt) if existing.strip() else lib_prompt
+            return out
+        return [{"role": "system", "content": lib_prompt}, *out]
 
     def _chat_exists(self, identity, chat_id):
         """True when this person's saved chat is in the store right now."""
@@ -3996,6 +5427,13 @@ def make_handler(app):
             self._respond(*app.handle("GET", self.path, dict(self.headers),
                                       remote=self._remote(), local=self._local()))
 
+        def do_DELETE(self):
+            if self._has_duplicate_security_headers():
+                self._body_error(400, "Duplicate security-sensitive request headers are not allowed")
+                return
+            self._respond(*app.handle("DELETE", self.path, dict(self.headers),
+                                      remote=self._remote(), local=self._local()))
+
         def _body_error(self, status, message):
             # No keep-alive when unread body bytes may remain on the socket.
             self.close_connection = True
@@ -4016,7 +5454,7 @@ def make_handler(app):
                 return
             try:
                 size = int(lengths[0])
-                body_limit = MAX_INGEST_BODY_BYTES if urlsplit(self.path).path == "/api/omni/ingest" else MAX_BODY_BYTES
+                body_limit = _body_limit_for_path(urlsplit(self.path).path)
                 if size < 0 or size > body_limit:
                     self._body_error(413, "Request body too large")
                     return

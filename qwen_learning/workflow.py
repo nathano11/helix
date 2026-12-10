@@ -519,12 +519,24 @@ class Workflow:
         available = [entry["function"]["name"] for entry in schemas
                      if isinstance(entry, dict) and isinstance(entry.get("function"), dict)]
         preference = self._tool_policy_hint(prompt, available)
+        self_manifest = ""
+        try:
+            from .self_awareness import build_live_self_awareness_context
+            self_manifest = str(build_live_self_awareness_context(
+                base_url=getattr(self.client, "base_url", None),
+                state_dir=self.state_dir,
+            ) or "")
+        except Exception:  # noqa: BLE001 - self-awareness enrichment must never break workflow
+            self_manifest = ""
         system = (prefix + "\n\n"
                   + "You may operate the harness with its control tools "
-                    "(search, observe, memory, tune, grade, quantum, goals) "
+                    "(search, observe, memory, tune, grade, quantum, goals, "
+                    "self_inspect, self_edit_env) "
                     "before answering. Prefer the control tools when they "
                     "are relevant; at most a few calls."
                   + "\n\n" + HARNESS_TOOL_DISCIPLINE)
+        if self_manifest:
+            system += "\n\n" + self_manifest
         if preference:
             system += "\n\n" + preference
         messages = [{"role": "system", "content": system}]

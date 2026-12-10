@@ -63,7 +63,7 @@ MEMBER_KINDS = frozenset({
     "tool_policy_summary", "tool_list", "skill_list", "skill_get",
     "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts",
     "generate_image", "generate_video", "generate_music", "generate_3d", "speak",
-    "omni_generate"})
+    "omni_generate", "self_inspect"})
 
 # Harness kinds a member may call only with these sub-operations.
 MEMBER_SUBS = {
@@ -602,14 +602,28 @@ def catalog(role, state_dir):
     return rows, extensions
 
 
-def system_prompt(role, tools_attached):
+def system_prompt(role, tools_attached, *, base_url=None, state_dir=None, repo_root=None,
+                  include_live_context=True):
     """The chat system message. Constant per role and day, so the model
     server's cached prefix survives from one turn to the next."""
     from .prompts import CHAT_IDENTITY, CHAT_NO_TOOLS, CHAT_ROLE_LINES, CHAT_TOOL_RULES
     parts = [CHAT_IDENTITY, CHAT_ROLE_LINES.get(role, CHAT_ROLE_LINES["member"])]
     parts.append(CHAT_TOOL_RULES if tools_attached else CHAT_NO_TOOLS)
     parts.append("Today is " + time.strftime("%A %d %B %Y") + " on the HELIX server.")
-    return " ".join(parts)
+    base = " ".join(parts)
+    if include_live_context:
+        try:
+            from .self_awareness import build_live_self_awareness_context
+            manifest = build_live_self_awareness_context(
+                base_url=base_url,
+                state_dir=state_dir,
+                repo_root=repo_root,
+            )
+            if isinstance(manifest, str) and manifest.strip():
+                return base + "\n\n" + manifest
+        except Exception:  # noqa: BLE001 - self-awareness enrichment must never break chat
+            pass
+    return base
 
 
 def with_system_prompt(messages, prompt):

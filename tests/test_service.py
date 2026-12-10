@@ -246,6 +246,23 @@ class ServiceTests(unittest.TestCase):
         code, _ = self.call("/api/rollback", {}, self.headers | {"Origin": "http://127.0.0.1:8092", "Sec-Fetch-Site": "same-origin"})
         self.assertEqual(code, 200)
 
+    def test_remote_https_same_origin_accepted_and_cross_origin_rejected(self):
+        # Local-only mode rejects https Origin even for loopback host
+        code_local, _ = self.call("/api/rollback", {}, self.headers | {"Origin": "https://127.0.0.1:8092", "Sec-Fetch-Site": "same-origin"})
+        self.assertEqual(code_local, 403)
+        # Remote mode (e.g. Tailscale HTTPS Serve) accepts matching https://<host> Origin and rejects cross-origin
+        remote_app = ServiceApp(self.workflow, port=8092, token="test-token", remote_ok=True)
+        code_ok, _, _ = remote_app.handle(
+            "GET", "/health",
+            {"Host": "nathanspc.tail51296b.ts.net", "Origin": "https://nathanspc.tail51296b.ts.net", "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(code_ok, 200)
+        code_bad, _, _ = remote_app.handle(
+            "GET", "/health",
+            {"Host": "nathanspc.tail51296b.ts.net", "Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"},
+        )
+        self.assertEqual(code_bad, 403)
+
     def test_strict_payload_validation(self):
         for route, value in (("/api/job", {"job": {}, "learn": "false"}),
                              ("/api/job", {"job": {}, "output_path": "outside"}),
@@ -670,6 +687,517 @@ class MultiUserHardeningTests(unittest.TestCase):
         payload = json.loads(error.read())
         self.assertEqual(payload["limit_per_min"], 1)
         self.assertGreaterEqual(payload["retry_after"], 1)
+
+
+class ContextLibraryAndLiveContextTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state = Path(self._tmp.name)
+        self.workflow = Mock()
+        self.workflow.state_dir = str(self.state)
+        self.workflow.learner.snapshot.return_value = {"version": 0, "weights": {}}
+        self.workflow.client = Mock()
+        self.workflow.client.model = "qwen4-35b-a3b-10b"
+        self.workflow.client.base_url = "http://127.0.0.1:19999"
+        self.workflow.client.max_context_tokens = None
+        self.workflow.client.chat.return_value = {
+            "choices": [{"message": {"role": "assistant", "content": "answer"}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 12, "total_tokens": 132},
+        }
+        self.app = ServiceApp(self.workflow, token="test-token")
+        self.headers = {
+            "Host": "127.0.0.1:8092",
+            "Content-Type": "application/json",
+            "X-Qwen-Token": "test-token",
+        }
+
+    def _start_upstream_stub(self, health_payload=None, props_payload=None):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _Stub(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/health" and health_payload is not None:
+                    raw = json.dumps(health_payload).encode()
+                    self.send_response(200)
+                elif self.path == "/props" and props_payload is not None:
+                    raw = json.dumps(props_payload).encode()
+                    self.send_response(200)
+                else:
+                    raw = b"{}"
+                    self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Stub)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+        self.addCleanup(stop)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_live_upstream_max_context_tokens_proxied_everywhere(self):
+        base_url = self._start_upstream_stub(health_payload={
+            "status": "ok",
+            "model_id": "Qwen4-35B-A3B",
+            "kv_tier": "10b",
+            "max_context_tokens": 10_000_000_000,
+        })
+        self.workflow.client.base_url = base_url
+        self.app = ServiceApp(self.workflow, token="test-token")
+
+        # 1. GET / embeds exact 10_000_000_000 in __CHAT_LIMITS__
+        code, _, page = self.app.handle("GET", "/", {"Host": "127.0.0.1:8092"})
+        self.assertEqual(code, 200)
+        self.assertIn(b'"max_context_tokens": 10000000000', page)
+        self.assertIn(b'"context_tokens": 10000000000', page)
+
+        # 2. GET /health & GET /api/health & GET /api/status all expose 10_000_000_000
+        code, _, raw = self.app.handle("GET", "/health", {"Host": "127.0.0.1:8092"})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["max_context_tokens"], 10_000_000_000)
+
+        code, _, raw = self.app.handle("GET", "/api/health", self.headers)
+        self.assertEqual(code, 200)
+        api_health = json.loads(raw)
+        self.assertEqual(api_health["max_context_tokens"], 10_000_000_000)
+        self.assertEqual(api_health["upstream_status"], "ok")
+
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertEqual(st["max_context_tokens"], 10_000_000_000)
+        self.assertEqual(st["context_tokens"], 10_000_000_000)
+        self.assertEqual(st["service"]["max_context_tokens"], 10_000_000_000)
+        self.workflow.client.request.assert_not_called()
+
+        # 3. Fallback to /props n_ctx when /health omits max_context_tokens
+        props_url = self._start_upstream_stub(
+            health_payload={"status": "ok"},
+            props_payload={"default_generation_settings": {"n_ctx": 131072}},
+        )
+        self.workflow.client.base_url = props_url
+        self.app = ServiceApp(self.workflow, token="test-token")
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["max_context_tokens"], 131072)
+
+    def test_context_library_unlimited_multi_file_upload_delete_clear_security_and_injection(self):
+        # 1. Upload 25 nested library files across multiple batches (no artificial 5/10 file cap!)
+        batch_a = [
+            {"name": f"mod_{i:02d}.py", "path": f"lib/pkg/mod_{i:02d}.py", "content": f"VALUE_{i} = {i * 10}\n" * 4}
+            for i in range(15)
+        ]
+        batch_b = [
+            {"name": f"doc_{i:02d}.md", "path": f"docs/doc_{i:02d}.md", "content": f"# Section {i}\nNotes {i}\n"}
+            for i in range(10)
+        ]
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers,
+                                       json.dumps({"files": batch_a}).encode())
+        self.assertEqual(code, 200)
+        res_a = json.loads(raw)
+        self.assertEqual(res_a["file_count"], 15)
+        self.assertEqual(len(res_a["added"]), 15)
+        self.assertGreater(res_a["estimated_tokens"], 0)
+
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers,
+                                       json.dumps({"files": batch_b}).encode())
+        self.assertEqual(code, 200)
+        res_b = json.loads(raw)
+        self.assertEqual(res_b["file_count"], 25)
+        self.assertEqual(len(res_b["added"]), 10)
+        self.assertTrue((self.state / "context_library" / "index.json").is_file())
+
+        # Re-uploading an existing path updates cleanly without creating duplicates
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers,
+                                       json.dumps({"name": "mod_00.py", "path": "lib/pkg/mod_00.py",
+                                                   "content": "UPDATED_SENTINEL = 999\n"}).encode())
+        self.assertEqual(code, 200)
+        res_upd = json.loads(raw)
+        self.assertEqual(res_upd["file_count"], 25)
+        self.assertEqual(len(res_upd["updated"]), 1)
+
+        # Binary / NUL files are skipped cleanly without breaking the upload
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers,
+                                       json.dumps({"files": [{"name": "bin.dat", "content": "abc\x00def"}]}).encode())
+        self.assertEqual(code, 200)
+        res_bin = json.loads(raw)
+        self.assertEqual(res_bin["file_count"], 25)
+        self.assertEqual(len(res_bin["skipped"]), 1)
+
+        # 2. Path traversal attempts are strictly rejected with HTTP 400
+        for bad_path in ("../../etc/passwd", "../escape.txt", "/etc/passwd", "C:\\Windows\\win.ini", "a/b/\x00c.txt"):
+            with self.subTest(bad_path=bad_path):
+                code, _, _ = self.app.handle(
+                    "POST", "/api/context-library/upload", self.headers,
+                    json.dumps({"files": [{"name": "x.txt", "path": bad_path, "content": "bad"}]}).encode(),
+                )
+                self.assertEqual(code, 400)
+
+        # 3. Chat & stream deterministically inject loaded library into system prompt
+        user_msgs = [{"role": "user", "content": "What is UPDATED_SENTINEL?"}]
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        sent_msgs = self.workflow.client.chat.call_args.args[0]
+        self.assertEqual(sent_msgs[0]["role"], "system")
+        self.assertIn("CONTEXT LIBRARY: 25 files", sent_msgs[0]["content"])
+        self.assertIn("--- FILE: lib/pkg/mod_00.py ---", sent_msgs[0]["content"])
+        self.assertIn("UPDATED_SENTINEL = 999", sent_msgs[0]["content"])
+        self.assertIn("--- FILE: docs/doc_09.md ---", sent_msgs[0]["content"])
+
+        # Streaming chat also injects library and separates reasoning_content from delta
+        stream_captured = []
+
+        def fake_stream(messages, **_kw):
+            stream_captured.append(messages)
+            yield {"delta": "", "reasoning": "Inspecting lib/pkg/mod_00.py first.", "finish_reason": None, "usage": None, "stream_used": True}
+            yield {"delta": "UPDATED_SENTINEL is 999.", "finish_reason": "stop", "usage": {"prompt_tokens": 500, "completion_tokens": 6, "total_tokens": 506}, "stream_used": True}
+
+        self.workflow.client.chat_stream = fake_stream
+        code, ctype, gen = self.app.handle("POST", "/api/chat-stream", self.headers,
+                                           json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        self.assertIn("text/event-stream", ctype)
+        sse_text = "".join(gen)
+        self.assertIn("event: reasoning", sse_text)
+        self.assertIn("Inspecting lib/pkg/mod_00.py first.", sse_text)
+        self.assertIn("event: delta\ndata: UPDATED_SENTINEL is 999.", sse_text)
+        self.assertTrue(stream_captured)
+        self.assertEqual(stream_captured[0][0]["role"], "system")
+        self.assertIn("UPDATED_SENTINEL = 999", stream_captured[0][0]["content"])
+
+        # 4. Individual DELETE /api/context-library/<id> (plus bad id / traversal -> 400, unknown -> 404)
+        code, _, raw = self.app.handle("GET", "/api/context-library", self.headers)
+        self.assertEqual(code, 200)
+        listed = json.loads(raw)
+        self.assertEqual(listed["file_count"], 25)
+        victim_id = listed["files"][0]["id"]
+
+        code, _, _ = self.app.handle("DELETE", "/api/context-library/..%2Findex.json", self.headers)
+        self.assertEqual(code, 400)
+        code, _, _ = self.app.handle("DELETE", "/api/context-library/0123456789abcdef", self.headers)
+        self.assertEqual(code, 404)
+        code, _, raw = self.app.handle("DELETE", f"/api/context-library/{victim_id}", self.headers)
+        self.assertEqual(code, 200)
+        deleted = json.loads(raw)
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(deleted["file_count"], 24)
+
+        # 5. Clear removes all files; subsequent /api/chat sends untouched messages
+        code, _, raw = self.app.handle("POST", "/api/context-library/clear", self.headers, b"{}")
+        self.assertEqual(code, 200)
+        cleared = json.loads(raw)
+        self.assertEqual(cleared["cleared"], 24)
+        self.assertEqual(cleared["file_count"], 0)
+        self.assertEqual(cleared["estimated_tokens"], 0)
+
+        self.workflow.client.chat.reset_mock()
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.workflow.client.chat.call_args.args[0], user_msgs)
+
+    @staticmethod
+    def _tiny_png_bytes():
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (36, 128, 255)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    @staticmethod
+    def _tiny_docx_bytes(paragraph_text):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f'<w:body><w:p><w:r><w:t>{paragraph_text}</w:t></w:r></w:p></w:body></w:document>'
+        )
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", doc_xml)
+        return buf.getvalue()
+
+    @staticmethod
+    def _tiny_pdf_bytes(text_line):
+        return (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+            b"3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n"
+            b"4 0 obj << /Length 44 >> stream\n"
+            b"BT /F1 12 Tf (" + text_line.encode("latin-1") + b") Tj ET\n"
+            b"endstream endobj\n%%EOF\n"
+        )
+
+    def test_context_library_sections_books_migration_selective_injection_and_none_kv_invariance(self):
+        import base64
+
+        # 1. Seed a legacy v1 flat index.json to verify seamless v1 -> v2 migration into default "General" section
+        lib_dir = self.state / "context_library"
+        blobs_dir = lib_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        legacy_id = "0123456789abcdef"
+        (blobs_dir / f"{legacy_id}.txt").write_text("LEGACY_MIGRATED_TOKEN = 42\n", encoding="utf-8")
+        (lib_dir / "index.json").write_text(json.dumps({
+            "version": 1,
+            "updated_at": 1700000000.0,
+            "files": [{
+                "id": legacy_id,
+                "name": "legacy.txt",
+                "path": "legacy.txt",
+                "bytes": 27,
+                "chars": 27,
+                "estimated_tokens": 7,
+                "uploaded_at": 1700000000.0,
+            }],
+        }), encoding="utf-8")
+
+        code, _, raw = self.app.handle("GET", "/api/context-library", self.headers)
+        self.assertEqual(code, 200)
+        migrated = json.loads(raw)
+        self.assertEqual(migrated["version"], 2)
+        self.assertEqual(migrated["active_selection"], "all")
+        self.assertEqual(len(migrated["sections"]), 1)
+        self.assertEqual(migrated["sections"][0]["id"], "default")
+        self.assertEqual(migrated["sections"][0]["name"], "General")
+        self.assertEqual(migrated["files"][0]["section_id"], "default")
+        self.assertTrue(migrated["files"][0]["included"])
+
+        # 2. Create two new sections: "Research Papers" and "Codebase"
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "create_section", "name": "Research Papers"}).encode())
+        self.assertEqual(code, 200)
+        sec_papers_id = json.loads(raw)["section"]["id"]
+
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "create_section", "name": "Codebase"}).encode())
+        self.assertEqual(code, 200)
+        sec_code_id = json.loads(raw)["section"]["id"]
+
+        # 3. Upload multi-format books into each section (.txt UTF-16 BOM, Latin-1, .docx, .pdf, .png, .hlx, .py, .rtf)
+        utf16_txt_b64 = base64.b64encode("UTF16_PAPER_SENTINEL = 777\n".encode("utf-16")).decode("ascii")
+        latin1_txt_b64 = base64.b64encode("Café résumé LATIN1_PAPER_SENTINEL\n".encode("cp1252")).decode("ascii")
+        docx_b64 = base64.b64encode(self._tiny_docx_bytes("DOCX_BOOK_SENTINEL_ALPHA")).decode("ascii")
+        pdf_b64 = base64.b64encode(self._tiny_pdf_bytes("PDF_BOOK_SENTINEL_BETA")).decode("ascii")
+        png_b64 = base64.b64encode(self._tiny_png_bytes()).decode("ascii")
+
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers, json.dumps({
+            "section_id": sec_papers_id,
+            "files": [
+                {"name": "notes_utf16.txt", "content_base64": utf16_txt_b64},
+                {"name": "notes_latin1.txt", "content_base64": latin1_txt_b64},
+                {"name": "spec.docx", "content_base64": docx_b64},
+                {"name": "paper.pdf", "content_base64": pdf_b64},
+                {"name": "diagram.png", "content_base64": png_b64},
+            ],
+        }).encode())
+        self.assertEqual(code, 200)
+        up_papers = json.loads(raw)
+        self.assertEqual(len(up_papers["added"]), 5)
+        self.assertEqual(up_papers["skipped"], [])
+
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers, json.dumps({
+            "section_id": sec_code_id,
+            "files": [
+                {"name": "kernel.hlx", "content": "graph CODEBASE_HLX_SENTINEL { op mm(x, w) }\n"},
+                {"name": "engine.py", "content": "CODEBASE_PY_SENTINEL = 'fast'\n"},
+            ],
+        }).encode())
+        self.assertEqual(code, 200)
+        up_code = json.loads(raw)
+        self.assertEqual(len(up_code["added"]), 2)
+        self.assertEqual(up_code["file_count"], 8)
+
+        # 4. Select "none" -> 0 active tokens & 100% untouched messages (pure KV prefix invariance!)
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "select", "selection": "none"}).encode())
+        self.assertEqual(code, 200)
+        none_res = json.loads(raw)
+        self.assertEqual(none_res["active_selection"], "none")
+        self.assertEqual(none_res["active_file_count"], 0)
+        self.assertEqual(none_res["estimated_tokens"], 0)
+        self.assertGreater(none_res["total_estimated_tokens"], 0)
+
+        user_msgs = [{"role": "user", "content": "Check active context"}]
+        self.workflow.client.chat.reset_mock()
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.workflow.client.chat.call_args.args[0], user_msgs)
+
+        # 5. Select ONLY "Research Papers" -> ONLY Research Papers books injected (NOT Codebase, NOT General!)
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "select", "selection": sec_papers_id}).encode())
+        self.assertEqual(code, 200)
+        papers_sel = json.loads(raw)
+        self.assertEqual(papers_sel["active_file_count"], 5)
+        papers_tok_before = papers_sel["estimated_tokens"]
+        self.assertGreater(papers_tok_before, 0)
+
+        self.workflow.client.chat.reset_mock()
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        sent_sys = self.workflow.client.chat.call_args.args[0][0]["content"]
+        self.assertIn("UTF16_PAPER_SENTINEL = 777", sent_sys)
+        self.assertIn("LATIN1_PAPER_SENTINEL", sent_sys)
+        self.assertIn("DOCX_BOOK_SENTINEL_ALPHA", sent_sys)
+        self.assertIn("PDF_BOOK_SENTINEL_BETA", sent_sys)
+        self.assertIn("Image: diagram.png", sent_sys)
+        self.assertNotIn("CODEBASE_HLX_SENTINEL", sent_sys)
+        self.assertNotIn("LEGACY_MIGRATED_TOKEN", sent_sys)
+
+        # 6. Uncheck one individual book ("spec.docx") -> tokens drop immediately & excluded from chat!
+        spec_book = next(b for b in papers_sel["files"] if b["name"] == "spec.docx")
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "toggle_book", "book_id": spec_book["id"], "included": False}).encode())
+        self.assertEqual(code, 200)
+        after_toggle = json.loads(raw)
+        self.assertEqual(after_toggle["active_file_count"], 4)
+        self.assertEqual(after_toggle["estimated_tokens"], papers_tok_before - spec_book["estimated_tokens"])
+
+        self.workflow.client.chat.reset_mock()
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        sent_sys2 = self.workflow.client.chat.call_args.args[0][0]["content"]
+        self.assertIn("UTF16_PAPER_SENTINEL = 777", sent_sys2)
+        self.assertNotIn("DOCX_BOOK_SENTINEL_ALPHA", sent_sys2)
+
+        # 7. Select "all" -> injects all checked books across ALL sections, still excluding unchecked spec.docx!
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "select", "selection": "all"}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["active_file_count"], 7)
+
+        self.workflow.client.chat.reset_mock()
+        code, _, _ = self.app.handle("POST", "/api/chat", self.headers, json.dumps({"messages": user_msgs}).encode())
+        self.assertEqual(code, 200)
+        sent_all = self.workflow.client.chat.call_args.args[0][0]["content"]
+        self.assertIn("LEGACY_MIGRATED_TOKEN = 42", sent_all)
+        self.assertIn("CODEBASE_HLX_SENTINEL", sent_all)
+        self.assertIn("UTF16_PAPER_SENTINEL = 777", sent_all)
+        self.assertNotIn("DOCX_BOOK_SENTINEL_ALPHA", sent_all)
+
+        # 8. Rename section & delete section cleanly
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "rename_section", "section_id": sec_code_id, "name": "HELIX Core"}).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["section"]["name"], "HELIX Core")
+
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers,
+                                       json.dumps({"op": "delete_section", "section_id": sec_code_id}).encode())
+        self.assertEqual(code, 200)
+        del_sec = json.loads(raw)
+        self.assertEqual(del_sec["deleted_books"], 2)
+        self.assertEqual(del_sec["file_count"], 6)
+
+    def test_unlimited_multi_format_uploads_and_chat_delivery_over_20_files(self):
+        import base64
+
+        png_b64 = base64.b64encode(self._tiny_png_bytes()).decode("ascii")
+        utf16_b64 = base64.b64encode("UTF16_CHAT_TXT_SENTINEL\n".encode("utf-16")).decode("ascii")
+        latin1_b64 = base64.b64encode("Résumé LATIN1_CHAT_TXT_SENTINEL\n".encode("cp1252")).decode("ascii")
+        docx_b64 = base64.b64encode(self._tiny_docx_bytes("CHAT_DOCX_SENTINEL")).decode("ascii")
+        pdf_b64 = base64.b64encode(self._tiny_pdf_bytes("CHAT_PDF_SENTINEL")).decode("ascii")
+
+        # Build 25 diverse files in a single chat turn (> 20 files, including 6 PNGs + .txt/.md/.py/.json/.csv/.hlx/.docx/.pdf/.rtf/.svg)
+        attachments = [
+            {"name": "plain.txt", "content": "PLAIN_TXT_SENTINEL_001\n"},
+            {"name": "notepad_utf16.txt", "content_base64": utf16_b64},
+            {"name": "legacy_latin1.txt", "content_base64": latin1_b64},
+            {"name": "readme.md", "content": "# Heading\nMARKDOWN_SENTINEL_002\n"},
+            {"name": "script.py", "content": "def compute(): return 'PYTHON_SENTINEL_003'\n"},
+            {"name": "config.json", "content": '{"sentinel": "JSON_SENTINEL_004"}\n'},
+            {"name": "metrics.csv", "content": "col,val\nCSV_SENTINEL_005,99\n"},
+            {"name": "kernel.hlx", "content": "kernel HLX_SENTINEL_006(x) -> x\n"},
+            {"name": "memo.rtf", "content": r"{\rtf1\ansi RTF_SENTINEL_007\par Second line}"},
+            {"name": "vector.svg", "content": '<svg xmlns="http://www.w3.org/2000/svg"><text>SVG_SENTINEL_008</text></svg>'},
+            {"name": "brief.docx", "content_base64": docx_b64},
+            {"name": "report.pdf", "content_base64": pdf_b64},
+        ]
+        # Add 6 PNG images (exceeding the old 4-image cap!)
+        for idx in range(6):
+            attachments.append({"name": f"frame_{idx:02d}.png", "content_base64": png_b64})
+        # Add 7 more .txt files to reach 25 total files in one single request!
+        for idx in range(7):
+            attachments.append({"name": f"extra_{idx:02d}.txt", "content": f"EXTRA_TXT_SENTINEL_{idx:02d}\n"})
+        self.assertEqual(len(attachments), 25)
+
+        # 1. Verify /api/upload decodes all 25 files cleanly with zero skipped
+        code, _, raw = self.app.handle("POST", "/api/upload", self.headers, json.dumps({"files": attachments}).encode())
+        self.assertEqual(code, 200)
+        up = json.loads(raw)
+        self.assertTrue(up["ok"])
+        self.assertEqual(up["count"], 25)
+        self.assertEqual(up["skipped"], [])
+        by_name = {f["name"]: f for f in up["files"]}
+        self.assertIn("PLAIN_TXT_SENTINEL_001", by_name["plain.txt"]["text"])
+        self.assertIn("UTF16_CHAT_TXT_SENTINEL", by_name["notepad_utf16.txt"]["text"])
+        self.assertIn("LATIN1_CHAT_TXT_SENTINEL", by_name["legacy_latin1.txt"]["text"])
+        self.assertIn("CHAT_DOCX_SENTINEL", by_name["brief.docx"]["text"])
+        self.assertIn("CHAT_PDF_SENTINEL", by_name["report.pdf"]["text"])
+        self.assertIn("RTF_SENTINEL_007", by_name["memo.rtf"]["text"])
+        self.assertEqual(by_name["frame_05.png"]["kind"], "image")
+        self.assertEqual(by_name["frame_05.png"]["width"], 8)
+
+        # 2. Verify POST /api/chat delivers ALL 25 attachments (text + all 6 PNG image_url parts!) to upstream model
+        self.workflow.client.chat.reset_mock()
+        code, _, raw = self.app.handle("POST", "/api/chat", self.headers, json.dumps({
+            "messages": [{"role": "user", "content": "Inspect all 25 attached files"}],
+            "attachments": attachments,
+        }).encode())
+        self.assertEqual(code, 200)
+        sent_msgs = self.workflow.client.chat.call_args.args[0]
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertEqual(sent_msgs[0]["role"], "user")
+        parts = sent_msgs[0]["content"]
+        self.assertIsInstance(parts, list)
+        text_part = parts[0]["text"]
+        img_parts = [p for p in parts if p.get("type") == "image_url"]
+        self.assertEqual(len(img_parts), 6)
+        for sentinel in (
+            "PLAIN_TXT_SENTINEL_001", "UTF16_CHAT_TXT_SENTINEL", "LATIN1_CHAT_TXT_SENTINEL",
+            "MARKDOWN_SENTINEL_002", "PYTHON_SENTINEL_003", "JSON_SENTINEL_004",
+            "CSV_SENTINEL_005", "HLX_SENTINEL_006", "RTF_SENTINEL_007", "SVG_SENTINEL_008",
+            "CHAT_DOCX_SENTINEL", "CHAT_PDF_SENTINEL", "EXTRA_TXT_SENTINEL_06",
+        ):
+            self.assertIn(sentinel, text_part)
+
+        # 3. Verify POST /api/chat-stream also delivers >4 direct images + unlimited attachments cleanly
+        stream_captured = []
+
+        def fake_stream(messages, **_kw):
+            stream_captured.append(messages)
+            yield {"delta": "Read all 25 files.", "finish_reason": "stop", "usage": {"prompt_tokens": 900, "completion_tokens": 5}, "stream_used": True}
+
+        self.workflow.client.chat_stream = fake_stream
+        code, ctype, gen = self.app.handle("POST", "/api/chat-stream", self.headers, json.dumps({
+            "messages": [{"role": "user", "content": "Stream check with 6 images and text files"}],
+            "images": [png_b64] * 6,
+            "attachments": attachments[:8],
+        }).encode())
+        self.assertEqual(code, 200)
+        self.assertIn("text/event-stream", ctype)
+        sse_out = "".join(gen)
+        self.assertIn("Read all 25 files.", sse_out)
+        self.assertTrue(stream_captured)
+        last_user = stream_captured[0][-1]
+        self.assertEqual(last_user["role"], "user")
+        stream_imgs = [p for p in last_user["content"] if p.get("type") == "image_url"]
+        self.assertEqual(len(stream_imgs), 6)
+        self.assertIn("PLAIN_TXT_SENTINEL_001", last_user["content"][0]["text"])
+        self.assertIn("HLX_SENTINEL_006", last_user["content"][0]["text"])
 
 
 if __name__ == "__main__":

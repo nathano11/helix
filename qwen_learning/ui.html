@@ -119,9 +119,11 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px soli
 input::placeholder,textarea::placeholder{color:var(--faint)}
 input:disabled,select:disabled,textarea:disabled{opacity:.55}
 input[readonly]{color:var(--muted)}
-select{appearance:none;-webkit-appearance:none;padding-right:30px;
-  background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);
-  background-position:calc(100% - 16px) 54%,calc(100% - 11px) 54%;background-size:5px 5px;background-repeat:no-repeat}
+select{appearance:none;-webkit-appearance:none;-moz-appearance:none;padding-right:30px;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%239aa0ad' stroke-width='1.5' stroke-linecap='square'/%3E%3C/svg%3E");
+  background-position:right 9px center;background-size:10px 6px;background-repeat:no-repeat}
+select::-ms-expand{display:none}
+select option{background:var(--panel);color:var(--ink)}
 input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;position:relative;width:38px;min-width:38px;height:20px;min-height:20px;padding:0;
   cursor:pointer;vertical-align:middle;transition:background-color .16s var(--ease),border-color .16s var(--ease)}
 input[type=checkbox]::before{content:"";position:absolute;left:2px;top:2px;width:14px;height:14px;background:var(--muted);
@@ -145,18 +147,19 @@ kbd{display:inline-block;min-width:20px;padding:2px 5px;border:1px solid var(--l
 .hint{color:var(--muted);font-size:13px}
 .label{font:600 11px/1.2 var(--f-display);font-stretch:88%;letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
-.grow{flex:1}
+.grow{flex:1;min-width:0}
 .ic{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:square;stroke-linejoin:miter}
 
 /* ---------- shell ---------- */
 #workspace{position:relative;display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:clip;
   background:var(--bg) radial-gradient(circle at 1px 1px,var(--grid) 1px,transparent 0) 0 0/24px 24px}
 :root[data-dots=off] #workspace{background:var(--bg)}
-#strand{flex:none;height:3px;position:relative;z-index:26;background:linear-gradient(90deg,var(--dna-red) 0%,color-mix(in srgb,var(--dna-red) 52%,var(--dna-blue)) 50%,var(--dna-blue) 100%)}
+#strand{flex:none;height:3px;position:relative;z-index:501;background:linear-gradient(90deg,var(--dna-red) 0%,color-mix(in srgb,var(--dna-red) 52%,var(--dna-blue)) 50%,var(--dna-blue) 100%)}
 #workspace.busy #strand{background:linear-gradient(90deg,var(--dna-red),var(--dna-blue),var(--dna-red),var(--dna-blue),var(--dna-red)) 0 0/200% 100%;animation:strand-flow 1.4s linear infinite}
 @keyframes strand-flow{to{background-position:-100% 0}}
-#bar{display:flex;align-items:center;gap:8px;flex:none;height:56px;padding:0 12px;border-bottom:1px solid var(--line);position:relative;z-index:25;
+#bar{display:flex;align-items:center;gap:8px;flex:none;height:56px;padding:0 12px;border-bottom:1px solid var(--line);position:relative;z-index:500;
   background:linear-gradient(90deg,color-mix(in srgb,var(--dna-red) 14%,var(--bg-2)) 0%,color-mix(in srgb,var(--dna-blue) 14%,var(--bg-2)) 100%)}
+#navToggle,#brand,#paletteBtn,#accountBtn,#menuBtn{flex-shrink:0}
 .icon-btn{width:36px;min-width:36px;padding:0}
 #brand{display:flex;align-items:center;margin-right:6px;min-height:0;padding:0 4px;border:0;
   font:600 21px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--ink)}
@@ -188,7 +191,7 @@ nav.menu button .ic{width:15px;height:15px;color:var(--muted);transition:color .
 nav.menu button:hover:not(:disabled),nav.menu button:focus-visible,nav.menu button[aria-selected=true]{background:var(--accent);color:var(--on-accent);outline:0}
 nav.menu button:hover:not(:disabled) .ic,nav.menu button:focus-visible .ic,nav.menu button[aria-selected=true] .ic{color:var(--on-accent)}
 nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f-body);letter-spacing:0;text-transform:none;opacity:.72}
-#menu{right:12px;top:calc(100% + 6px)}
+#menu{right:12px;top:calc(100% + 6px);z-index:510}
 #menu [data-mobile-only]{display:none}
 .chat-media-out{display:grid;gap:10px;margin:10px 0 12px}
 .chat-media-card{border:1px solid var(--line-2);background:var(--bg-2);padding:10px 12px;display:grid;gap:8px}
@@ -203,13 +206,13 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .chat-3d-hud .grow{flex:1;min-width:96px}
 .chat-3d-hud button{min-height:22px;padding:0 7px;font-size:10.5px;border-color:var(--line-2);color:var(--muted)}
 .chat-3d-hud button[aria-pressed=true]{border-color:var(--accent-ink);color:var(--accent-ink);background:var(--field)}
-#body{display:flex;flex:1;min-height:0;position:relative}
+#body{display:flex;flex:1;min-height:0;position:relative;overflow:hidden}
 
 /* ---------- sidebar (chat history only) ---------- */
 #sidebar{display:flex;flex-direction:column;flex:none;width:286px;min-height:0;border-right:1px solid var(--line);background:var(--bg-2);
   transition:margin-left .3s var(--ease),transform .3s var(--ease)}
 #workspace.nav-closed #sidebar{margin-left:-286px}
-#sideTab{position:absolute;left:286px;top:50%;z-index:21;transform:translateY(-50%);width:20px;min-width:20px;height:52px;min-height:52px;padding:0;
+#sideTab{position:absolute;left:286px;top:50%;z-index:445;transform:translateY(-50%);width:20px;min-width:20px;height:52px;min-height:52px;padding:0;
   background:var(--bg-2);border:1px solid var(--line-2);border-left:0;color:var(--muted);
   transition:left .3s var(--ease),background-color .14s var(--ease),color .14s var(--ease),border-color .14s var(--ease)}
 #sideTab:hover{background:var(--hover);color:var(--ink);border-color:var(--accent-ink)}
@@ -275,10 +278,10 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .day{margin:0;padding:10px 14px 4px;font:400 10.5px/1 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
 .menu-head{padding:8px 10px 3px;font:600 10px/1.2 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
 .menu-head:not(:first-child){margin-top:4px;padding-top:9px;border-top:1px solid var(--line)}
-#scrim{position:absolute;inset:0;z-index:18;background:var(--scrim);border:0;min-height:0;padding:0;cursor:default}
+#scrim{position:absolute;inset:0;z-index:444;background:var(--scrim);border:0;min-height:0;padding:0;cursor:default}
 
 /* ---------- conversation ---------- */
-#panel-chat{position:relative;display:flex;flex:1;min-width:0;min-height:0;flex-direction:column}
+#panel-chat{position:relative;display:flex;flex:1;min-width:0;min-height:0;flex-direction:column;justify-content:flex-start}
 #log{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain}
 .thread,.compose-wrap,#hero{width:min(880px,100%);margin-left:auto;margin-right:auto;padding-left:20px;padding-right:20px}
 .thread{padding-top:28px;padding-bottom:8px}
@@ -395,10 +398,12 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .md tr:last-child td{border-bottom:0}
 
 /* empty state */
-#hero{display:none;flex-direction:column;align-items:center;text-align:center;padding-top:8px}
-#panel-chat.empty{justify-content:center}
+#hero{display:none;flex-direction:column;align-items:center;text-align:center;padding-top:8px;flex:none}
 #panel-chat.empty #log{display:none}
-#panel-chat.empty #hero{display:flex}
+#panel-chat.empty #hero{display:flex;margin-top:auto}
+#panel-chat.empty .compose-wrap{margin-bottom:auto}
+#panel-chat.lib-open #helixCanvas{height:58px}
+#panel-chat.lib-open #empty{font-size:clamp(32px,6vw,54px);margin:4px 0 10px}
 #helixCanvas{display:block;width:100%;height:clamp(84px,16dvh,150px)}
 #empty{margin:8px 0 22px;font:300 clamp(50px,10vw,112px)/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;white-space:nowrap}
 #jump{position:absolute;left:50%;bottom:160px;z-index:4;transform:translateX(-50%);min-height:30px;background:var(--panel);box-shadow:var(--shadow)}
@@ -410,10 +415,14 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .compose-wrap{position:relative;z-index:10;flex:none;padding-top:6px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
 #compose{position:relative;border:1px solid var(--line-2);background:var(--panel);transition:border-color .16s var(--ease),box-shadow .16s var(--ease)}
 #compose:focus-within{border-color:var(--accent-ink);box-shadow:0 0 0 1px var(--accent-ink)}
-#attachments{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;padding:10px 12px 0}
+#attachments{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;padding:10px 12px 0;max-height:190px;overflow-y:auto}
 #attachments:empty{display:none}
+#attachments .att-summary{display:flex;align-items:center;gap:8px;width:100%;padding:4px 8px;border:1px solid var(--line);background:var(--bg-2);font:500 11px/1.2 var(--f-mono);color:var(--muted)}
+#attachments .att-summary button{margin-left:auto;min-height:20px;height:20px;padding:0 7px;border:1px solid var(--line-2);font-size:10.5px;color:var(--muted)}
+#attachments .att-summary button:hover{color:var(--red-ink);border-color:var(--red)}
 #attachments .chip{padding-right:0}
 #attachments .chip canvas{width:20px;height:20px;margin-left:-4px}
+#attachments .chip .chip-sz{font-size:10px;color:var(--faint);padding-right:2px}
 #attachments .chip button{min-height:24px;width:24px;padding:0;border:0;color:var(--muted)}
 .media-chip{display:grid;align-content:start;gap:6px;min-width:220px;max-width:340px;flex:1 1 240px;padding:8px 10px;border:1px solid var(--line-2);background:var(--field)}
 .media-chip.err{border-color:var(--red)}
@@ -437,9 +446,123 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #projectBar label.proj-sync input{width:28px;min-width:28px;height:16px;min-height:16px}
 #projectBar label.proj-sync input::before{width:10px;height:10px}
 #projectBar label.proj-sync input:checked::before{transform:translateX(12px)}
+#projectPickerBar{display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;margin:0}
+#projectPickerBar .ic{width:13px;height:13px;color:var(--accent-ink);flex:none}
+#projectSelect{appearance:none;-webkit-appearance:none;-moz-appearance:none;flex:0 1 140px;min-width:64px;min-height:26px;height:26px;padding:0 24px 0 8px;font:500 11.5px/24px var(--f-body);color:var(--ink);background-color:var(--field);background-position:right 8px center;background-size:10px 6px;background-repeat:no-repeat;border-color:var(--line-2);max-width:148px;vertical-align:middle}
+#projectSelect.joined{border-color:var(--green);color:var(--green-ink)}
+#projectNewBtn{min-height:26px;height:26px;width:26px;min-width:26px;padding:0;border-color:var(--line);color:var(--muted)}
+#projectNewBtn:hover:not(:disabled){border-color:var(--accent-ink);color:var(--ink)}
+#projectNewBtn .ic{width:12px;height:12px}
+#contextLibraryPanel{margin-bottom:8px;border:1px solid var(--line-2);background:var(--panel);display:grid;gap:8px;padding:10px 12px}
+#contextLibraryPanel .lib-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+#contextLibraryPanel .lib-title{display:inline-flex;align-items:center;gap:6px;font:600 12px/1 var(--f-display);letter-spacing:.1em;text-transform:uppercase;color:var(--ink)}
+#contextLibraryPanel .lib-title .ic{width:14px;height:14px;color:var(--accent-ink)}
+#libSummary{font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
+#contextLibraryPanel .lib-acts{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;margin-left:auto}
+#contextLibraryPanel .lib-acts button{min-height:26px;padding:0 9px;font-size:11.5px;border-color:var(--line-2)}
+#libCloseBtn{width:26px;min-width:26px;padding:0!important;border-color:transparent!important;color:var(--muted)}
+#libSectionsBar{display:flex;flex-wrap:wrap;align-items:center;gap:5px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.lib-sec-pill{position:relative;display:inline-flex;align-items:center;border:1px solid var(--line);background:var(--bg-2);color:var(--muted);transition:border-color .14s var(--ease),background-color .14s var(--ease)}
+.lib-sec-pill:hover{border-color:var(--line-2);color:var(--ink)}
+.lib-sec-pill.active{border-color:var(--accent-ink);background:var(--field);color:var(--ink)}
+.lib-sec-pill .lib-pill-pick{display:inline-flex;align-items:center;gap:5px;min-height:26px;padding:0 8px;border:0;background:transparent;color:inherit;font:500 11.5px/1 var(--f-body)}
+.lib-sec-pill .lib-pill-pick:hover{background:transparent}
+.lib-sec-pill .lib-pill-cnt{font:400 10px/1 var(--f-mono);color:var(--faint)}
+.lib-sec-pill .lib-sec-more{min-height:24px;height:24px;width:22px;min-width:22px;padding:0;border:0;border-left:1px solid transparent;color:var(--muted);opacity:0;transition:opacity .12s var(--ease),color .12s var(--ease),background-color .12s var(--ease)}
+.lib-sec-pill:hover .lib-sec-more,.lib-sec-pill:focus-within .lib-sec-more{opacity:1;border-left-color:var(--line)}
+.lib-sec-pill .lib-sec-more:hover{color:var(--ink);background:var(--hover)}
+.lib-sec-pill .lib-sec-more .ic{width:13px;height:13px}
+#libNewSectionBtn{min-height:26px;padding:0 10px;border:1px solid color-mix(in srgb,var(--accent-ink) 62%,var(--line-2));background:color-mix(in srgb,var(--accent) 16%,var(--field));font:600 11.5px/1 var(--f-body);color:var(--ink)}
+#libNewSectionBtn .ic,#libDdNewSecBtn .ic{color:var(--accent-ink)}
+#libNewSectionBtn:hover:not(:disabled),#libNewSectionBtn:focus-visible,#libDdNewSecBtn:hover:not(:disabled),#libDdNewSecBtn:focus-visible{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+#libNewSectionBtn:hover:not(:disabled) .ic,#libNewSectionBtn:focus-visible .ic,#libDdNewSecBtn:hover:not(:disabled) .ic,#libDdNewSecBtn:focus-visible .ic{color:var(--on-accent)}
+#libDropzone{display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 12px;border:1px dashed var(--line-2);background:var(--bg-2);color:var(--muted);font:400 12px/1.35 var(--f-mono);text-align:center;cursor:pointer;transition:border-color .14s var(--ease),background-color .14s var(--ease),color .14s var(--ease)}
+#libDropzone:hover,#libDropzone.drop-hot{border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 12%,var(--bg-2));color:var(--ink)}
+#libProgress,#libPopProgress{margin:0;font:400 11px/1.35 var(--f-mono);color:var(--accent-ink)}
+#libFilter,#libPopFilter{width:100%;min-height:30px;height:30px;padding:4px 9px;font:400 12px/1.2 var(--f-mono)}
+#libList{max-height:200px;overflow-y:auto;border-top:1px solid var(--line);display:flex;flex-direction:column}
+#libList .lib-empty,#libPopList .lib-empty{margin:0;padding:10px 4px 4px;font-size:12.5px;color:var(--faint)}
+.lib-row{display:flex;align-items:center;gap:8px;min-height:30px;padding:4px 2px;border-bottom:1px solid var(--line);font:400 12px/1.3 var(--f-mono)}
+.lib-row:last-child{border-bottom:0}
+.lib-row.excluded{opacity:.54}
+.lib-row .lib-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.lib-row .lib-sec-tag{flex:none;padding:1px 5px;border:1px solid var(--line);background:var(--bg-2);font-size:10px;color:var(--muted);max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib-row .lib-meta{flex:none;font-size:10.5px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.lib-row button{min-height:22px;width:22px;min-width:22px;padding:0;border:0;color:var(--faint);flex:none}
+.lib-row button:hover{color:var(--red-ink);background:var(--hover)}
+.lib-row button .ic{width:12px;height:12px}
+input[type=checkbox].lib-book-chk{width:16px;min-width:16px;height:16px;min-height:16px;border:1px solid var(--line-2);background:var(--field);flex:none}
+input[type=checkbox].lib-book-chk::before{left:3px;top:3px;width:8px;height:8px;transform:scale(0);background:var(--on-accent)}
+input[type=checkbox].lib-book-chk:checked{background:var(--accent);border-color:var(--accent)}
+input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
+.lib-badge{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:16px;padding:0 4px;background:var(--accent);color:var(--on-accent);font:600 10px/1 var(--f-mono);font-variant-numeric:tabular-nums}
+.lib-select-btn .lib-chev{width:11px;height:11px;margin-left:1px;opacity:.7;transition:transform .16s var(--ease)}
+.lib-select-btn[aria-expanded=true] .lib-chev{transform:rotate(180deg)}
+#libBtnLabel{max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lib-dropdown{position:absolute;left:6px;bottom:calc(100% + 6px);z-index:38;width:min(330px,calc(100% - 12px));background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
+.lib-dd-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);font:600 10.5px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+.lib-dd-head-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
+.lib-dd-head-acts button{min-height:24px;height:24px;padding:0 8px;border:1px solid var(--line-2);background:var(--field);font:500 11px/1 var(--f-body);letter-spacing:0;text-transform:none;color:var(--ink)}
+.lib-dd-head-acts button:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink)}
+#libDdNewSecBtn{border-color:color-mix(in srgb,var(--accent-ink) 62%,var(--line-2));background:color-mix(in srgb,var(--accent) 16%,var(--field));font-weight:600;color:var(--ink)}
+.lib-dd-head-acts .ic{width:11px;height:11px}
+.lib-dd-list{max-height:min(44dvh,300px);overflow-y:auto;padding:4px}
+.lib-dd-sep{padding:7px 8px 3px;margin-top:3px;border-top:1px solid var(--line);font:600 9.5px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
+.lib-sec-item{position:relative;display:flex;align-items:center;gap:2px;min-height:36px;transition:background-color .12s var(--ease)}
+.lib-sec-item:hover,.lib-sec-item:focus-within{background:var(--hover)}
+.lib-sec-item.active{background:color-mix(in srgb,var(--accent) 14%,var(--field))}
+.lib-sec-pick{flex:1;min-width:0;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:36px;padding:4px 8px;border:0;background:transparent;color:var(--ink);text-align:left}
+.lib-sec-pick:hover:not(:disabled){background:transparent}
+.lib-sec-check{width:14px;height:14px;flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--accent-ink)}
+.lib-sec-check .ic{width:13px;height:13px}
+.lib-sec-info{flex:1;min-width:0;display:grid;gap:2px}
+.lib-sec-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 13px/1.2 var(--f-body);color:var(--ink)}
+.lib-sec-sub{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:400 10.5px/1.1 var(--f-mono);color:var(--faint);font-variant-numeric:tabular-nums}
+.lib-sec-item .lib-sec-more{flex:none;width:30px;min-width:30px;height:30px;min-height:30px;margin-right:3px;padding:0;border:1px solid transparent;background:transparent;color:var(--muted);opacity:0;transition:opacity .12s var(--ease),background-color .12s var(--ease),color .12s var(--ease),border-color .12s var(--ease)}
+.lib-sec-item:hover .lib-sec-more,.lib-sec-item:focus-within .lib-sec-more,.lib-sec-item.pop-open .lib-sec-more{opacity:1}
+.lib-sec-item .lib-sec-more:hover{background:var(--panel);border-color:var(--line-2);color:var(--ink)}
+.lib-sec-item .lib-sec-more .ic{width:14px;height:14px}
+.lib-dd-foot{display:flex;align-items:center;gap:8px;padding:7px 10px;border-top:1px solid var(--line);background:var(--bg-2);font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
+.lib-dd-foot button{margin-left:auto;min-height:24px;height:24px;padding:0 8px;border:1px solid var(--line-2);font:500 11px/1 var(--f-body);color:var(--ink)}
+.lib-dd-foot button:hover{border-color:var(--accent-ink)}
+.lib-dd-foot .ic{width:11px;height:11px}
+.lib-books-popup{position:absolute;left:min(342px,calc(100% - 320px));bottom:calc(100% + 6px);z-index:42;width:min(390px,calc(100% - 12px));max-height:min(62dvh,440px);background:var(--panel);border:1px solid var(--accent-ink);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .14s var(--ease)}
+.lib-books-popup.standalone{left:6px}
+.lib-books-popup.drop-hot{box-shadow:0 0 0 2px var(--accent-ink),var(--shadow)}
+.lib-pop-head{padding:10px 12px 8px;border-bottom:1px solid var(--line);background:var(--bg-2);display:grid;gap:6px}
+.lib-pop-title-row{display:flex;align-items:center;gap:6px;min-width:0}
+.lib-pop-title-row>.ic{width:14px;height:14px;color:var(--accent-ink);flex:none}
+#libPopTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13.5px/1.2 var(--f-display);color:var(--ink)}
+.lib-pop-title-row .icon-mini{width:24px;min-width:24px;height:24px;min-height:24px;padding:0;border:0;color:var(--muted);flex:none}
+.lib-pop-title-row .icon-mini:hover{background:var(--hover);color:var(--ink)}
+.lib-pop-title-row .icon-mini.danger-ink:hover{color:var(--red-ink)}
+.lib-pop-title-row .icon-mini .ic{width:13px;height:13px}
+.lib-pop-sub{display:flex;align-items:center;gap:8px;font:400 11px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
+.lib-pop-bulk{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
+.lib-pop-bulk button{min-height:20px;height:20px;padding:0 6px;border:1px solid var(--line);font:500 10.5px/1 var(--f-mono);color:var(--muted)}
+.lib-pop-bulk button:hover{border-color:var(--accent-ink);color:var(--ink)}
+.lib-pop-tools{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.lib-pop-tools button{min-height:26px;height:26px;padding:0 9px;font-size:11.5px;border-color:var(--line-2)}
+.lib-pop-tools button.primary-soft{border-color:var(--accent-ink);color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 10%,var(--field))}
+.lib-pop-tools button.primary-soft:hover{background:var(--accent);color:var(--on-accent)}
+.lib-pop-tools .ic{width:12px;height:12px}
+#libPopProgress{padding:5px 10px 0}
+.lib-pop-list{flex:1;min-height:60px;overflow-y:auto;padding:4px 10px 8px;display:flex;flex-direction:column}
+.lib-pop-book{display:flex;align-items:center;gap:8px;min-height:34px;padding:5px 2px;border-bottom:1px solid var(--line)}
+.lib-pop-book:last-child{border-bottom:0}
+.lib-pop-book.excluded{opacity:.54}
+.lib-pop-book label{flex:1;min-width:0;display:flex;align-items:center;gap:8px;cursor:pointer}
+.lib-pop-book .bk-info{flex:1;min-width:0;display:grid;gap:1px}
+.lib-pop-book .bk-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 12px/1.25 var(--f-mono);color:var(--ink)}
+.lib-pop-book .bk-meta{font:400 10.5px/1.1 var(--f-mono);color:var(--faint);font-variant-numeric:tabular-nums}
+.lib-pop-book .bk-del{min-height:22px;width:22px;min-width:22px;height:22px;padding:0;border:0;color:var(--faint);flex:none}
+.lib-pop-book .bk-del:hover{color:var(--red-ink);background:var(--hover)}
+.lib-pop-book .bk-del .ic{width:12px;height:12px}
+@media(hover:none){.lib-sec-item .lib-sec-more,.lib-sec-pill .lib-sec-more{opacity:1}}
+@media(max-width:740px){.lib-books-popup{left:6px;right:6px;width:auto}}
 #input{display:block;width:100%;min-height:50px;max-height:38dvh;padding:13px 14px 4px;border:0;background:none;resize:none;font-size:15.5px;line-height:1.5;overflow-y:auto}
 #input:focus-visible{outline:0}
-.actions{display:flex;align-items:center;gap:6px;padding:6px}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px}
 .actions button{min-height:32px;padding:0 10px;border-color:transparent;color:var(--muted)}
 .actions button:hover:not(:disabled){color:var(--ink)}
 #plusBtn{width:34px;min-width:34px;padding:0;border:1px solid var(--line-2);color:var(--ink);background:var(--field)}
@@ -480,7 +603,7 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #telemetry .cell{display:inline-flex;align-items:center;gap:6px}
 #telemetry .cell[hidden]{display:none}
 #telemetry .t-lbl{text-transform:uppercase;letter-spacing:.08em;font-size:10px;color:var(--faint)}
-#telemetry b{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
+#telemetry b{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ctx-track{position:relative;width:72px;height:5px;background:var(--field);border:1px solid var(--line);overflow:hidden;flex:none}
 #ctxFill{display:block;height:100%;width:0;background:var(--accent-ink);transition:width .24s var(--ease),background-color .2s}
 #ctxCell[data-level=warn] #ctxFill{background:#f59e0b}
@@ -491,9 +614,9 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 #feedback button.linkish{min-height:24px;margin-left:4px;padding:0 8px;border-color:transparent;color:var(--accent-ink);font-size:11px}
 
 /* ---------- desktop window manager (mini windows OS) ---------- */
-#wmLayer{position:fixed;inset:0;z-index:45;pointer-events:none}
-#wmSnapGhost{position:fixed;z-index:44;pointer-events:none;border:2px solid var(--accent-ink);background:color-mix(in srgb,var(--accent) 18%,transparent);transition:all .12s var(--ease)}
-.wm-win{position:fixed;display:flex;flex-direction:column;min-width:340px;min-height:260px;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);pointer-events:auto;overflow:hidden}
+#wmLayer{position:fixed;inset:0;pointer-events:none}
+#wmSnapGhost{position:fixed;z-index:450;pointer-events:none;border:2px solid var(--accent-ink);background:color-mix(in srgb,var(--accent) 18%,transparent);transition:all .12s var(--ease)}
+.wm-win{position:fixed;display:flex;flex-direction:column;min-width:380px;min-height:260px;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);pointer-events:auto;overflow:hidden}
 .wm-win.active{border-color:var(--accent-ink)}
 .wm-win.max{border-width:0;border-top:1px solid var(--line-2)}
 .wm-bar{display:flex;align-items:center;gap:8px;flex:none;height:38px;padding:0 6px 0 10px;border-bottom:1px solid var(--line);background:var(--bg-2);cursor:grab;user-select:none;transition:background-color .14s var(--ease)}
@@ -505,7 +628,15 @@ nav.menu button small{margin-left:auto;padding-left:18px;font:400 12px/1 var(--f
 .wm-bar:hover .wm-grip i{background:var(--accent-ink)}
 .wm-icon{display:inline-flex;align-items:center;color:var(--accent-ink);flex:none}
 .wm-icon .ic{width:14px;height:14px}
-.wm-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px/1.35 var(--f-display);letter-spacing:.01em;color:var(--ink)}
+.wm-title-wrap{flex:1 1 72px;min-width:56px;display:flex;align-items:center;gap:4px}
+.wm-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 13px/1.35 var(--f-display);letter-spacing:.01em;color:var(--ink)}
+.wm-title.editable{cursor:text;padding:2px 4px;margin-left:-4px}
+.wm-title.editable:hover{background:var(--hover)}
+.wm-title-input{flex:1;min-width:72px;max-width:260px;min-height:24px!important;height:24px!important;padding:1px 6px!important;font:600 13px/1.2 var(--f-display);color:var(--ink);background:var(--field);border:1px solid var(--accent-ink)}
+.wm-edit-btn{display:inline-flex;align-items:center;justify-content:center;width:22px;min-width:22px;height:22px;min-height:22px!important;padding:0!important;border:0;color:var(--faint);flex:none;opacity:.65}
+.wm-bar:hover .wm-edit-btn,.wm-edit-btn:focus-visible{opacity:1}
+.wm-edit-btn:hover{color:var(--ink);background:var(--hover)}
+.wm-edit-btn .ic{width:12px;height:12px}
 .wm-proj-btn{min-height:22px;padding:0 7px;border:1px solid var(--line-2);font:500 10px/1 var(--f-mono);text-transform:uppercase;color:var(--muted)}
 .wm-proj-btn.joined{border-color:var(--green);color:var(--green-ink)}
 .wm-acts{display:inline-flex;align-items:center;gap:2px;flex:none}
@@ -526,19 +657,35 @@ body.wm-dragging .wm-drag-shield{display:block}
 .wm-rz-ne{top:-4px;right:-4px;width:12px;height:12px;cursor:nesw-resize}
 .wm-rz-sw{bottom:-4px;left:-4px;width:12px;height:12px;cursor:nesw-resize}
 .wm-rz-se{bottom:-4px;right:-4px;width:12px;height:12px;cursor:nwse-resize}
-#wmDock{position:fixed;left:50%;bottom:8px;z-index:60;transform:translateX(-50%);display:flex;align-items:center;gap:4px;max-width:calc(100vw - 24px);overflow-x:auto;padding:4px 6px;border:1px solid var(--line-2);background:var(--panel);box-shadow:var(--shadow)}
-#wmDock button{min-height:28px;padding:0 10px;gap:6px;border:1px solid var(--line);font-size:11px;color:var(--muted)}
-#wmDock button.active{border-color:var(--accent-ink);color:var(--ink);background:var(--field)}
-#wmDock button.min{opacity:.65;border-style:dashed}
-#wmDock button .ic{width:13px;height:13px}
-html.embed #strand,html.embed #bar,html.embed #sidebar,html.embed #sideTab,html.embed #scrim,html.embed #wmLayer,html.embed #wmDock{display:none!important}
+#canvasHost{position:relative;flex:1;min-width:0;min-height:0;display:flex;overflow:hidden}
+#blankCanvas{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;pointer-events:none}
+.canvas-empty{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px;padding:18px 22px;border:1px dashed var(--line-2);background:color-mix(in srgb,var(--panel) 84%,transparent);pointer-events:auto}
+#panel-chat.main-win{position:relative;flex:1;min-width:0;min-height:0;width:100%;height:100%;display:flex;flex-direction:column;z-index:1}
+#panel-chat.main-win.max{background:var(--bg) radial-gradient(circle at 1px 1px,var(--grid) 1px,transparent 0) 0 0/24px 24px}
+:root[data-dots=off] #panel-chat.main-win.max{background:var(--bg)}
+#panel-chat.main-win.floating{position:fixed;z-index:46;flex:none;min-width:380px;min-height:260px;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);overflow:hidden}
+#panel-chat.main-win.floating.active{border-color:var(--accent-ink)}
+#mainWinBar{height:38px;flex:none;gap:6px;padding:0 8px 0 10px;border-bottom:1px solid var(--line);background:var(--bg-2)}
+#panel-chat.main-win.max #mainWinBar{background:color-mix(in srgb,var(--bg-2) 86%,transparent)}
+#topWinStrip{display:flex;align-items:center;gap:4px;min-width:0;max-width:34vw;overflow-x:auto;scrollbar-width:none}
+#topWinStrip::-webkit-scrollbar{display:none}
+#topWinStrip button{min-height:28px;height:28px;padding:0 10px;gap:5px;border:1px solid var(--line-2);background:var(--field);font-size:11.5px;color:var(--ink);flex:none}
+#topWinStrip button:hover{border-color:var(--accent-ink);color:var(--ink);background:var(--hover)}
+#topWinStrip button.active{border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 20%,var(--field));color:var(--ink);box-shadow:inset 0 -2px 0 var(--accent-ink)}
+#topWinStrip button.minimized{border-style:dashed;color:var(--muted)}
+#topWinStrip button.minimized:hover{border-style:solid;color:var(--ink)}
+#topWinStrip button .ic{width:12px;height:12px;color:var(--accent-ink)}
+select.wm-proj-select{appearance:none;-webkit-appearance:none;-moz-appearance:none;flex:0 1 132px;min-width:64px;min-height:26px;height:26px;padding:0 24px 0 8px;border:1px solid var(--line-2);background-color:var(--field);background-position:right 8px center;background-size:10px 6px;background-repeat:no-repeat;font:500 11px/24px var(--f-mono);color:var(--muted);max-width:140px;vertical-align:middle}
+select.wm-proj-select.joined{border-color:var(--green);color:var(--green-ink)}
+@media(max-width:640px){#mainWinBar{padding:0 6px;gap:5px}#projectPickerBar .ic{display:none}#projectSelect{max-width:116px;font-size:11px}}
+html.embed #strand,html.embed #bar,html.embed #sidebar,html.embed #sideTab,html.embed #scrim,html.embed #wmLayer,html.embed #mainWinBar,html.embed #blankCanvas{display:none!important}
 html.embed .thread,html.embed .compose-wrap,html.embed #hero{width:100%;padding-left:14px;padding-right:14px}
 html.embed #helixCanvas{height:68px}
 html.embed #empty{font-size:clamp(36px,9vw,72px);margin:4px 0 12px}
 
 /* ---------- appearance color wheel ---------- */
-.color-studio{display:grid;gap:14px;margin:12px 0 16px;padding:14px;border:1px solid var(--line-2);background:var(--bg-2)}
-.color-targets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.color-studio{display:grid;gap:14px;margin:12px 0 18px;padding:16px;border:1px solid var(--line);background:var(--bg-2)}
+.color-targets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .color-target{display:flex;align-items:center;gap:8px;justify-content:flex-start;min-height:40px;padding:6px 10px;border:1px solid var(--line-2);background:var(--field);text-align:left}
 .color-target[aria-pressed=true]{border-color:var(--accent-ink);box-shadow:inset 0 0 0 1px var(--accent-ink);color:var(--ink)}
 .color-target .dot{width:18px;height:18px;border:1px solid var(--line-2);flex:none}
@@ -585,31 +732,37 @@ dialog::backdrop{background:rgba(6,6,16,.74)}
 #paletteFoot{display:flex;gap:16px;padding:8px 14px;border-top:1px solid var(--line);font:400 11px/1 var(--f-mono);text-transform:uppercase;letter-spacing:.04em;color:var(--faint)}
 
 /* ---------- panel documents ---------- */
-.panel-body{padding:clamp(16px,3.4vw,28px);background:var(--panel);overflow-wrap:anywhere}
-.panel-body h3{margin:1.6rem 0 .65rem;font:600 16px/1.25 var(--f-display);letter-spacing:.01em}
+.panel-body{padding:clamp(18px,3.2vw,28px);background:var(--panel);overflow-wrap:anywhere}
+.panel-body h3{margin:1.5rem 0 .6rem;font:600 15.5px/1.25 var(--f-display);letter-spacing:.01em;color:var(--ink)}
 .panel-body h3:first-child,.panel-body section>h3:first-child{margin-top:0}
 .panel-body p{margin:.3rem 0 .9rem}
-.panel-body section+section{margin-top:26px;padding-top:22px;border-top:1px solid var(--line)}
-.panel-body label.field{display:grid;gap:6px;margin:.85rem 0;font-size:13.5px;color:var(--muted)}
-.panel-body label.field input,.panel-body label.field select,.panel-body label.field textarea{width:100%;color:var(--ink);font-size:15px}
-.panel-body label.check{display:flex;align-items:center;gap:12px;margin:.8rem 0;cursor:pointer}
-.panel-body label.check span{display:grid;gap:1px}
-.panel-body label.check small{color:var(--muted);font-size:13px}
+.panel-body section+section{margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}
+.panel-body label.field{display:grid;gap:6px;margin:.75rem 0;font-size:13px;color:var(--muted)}
+.panel-body label.field input,.panel-body label.field select,.panel-body label.field textarea{width:100%;color:var(--ink);font-size:14.5px}
+.panel-body label.check{display:flex;align-items:center;gap:12px;margin:.75rem 0;cursor:pointer}
+.panel-body label.check span{display:grid;gap:2px}
+.panel-body label.check small{color:var(--muted);font-size:12.5px}
 .saved-flash{color:var(--ok);font:400 11px/1 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;animation:pop .2s var(--ease)}
-.panel-body label.field .ro{color:var(--ink);font-size:15px}
+.panel-body label.field .ro{color:var(--ink);font-size:14.5px;font-family:var(--f-mono)}
 .panel-body pre{margin:.4rem 0;padding:10px 12px;border:1px solid var(--line);background:var(--bg-deep);white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.55 var(--f-mono)}
 .panel-body textarea{display:block;width:100%;margin-top:8px;font:14px/1.55 var(--f-body)}
 .panel-body textarea#mediaWorkflow{font:12px/1.5 var(--f-mono)}
-.panel-body details{border-bottom:1px solid var(--line)}
-.panel-body summary{display:flex;align-items:center;gap:9px;min-height:44px;cursor:pointer;list-style:none;
-  font:600 12.5px/1 var(--f-display);font-stretch:88%;letter-spacing:.14em;text-transform:uppercase}
+.panel-body details{border:1px solid var(--line);background:var(--bg-2);margin-bottom:10px;transition:border-color .14s var(--ease)}
+.panel-body details:hover{border-color:var(--line-2)}
+.panel-body details[open]{border-color:color-mix(in srgb,var(--accent-ink) 35%,var(--line-2))}
+.panel-body summary{display:flex;align-items:center;gap:9px;min-height:44px;padding:0 14px;cursor:pointer;list-style:none;
+  font:600 12px/1 var(--f-display);font-stretch:88%;letter-spacing:.12em;text-transform:uppercase;color:var(--ink)}
 .panel-body summary .ic{width:14px;height:14px;color:var(--accent-ink)}
 .panel-body summary::-webkit-details-marker{display:none}
-.panel-body summary::before{content:"+";width:14px;font:400 16px/1 var(--f-mono);color:var(--accent-ink)}
+.panel-body summary::before{content:"+";width:14px;font:400 15px/1 var(--f-mono);color:var(--accent-ink)}
 .panel-body details[open]>summary::before{content:"-"}
-.panel-body details>div,.panel-body details>p,.panel-body details>blockquote{margin-left:24px}
-.panel-body details>div{padding-bottom:14px}
-.panel-body blockquote{margin:.5rem 0 .2rem 24px;padding-left:12px;border-left:2px solid var(--accent-ink);color:var(--muted)}
+.panel-body details>div,.panel-body details>p,.panel-body details>blockquote{margin-left:0;padding:0 14px}
+.panel-body details>div{padding:4px 14px 14px;border-top:1px solid var(--line)}
+.panel-body blockquote{margin:.5rem 14px .8rem;padding-left:12px;border-left:2px solid var(--accent-ink);color:var(--muted)}
+.settings-live-card{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 14px;margin:0 0 16px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--accent-ink) 35%,var(--line));background:var(--bg-2)}
+.settings-live-stat{display:grid;gap:3px;min-width:0}
+.settings-live-stat span{font:600 10px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+.settings-live-stat b{font:500 13px/1.25 var(--f-mono);color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
 .omni-art{border:1px solid var(--line);background:var(--bg-2);padding:10px 12px;display:grid;gap:8px}
 .omni-art-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .omni-art img{max-width:256px;width:100%;border:1px solid var(--line-2);background:var(--bg-deep);display:block;image-rendering:auto}
@@ -639,21 +792,22 @@ article.note h3{margin:0 0 .4rem;font:600 16px/1.3 var(--f-body);letter-spacing:
 .pair{display:flex;align-items:center;gap:12px}
 .pair input[type=range]{flex:1;min-width:0}
 .pair input[type=number]{width:96px}
-.set-group{margin:0 0 6px}
-.set-group>.label{display:block;margin:22px 0 2px;color:var(--accent-ink)}
-.set-group>.hint{margin:0 0 4px}
-.set-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 20px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
-.set-row .nm{font-weight:600;cursor:pointer}
-.panel-body label.field small{font-size:12.5px}
-.panel-body details.set-group{margin-top:16px;border-top:1px solid var(--line)}
-.panel-body details.set-group>div{margin-left:0;padding:4px 0 12px}
-.omni-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 16px}
-.set-row .help{grid-column:1;color:var(--muted);font-size:13px}
+.set-group{margin:0 0 14px;padding:14px 16px;border:1px solid var(--line);background:var(--bg-2)}
+.set-group>.label{display:block;margin:0 0 4px;color:var(--accent-ink)}
+.set-group>.hint{margin:0 0 10px}
+.set-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 20px;align-items:center;padding:11px 0;border-bottom:1px solid var(--line)}
+.set-row:last-child{border-bottom:0;padding-bottom:2px}
+.set-row .nm{font-weight:600;cursor:pointer;color:var(--ink)}
+.panel-body label.field small{font-size:12px;line-height:1.4}
+.panel-body details.set-group{margin:0 0 10px;padding:0}
+.panel-body details.set-group>div{margin-left:0;padding:10px 14px 14px}
+.omni-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(196px,1fr));gap:10px 16px}
+.set-row .help{grid-column:1;color:var(--muted);font-size:12.5px;line-height:1.4}
 .set-row .help.err{color:var(--red-ink)}
 .set-row .ctl{grid-column:2;grid-row:1/span 2;display:flex;align-items:center;justify-content:flex-end;gap:8px}
-.set-row .ctl input[type=number]{width:120px}
+.set-row .ctl input[type=number]{width:124px}
 .set-row .ctl input[type=text],.set-row .ctl input[type=url],.set-row .ctl input[type=password],.set-row .ctl input[type=email]{width:min(300px,44vw)}
-.set-row .ctl select{min-width:130px}
+.set-row .ctl select{min-width:140px}
 .set-row .unit{color:var(--faint);font:400 11px/1 var(--f-mono);text-transform:uppercase}
 .set-row .reset{min-height:26px;padding:0 8px;font-size:10.5px;color:var(--muted)}
 .set-row.saved .nm::after{content:" saved";color:var(--ok);font:400 11px/1 var(--f-mono);text-transform:uppercase;letter-spacing:.04em}
@@ -661,9 +815,11 @@ article.note h3{margin:0 0 .4rem;font:600 16px/1.3 var(--f-body);letter-spacing:
 .badge.on{border-color:var(--accent-ink);color:var(--accent-ink)}
 /* data inspector */
 .data{width:max-content;min-width:100%;margin:2px 0;border-collapse:collapse;font-size:13px}
+.facts{padding:14px 16px;border:1px solid var(--line);background:var(--bg-2);margin-bottom:14px}
 .facts .fact{display:grid;grid-template-columns:minmax(150px,30%) minmax(0,1fr);gap:2px 18px;padding:9px 0;border-bottom:1px solid var(--line)}
-.fact .k{color:var(--muted);font-size:13.5px}
-.fact .n{grid-column:2;color:var(--faint);font-size:12.5px}
+.facts .fact:last-child{border-bottom:0;padding-bottom:2px}
+.fact .k{color:var(--muted);font-size:13px}
+.fact .n{grid-column:2;color:var(--faint);font-size:12px}
 .item{padding:11px 0;border-bottom:1px solid var(--line)}
 .item .top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
 .item .name{font-weight:600}
@@ -706,12 +862,13 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 /* ---------- responsive ---------- */
 @media(max-width:1100px){#sidebar{width:252px}#workspace.nav-closed #sidebar{margin-left:-252px}#sideTab{left:252px}}
 @media(max-width:900px){
-  #sidebar{position:absolute;z-index:20;top:0;bottom:0;left:0;width:min(86vw,320px);margin-left:0!important;transform:translateX(-102%);box-shadow:var(--shadow)}
-  #workspace.nav-open #sidebar{transform:none}
-  #sideTab{left:0;z-index:21}
+  #sidebar{position:absolute;z-index:446;top:0;bottom:0;left:0;width:min(86vw,320px);margin-left:0!important;transform:translateX(calc(-100% - 12px));border-right-color:transparent;box-shadow:none;opacity:0;visibility:hidden;pointer-events:none;transition:transform .3s var(--ease),opacity .2s var(--ease),visibility 0s linear .3s}
+  #workspace.nav-open #sidebar{transform:none;border-right-color:var(--line);box-shadow:var(--shadow);opacity:1;visibility:visible;pointer-events:auto;transition:transform .3s var(--ease),opacity .2s var(--ease),visibility 0s}
+  #sideTab{left:0;top:50%;transform:translateY(-50%);z-index:447;width:16px;min-width:16px;height:40px;min-height:40px;opacity:.85}
   #sideTab .ic{transform:none}
-  #workspace.nav-open #sideTab{left:min(86vw,320px)}
+  #workspace.nav-open #sideTab{left:min(86vw,320px);opacity:1}
   #workspace.nav-open #sideTab .ic{transform:rotate(180deg)}
+  .thread,.compose-wrap,#hero{padding-left:24px}
   #paletteBtn .lbl{display:none}
   #status{max-width:40vw}
 }
@@ -725,7 +882,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   #statusText{display:none}
   #accountBtn{max-width:104px;padding:0 10px}
   #menuBtn{padding:0 10px}
-  .thread,.compose-wrap,#hero{padding-left:12px;padding-right:12px}
+  .thread,.compose-wrap,#hero{padding-left:22px;padding-right:12px}
   .turn{padding-left:12px}
   .actions{flex-wrap:wrap;gap:4px}
   #thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}
@@ -750,6 +907,9 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   .tabs button,.chat-item .chat-open{min-height:44px}
   input,select,textarea,#input,#chatSearch{font-size:16px}
   input:not([type=checkbox]):not([type=range]),select,textarea,#chatSearch{min-height:44px}
+  #mainWinBar{height:auto;min-height:42px}
+  #mainWinBar button,#mainWinBar select{min-height:32px;height:32px;line-height:30px;font-size:13px}
+  #sideTab{min-height:36px;height:36px}
 }
 </style>
 </head>
@@ -800,6 +960,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   <symbol id="i-min" viewBox="0 0 16 16"><path d="M3 11.5h10"/></symbol>
   <symbol id="i-max" viewBox="0 0 16 16"><path d="M3 3h10v10H3z"/></symbol>
   <symbol id="i-win" viewBox="0 0 16 16"><path d="M2 3h12v10H2zM2 6h12"/></symbol>
+  <symbol id="i-more" viewBox="0 0 16 16"><circle cx="8" cy="3.2" r="1.25" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none"/><circle cx="8" cy="12.8" r="1.25" fill="currentColor" stroke="none"/></symbol>
 </svg>
 <div id="workspace">
   <div id="strand" aria-hidden="true"></div>
@@ -808,6 +969,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <button type="button" id="navToggle" class="icon-btn quiet" aria-controls="sidebar" aria-expanded="true" aria-label="Chat history" title="Toggle chat history"><svg class="ic" aria-hidden="true"><use href="#i-sidebar"/></svg></button>
     <button type="button" id="brand" title="New chat" aria-label="HELIX, new chat"><span>HELIX</span></button>
     <div id="status" data-state="online" title="Live model"><i class="led" aria-hidden="true"></i><span id="statusModel"></span><span id="statusText" hidden></span></div>
+    <div id="topWinStrip" role="toolbar" aria-label="Open windows and tabs" hidden></div>
     <span class="grow"></span>
     <button type="button" id="paletteBtn" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span class="lbl">Search</span><kbd id="paletteKey">Ctrl K</kbd></button>
     <button type="button" id="accountBtn"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span class="lbl" id="accountLabel">Sign in</span></button>
@@ -827,80 +989,168 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     </aside>
     <button type="button" id="sideTab" aria-controls="sidebar" aria-expanded="true" aria-label="Collapse chats" title="Collapse chats"><svg class="ic" aria-hidden="true"><use href="#i-chev"/></svg></button>
     <button type="button" id="scrim" aria-label="Close the sidebar" tabindex="-1" hidden></button>
-    <main id="panel-chat" class="empty">
-      <div id="log" role="log" aria-label="Conversation" aria-live="off" tabindex="-1"><div class="thread" id="thread"></div></div>
-      <div id="hero">
-        <canvas id="helixCanvas" aria-hidden="true"></canvas>
-        <h1 id="empty">HELIX</h1>
-      </div>
-      <button type="button" id="jump" hidden><svg class="ic" aria-hidden="true"><use href="#i-down"/></svg>Latest</button>
-      <div class="compose-wrap">
-        <div id="projectBar" hidden>
-          <i class="proj-dot" aria-hidden="true"></i>
-          <strong id="projectName"></strong>
-          <span class="proj-meta" id="projectPeers"></span>
-          <label class="proj-sync" title="Automatically include recent updates from sibling chat windows in this project"><input type="checkbox" id="projectAutoSync" checked><span>Auto-context</span></label>
-          <span class="proj-acts">
-            <button type="button" id="projectShareBtn" title="Share your latest reply or a note with sibling windows in this project">Share</button>
-            <button type="button" id="projectLeaveBtn" title="Leave this joint project room" aria-label="Leave joint project"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
-          </span>
+    <div id="canvasHost">
+      <div id="blankCanvas" hidden>
+        <div id="canvasEmpty" class="canvas-empty" hidden>
+          <button type="button" id="restoreMainChatBtn" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg><span>Open main chat</span></button>
+          <button type="button" id="canvasNewWinBtn" data-desktop-only="1"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span>New chat window</span></button>
         </div>
-        <form id="compose">
-          <div id="attachments"></div>
-          <label for="input" class="sr-only">Message</label>
-          <textarea id="input" rows="1" placeholder="Message HELIX, or type / for commands" autocomplete="off"></textarea>
-          <div class="actions">
-            <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.md,.csv,.json,.jsonl,.yaml,.yml,.py,.js,.ts,.toml,.log,.sql,.xml">
-            <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
-            <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, voice, research, windows &amp; project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
-            <button type="button" id="thinkBtn" class="bar-toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
-            <button type="button" id="toolsBtn" class="bar-toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
-            <button type="button" id="webBtn" class="bar-toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span></button>
-            <div id="modePills"></div>
-            <button type="button" id="recStopBtn" hidden title="Stop voice recording"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span>Stop rec</span></button>
-            <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
-            <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
+      </div>
+      <main id="panel-chat" class="empty main-win max">
+        <header id="mainWinBar" class="wm-bar" title="Drag to move or un-maximize · drag to screen edges to snap · double-click empty bar to maximize / restore">
+          <span class="wm-grip" data-desktop-only="1" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          <span class="wm-icon" aria-hidden="true"><svg class="ic"><use href="#i-chat"/></svg></span>
+          <span class="wm-title-wrap">
+            <span id="mainWinTitle" class="wm-title editable" title="Double-click to rename chat label">Main Chat</span>
+            <button type="button" id="mainWinRenameBtn" class="wm-edit-btn" title="Rename chat label" aria-label="Rename chat label"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg></button>
+          </span>
+          <span id="projectPickerBar">
+            <svg class="ic" aria-hidden="true"><use href="#i-grid"/></svg>
+            <label for="projectSelect" class="sr-only">Project</label>
+            <select id="projectSelect" class="wm-proj-select" aria-label="Select project" title="Select an existing project or create a new one"></select>
+            <button type="button" id="projectNewBtn" title="Create a new project" aria-label="Create a new project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+          </span>
+          <div class="wm-acts" data-desktop-only="1">
+            <button type="button" id="mainNewWinBtn" title="Open an additional floating chat window" aria-label="Open an additional floating chat window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg></button>
+            <button type="button" id="mainWinMinBtn" title="Minimize main chat" aria-label="Minimize main chat"><svg class="ic" aria-hidden="true"><use href="#i-min"/></svg></button>
+            <button type="button" id="mainWinMaxBtn" title="Restore / Maximize main chat" aria-label="Restore or maximize main chat"><svg class="ic" aria-hidden="true"><use href="#i-max"/></svg></button>
+            <button type="button" id="mainWinCloseBtn" class="wm-close" title="Close main chat" aria-label="Close main chat"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
           </div>
-          <nav class="menu" id="composeMenu" aria-label="Chat options" hidden>
-            <div class="menu-head">Add to message</div>
-            <button type="button" id="attach" title="Attach images, audio, video, text or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
-            <button type="button" id="mic" title="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Voice input (Mic)</span></button>
-            <div class="menu-head">Chat modes</div>
-            <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
-            <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
-            <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
-            <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
-            <div class="menu-head" data-desktop-only="1">Windows &amp; project</div>
-            <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
-            <button type="button" id="projectQuickBtn" title="Link open chat windows on a shared joint project"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Joint project room</span><span class="state-tag" id="projectMenuTag"></span></button>
-          </nav>
-          <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
-        </form>
-        <div id="telemetry" aria-label="Live context and generation speed">
-          <span class="cell" id="ctxCell" title="Context window usage">
-            <span class="t-lbl">ctx</span>
-            <span class="ctx-track" aria-hidden="true"><i id="ctxFill"></i></span>
-            <b id="ctxText">0</b>
-          </span>
-          <span class="cell" id="speedCell" title="Live generation speed">
-            <b id="speedText">&mdash;</b>
-            <span class="t-lbl">tok/s</span>
-          </span>
-          <span class="cell" id="kvCell" title="Prompt KV cache reuse" hidden>
-            <span class="t-lbl">kv</span>
-            <b id="kvText"></b>
-          </span>
+        </header>
+        <div id="log" role="log" aria-label="Conversation" aria-live="off" tabindex="-1"><div class="thread" id="thread"></div></div>
+        <div id="hero">
+          <canvas id="helixCanvas" aria-hidden="true"></canvas>
+          <h1 id="empty">HELIX</h1>
         </div>
-        <p id="feedback" role="status" hidden></p>
-        <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
-      </div>
-      <div id="drop" hidden>Drop files to attach</div>
-    </main>
+        <button type="button" id="jump" hidden><svg class="ic" aria-hidden="true"><use href="#i-down"/></svg>Latest</button>
+        <div class="compose-wrap">
+          <div id="projectBar" hidden>
+            <i class="proj-dot" aria-hidden="true"></i>
+            <strong id="projectName"></strong>
+            <span class="proj-meta" id="projectPeers"></span>
+            <label class="proj-sync" title="Automatically include recent updates from sibling chat windows in this project"><input type="checkbox" id="projectAutoSync" checked><span>Auto-context</span></label>
+            <span class="proj-acts">
+              <button type="button" id="projectShareBtn" title="Share your latest reply or a note with sibling windows in this project">Share</button>
+              <button type="button" id="projectLeaveBtn" title="Leave this joint project room" aria-label="Leave joint project"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+            </span>
+          </div>
+          <section id="contextLibraryPanel" aria-label="Persistent Context Library" hidden>
+            <div class="lib-head">
+              <span class="lib-title"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Context Library</span></span>
+              <span id="libSummary">0 active · 0 tokens</span>
+              <span class="lib-acts">
+                <button type="button" id="libNewSectionBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>New section</span></button>
+                <button type="button" id="libFilesBtn" title="Upload unlimited books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
+                <button type="button" id="libFolderBtn" title="Upload an entire folder recursively"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span>Add folder</span></button>
+                <button type="button" id="libClearBtn" disabled title="Remove all books from the persistent context library">Clear all</button>
+                <button type="button" id="libCloseBtn" aria-label="Close context library" title="Hide context library"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+              </span>
+            </div>
+            <div id="libSectionsBar" aria-label="Library sections"></div>
+            <input type="file" id="libFilesInput" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
+            <input type="file" id="libFolderInput" hidden webkitdirectory directory multiple>
+            <div id="libDropzone" tabindex="0" role="button" aria-label="Drop files or folders to load into persistent system context">Drop files or folders here — loaded into the active section (unlimited books, all formats)</div>
+            <p id="libProgress" role="status" hidden></p>
+            <input type="search" id="libFilter" placeholder="Filter loaded library books…" aria-label="Filter library books" hidden>
+            <div id="libList"></div>
+          </section>
+          <form id="compose">
+            <div id="attachments"></div>
+            <label for="input" class="sr-only">Message</label>
+            <textarea id="input" rows="1" placeholder="Message HELIX, or type / for commands" autocomplete="off"></textarea>
+            <div class="actions">
+              <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
+              <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
+              <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, context library, voice, research, windows &amp; project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
+              <button type="button" id="thinkBtn" class="bar-toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
+              <button type="button" id="toolsBtn" class="bar-toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
+              <button type="button" id="webBtn" class="bar-toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span></button>
+              <button type="button" id="libBtn" class="bar-toggle lib-select-btn" aria-expanded="false" aria-haspopup="menu" aria-controls="libDropdown" title="Select Context Library section (None, All Sections, or a specific collection)"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl" id="libBtnLabel">Library: None</span><span class="lib-badge" id="libCountBadge" hidden></span><svg class="ic lib-chev" aria-hidden="true"><use href="#i-down"/></svg></button>
+              <div id="modePills"></div>
+              <button type="button" id="recStopBtn" hidden title="Stop voice recording"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span>Stop rec</span></button>
+              <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
+              <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
+            </div>
+            <div class="lib-dropdown" id="libDropdown" role="menu" aria-label="Context Library sections" hidden>
+              <div class="lib-dd-head">
+                <span>Library Sections</span>
+                <span class="lib-dd-head-acts">
+                  <button type="button" id="libDdNewSecBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Section</span></button>
+                  <button type="button" id="libDdManageBtn" title="Open full Context Library drawer"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Drawer</span></button>
+                </span>
+              </div>
+              <div id="libDropdownList" class="lib-dd-list"></div>
+              <div class="lib-dd-foot">
+                <span id="libDdSummary">0 active · 0 tokens</span>
+                <button type="button" id="libDdUploadBtn" title="Upload books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
+              </div>
+            </div>
+            <div class="lib-books-popup" id="libBooksPopup" role="dialog" aria-label="Included books in section" hidden>
+              <div class="lib-pop-head">
+                <div class="lib-pop-title-row">
+                  <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>
+                  <strong id="libPopTitle">Section</strong>
+                  <button type="button" id="libPopRenameBtn" class="icon-mini" title="Rename section" aria-label="Rename section"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg></button>
+                  <button type="button" id="libPopCloseBtn" class="icon-mini" title="Close included books popup" aria-label="Close included books popup"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+                </div>
+                <div class="lib-pop-sub">
+                  <span id="libPopStats">0 of 0 included · 0 tokens</span>
+                  <span class="lib-pop-bulk">
+                    <button type="button" id="libPopAllBtn" title="Include all books in this section">All</button>
+                    <button type="button" id="libPopNoneBtn" title="Exclude all books in this section">None</button>
+                    <button type="button" id="libPopDeleteSecBtn" title="Delete section and its books">Delete</button>
+                  </span>
+                </div>
+              </div>
+              <div class="lib-pop-tools">
+                <button type="button" id="libPopAddFilesBtn" class="primary-soft"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
+                <button type="button" id="libPopAddFolderBtn"><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span>Add folder</span></button>
+                <input type="search" id="libPopFilter" placeholder="Filter books…" aria-label="Filter books in section" hidden>
+              </div>
+              <p id="libPopProgress" role="status" hidden></p>
+              <div id="libPopList" class="lib-pop-list"></div>
+            </div>
+            <nav class="menu" id="composeMenu" aria-label="Chat options" hidden>
+              <div class="menu-head">Add to message</div>
+              <button type="button" id="attach" title="Attach images, audio, video, text or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
+              <button type="button" id="libMenuBtn" title="Load unlimited files or folders into persistent system context"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl">Context library (files / folder)</span><span class="state-tag" id="libMenuTag"></span></button>
+              <button type="button" id="mic" title="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Voice input (Mic)</span></button>
+              <div class="menu-head">Chat modes</div>
+              <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
+              <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
+              <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
+              <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
+              <div class="menu-head" data-desktop-only="1">Windows &amp; project</div>
+              <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
+              <button type="button" id="projectQuickBtn" title="Select or create a project for this chat window"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Project</span><span class="state-tag" id="projectMenuTag"></span></button>
+            </nav>
+            <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
+          </form>
+          <div id="telemetry" aria-label="Live context and generation speed">
+            <span class="cell" id="ctxCell" title="Context window usage">
+              <span class="t-lbl">ctx</span>
+              <span class="ctx-track" aria-hidden="true"><i id="ctxFill"></i></span>
+              <b id="ctxText">0</b>
+            </span>
+            <span class="cell" id="speedCell" title="Live generation speed">
+              <b id="speedText">&mdash;</b>
+              <span class="t-lbl">tok/s</span>
+            </span>
+            <span class="cell" id="kvCell" title="Prompt KV cache reuse" hidden>
+              <span class="t-lbl">kv</span>
+              <b id="kvText"></b>
+            </span>
+          </div>
+          <p id="feedback" role="status" hidden></p>
+          <p id="announce" class="sr-only" role="status" aria-live="polite"></p>
+        </div>
+        <div id="drop" hidden>Drop files to attach</div>
+      </main>
+    </div>
   </div>
 </div>
 <div id="wmSnapGhost" hidden aria-hidden="true"></div>
 <div id="wmLayer" aria-label="Floating desktop windows"></div>
-<div id="wmDock" role="toolbar" aria-label="Open desktop windows" hidden></div>
 <dialog id="modal" aria-labelledby="mtitle"><header><span id="micon" aria-hidden="true"></span><h2 id="mtitle"></h2><a id="mpopout" title="Open full page" aria-label="Open full page" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg></a><button id="mclose" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg><span>Close</span></button></header><iframe id="frame" title="Workspace panel"></iframe></dialog>
 <dialog id="palette" aria-label="Command palette">
   <input id="paletteInput" type="text" role="combobox" aria-expanded="true" aria-controls="paletteList" aria-autocomplete="list" placeholder="Search commands, panels and chats" autocomplete="off" spellcheck="false" maxlength="120">
@@ -919,15 +1169,20 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   <div class="pane" data-pane="chat" role="tabpanel">
     <h3>One Linked Omni Brain</h3>
     <p class="hint">Fine-tune every lobe of the unified Omni model from one place. Changes save automatically on this device.</p>
+    <div class="settings-live-card" id="settingsLiveBanner">
+      <div class="settings-live-stat"><span>Active model</span><b id="settingsLiveModel">—</b></div>
+      <div class="settings-live-stat"><span>Live context window</span><b id="settingsLiveCtx">—</b></div>
+      <div class="settings-live-stat"><span>Context library</span><b id="settingsLiveLib">Off</b></div>
+    </div>
     <details class="set-group" open>
-      <summary><svg class="ic" aria-hidden="true"><use href="#i-text"/></svg><span>Text &amp; 4M Context</span></summary>
+      <summary><svg class="ic" aria-hidden="true"><use href="#i-text"/></svg><span id="omniTextCtxSummary">Text &amp; Context</span></summary>
       <div>
         <label class="field" for="temperature">Creativity<input id="temperature" type="number" min="0" max="2" step="any" placeholder="0.60 (server default)" inputmode="decimal"><small class="hint">0 is precise and repeatable, 1 is more varied. Leave empty to use the server default under System.</small></label>
         <div class="omni-grid">
           <label class="field">Top-P<input id="omniTextTopP" type="number" min="0.05" max="1" step="0.01" inputmode="decimal"></label>
           <label class="field">Min-P<input id="omniTextMinP" type="number" min="0" max="0.5" step="0.01" inputmode="decimal"></label>
           <label class="field">Max output tokens<input id="omniTextMaxTokens" type="number" min="64" max="32768" step="64" placeholder="Auto (uncapped)" inputmode="numeric"></label>
-          <label class="field">4M Context Top-K<input id="omniContext4mTopK" type="number" min="16" max="4096" step="16" inputmode="numeric"></label>
+          <label class="field">Long-Context Retrieval Top-K<input id="omniContext4mTopK" type="number" min="16" max="4096" step="16" inputmode="numeric"></label>
         </div>
         <label class="check"><input type="checkbox" id="prefThinking"><span>Think before answering<small>Shows reasoning as it happens. Synced with the Think toggle in the message bar.</small></span></label>
         <label class="check"><input type="checkbox" id="prefWeb"><span>Search the web<small>Allows web search and browsing during chat. Synced with the Web toggle in the message bar.</small></span></label>
@@ -980,7 +1235,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <details class="set-group">
       <summary><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>Serving &amp; Planner</span></summary>
       <div>
-        <label class="field">Serving profile<select id="omniSparkProfile"><option value="spark_balanced_1m">Balanced 1M (Q8 K / Q4 V)</option><option value="spark_1.5m_2slot_q4v">1.5M / 2-Slot Q4-V (768K x 2)</option><option value="spark_1.5m_2slot_q8">1.5M / 2-Slot Q8 (768K x 2)</option><option value="spark_full_omni_video_1m">Full Omni + Video (2 x 1M)</option><option value="spark_max_precision_q6k_1m">Max Precision Q6_K (1M Q8/Q8)</option><option value="spark_4m_hadamard_int2_omni">4M Context YaRN-4x (Hadamard K4/V2)</option></select></label>
+        <label class="field">Serving profile<select id="omniSparkProfile"><option value="spark_balanced_1m">Balanced (Q8 K / Q4 V)</option><option value="spark_1.5m_2slot_q4v">2-Slot Q4-V</option><option value="spark_1.5m_2slot_q8">2-Slot Q8</option><option value="spark_full_omni_video_1m">Full Omni + Video (2-Slot)</option><option value="spark_max_precision_q6k_1m">Max Precision Q6_K (Q8/Q8)</option><option value="spark_4m_hadamard_int2_omni">Ultra-Long Context YaRN (Hadamard K4/V2)</option></select></label>
         <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Bandit &amp; surgeon control injection<small>Feeds learned arm routing, KV cache knobs and fast memory into each turn when enabled on the server under Settings → System.</small></span></label>
         <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native linked-brain media heads<small>Generates pictures, video and music directly from the unified Omni checkpoint when offline or fast-mode is selected.</small></span></label>
         <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Reset Omni defaults</span></button></div>
@@ -1062,15 +1317,19 @@ const EMBED_CHAT_ID = (URL_PARAMS.get('chat') || '').trim();
 const EMBED_PROJECT = (URL_PARAMS.get('project') || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g,'').slice(0,24);
 if (IS_EMBED) document.documentElement.classList.add('embed');
 const state = {identity:null, session:null, chat:null, turns:[], files:[], busy:false, panel:null, stream:null,
-  chats:[], team:null, pendingProjectId:'', pinned:true, epoch:0, context:{used:0, max:Number(chatConfig.context_tokens) || 0, estimate:false},
+  chats:[], team:null, pendingProjectId:'', pinned:true, epoch:0,
+  context:{used:0, max:Number(chatConfig.max_context_tokens ?? chatConfig.context_tokens) || 0, estimate:false, measured:false, measuredUsed:0},
+  chatTokens:0,
+  library:{sections:[{id:'default',name:'General',book_count:0,included_count:0,estimated_tokens:0,active_tokens:0,books:[]}], active_selection:'all', files:[], file_count:0, active_file_count:0, total_bytes:0, total_chars:0, estimated_tokens:0, total_estimated_tokens:0, uploading:false, open:false, dropdownOpen:false, popupSectionId:'', uploadTargetSectionId:''},
   telemetry:{tps:null, tokens:0, ttftMs:0, cachePct:null, cacheCached:0, cacheEval:0},
   liveModel:chatConfig.default_model || '', online:true, settingsTab:'',
   project:{room:'', autoSync:true, peers:new Map(), notes:[]},
   lastUser:null, accountNotice:'', opening:0, voiceOff:false, undoDelete:null, stale:false};
+function hasFullAccess() {return true;}
 const PREFERENCE_KEYS = {model:'helix.model', temperature:'helix.temperature', theme:'helix.theme', colors:'helix.colors', font:'helix.font', dots:'helix.dots', research:'helix.useResearch',
   voice:'helix.voice', rate:'helix.voiceRate', autoSpeak:'helix.autoSpeak', autoSendVoice:'helix.autoSendVoice',
   thinking:'helix.thinking', tools:'helix.tools', webSearch:'helix.webSearch', motion:'helix.motion', enterSends:'helix.enterSends', nav:'helix.nav',
-  projects:'helix.projects', omniControls:'helix.omniControls'};
+  projects:'helix.projects', chatLabels:'helix.chatLabels', omniControls:'helix.omniControls'};
 const OMNI_DEFAULTS = {
   text_top_p:0.95, text_min_p:0.05, text_max_tokens:'', context_4m_top_k:512,
   image_temperature:0.70, image_guidance:4.5, image_steps:8, image_size:64, image_seed:'',
@@ -1289,11 +1548,23 @@ function action(doc, label, iconName, run) {
   if (run) button.onclick = run;
   return button;
 }
+function exactInt(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return Math.max(0,Math.round(n)).toLocaleString('en-US');
+}
 function compact(value) {
   if (!Number.isFinite(value)) return '—';
   if (value < 1000) return String(Math.round(value));
   if (value < 1e6) return (value / 1e3).toFixed(value < 1e4 ? 1 : 0) + 'K';
-  return (value / 1e6).toFixed(2) + 'M';
+  if (value < 1e9) return (value / 1e6).toFixed(value < 1e7 ? 2 : 0) + 'M';
+  return (value / 1e9).toFixed(value < 1e10 ? 1 : 0) + 'B';
+}
+function formatBytes(bytes) {
+  const n = Math.max(0,Number(bytes) || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KB';
+  return (n / 1048576).toFixed(1) + ' MB';
 }
 function duration(ms) {
   const s = Math.max(0,ms) / 1000;
@@ -1396,8 +1667,22 @@ async function refreshLiveModel() {
   try {
     const info = await api('/api/status');
     if (info && typeof info.model === 'string' && info.model.trim()) state.liveModel = info.model.trim();
-    const liveCtx = Number(info?.context_tokens ?? info?.n_ctx);
+    const liveCtx = Number(info?.max_context_tokens ?? info?.context_tokens ?? info?.service?.max_context_tokens ?? info?.n_ctx);
     if (liveCtx > 0 && liveCtx !== state.context.max) setContext(state.context.used,liveCtx,state.context.estimate);
+    if (info && info.context_library && typeof info.context_library === 'object') {
+      const libTok = Math.max(0,Number(info.context_library.estimated_tokens) || 0);
+      const libCnt = Math.max(0,Number(info.context_library.file_count) || 0);
+      const libSel = typeof info.context_library.active_selection === 'string' ? info.context_library.active_selection : state.library.active_selection;
+      if (libTok !== state.library.estimated_tokens || libCnt !== state.library.file_count || libSel !== state.library.active_selection) {
+        state.library.estimated_tokens = libTok;
+        state.library.file_count = libCnt;
+        state.library.active_file_count = Math.max(0,Number(info.context_library.active_file_count ?? libCnt) || 0);
+        state.library.active_selection = libSel;
+        state.library.total_bytes = Math.max(0,Number(info.context_library.total_bytes) || 0);
+        syncLibraryContext(false);
+        renderContextLibrary();
+      }
+    }
     const healthy = Boolean(info && info.ok !== false && info.model_ok !== false && info.status !== 'offline' && info.status !== 'error');
     state.online = healthy;
   } catch {
@@ -1408,14 +1693,14 @@ async function refreshLiveModel() {
 }
 
 /* ---------- requests ---------- */
-async function request(path, body, signal) {
+async function requestWithMethod(method, path, body, signal) {
   const headers = {'X-Qwen-Token':TOKEN};
   if (state.session) {
     headers['X-Qwen-User'] = state.session.user;
     headers['X-Qwen-Session'] = state.session.token;
   }
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, {method:body === undefined ? 'GET' : 'POST', headers, signal,
+  const res = await fetch(path, {method, headers, signal,
     body:body === undefined ? undefined : JSON.stringify(body)});
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -1427,7 +1712,11 @@ async function request(path, body, signal) {
   }
   return res;
 }
+async function request(path, body, signal) {
+  return requestWithMethod(body === undefined ? 'GET' : 'POST', path, body, signal);
+}
 async function api(path,body,signal) {return (await request(path,body,signal)).json();}
+async function apiDelete(path,signal) {return (await requestWithMethod('DELETE',path,undefined,signal)).json();}
 // Signing out on purpose: the session goes and so does everything on screen.
 function expireSession() {
   if (state.stream) stopStream();
@@ -1481,6 +1770,8 @@ function setIdentity(me) {
   refreshChats();
   refreshTeamSidebar();
   refreshLiveModel();
+  refreshContextLibrary();
+  renderProjectSelectors();
 }
 function syncIdentity() {
   const identity = state.identity;
@@ -1562,10 +1853,29 @@ function follow(force) {
   $('jump').hidden = state.pinned || $('panel-chat').classList.contains('empty');
 }
 function isImage(file) {return ['image/png','image/jpeg','image/webp'].includes(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);}
+function isRichDoc(file) {return ['application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/rtf','text/rtf'].includes(file.type) || /\.(pdf|docx|rtf)$/i.test(file.name);}
 function isAudio(file) {return /^audio\//i.test(file.type || '') || /\.(wav|mp3|flac|ogg|m4a|aac)$/i.test(file.name);}
 function isVideo(file) {return /^video\//i.test(file.type || '') || file.type === 'image/gif' || /\.(mp4|webm|mov|mkv|gif)$/i.test(file.name);}
 function isModel3D(file) {return /^model\//i.test(file.type || '') || file.type === 'application/x-ply' || /\.(glb|obj|stl|ply)$/i.test(file.name);}
 function isMedia(file) {return isAudio(file) || isVideo(file) || isModel3D(file);}
+function isBinaryRichUpload(file) {return isImage(file) || isRichDoc(file) || isMedia(file);}
+function decodeTextBuffer(buf) {
+  const bytes = new Uint8Array(buf);
+  if (!bytes.length) return '';
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes).replace(/^\uFEFF/,'').replace(/\0/g,'');
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes).replace(/^\uFEFF/,'').replace(/\0/g,'');
+  }
+  if (bytes.includes(0)) return null;
+  try {
+    return new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,'');
+  } catch {
+    try {return new TextDecoder('windows-1252').decode(bytes);}
+    catch {return new TextDecoder('iso-8859-1').decode(bytes);}
+  }
+}
 const mediaMeta = new WeakMap();
 const activeMediaUrls = new Map();
 function pruneMediaUrls() {
@@ -1609,6 +1919,18 @@ function ingestMediaFile(file) {
       entry.error = '';
     } catch (error) {
       if (controller.signal.aborted) return entry;
+      // Graceful server fallback via /api/upload when ffmpeg or codec is unavailable
+      try {
+        const b64 = await encodeImage(file);
+        const up = await api('/api/upload',{name:file.name,mime_type:file.type || undefined,content_base64:b64},controller.signal);
+        const rec = up && Array.isArray(up.files) ? up.files[0] : null;
+        if (rec && rec.text) {
+          entry.status = 'ready';
+          entry.data = {ok:true, kind, filename:file.name, summary:rec.text, prompt_context:rec.text, chat_images:rec.media_images || []};
+          entry.error = '';
+          return entry;
+        }
+      } catch {}
       entry.status = 'error';
       entry.error = error.message || 'Could not analyze ' + file.name;
     } finally {
@@ -1621,32 +1943,17 @@ function ingestMediaFile(file) {
   return run;
 }
 function attachFiles(files) {
-  if (!files.length) return;
+  if (!files || !files.length) return;
   const selected = [...state.files,...files];
-  const images = selected.filter(isImage);
   const mediaFiles = selected.filter(isMedia);
-  const textFiles = selected.filter(file => !isImage(file) && !isMedia(file));
-  if (images.length > 4 || images.reduce((n,f) => n + f.size,0) > 4194304) {
-    feedback('Attach up to 4 PNG, JPEG or WebP images, totaling 4 MiB.'); return;
-  }
-  const maxMediaBytes = Number(features.media_ingest_max_bytes) || 16777216;
-  if (mediaFiles.length) {
-    if (!features.media_ingest) {
-      feedback('Audio and video upload is not enabled on this server.'); return;
-    }
-    if (mediaFiles.length > 4 || mediaFiles.some(f => f.size > maxMediaBytes)) {
-      feedback('Attach up to 4 audio or video files, each up to ' + Math.round(maxMediaBytes / 1048576) + ' MiB.'); return;
-    }
-  }
-  if (textFiles.length > 8 || textFiles.reduce((n,f) => n + f.size,0) > 512000) {
-    feedback('Attach up to 8 text files, totaling 500 KiB.'); return;
-  }
   state.files = selected;
   renderFiles();
   feedback('');
-  for (const file of mediaFiles) {
-    const entry = mediaMeta.get(file);
-    if (!entry || entry.status === 'error') ingestMediaFile(file);
+  if (features.media_ingest) {
+    for (const file of mediaFiles) {
+      const entry = mediaMeta.get(file);
+      if (!entry || entry.status === 'error') ingestMediaFile(file);
+    }
   }
 }
 // A message that never reached HELIX goes back in the message box, files included.
@@ -1682,6 +1989,23 @@ function mediaBadgeFacts(data) {
 function renderFiles() {
   pruneMediaUrls();
   $('attachments').replaceChildren();
+  if (state.files.length > 4) {
+    const bar = node(document,'div',null,'att-summary');
+    const totalBytes = state.files.reduce((n,f) => n + (Number(f.size) || 0),0);
+    bar.append(icon('clip'),node(document,'span',exactInt(state.files.length) + ' files attached (' + formatBytes(totalBytes) + ')'));
+    const clr = node(document,'button','Clear all');
+    clr.type = 'button';
+    clr.onclick = () => {
+      for (const f of state.files) {
+        const entry = mediaMeta.get(f);
+        if (entry && entry.controller) entry.controller.abort();
+      }
+      state.files = [];
+      renderFiles();
+    };
+    bar.append(clr);
+    $('attachments').append(bar);
+  }
   state.files.forEach((file,i) => {
     if (isMedia(file)) {
       const entry = mediaMeta.get(file) || {status:'ingesting',kind:isModel3D(file) ? 'model_3d' : isVideo(file) ? 'video' : 'audio',data:null,error:''};
@@ -1779,8 +2103,9 @@ function renderFiles() {
         bitmap.close();
       }).catch(() => {});
       chip.append(thumb);
-    } else chip.append(icon('clip'));
+    } else chip.append(icon(isRichDoc(file) ? 'book' : 'clip'));
     chip.append(node(document,'span',file.name,'name'));
+    if (file.size) chip.append(node(document,'span',formatBytes(file.size),'chip-sz'));
     const remove = node(document,'button');
     remove.type = 'button';
     remove.append(icon('x'));
@@ -1790,6 +2115,535 @@ function renderFiles() {
     $('attachments').append(chip);
   });
   syncComposer();
+}
+
+/* ---------- persistent context library (sections & books) ---------- */
+const LIB_SKIP_DIRS = new Set(['.git','node_modules','__pycache__','.venv','venv','.pytest_cache','.mypy_cache','.ruff_cache']);
+function librarySectionsList() {
+  if (Array.isArray(state.library.sections) && state.library.sections.length) return state.library.sections;
+  return [{id:'default',name:'General',book_count:state.library.files.length,included_count:state.library.files.length,estimated_tokens:state.library.estimated_tokens,active_tokens:state.library.estimated_tokens,books:state.library.files}];
+}
+function activeLibraryLabel() {
+  const sel = state.library.active_selection || 'all';
+  if (sel === 'none') return 'None';
+  if (sel === 'all') return state.library.active_file_count > 0 ? 'All Sections' : 'None';
+  const sec = librarySectionsList().find(s => s.id === sel);
+  return sec ? sec.name : 'All Sections';
+}
+function defaultLibraryUploadSectionId() {
+  if (state.library.uploadTargetSectionId) return state.library.uploadTargetSectionId;
+  if (state.library.popupSectionId) return state.library.popupSectionId;
+  const sel = state.library.active_selection || 'all';
+  const secs = librarySectionsList();
+  if (sel !== 'none' && sel !== 'all' && secs.some(s => s.id === sel)) return sel;
+  const def = secs.find(s => s.id === 'default');
+  return def ? def.id : secs[0].id;
+}
+function syncLibraryContext(invalidateMeasured) {
+  const libTok = Math.max(0,Number(state.library.estimated_tokens) || 0);
+  if (invalidateMeasured) {
+    state.context.measured = false;
+    state.context.measuredUsed = 0;
+  }
+  if (state.context.measured) {
+    setContext(Math.max(state.context.measuredUsed,libTok),state.context.max,false);
+  } else {
+    const est = Math.max(0,Number(state.chatTokens) || 0) + libTok;
+    setContext(est,state.context.max,est > 0);
+  }
+}
+function applyContextLibraryData(data, invalidateMeasured) {
+  if (!data || typeof data !== 'object') return;
+  const files = Array.isArray(data.files) ? data.files : state.library.files;
+  state.library.files = files;
+  if (Array.isArray(data.sections) && data.sections.length) state.library.sections = data.sections;
+  if (typeof data.active_selection === 'string') state.library.active_selection = data.active_selection;
+  state.library.file_count = Number.isFinite(Number(data.file_count)) ? Number(data.file_count) : files.length;
+  state.library.active_file_count = Number.isFinite(Number(data.active_file_count))
+    ? Number(data.active_file_count)
+    : (state.library.active_selection === 'none' ? 0 : files.filter(f => f.included !== false).length);
+  state.library.total_bytes = Math.max(0,Number(data.total_bytes) || 0);
+  state.library.total_chars = Math.max(0,Number(data.total_chars) || 0);
+  state.library.estimated_tokens = Math.max(0,Number(data.estimated_tokens) || 0);
+  state.library.total_estimated_tokens = Math.max(0,Number(data.total_estimated_tokens ?? data.estimated_tokens) || 0);
+  if (state.library.popupSectionId && !librarySectionsList().some(s => s.id === state.library.popupSectionId)) {
+    state.library.popupSectionId = '';
+    if ($('libBooksPopup')) $('libBooksPopup').hidden = true;
+  }
+  const liveMax = Number(data.max_context_tokens);
+  if (liveMax > 0 && liveMax !== state.context.max) state.context.max = liveMax;
+  syncLibraryContext(Boolean(invalidateMeasured));
+  renderContextLibrary();
+}
+function toggleContextLibrary(forceOpen) {
+  const panel = $('contextLibraryPanel');
+  if (!panel) return;
+  const next = typeof forceOpen === 'boolean' ? forceOpen : panel.hidden;
+  state.library.open = next;
+  panel.hidden = !next;
+  if ($('panel-chat')) $('panel-chat').classList.toggle('lib-open',next);
+  if (next) {
+    toggleLibraryDropdown(false);
+    if (state.identity) refreshContextLibrary();
+  }
+}
+function toggleLibraryDropdown(forceOpen) {
+  const dd = $('libDropdown'), btn = $('libBtn');
+  if (!dd) return;
+  const next = typeof forceOpen === 'boolean' ? forceOpen : dd.hidden;
+  if (next) {
+    setPopup('menu','menuBtn',false);
+    setPopup('composeMenu','plusBtn',false);
+    setPopup('commands',null,false);
+  }
+  state.library.dropdownOpen = next;
+  dd.hidden = !next;
+  if (btn) btn.setAttribute('aria-expanded',String(next));
+  if (!next) closeLibraryBooksPopup();
+  else {
+    renderLibraryDropdown();
+    if (state.identity) refreshContextLibrary();
+  }
+}
+function openLibraryBooksPopup(sectionId) {
+  const pop = $('libBooksPopup');
+  if (!pop || !sectionId) return;
+  state.library.popupSectionId = sectionId;
+  if ($('libPopFilter')) $('libPopFilter').value = '';
+  if ($('libPopProgress')) {$('libPopProgress').textContent = ''; $('libPopProgress').hidden = true;}
+  pop.classList.toggle('standalone',!state.library.dropdownOpen);
+  pop.hidden = false;
+  renderLibraryDropdown();
+  renderLibraryBooksPopup();
+}
+function closeLibraryBooksPopup() {
+  state.library.popupSectionId = '';
+  if ($('libBooksPopup')) $('libBooksPopup').hidden = true;
+  renderLibraryDropdown();
+}
+async function manageContextLibrary(body, invalidateMeasured = true) {
+  if (!state.identity) {openPanel('Account'); return null;}
+  try {
+    const data = await api('/api/context-library/manage',body);
+    applyContextLibraryData(data,invalidateMeasured);
+    postWmBus({type:'library-sync'});
+    return data;
+  } catch (error) {
+    feedback(error.message || 'Could not update Context Library.');
+    return null;
+  }
+}
+async function selectLibrarySelection(selection) {
+  const data = await manageContextLibrary({op:'select',selection},true);
+  if (data) {
+    const lbl = selection === 'none' ? 'Library turned off (0 tokens).'
+      : selection === 'all' ? 'Library set to All Sections (' + exactInt(data.estimated_tokens) + ' tokens).'
+      : 'Library section "' + activeLibraryLabel() + '" active (' + exactInt(data.estimated_tokens) + ' tokens).';
+    feedback(lbl);
+  }
+}
+async function createLibrarySection() {
+  if (!state.identity) {openPanel('Account'); return null;}
+  const name = window.prompt('New library section name (e.g. Research Papers, Codebase, Specs):','');
+  if (name === null || !name.trim()) return null;
+  const data = await manageContextLibrary({op:'create_section',name:name.trim()},false);
+  if (data && data.section) {
+    await manageContextLibrary({op:'select',selection:data.section.id},true);
+    openLibraryBooksPopup(data.section.id);
+    feedback('Created library section "' + data.section.name + '".');
+  }
+  return data;
+}
+async function renameLibrarySection(sectionId) {
+  const sec = librarySectionsList().find(s => s.id === sectionId);
+  if (!sec) return;
+  const nextName = window.prompt('Rename section "' + sec.name + '" to:',sec.name);
+  if (nextName === null || !nextName.trim() || nextName.trim() === sec.name) return;
+  const data = await manageContextLibrary({op:'rename_section',section_id:sectionId,name:nextName.trim()},false);
+  if (data) feedback('Renamed section to "' + nextName.trim() + '".');
+}
+async function deleteLibrarySection(sectionId) {
+  const sec = librarySectionsList().find(s => s.id === sectionId);
+  if (!sec) return;
+  const msg = sec.book_count > 0
+    ? 'Delete section "' + sec.name + '" and its ' + exactInt(sec.book_count) + ' book(s)?'
+    : 'Delete empty section "' + sec.name + '"?';
+  if (!window.confirm(msg)) return;
+  const data = await manageContextLibrary({op:'delete_section',section_id:sectionId},true);
+  if (data) {
+    if (state.library.popupSectionId === sectionId) closeLibraryBooksPopup();
+    feedback('Deleted section "' + sec.name + '".');
+  }
+}
+async function toggleLibraryBook(bookId, included) {
+  await manageContextLibrary({op:'toggle_book',book_id:bookId,included:Boolean(included)},true);
+}
+async function setLibrarySectionBooks(sectionId, included) {
+  await manageContextLibrary({op:'set_section_books',section_id:sectionId,included:Boolean(included)},true);
+}
+function renderLibraryDropdown() {
+  const list = $('libDropdownList');
+  if (!list) return;
+  list.replaceChildren();
+  const sel = state.library.active_selection || 'all';
+  const secs = librarySectionsList();
+  const totalBooks = Math.max(0,Number(state.library.file_count) || state.library.files.length);
+  const includedAll = state.library.files.filter(f => f.included !== false);
+  const includedAllTok = includedAll.reduce((n,f) => n + (Number(f.estimated_tokens) || 0),0);
+
+  const makeRow = (id, title, sub, isActive, onPick, hasMore, sectionId) => {
+    const row = node(document,'div',null,'lib-sec-item' + (isActive ? ' active' : '') + (sectionId && state.library.popupSectionId === sectionId ? ' pop-open' : ''));
+    const pick = node(document,'button',null,'lib-sec-pick');
+    pick.type = 'button';
+    pick.setAttribute('role','menuitemradio');
+    pick.setAttribute('aria-checked',String(isActive));
+    const chk = node(document,'span',null,'lib-sec-check');
+    if (isActive) chk.append(icon('check'));
+    const info = node(document,'span',null,'lib-sec-info');
+    info.append(node(document,'span',title,'lib-sec-name'),node(document,'span',sub,'lib-sec-sub'));
+    pick.append(chk,info);
+    pick.onclick = () => onPick();
+    row.append(pick);
+    if (hasMore && sectionId) {
+      const more = node(document,'button',null,'lib-sec-more');
+      more.type = 'button';
+      more.title = 'Included books & options for ' + title;
+      more.setAttribute('aria-label','Included books for ' + title);
+      more.append(icon('more'));
+      more.onclick = event => {
+        event.stopPropagation();
+        if (state.library.popupSectionId === sectionId && !$('libBooksPopup').hidden) closeLibraryBooksPopup();
+        else openLibraryBooksPopup(sectionId);
+      };
+      row.append(more);
+    }
+    return row;
+  };
+
+  list.append(makeRow('none','None','0 tokens · pure KV prefix',sel === 'none',() => {selectLibrarySelection('none'); toggleLibraryDropdown(false);},false,''));
+  list.append(makeRow('all','All Sections',exactInt(includedAll.length) + ' / ' + exactInt(totalBooks) + ' books · ' + exactInt(includedAllTok) + ' tok',sel === 'all',() => {selectLibrarySelection('all'); toggleLibraryDropdown(false);},false,''));
+  list.append(node(document,'div','Sections','lib-dd-sep'));
+  for (const sec of secs) {
+    const inc = Number(sec.included_count ?? (sec.books ? sec.books.filter(b => b.included !== false).length : 0)) || 0;
+    const tot = Number(sec.book_count ?? (sec.books ? sec.books.length : 0)) || 0;
+    const tok = Number(sec.estimated_tokens) || 0;
+    const sub = exactInt(inc) + ' / ' + exactInt(tot) + ' books · ' + exactInt(tok) + ' tok';
+    list.append(makeRow(sec.id,sec.name,sub,sel === sec.id,() => {selectLibrarySelection(sec.id); toggleLibraryDropdown(false);},true,sec.id));
+  }
+  const footSum = $('libDdSummary');
+  if (footSum) {
+    footSum.textContent = exactInt(state.library.active_file_count) + ' active · ' + exactInt(state.library.estimated_tokens) + ' tok';
+  }
+}
+function renderLibraryBooksPopup() {
+  const pop = $('libBooksPopup');
+  if (!pop || pop.hidden || !state.library.popupSectionId) return;
+  const sec = librarySectionsList().find(s => s.id === state.library.popupSectionId);
+  if (!sec) {closeLibraryBooksPopup(); return;}
+  const books = Array.isArray(sec.books) ? sec.books : state.library.files.filter(f => f.section_id === sec.id);
+  const incCount = books.filter(b => b.included !== false).length;
+  const incTok = books.filter(b => b.included !== false).reduce((n,b) => n + (Number(b.estimated_tokens) || 0),0);
+  if ($('libPopTitle')) $('libPopTitle').textContent = sec.name;
+  if ($('libPopStats')) $('libPopStats').textContent = exactInt(incCount) + ' of ' + exactInt(books.length) + ' included · ' + exactInt(incTok) + ' tokens';
+  if ($('libPopAllBtn')) $('libPopAllBtn').disabled = !books.length || incCount === books.length;
+  if ($('libPopNoneBtn')) $('libPopNoneBtn').disabled = !books.length || incCount === 0;
+  const filter = $('libPopFilter');
+  if (filter) filter.hidden = books.length < 6;
+  const q = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
+  const shown = q ? books.filter(b => String(b.path || b.name || '').toLowerCase().includes(q)) : books;
+  const list = $('libPopList');
+  if (!list) return;
+  list.replaceChildren();
+  if (!books.length) {
+    list.append(node(document,'p','No books in "' + sec.name + '" yet. Click Add books, Add folder, or drop files here.','lib-empty'));
+    return;
+  }
+  if (!shown.length) {
+    list.append(node(document,'p','No books match "' + q + '".','lib-empty'));
+    return;
+  }
+  for (const book of shown.slice(0,250)) {
+    const isInc = book.included !== false;
+    const row = node(document,'div',null,'lib-pop-book' + (isInc ? '' : ' excluded'));
+    const lbl = document.createElement('label');
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.className = 'lib-book-chk';
+    chk.checked = isInc;
+    chk.setAttribute('aria-label','Include ' + (book.path || book.name));
+    chk.onchange = () => toggleLibraryBook(book.id,chk.checked);
+    const info = node(document,'span',null,'bk-info');
+    const nm = node(document,'span',book.path || book.name,'bk-name');
+    nm.title = book.path || book.name;
+    const meta = node(document,'span',formatBytes(book.bytes) + ' · ' + exactInt(book.estimated_tokens) + ' tok','bk-meta');
+    info.append(nm,meta);
+    lbl.append(chk,info);
+    const del = node(document,'button',null,'bk-del');
+    del.type = 'button';
+    del.title = 'Remove ' + (book.path || book.name);
+    del.setAttribute('aria-label','Remove ' + (book.path || book.name));
+    del.append(icon('x'));
+    del.onclick = () => deleteContextLibraryFile(book.id);
+    row.append(lbl,del);
+    list.append(row);
+  }
+}
+function renderContextLibrary() {
+  const totalCount = Math.max(0,Number(state.library.file_count) || state.library.files.length);
+  const activeCount = Math.max(0,Number(state.library.active_file_count) || 0);
+  const tok = Math.max(0,Number(state.library.estimated_tokens) || 0);
+  const bytes = Math.max(0,Number(state.library.total_bytes) || 0);
+  const sel = state.library.active_selection || 'all';
+  const isActive = sel !== 'none' && activeCount > 0;
+  const btn = $('libBtn'), btnLbl = $('libBtnLabel'), badge = $('libCountBadge'), tag = $('libMenuTag');
+  if (btn) btn.setAttribute('aria-pressed',String(isActive));
+  if (btnLbl) {
+    const selLabel = sel === 'none' ? 'None' : (sel === 'all' ? (totalCount > 0 ? 'All' : 'None') : activeLibraryLabel());
+    btnLbl.textContent = 'Library: ' + selLabel;
+  }
+  if (badge) {badge.textContent = activeCount > 0 ? exactInt(activeCount) : ''; badge.hidden = activeCount === 0;}
+  if (tag) tag.textContent = activeCount > 0 ? exactInt(activeCount) : (sel === 'none' ? 'Off' : '');
+  const summary = $('libSummary');
+  if (summary) {
+    const parts = [
+      exactInt(activeCount) + ' / ' + exactInt(totalCount) + ' active',
+      exactInt(tok) + ' tokens'
+    ];
+    if (bytes > 0) parts.push(formatBytes(bytes));
+    summary.textContent = parts.join(' · ');
+  }
+  const clearBtn = $('libClearBtn');
+  if (clearBtn) clearBtn.disabled = state.library.uploading || totalCount === 0;
+
+  // Render sections strip in expanded panel with hover ⋮ Included Books popup button
+  const secBar = $('libSectionsBar');
+  if (secBar) {
+    secBar.replaceChildren();
+    const makePill = (id, label, countText, active, showMore) => {
+      const wrap = node(document,'span',null,'lib-sec-pill' + (active ? ' active' : ''));
+      const pick = node(document,'button',null,'lib-pill-pick');
+      pick.type = 'button';
+      pick.append(node(document,'span',label));
+      if (countText) pick.append(node(document,'span',countText,'lib-pill-cnt'));
+      pick.onclick = () => selectLibrarySelection(id);
+      wrap.append(pick);
+      if (showMore) {
+        const more = node(document,'button',null,'lib-sec-more');
+        more.type = 'button';
+        more.title = 'Included books & options for ' + label;
+        more.setAttribute('aria-label','Included books for ' + label);
+        more.append(icon('more'));
+        more.onclick = event => {event.stopPropagation(); openLibraryBooksPopup(id);};
+        wrap.append(more);
+      }
+      return wrap;
+    };
+    secBar.append(makePill('none','None','',sel === 'none',false));
+    secBar.append(makePill('all','All Sections',exactInt(totalCount),sel === 'all',false));
+    for (const sec of librarySectionsList()) {
+      const inc = Number(sec.included_count) || 0;
+      const tot = Number(sec.book_count) || 0;
+      secBar.append(makePill(sec.id,sec.name,exactInt(inc) + '/' + exactInt(tot),sel === sec.id,true));
+    }
+  }
+
+  const filter = $('libFilter');
+  const scopedFiles = (sel !== 'none' && sel !== 'all')
+    ? state.library.files.filter(f => f.section_id === sel)
+    : state.library.files;
+  if (filter) filter.hidden = scopedFiles.length < 8;
+  const list = $('libList');
+  if (list) {
+    list.replaceChildren();
+    if (!scopedFiles.length) {
+      const msg = sel === 'none'
+        ? 'Library is set to None (0 tokens injected). Select a section or upload books.'
+        : 'No books in this view. Upload files or folders (all formats supported) to load into persistent system context.';
+      list.append(node(document,'p',msg,'lib-empty'));
+    } else {
+      const q = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
+      const shown = q ? scopedFiles.filter(f => String(f.path || f.name || '').toLowerCase().includes(q)) : scopedFiles;
+      if (!shown.length) {
+        list.append(node(document,'p','No library books match "' + q + '".','lib-empty'));
+      } else {
+        const limit = 250;
+        for (const item of shown.slice(0,limit)) {
+          const isInc = item.included !== false;
+          const row = node(document,'div',null,'lib-row' + (isInc ? '' : ' excluded'));
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.className = 'lib-book-chk';
+          chk.checked = isInc;
+          chk.setAttribute('aria-label','Include ' + (item.path || item.name));
+          chk.onchange = () => toggleLibraryBook(item.id,chk.checked);
+          const pathEl = node(document,'span',item.path || item.name,'lib-path');
+          pathEl.title = item.path || item.name;
+          row.append(chk,pathEl);
+          if (sel === 'all' && item.section_name) row.append(node(document,'span',item.section_name,'lib-sec-tag'));
+          row.append(node(document,'span',formatBytes(item.bytes) + ' · ' + exactInt(item.estimated_tokens) + ' tok','lib-meta'));
+          const delBtn = node(document,'button');
+          delBtn.type = 'button';
+          delBtn.title = 'Remove ' + (item.path || item.name);
+          delBtn.setAttribute('aria-label','Remove ' + (item.path || item.name));
+          delBtn.append(icon('x'));
+          delBtn.onclick = () => deleteContextLibraryFile(item.id);
+          row.append(delBtn);
+          list.append(row);
+        }
+        if (shown.length > limit) {
+          list.append(node(document,'p','Showing first ' + limit + ' of ' + exactInt(shown.length) + ' books — use the filter box above to search.','lib-empty'));
+        }
+      }
+    }
+  }
+  renderLibraryDropdown();
+  renderLibraryBooksPopup();
+}
+async function refreshContextLibrary() {
+  if (!state.identity || state.stale) return;
+  try {
+    const data = await api('/api/context-library');
+    applyContextLibraryData(data,false);
+  } catch {}
+}
+function shouldSkipLibraryPath(relPath) {
+  const segs = String(relPath || '').replace(/\\/g,'/').split('/').filter(Boolean);
+  return segs.some(seg => LIB_SKIP_DIRS.has(seg));
+}
+async function readEntryFiles(entry, prefix, out) {
+  if (!entry) return;
+  if (entry.isFile) {
+    const file = await new Promise((resolve,reject) => entry.file(resolve,reject)).catch(() => null);
+    if (!file) return;
+    const relPath = prefix ? prefix + '/' + file.name : file.name;
+    if (!shouldSkipLibraryPath(relPath)) out.push({file,path:relPath});
+    return;
+  }
+  if (entry.isDirectory) {
+    if (LIB_SKIP_DIRS.has(entry.name)) return;
+    const reader = entry.createReader();
+    const nextPrefix = prefix ? prefix + '/' + entry.name : entry.name;
+    while (true) {
+      const batch = await new Promise((resolve,reject) => reader.readEntries(resolve,reject)).catch(() => []);
+      if (!batch || !batch.length) break;
+      for (const child of batch) await readEntryFiles(child,nextPrefix,out);
+    }
+  }
+}
+async function collectDroppedLibraryFiles(dataTransfer) {
+  const items = [...(dataTransfer?.items || [])];
+  const entries = items.map(it => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null)).filter(Boolean);
+  if (entries.length) {
+    const out = [];
+    for (const entry of entries) await readEntryFiles(entry,'',out);
+    return out;
+  }
+  return [...(dataTransfer?.files || [])].map(file => ({
+    file,
+    path:(file.webkitRelativePath || file.name || '').replace(/\\/g,'/')
+  })).filter(x => x.path && !shouldSkipLibraryPath(x.path));
+}
+async function uploadContextLibraryFiles(fileEntries, targetSectionId) {
+  if (!state.identity) {openPanel('Account'); return;}
+  const normalized = fileEntries.map(item => (item instanceof File
+    ? {file:item, path:(item.webkitRelativePath || item.name || '').replace(/\\/g,'/')}
+    : item)).filter(x => x && x.file && x.path && !shouldSkipLibraryPath(x.path));
+  if (!normalized.length) {feedback('No supported files found to load into Context Library.'); return;}
+  const sectionId = targetSectionId || defaultLibraryUploadSectionId();
+  state.library.uploadTargetSectionId = '';
+  state.library.uploading = true;
+  renderContextLibrary();
+  const setProg = msg => {
+    for (const el of [$('libProgress'),$('libPopProgress')]) {
+      if (!el) continue;
+      el.textContent = msg;
+      el.hidden = !msg;
+    }
+  };
+  const MAX_BATCH_BYTES = 16 * 1024 * 1024;
+  const MAX_BATCH_FILES = 80;
+  let batch = [], batchBytes = 0, uploadedCount = 0, skippedCount = 0, latestData = null;
+  const flushBatch = async () => {
+    if (!batch.length) return;
+    const toSend = batch;
+    batch = [];
+    batchBytes = 0;
+    const body = {files:toSend};
+    if (sectionId) body.section_id = sectionId;
+    latestData = await api('/api/context-library/upload',body);
+    uploadedCount += (latestData.added?.length || 0) + (latestData.updated?.length || 0);
+    skippedCount += (latestData.skipped?.length || 0);
+    applyContextLibraryData(latestData,true);
+  };
+  try {
+    setProg('Reading ' + exactInt(normalized.length) + ' file(s)…');
+    for (let i = 0; i < normalized.length; i++) {
+      const {file, path: relPath} = normalized[i];
+      if (i % 10 === 0 || i === normalized.length - 1) {
+        setProg('Uploading ' + exactInt(i + 1) + ' / ' + exactInt(normalized.length) + ' files…');
+      }
+      let entryObj = null;
+      const bytes = file.size || 0;
+      if (isBinaryRichUpload(file)) {
+        try {
+          const b64 = await encodeImage(file);
+          entryObj = {name:file.name, path:relPath, content_base64:b64, mime_type:file.type || undefined};
+        } catch {
+          skippedCount++;
+          continue;
+        }
+      } else {
+        try {
+          const buf = await file.arrayBuffer();
+          const text = decodeTextBuffer(buf);
+          if (text !== null) {
+            entryObj = {name:file.name, path:relPath, content:text, mime_type:file.type || undefined};
+          } else {
+            const b64 = await encodeImage(file);
+            entryObj = {name:file.name, path:relPath, content_base64:b64, mime_type:file.type || undefined};
+          }
+        } catch {
+          skippedCount++;
+          continue;
+        }
+      }
+      if (batch.length && (batch.length >= MAX_BATCH_FILES || batchBytes + bytes > MAX_BATCH_BYTES)) {
+        await flushBatch();
+      }
+      batch.push(entryObj);
+      batchBytes += Math.max(bytes,256);
+    }
+    await flushBatch();
+    postWmBus({type:'library-sync'});
+    const msg = 'Loaded ' + exactInt(uploadedCount) + ' book' + (uploadedCount === 1 ? '' : 's') +
+      (skippedCount ? ' (' + exactInt(skippedCount) + ' unsupported binary skipped)' : '') + '.';
+    setProg(msg);
+  } catch (error) {
+    feedback(error.message || 'Could not upload library books.');
+    setProg(error.message || 'Upload failed.');
+  } finally {
+    state.library.uploading = false;
+    renderContextLibrary();
+  }
+}
+async function deleteContextLibraryFile(id) {
+  if (!id || !state.identity) return;
+  try {
+    const data = await apiDelete('/api/context-library/' + encodeURIComponent(id));
+    applyContextLibraryData(data,true);
+    postWmBus({type:'library-sync'});
+  } catch (error) {feedback(error.message || 'Could not remove library book.');}
+}
+async function clearContextLibrary() {
+  if (!state.identity) return;
+  try {
+    const data = await api('/api/context-library/clear',{});
+    applyContextLibraryData(data,true);
+    postWmBus({type:'library-sync'});
+    for (const el of [$('libProgress'),$('libPopProgress')]) {
+      if (el) {el.textContent = ''; el.hidden = true;}
+    }
+  } catch (error) {feedback(error.message || 'Could not clear context library.');}
 }
 function encodeImage(file) {
   return new Promise((resolve,reject) => {
@@ -1802,23 +2656,53 @@ function encodeImage(file) {
 async function messageText(draft, files) {
   if (!files.length) return draft;
   const sections = [];
+  const serverDecodeQueue = [];
   let hasAudio = false, hasVideo = false, has3D = false;
   for (const file of files) {
     if (isImage(file)) {sections.push('[Image: ' + file.name + ']'); continue;}
     if (isAudio(file)) {hasAudio = true; sections.push('[Audio: ' + file.name + ']'); continue;}
     if (isVideo(file)) {hasVideo = true; sections.push('[Video: ' + file.name + ']'); continue;}
     if (isModel3D(file)) {has3D = true; sections.push('[3D: ' + file.name + ']'); continue;}
-    try {
-      const content = new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
-      if (content.includes('\0')) throw new Error();
+    if (isRichDoc(file)) {
+      const slot = sections.length;
+      sections.push('');
+      serverDecodeQueue.push({slot,file});
+      continue;
+    }
+    const buf = await file.arrayBuffer();
+    const content = decodeTextBuffer(buf);
+    if (content !== null) {
       sections.push('[Attachment: ' + file.name + ']\n' + content);
-    } catch {throw new Error(file.name + ' must be a UTF-8 text or code file.');}
+    } else {
+      const slot = sections.length;
+      sections.push('');
+      serverDecodeQueue.push({slot,file});
+    }
+  }
+  if (serverDecodeQueue.length) {
+    const batchPayload = [];
+    for (const item of serverDecodeQueue) {
+      const b64 = await encodeImage(item.file);
+      batchPayload.push({name:item.file.name, mime_type:item.file.type || undefined, content_base64:b64});
+    }
+    const res = await api('/api/upload',{files:batchPayload});
+    const byName = new Map();
+    for (const rec of (res?.files || [])) {
+      if (!byName.has(rec.name)) byName.set(rec.name,[]);
+      byName.get(rec.name).push(rec);
+    }
+    for (const item of serverDecodeQueue) {
+      const list = byName.get(item.file.name);
+      const rec = list && list.length ? list.shift() : null;
+      if (!rec) throw new Error('Could not read attached file ' + item.file.name + '.');
+      sections[item.slot] = '[Attachment: ' + item.file.name + ']\n' + (rec.text || '');
+    }
   }
   const fallback = has3D ? 'Inspect the attached 3D model and describe its geometry.'
     : hasVideo ? 'Watch the attached video and describe what happens.'
     : hasAudio ? 'Listen to the attached audio and describe what you hear.'
     : 'Describe the attached files.';
-  return [draft || fallback,...sections].join('\n\n');
+  return [draft || fallback,...sections.filter(Boolean)].join('\n\n');
 }
 // A saved user turn carries its attachments inline; show the words and name the files.
 function splitAttachments(content) {
@@ -3085,7 +3969,8 @@ function finishTool(card, info) {
 // thought and which tools it used (the full text of both is not stored).
 function renderTrace(parent, meta) {
   if (!meta || typeof meta !== 'object') return;
-  const seconds = Number(meta.thought_seconds);
+  const hasSavedReasoning = typeof meta.reasoning_content === 'string' && meta.reasoning_content.trim().length > 0;
+  const seconds = hasSavedReasoning ? 0 : Number(meta.thought_seconds);
   const tools = Array.isArray(meta.tools) ? meta.tools.filter(tool => tool && typeof tool === 'object') : [];
   if (!(seconds > 0) && !tools.length) return;
   const row = node(document,'div',null,'trace');
@@ -3173,10 +4058,13 @@ function addAssistantTurn(content, meta, previous) {
   renderTrace(shell.body,meta);
   const cutShort = Boolean(meta && (meta.stopped || meta.failed));
   const {text,thoughts} = splitThoughts(content,cutShort);
-  if (thoughts.trim()) {
+  const savedReasoning = (meta && typeof meta.reasoning_content === 'string') ? meta.reasoning_content.trim() : '';
+  const allThoughts = [savedReasoning,thoughts.trim()].filter(Boolean).join('\n\n');
+  if (allThoughts) {
     const block = thoughtsBlock(shell.body);
-    block.body.textContent = thoughts.trim();
-    block.head.text.textContent = 'Thoughts';
+    block.body.textContent = allThoughts;
+    const sec = Number(meta?.thought_seconds);
+    block.head.text.textContent = sec >= 0.05 ? 'Thought for ' + duration(sec * 1000) : 'Thoughts';
   }
   const md = node(document,'div',null,'md');
   new MarkdownView(document,md).set(text,false);
@@ -3249,7 +4137,10 @@ function resetChat() {
   $('panel-chat').classList.add('empty');
   state.pinned = true;
   $('jump').hidden = true;
-  setContext(0,state.context.max,false);
+  state.chatTokens = 0;
+  state.context.measured = false;
+  state.context.measuredUsed = 0;
+  syncLibraryContext(false);
   setRate(null);
   state.telemetry.tokens = 0;
   state.telemetry.ttftMs = 0;
@@ -3259,6 +4150,8 @@ function resetChat() {
   feedback('');
   syncComposer();
   renderChats();
+  syncMainWinTitle();
+  renderProjectSelectors();
   startHero();
 }
 function showSavedChat(saved) {
@@ -3320,9 +4213,14 @@ function showSavedChat(saved) {
     const job = {draft:last.asked.parts.text,names:last.asked.parts.names,content:last.asked.content,images:[]};
     if (mode === 'continue' || !last.asked.parts.images) offerAgain(last.shell,mode,job,[last.asked.entry,last.entry]);
   }
-  setContext(Math.round(size / 4),state.context.max,true);
+  state.chatTokens = Math.round(size / 4);
+  state.context.measured = false;
+  state.context.measuredUsed = 0;
+  syncLibraryContext(false);
   follow(true);
   renderChats();
+  syncMainWinTitle();
+  renderProjectSelectors();
 }
 
 /* ---------- telemetry ---------- */
@@ -3335,17 +4233,22 @@ function setRate(value) {
 function setContext(used, max, estimate) {
   const u = Math.max(0,Number(used) || 0);
   const m = Math.max(0,Number(max) || state.context.max || 0);
-  state.context = {used:u,max:m,estimate:Boolean(estimate)};
+  state.context.used = u;
+  state.context.max = m;
+  state.context.estimate = Boolean(estimate);
   const text = $('ctxText'), fill = $('ctxFill'), cell = $('ctxCell');
   if (!text || !fill || !cell) return;
   const prefix = estimate && u > 0 ? '~' : '';
-  text.textContent = m > 0 ? prefix + compact(u) + ' / ' + compact(m) : prefix + compact(u);
-  const pct = m > 0 ? Math.max(0,Math.min(100,(u / m) * 100)) : 0;
-  fill.style.width = (u > 0 && pct < 2 ? 2 : pct).toFixed(1) + '%';
-  cell.dataset.level = pct >= 90 ? 'high' : pct >= 75 ? 'warn' : '';
+  const usedStr = exactInt(u);
+  const maxStr = m > 0 ? exactInt(m) : '';
+  text.textContent = m > 0 ? prefix + usedStr + ' / ' + maxStr : prefix + usedStr;
+  const ratio = m > 0 ? Math.max(0,Math.min(1,u / m)) : 0;
+  const barWidth = u > 0 ? Math.max(2,ratio * 100) : 0;
+  fill.style.width = barWidth.toFixed(1) + '%';
+  cell.dataset.level = ratio >= 0.9 ? 'high' : ratio >= 0.75 ? 'warn' : '';
   cell.title = m > 0
-    ? 'Context: ' + Math.round(u).toLocaleString() + ' / ' + Math.round(m).toLocaleString() + ' tokens (' + pct.toFixed(1) + '%)'
-    : 'Context: ' + Math.round(u).toLocaleString() + ' tokens';
+    ? 'Context: ' + usedStr + ' / ' + maxStr + ' tokens'
+    : 'Context: ' + usedStr + ' tokens';
 }
 function setCacheHit(cached, evaluated, ratioOverride) {
   const c = cached === null || cached === undefined ? NaN : Number(cached);
@@ -3559,7 +4462,15 @@ function showStats(view, info) {
   if (tokens > 0) state.telemetry.tokens = tokens;
   const prompt = Number(usage.prompt_tokens ?? info.prompt_tokens);
   const total = Number(usage.total_tokens) || ((prompt || 0) + (tokens || 0));
-  if (total > 0) setContext(total,Number(info.context_tokens) || state.context.max,false);
+  const liveMax = Number(info.max_context_tokens ?? info.context_tokens) || state.context.max;
+  if (total > 0) {
+    state.context.measured = true;
+    state.context.measuredUsed = total;
+    state.chatTokens = Math.max(0,total - (Number(state.library.estimated_tokens) || 0));
+    setContext(Math.max(total,state.library.estimated_tokens),liveMax,false);
+  } else if (liveMax > 0 && liveMax !== state.context.max) {
+    setContext(state.context.used,liveMax,state.context.estimate);
+  }
   setCacheHit(null,null);
   const timings = info.timings && typeof info.timings === 'object' ? info.timings : null;
   if (timings && (Number.isFinite(Number(timings.cache_n)) || Number.isFinite(Number(timings.prompt_n)))) {
@@ -3661,6 +4572,7 @@ async function send(event, replay) {
   feedback('');
   setPopup('commands',null,false);
   setPopup('composeMenu','plusBtn',false);
+  toggleLibraryDropdown(false);
   // Retry, Continue and Regenerate belong to the newest reply only.
   for (const old of $('thread').querySelectorAll('.acts .latest')) old.remove();
   let asked = null;
@@ -3693,23 +4605,38 @@ async function send(event, replay) {
       try {info = JSON.parse(data);} catch {return;}
       if (!info || typeof info !== 'object') return;
       if (info.chat_id && state.epoch === epoch) {
+        const isNewChatId = state.chat !== info.chat_id;
         state.chat = info.chat_id;
         if (state.pendingProjectId) {
           assignChatToProject(info.chat_id,state.pendingProjectId,true);
           state.pendingProjectId = '';
         }
+        if (isNewChatId) {
+          syncMainWinTitle();
+          if (IS_EMBED && window.parent && window.parent !== window) {
+            try {window.parent.postMessage({type:'wm-chat-id',winId:EMBED_WIN_ID,chatId:info.chat_id},location.origin);} catch {}
+          }
+        }
       }
       if (name === 'start') {
         // The name Stop gives the server for this reply.
         if (typeof info.stream === 'string') stream.id = info.stream;
-      } else if (name === 'reasoning') {view.tokens++; view.think(String(info.text || ''));}
+      } else if (name === 'reasoning') {view.tokens++; view.think(String(info.text ?? info.reasoning_content ?? info.reasoning ?? ''));}
       else if (name === 'status') {
         if (Number.isFinite(info.tokens)) view.serverTokens = info.tokens;
         if (info.phase === 'queued') view.wait('Queued behind other work');
         else if (info.phase === 'prompt') view.wait('Reading the conversation');
       } else if (name === 'budget') {
         const prompt = Number(info.prompt_tokens);
-        if (prompt > 0) setContext(prompt,Number(info.context_tokens ?? info.n_ctx) || state.context.max,false);
+        const liveMax = Number(info.max_context_tokens ?? info.context_tokens ?? info.n_ctx) || state.context.max;
+        if (prompt > 0) {
+          state.context.measured = true;
+          state.context.measuredUsed = prompt;
+          state.chatTokens = Math.max(0,prompt - (Number(state.library.estimated_tokens) || 0));
+          setContext(Math.max(prompt,state.library.estimated_tokens),liveMax,false);
+        } else if (liveMax > 0 && liveMax !== state.context.max) {
+          setContext(state.context.used,liveMax,state.context.estimate);
+        }
       } else if (name === 'tool_call') {
         split.end();
         split = thinkSplitter(view.think,view.write);
@@ -3842,8 +4769,98 @@ function dayGroup(value) {
   return 'Older';
 }
 // A chat's title without the attachment markers the first message left in it.
+function readChatLabels() {
+  let raw = null;
+  try {if (prefs.chatLabels) raw = JSON.parse(prefs.chatLabels);} catch {raw = null;}
+  const out = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k,v] of Object.entries(raw)) {
+      if (typeof k === 'string' && typeof v === 'string' && v.trim()) out[k] = v.trim().slice(0,60);
+    }
+  }
+  return out;
+}
+function writeChatLabels(map, fromSync) {
+  prefs.chatLabels = JSON.stringify(map);
+  savePrefs();
+  if (!fromSync) postWmBus({type:'labels-sync',raw:prefs.chatLabels});
+}
+function setChatLabel(key, rawValue) {
+  if (!key) return '';
+  const labels = readChatLabels();
+  const clean = String(rawValue || '').trim().slice(0,60);
+  if (clean) labels[key] = clean;
+  else delete labels[key];
+  writeChatLabels(labels);
+  syncMainWinTitle();
+  syncFloatingWindowTitles();
+  renderChats();
+  renderTopWinStrip();
+  return clean;
+}
+function getMainWindowLabel() {
+  const labels = readChatLabels();
+  if (state.chat) {
+    if (labels['chat:' + state.chat]) return labels['chat:' + state.chat];
+    const active = state.chats.find(c => c.chat_id === state.chat);
+    if (active) return chatTitle(active);
+  }
+  return labels.main || 'Main Chat';
+}
+function syncFloatingWindowTitles() {
+  if (typeof wm === 'undefined' || !wm.windows) return;
+  const labels = readChatLabels();
+  for (const win of wm.windows.values()) {
+    if (win.kind !== 'chat' || !win.titleEl) continue;
+    const key = win.chatId ? ('chat:' + win.chatId) : ('win:' + win.id);
+    const next = labels[key] || win.defaultTitle || win.title;
+    if (next && next !== win.title) {
+      win.title = next;
+      win.titleEl.textContent = next;
+      win.el.setAttribute('aria-label',next);
+    }
+  }
+}
+function startInlineTitleEdit(titleEl, initialValue, onCommit) {
+  if (!titleEl || !titleEl.parentElement) return;
+  const wrap = titleEl.parentElement;
+  if (wrap.querySelector('.wm-title-input')) return;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'wm-title-input';
+  input.maxLength = 60;
+  input.value = String(initialValue || titleEl.textContent || '').trim();
+  input.setAttribute('aria-label','Edit chat label');
+  titleEl.hidden = true;
+  const editBtn = wrap.querySelector('.wm-edit-btn');
+  if (editBtn) editBtn.hidden = true;
+  wrap.insertBefore(input,titleEl);
+  let finished = false;
+  const finish = save => {
+    if (finished) return;
+    finished = true;
+    const val = input.value.trim().slice(0,60);
+    input.remove();
+    titleEl.hidden = false;
+    if (editBtn) editBtn.hidden = false;
+    if (save && typeof onCommit === 'function') onCommit(val);
+  };
+  input.addEventListener('pointerdown',e => e.stopPropagation());
+  input.addEventListener('click',e => e.stopPropagation());
+  input.addEventListener('dblclick',e => e.stopPropagation());
+  input.addEventListener('keydown',e => {
+    e.stopPropagation();
+    if (e.key === 'Enter') {e.preventDefault(); finish(true);}
+    else if (e.key === 'Escape') {e.preventDefault(); finish(false);}
+  });
+  input.addEventListener('blur',() => finish(true));
+  input.focus();
+  input.select();
+}
 function chatTitle(chat) {
-  const clean = String(chat.title || '').replace(/\s*\[(?:Image|Attachment|Audio|Video|3D):[^\]]*\]?/g,'').trim();
+  const labels = readChatLabels();
+  if (chat && chat.chat_id && labels['chat:' + chat.chat_id]) return labels['chat:' + chat.chat_id];
+  const clean = String((chat && chat.title) || '').replace(/\s*\[(?:Image|Attachment|Audio|Video|3D):[^\]]*\]?/g,'').trim();
   return clean || 'Untitled chat';
 }
 function readProjectsStore() {
@@ -3858,19 +4875,19 @@ function readProjectsStore() {
   const teamOpen = raw && raw.teamOpen && typeof raw.teamOpen === 'object' ? {...raw.teamOpen} : {};
   return {folders,teamOpen};
 }
-function writeProjectsStore(store) {
+function writeProjectsStore(store, fromSync) {
   prefs.projects = JSON.stringify({folders:store.folders,teamOpen:store.teamOpen});
   savePrefs();
+  if (!fromSync) postWmBus({type:'projects-sync',raw:prefs.projects});
+  renderProjectSelectors();
 }
-function promptNewProjectFolder(initialChatId) {
-  const input = window.prompt('New project folder name (e.g. Launch, Research, App):','');
-  if (input === null) return null;
-  const name = input.trim().slice(0,40);
-  if (!name) return null;
+function ensureProjectFolder(name, initialChatId) {
+  const clean = String(name || '').trim().slice(0,40);
+  if (!clean) return null;
   const store = readProjectsStore();
-  let folder = store.folders.find(f => f.name.toLowerCase() === name.toLowerCase());
+  let folder = store.folders.find(f => f.name.toLowerCase() === clean.toLowerCase() || sanitizeProjectSlug(f.name) === sanitizeProjectSlug(clean));
   if (!folder) {
-    folder = {id:'proj-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,5),name,open:true,chats:[]};
+    folder = {id:'proj-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2,5),name:clean,open:true,chats:[]};
     store.folders.push(folder);
   } else folder.open = true;
   if (initialChatId) {
@@ -3879,6 +4896,88 @@ function promptNewProjectFolder(initialChatId) {
   }
   writeProjectsStore(store);
   renderChats();
+  return folder;
+}
+function activeProjectFolder() {
+  const store = readProjectsStore();
+  if (state.chat) {
+    const byChat = store.folders.find(f => f.chats.includes(state.chat));
+    if (byChat) return byChat;
+  }
+  if (state.pendingProjectId) {
+    const byId = store.folders.find(f => f.id === state.pendingProjectId);
+    if (byId) return byId;
+  }
+  if (state.project.room) {
+    const byRoom = store.folders.find(f => sanitizeProjectSlug(f.name) === state.project.room);
+    if (byRoom) return byRoom;
+  }
+  return null;
+}
+function populateProjectSelectElement(select, selectedId) {
+  if (!select) return;
+  const store = readProjectsStore();
+  select.replaceChildren();
+  const noneOpt = node(document,'option','No project');
+  noneOpt.value = '';
+  select.append(noneOpt);
+  for (const folder of store.folders) {
+    const opt = node(document,'option',folder.name);
+    opt.value = folder.id;
+    select.append(opt);
+  }
+  const addOpt = node(document,'option','+ New Project…');
+  addOpt.value = '__new__';
+  select.append(addOpt);
+  select.value = selectedId && store.folders.some(f => f.id === selectedId) ? selectedId : '';
+}
+function renderProjectSelectors() {
+  const active = activeProjectFolder();
+  const sel = $('projectSelect');
+  if (sel) {
+    populateProjectSelectElement(sel,active ? active.id : '');
+    sel.classList.toggle('joined',Boolean(active));
+  }
+  if ($('projectMenuTag')) $('projectMenuTag').textContent = active ? active.name : (state.project.room ? '#' + state.project.room : 'None');
+  if (typeof wm !== 'undefined' && wm.windows) {
+    for (const win of wm.windows.values()) {
+      if (win.kind === 'chat' && win.projSelect) {
+        populateProjectSelectElement(win.projSelect,win.projectFolderId || '');
+        win.projSelect.classList.toggle('joined',Boolean(win.projectFolderId));
+      }
+    }
+  }
+}
+function selectProjectById(folderId, quiet) {
+  if (folderId === '__new__') {
+    const created = promptNewProjectFolder(state.chat || '');
+    if (created) selectProjectById(created.id,quiet);
+    else renderProjectSelectors();
+    return;
+  }
+  if (!folderId) {
+    state.pendingProjectId = '';
+    if (state.chat) assignChatToProject(state.chat,'',true);
+    if (state.project.room) leaveProject(true);
+    else syncProjectBar();
+    renderProjectSelectors();
+    if (!quiet) feedback('Chat removed from project.');
+    return;
+  }
+  const store = readProjectsStore();
+  const folder = store.folders.find(f => f.id === folderId);
+  if (!folder) {renderProjectSelectors(); return;}
+  state.pendingProjectId = folder.id;
+  if (state.chat) assignChatToProject(state.chat,folder.id,true);
+  joinProject(folder.name,true,folder.id);
+  renderProjectSelectors();
+  if (!quiet) feedback('Active project: "' + folder.name + '".');
+}
+function promptNewProjectFolder(initialChatId) {
+  const input = window.prompt('New project name (e.g. Launch, Research, App):','');
+  if (input === null) return null;
+  const folder = ensureProjectFolder(input,initialChatId);
+  if (!folder) return null;
   feedback('Project "' + folder.name + '" ready.');
   return folder;
 }
@@ -3922,10 +5021,13 @@ function promptAssignChat(chat) {
   assignChatToProject(chat.chat_id,target.id);
 }
 function startProjectChat(folder) {
+  if (typeof openMainWindow === 'function') openMainWindow();
   const wasBusy = Boolean(state.stream);
   state.opening++;
   resetChat();
   state.pendingProjectId = folder.id;
+  joinProject(folder.name,true,folder.id);
+  renderProjectSelectors();
   if (wasBusy) feedback(STOPPED_ON_LEAVING);
   else feedback('New chat in project "' + folder.name + '". Send a message to save it here.');
   if (narrow.matches) setNav(false);
@@ -3975,6 +5077,7 @@ async function refreshChats() {
     if (state.undoDelete) state.chats = state.chats.filter(chat => chat.chat_id !== state.undoDelete.chat.chat_id);
   } catch {}
   renderChats();
+  syncMainWinTitle();
   refreshTeamSidebar();
 }
 function makeChatItem(chat, labelOverride, folderId) {
@@ -4236,6 +5339,8 @@ function softDeleteChat(chat) {
 // Chats panel, the palette), and it is always said in one line.
 const STOPPED_ON_LEAVING = 'The reply HELIX was still writing has been stopped.';
 async function openChat(id) {
+  if (typeof openMainWindow === 'function' && (mainWin.minimized || mainWin.closed)) openMainWindow();
+  else if (typeof focusMainWindow === 'function') focusMainWindow(false);
   // Only the newest click is shown, however the answers arrive.
   const ticket = ++state.opening;
   state.pendingProjectId = '';
@@ -4272,6 +5377,8 @@ async function deleteChat(id) {
   } catch (error) {feedback(error.message); return false;}
 }
 function newChat() {
+  if (typeof openMainWindow === 'function' && (mainWin.minimized || mainWin.closed)) openMainWindow();
+  else if (typeof focusMainWindow === 'function') focusMainWindow(false);
   const wasBusy = Boolean(state.stream);
   state.opening++;
   state.pendingProjectId = '';
@@ -4303,6 +5410,7 @@ function wirePopup(id, trigger) {
     setPopup('menu','menuBtn',false);
     setPopup('composeMenu','plusBtn',false);
     setPopup('commands',null,false);
+    toggleLibraryDropdown(false);
     setPopup(id,trigger,show);
     if (show) activeButtons()[0]?.focus();
   };
@@ -4413,6 +5521,7 @@ const COMMANDS = [
   ['/compact','Archive context to memory and trim notes',false,true,'layers'],
   ['/export','Download this conversation as Markdown',false,true,'download',() => exportChat()],
   ['/attach','Attach images, audio, video, text or code',false,true,'clip',() => $('files').click()],
+  ['/library','Open persistent context library (upload files or folders)',false,true,'layers',() => toggleContextLibrary(true)],
   ['/imagine','Generate a picture inline in chat',false,false,'image',arg => runGenerationCommand('/imagine','Generate an image using your generate_image tool: ',arg)],
   ['/video','Generate an animated video clip in chat',false,false,'video',arg => runGenerationCommand('/video','Generate a short animated video using your generate_video tool: ',arg)],
   ['/music','Compose stereo music inline in chat',false,false,'music',arg => runGenerationCommand('/music','Compose music using your generate_music tool: ',arg)],
@@ -4486,7 +5595,7 @@ const COMMANDS = [
   ['/account','Open Account & sign-in panel',false,true,'user',() => openPanel('Account')],
   ['/signout','Sign out of this session',false,true,'logout',() => signOut()]
 ];
-const myCommands = () => COMMANDS.filter(([, ,restricted]) => !restricted || state.identity?.role === 'operator');
+const myCommands = () => COMMANDS.filter(([, ,restricted]) => !restricted || hasFullAccess());
 function runClientCommand(draft) {
   const match = /^(\/[a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(draft);
   if (!match) return false;
@@ -4662,43 +5771,49 @@ function syncProjectBar() {
   if (!bar) return;
   const room = state.project.room;
   bar.hidden = !room;
-  if ($('projectMenuTag')) $('projectMenuTag').textContent = room ? '#' + room : 'Off';
+  const active = activeProjectFolder();
+  if ($('projectMenuTag')) $('projectMenuTag').textContent = active ? active.name : (room ? '#' + room : 'None');
+  if (IS_EMBED && window.parent && window.parent !== window) {
+    try {window.parent.postMessage({type:'wm-project',winId:EMBED_WIN_ID,room:room || '',folderId:active ? active.id : ''},location.origin);} catch {}
+  }
   if (!room) return;
   const now = Date.now();
   for (const [peer,seen] of state.project.peers) {
     if (now - seen > 25000) state.project.peers.delete(peer);
   }
   const total = 1 + state.project.peers.size;
-  $('projectName').textContent = 'Project #' + room;
+  $('projectName').textContent = active ? 'Project: ' + active.name : 'Project #' + room;
   $('projectPeers').textContent = total === 1 ? '1 window · open another to link' : total + ' chat windows linked';
   if ($('projectAutoSync')) $('projectAutoSync').checked = state.project.autoSync;
-  if (IS_EMBED && window.parent && window.parent !== window) {
-    try {window.parent.postMessage({type:'wm-project',winId:EMBED_WIN_ID,room},location.origin);} catch {}
-  }
 }
 async function mirrorProjectTeamOp(body) {
-  if (!state.identity || state.identity.role !== 'operator') return;
+  if (!state.identity) return;
   try {await api('/api/team',body);} catch {}
 }
-function joinProject(rawRoom, silent) {
+function joinProject(rawRoom, silent, folderId) {
   const room = sanitizeProjectSlug(rawRoom);
   if (!room) {feedback('Enter a project name (letters, digits, dashes).'); return;}
   if (state.project.room && state.project.room !== room) {
     postWmBus({type:'proj-bye',room:state.project.room});
   }
+  const folder = folderId
+    ? readProjectsStore().folders.find(f => f.id === folderId)
+    : ensureProjectFolder(rawRoom,state.chat || '');
+  if (folder) state.pendingProjectId = folder.id;
   state.project.room = room;
   state.project.peers.clear();
   state.project.notes = [];
   syncProjectBar();
+  renderProjectSelectors();
   syncToggles();
   postWmBus({type:'proj-hello',room,title:state.chat || 'Chat'});
   const sess = teamSessionNameForWin(WIN_SELF_ID);
   const chan = teamChannelForProject(room);
   mirrorProjectTeamOp({op:'join_session',name:sess,client_kind:'external_ide',specialty:'project:' + room});
   mirrorProjectTeamOp({op:'create_channel',channel:chan,topic:'Joint project #' + room});
-  if (!silent) feedback('Joined joint project #' + room + '. Open another chat window to collaborate live.');
+  if (!silent) feedback('Joined project "' + (folder ? folder.name : '#' + room) + '". Open another chat window to collaborate live.');
 }
-function leaveProject() {
+function leaveProject(silent) {
   if (!state.project.room) return;
   const old = state.project.room;
   postWmBus({type:'proj-bye',room:old});
@@ -4706,16 +5821,15 @@ function leaveProject() {
   state.project.peers.clear();
   state.project.notes = [];
   syncProjectBar();
+  renderProjectSelectors();
   syncToggles();
-  feedback('Left joint project #' + old + '.');
+  if (!silent) feedback('Left project #' + old + '.');
 }
 function promptJoinProject() {
-  const current = state.project.room || 'alpha';
-  const picked = window.prompt('Joint project room name (windows in the same room share updates):',current);
-  if (picked === null) return;
-  const clean = picked.trim();
-  if (!clean) leaveProject();
-  else joinProject(clean);
+  const sel = $('projectSelect');
+  if (sel) {sel.focus(); return;}
+  const folder = promptNewProjectFolder(state.chat || '');
+  if (folder) selectProjectById(folder.id,false);
 }
 function latestAssistantText() {
   const turns = [...$('thread').querySelectorAll('.turn.assistant')];
@@ -4758,6 +5872,25 @@ function initWmBus() {
           applyTheme(true);
           return;
         }
+        if (msg.type === 'projects-sync') {
+          if (typeof msg.raw === 'string') prefs.projects = msg.raw;
+          renderChats();
+          renderProjectSelectors();
+          syncProjectBar();
+          return;
+        }
+        if (msg.type === 'labels-sync') {
+          if (typeof msg.raw === 'string') prefs.chatLabels = msg.raw;
+          syncMainWinTitle();
+          syncFloatingWindowTitles();
+          renderChats();
+          renderTopWinStrip();
+          return;
+        }
+        if (msg.type === 'library-sync') {
+          refreshContextLibrary();
+          return;
+        }
         if (!state.project.room || msg.room !== state.project.room) return;
         if (msg.type === 'proj-hello') {
           state.project.peers.set(msg.from,Date.now());
@@ -4781,64 +5914,361 @@ function initWmBus() {
       };
     } catch {}
   }
+  window.addEventListener('storage',event => {
+    if (event.key === PREFERENCE_KEYS.projects) {
+      prefs.projects = event.newValue || '';
+      renderChats();
+      renderProjectSelectors();
+      syncProjectBar();
+    } else if (event.key === PREFERENCE_KEYS.chatLabels) {
+      prefs.chatLabels = event.newValue || '';
+      syncMainWinTitle();
+      syncFloatingWindowTitles();
+      renderChats();
+      renderTopWinStrip();
+    }
+  });
   window.addEventListener('message',event => {
     if (event.origin !== location.origin || !event.data || typeof event.data !== 'object') return;
     if (event.data.type === 'wm-focus' && event.data.winId) focusDesktopWindow(event.data.winId);
     else if (event.data.type === 'wm-project' && event.data.winId) {
       const win = wm.windows.get(event.data.winId);
-      if (win && win.projBtn) {
-        const rm = event.data.room || '';
-        win.projBtn.textContent = rm ? '#' + rm : 'Project';
-        win.projBtn.classList.toggle('joined',Boolean(rm));
+      if (win) {
+        win.projectFolderId = event.data.folderId || '';
+        if (win.projSelect) {
+          populateProjectSelectElement(win.projSelect,win.projectFolderId);
+          win.projSelect.classList.toggle('joined',Boolean(win.projectFolderId));
+        }
       }
+    } else if (event.data.type === 'wm-chat-id' && event.data.winId && event.data.chatId) {
+      const win = wm.windows.get(event.data.winId);
+      if (win && win.kind === 'chat') {
+        const oldKey = 'win:' + win.id;
+        win.chatId = String(event.data.chatId);
+        const labels = readChatLabels();
+        if (labels[oldKey] && !labels['chat:' + win.chatId]) {
+          labels['chat:' + win.chatId] = labels[oldKey];
+          delete labels[oldKey];
+          writeChatLabels(labels);
+        }
+        syncFloatingWindowTitles();
+      }
+    } else if (event.data.type === 'wm-select-project' && IS_EMBED) {
+      selectProjectById(event.data.folderId || '',true);
+    } else if (event.data.type === 'wm-focus-input' && IS_EMBED) {
+      if ($('input') && !$('input').disabled) $('input').focus();
     }
   });
   if (IS_EMBED) {
-    document.addEventListener('pointerdown',() => {
+    const notifyParentFocus = () => {
       if (window.parent && window.parent !== window) {
         try {window.parent.postMessage({type:'wm-focus',winId:EMBED_WIN_ID},location.origin);} catch {}
       }
-    },true);
+    };
+    document.addEventListener('pointerdown',notifyParentFocus,true);
+    window.addEventListener('focus',notifyParentFocus);
   }
+  window.addEventListener('blur',() => {
+    document.body.classList.remove('wm-dragging');
+    showSnapGhost(null);
+  });
   window.addEventListener('beforeunload',() => {
     if (state.project.room) postWmBus({type:'proj-bye',room:state.project.room});
   });
 }
 
-function renderWmDock() {
-  const dock = $('wmDock');
-  if (!dock) return;
-  if (!wm.windows.size) {dock.hidden = true; dock.replaceChildren(); return;}
-  dock.hidden = false;
-  dock.replaceChildren();
+/* ---------- main chat window controller (fullscreen by default; full drag/resize/min/close) ---------- */
+const mainWin = {mode:'max', minimized:false, closed:false, snapped:'max', restoreRect:null};
+function desktopTopY() {
+  return Math.max(4,Math.round($('bar')?.getBoundingClientRect().bottom || 59));
+}
+function nextWinZ() {
+  if (wm.topZ >= 440) {
+    wm.topZ = 46;
+    for (const w of wm.windows.values()) w.el.style.zIndex = String(++wm.topZ);
+    const panel = $('panel-chat');
+    if (panel && !mainWin.minimized && !mainWin.closed) panel.style.zIndex = String(++wm.topZ);
+  }
+  return ++wm.topZ;
+}
+function syncMainWinTitle() {
+  const el = $('mainWinTitle');
+  if (!el) return;
+  el.textContent = getMainWindowLabel();
+}
+function editMainWinTitle() {
+  const titleEl = $('mainWinTitle');
+  if (!titleEl) return;
+  const key = state.chat ? ('chat:' + state.chat) : 'main';
+  startInlineTitleEdit(titleEl,getMainWindowLabel(),val => setChatLabel(key,val));
+}
+function defaultMainRestoreRect() {
+  const barH = desktopTopY() + 12;
+  const sideW = (!$('workspace').classList.contains('nav-closed') && !narrow.matches) ? ($('sidebar')?.getBoundingClientRect().width || 286) : 0;
+  const availW = Math.max(360,window.innerWidth - sideW - 48);
+  const availH = Math.max(300,window.innerHeight - barH - 28);
+  const w = Math.min(820,Math.max(460,Math.round(availW * 0.78)));
+  const h = Math.min(680,Math.max(380,Math.round(availH * 0.82)));
+  const x = Math.max(16,sideW + Math.round((availW - w) / 2) + 24);
+  const y = Math.max(barH,barH + Math.round((availH - h) / 2));
+  return {x,y,w,h};
+}
+function applyMainWinRect(r) {
+  const el = $('panel-chat');
+  if (!el) return;
+  el.style.left = Math.round(r.x) + 'px';
+  el.style.top = Math.round(Math.max(desktopTopY(),r.y)) + 'px';
+  el.style.width = Math.round(r.w) + 'px';
+  el.style.height = Math.round(r.h) + 'px';
+}
+function clearMainWinRect() {
+  const el = $('panel-chat');
+  if (!el) return;
+  el.style.left = el.style.top = el.style.width = el.style.height = el.style.zIndex = '';
+}
+function syncMainWindowView() {
+  const panel = $('panel-chat'), blank = $('blankCanvas'), empty = $('canvasEmpty');
+  if (!panel) return;
+  const hidden = mainWin.minimized || mainWin.closed;
+  panel.hidden = hidden;
+  if (blank) blank.hidden = !hidden && mainWin.mode === 'max';
+  if (empty) empty.hidden = !hidden;
+  panel.classList.toggle('max',mainWin.mode === 'max');
+  panel.classList.toggle('floating',mainWin.mode === 'floating');
+  for (const h of panel.querySelectorAll('.main-rz')) h.hidden = mainWin.mode !== 'floating';
+  if (!hidden && panel.classList.contains('empty')) {drawHero(); startHero();}
+  renderTopWinStrip();
+}
+function focusMainWindow(focusInput) {
+  const panel = $('panel-chat');
+  if (!panel) return;
+  document.body.classList.remove('wm-dragging');
+  showSnapGhost(null);
+  if (mainWin.minimized || mainWin.closed) {openMainWindow(); return;}
+  panel.hidden = false;
+  panel.inert = false;
+  wm.activeId = 'main';
+  for (const other of wm.windows.values()) other.el.classList.remove('active');
+  panel.style.zIndex = String(nextWinZ());
+  panel.classList.add('active');
+  renderTopWinStrip();
+  if (focusInput && $('input') && !$('input').disabled) $('input').focus();
+}
+function maximizeMainWindow() {
+  mainWin.mode = 'max';
+  mainWin.snapped = 'max';
+  mainWin.minimized = false;
+  mainWin.closed = false;
+  clearMainWinRect();
+  syncMainWindowView();
+  focusMainWindow();
+}
+function restoreMainWindow(rect) {
+  const target = rect || mainWin.restoreRect || defaultMainRestoreRect();
+  mainWin.restoreRect = Object.assign({},target);
+  mainWin.mode = 'floating';
+  mainWin.snapped = '';
+  mainWin.minimized = false;
+  mainWin.closed = false;
+  applyMainWinRect(target);
+  syncMainWindowView();
+  focusMainWindow();
+}
+function toggleMainWindowMax() {
+  if (mainWin.minimized || mainWin.closed) {openMainWindow(); return;}
+  if (mainWin.mode === 'max') restoreMainWindow();
+  else maximizeMainWindow();
+}
+function minimizeMainWindow() {
+  if (mainWin.mode === 'floating') {
+    const b = $('panel-chat').getBoundingClientRect();
+    if (b.width >= 340 && b.height >= 260) mainWin.restoreRect = {x:b.left,y:b.top,w:b.width,h:b.height};
+  }
+  mainWin.minimized = true;
+  if (wm.activeId === 'main') wm.activeId = null;
+  syncMainWindowView();
+}
+function closeMainWindow() {
+  if (mainWin.mode === 'floating') {
+    const b = $('panel-chat').getBoundingClientRect();
+    if (b.width >= 340 && b.height >= 260) mainWin.restoreRect = {x:b.left,y:b.top,w:b.width,h:b.height};
+  }
+  mainWin.closed = true;
+  mainWin.minimized = false;
+  if (wm.activeId === 'main') wm.activeId = null;
+  syncMainWindowView();
+}
+function openMainWindow() {
+  const wasFloating = mainWin.mode === 'floating' && mainWin.restoreRect;
+  mainWin.minimized = false;
+  mainWin.closed = false;
+  if (wasFloating) applyMainWinRect(mainWin.restoreRect);
+  else {mainWin.mode = 'max'; mainWin.snapped = 'max'; clearMainWinRect();}
+  syncMainWindowView();
+  focusMainWindow();
+}
+function wireMainWindowControls() {
+  const panel = $('panel-chat'), bar = $('mainWinBar');
+  if (!panel || !bar || IS_EMBED) return;
+  panel.addEventListener('pointerdown',() => focusMainWindow(false),true);
+  if ($('mainWinTitle')) {
+    $('mainWinTitle').addEventListener('dblclick',event => {event.stopPropagation(); editMainWinTitle();});
+  }
+  if ($('mainWinRenameBtn')) $('mainWinRenameBtn').onclick = event => {event.stopPropagation(); editMainWinTitle();};
+  if ($('mainNewWinBtn')) $('mainNewWinBtn').onclick = () => openChatWindow('','');
+  if ($('mainWinMinBtn')) $('mainWinMinBtn').onclick = minimizeMainWindow;
+  if ($('mainWinMaxBtn')) $('mainWinMaxBtn').onclick = toggleMainWindowMax;
+  if ($('mainWinCloseBtn')) $('mainWinCloseBtn').onclick = closeMainWindow;
+  if ($('restoreMainChatBtn')) $('restoreMainChatBtn').onclick = () => {openMainWindow(); $('input').focus();};
+  if ($('canvasNewWinBtn')) $('canvasNewWinBtn').onclick = () => openChatWindow('','');
+  bar.addEventListener('dblclick',event => {
+    if (event.target.closest('button,a,select,input,.wm-title')) return;
+    if (useDesktopWM()) toggleMainWindowMax();
+  });
+  bar.addEventListener('pointerdown',event => {
+    if (event.button !== 0 || event.target.closest('button,a,select,input') || !useDesktopWM()) return;
+    event.preventDefault();
+    const startX = event.clientX, startY = event.clientY;
+    const origBox = panel.getBoundingClientRect();
+    let rect = {x:origBox.left,y:origBox.top,w:origBox.width,h:origBox.height};
+    let offsetX = startX - rect.x, offsetY = startY - rect.y;
+    let moved = false, snapZone = null;
+    const minY = desktopTopY();
+    document.body.classList.add('wm-dragging');
+    const onMove = ev => {
+      if (!moved && Math.hypot(ev.clientX - startX,ev.clientY - startY) < 4) return;
+      if (!moved && mainWin.mode === 'max') {
+        const ratio = origBox.width ? (startX - origBox.left) / origBox.width : 0.5;
+        rect = Object.assign({},mainWin.restoreRect || defaultMainRestoreRect());
+        mainWin.mode = 'floating';
+        mainWin.snapped = '';
+        offsetX = Math.round(rect.w * ratio);
+        offsetY = Math.min(24,Math.max(8,startY - origBox.top));
+        rect.x = ev.clientX - offsetX;
+        rect.y = Math.max(minY,ev.clientY - offsetY);
+        applyMainWinRect(rect);
+        syncMainWindowView();
+        focusMainWindow();
+      }
+      moved = true;
+      const nx = Math.max(-rect.w + 100,Math.min(window.innerWidth - 100,ev.clientX - offsetX));
+      const ny = Math.max(minY,Math.min(window.innerHeight - 40,ev.clientY - offsetY));
+      panel.style.left = Math.round(nx) + 'px';
+      panel.style.top = Math.round(ny) + 'px';
+      snapZone = computeSnapZone(ev.clientX,ev.clientY);
+      showSnapGhost(snapZone);
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove',onMove);
+      window.removeEventListener('pointerup',onUp);
+      window.removeEventListener('pointercancel',onUp);
+      document.body.classList.remove('wm-dragging');
+      showSnapGhost(null);
+      if (snapZone) {
+        if (snapZone.name === 'max') {maximizeMainWindow(); return;}
+        mainWin.restoreRect = Object.assign({},rect);
+        mainWin.snapped = snapZone.name;
+        applyMainWinRect(snapZone);
+      } else if (moved && mainWin.mode === 'floating') {
+        const b = panel.getBoundingClientRect();
+        mainWin.restoreRect = {x:b.left,y:b.top,w:b.width,h:b.height};
+      }
+    };
+    window.addEventListener('pointermove',onMove);
+    window.addEventListener('pointerup',onUp);
+    window.addEventListener('pointercancel',onUp);
+  });
+  for (const dir of ['n','s','e','w','nw','ne','sw','se']) {
+    const h = node(document,'div',null,'wm-rz main-rz wm-rz-' + dir);
+    h.hidden = true;
+    h.addEventListener('pointerdown',event => {
+      if (event.button !== 0 || mainWin.mode !== 'floating') return;
+      event.preventDefault();
+      focusMainWindow();
+      mainWin.snapped = '';
+      const startX = event.clientX, startY = event.clientY;
+      const b = panel.getBoundingClientRect();
+      const orig = {x:b.left,y:b.top,w:b.width,h:b.height};
+      const minY = desktopTopY();
+      document.body.classList.add('wm-dragging');
+      const onMove = ev => {
+        const dx = ev.clientX - startX, dy = ev.clientY - startY;
+        let {x,y,w,h:hh} = orig;
+        if (dir.includes('e')) w = Math.max(380,orig.w + dx);
+        if (dir.includes('s')) hh = Math.max(260,orig.h + dy);
+        if (dir.includes('w')) {const nw = Math.max(380,orig.w - dx); x = orig.x + (orig.w - nw); w = nw;}
+        if (dir.includes('n')) {const nh = Math.max(260,orig.h - dy); y = Math.max(minY,orig.y + (orig.h - nh)); hh = orig.y + orig.h - y;}
+        applyMainWinRect({x,y,w,h:hh});
+      };
+      const onUp = () => {
+        window.removeEventListener('pointermove',onMove);
+        window.removeEventListener('pointerup',onUp);
+        window.removeEventListener('pointercancel',onUp);
+        document.body.classList.remove('wm-dragging');
+        const cur = panel.getBoundingClientRect();
+        mainWin.restoreRect = {x:cur.left,y:cur.top,w:cur.width,h:cur.height};
+      };
+      window.addEventListener('pointermove',onMove);
+      window.addEventListener('pointerup',onUp);
+      window.addEventListener('pointercancel',onUp);
+    });
+    panel.append(h);
+  }
+}
+
+function renderTopWinStrip() {
+  const strip = $('topWinStrip');
+  if (!strip) return;
+  strip.replaceChildren();
+  const hasFloating = wm.windows.size > 0;
+  const showStrip = hasFloating || mainWin.minimized || mainWin.closed;
+  if (!showStrip) {strip.hidden = true; return;}
+  const mainTab = node(document,'button',null,(!mainWin.minimized && !mainWin.closed && wm.activeId === 'main') ? 'active' : ((mainWin.minimized || mainWin.closed) ? 'minimized' : ''));
+  mainTab.type = 'button';
+  mainTab.setAttribute('aria-pressed',String(!mainWin.minimized && !mainWin.closed && wm.activeId === 'main'));
+  mainTab.title = mainWin.closed ? 'Reopen main chat window' : mainWin.minimized ? 'Restore main chat window' : 'Focus main chat window';
+  mainTab.append(icon('chat'),node(document,'span',mainWin.closed ? 'Open chat' : getMainWindowLabel()));
+  mainTab.onclick = () => {
+    if (mainWin.minimized || mainWin.closed) openMainWindow();
+    focusMainWindow(true);
+  };
+  strip.append(mainTab);
   for (const win of wm.windows.values()) {
-    const b = node(document,'button',null,(win.id === wm.activeId && !win.minimized ? 'active' : '') + (win.minimized ? ' min' : ''));
+    const isActive = !win.minimized && wm.activeId === win.id;
+    const b = node(document,'button',null,isActive ? 'active' : (win.minimized ? 'minimized' : ''));
     b.type = 'button';
+    b.setAttribute('aria-pressed',String(isActive));
+    b.title = (win.minimized ? 'Restore ' : 'Focus ') + win.title;
     if (win.icon) b.append(icon(win.icon));
     b.append(node(document,'span',win.title));
-    b.onclick = () => {
-      if (win.minimized) {win.minimized = false; win.el.hidden = false; focusDesktopWindow(win.id);}
-      else if (wm.activeId === win.id) minimizeDesktopWindow(win.id);
-      else focusDesktopWindow(win.id);
-    };
-    dock.append(b);
+    b.onclick = () => focusDesktopWindow(win.id,true);
+    strip.append(b);
   }
-  const addChat = node(document,'button',null,'quiet');
-  addChat.type = 'button';
-  addChat.title = 'New floating chat window';
-  addChat.append(icon('plus'),node(document,'span','Chat'));
-  addChat.onclick = () => openChatWindow('','');
-  dock.append(addChat);
+  strip.hidden = false;
 }
-function focusDesktopWindow(winId) {
+function focusDesktopWindow(winId, focusContent) {
   const win = wm.windows.get(winId);
   if (!win) return;
-  if (win.minimized) {win.minimized = false; win.el.hidden = false;}
+  document.body.classList.remove('wm-dragging');
+  showSnapGhost(null);
+  win.minimized = false;
+  win.el.hidden = false;
+  win.el.inert = false;
   wm.activeId = winId;
   if (win.panel && !win.panel.signal.aborted) state.panel = win.panel;
-  win.el.style.zIndex = String(++wm.topZ);
+  win.el.style.zIndex = String(nextWinZ());
+  if ($('panel-chat')) $('panel-chat').classList.remove('active');
   for (const other of wm.windows.values()) other.el.classList.toggle('active',other.id === winId);
-  renderWmDock();
+  renderTopWinStrip();
+  if (focusContent) {
+    try {win.frame.focus();} catch {}
+    if (win.kind === 'chat') {
+      try {win.frame.contentWindow?.postMessage({type:'wm-focus-input'},location.origin);} catch {}
+    } else if (win.panel && !win.panel.signal.aborted) {
+      try {win.frame.contentWindow?.focus();} catch {}
+      focusPanel(win.panel);
+    }
+  }
 }
 function minimizeDesktopWindow(winId) {
   const win = wm.windows.get(winId);
@@ -4846,12 +6276,17 @@ function minimizeDesktopWindow(winId) {
   win.minimized = true;
   win.el.hidden = true;
   win.el.classList.remove('active');
-  if (wm.activeId === winId) wm.activeId = null;
-  renderWmDock();
+  if (wm.activeId === winId) {
+    const rest = [...wm.windows.values()].filter(w => !w.minimized);
+    if (rest.length) {focusDesktopWindow(rest[rest.length - 1].id,false); return;}
+    wm.activeId = null;
+    if (!mainWin.minimized && !mainWin.closed) {focusMainWindow(false); return;}
+  }
+  renderTopWinStrip();
 }
 function applyWinRect(win, r) {
   win.el.style.left = Math.round(r.x) + 'px';
-  win.el.style.top = Math.round(r.y) + 'px';
+  win.el.style.top = Math.round(Math.max(desktopTopY(),r.y)) + 'px';
   win.el.style.width = Math.round(r.w) + 'px';
   win.el.style.height = Math.round(r.h) + 'px';
 }
@@ -4862,6 +6297,7 @@ function readWinRect(win) {
 function toggleMaximizeWindow(winId) {
   const win = wm.windows.get(winId);
   if (!win) return;
+  const top = desktopTopY();
   if (win.snapped === 'max') {
     win.snapped = '';
     win.el.classList.remove('max');
@@ -4870,7 +6306,7 @@ function toggleMaximizeWindow(winId) {
     if (!win.snapped) win.restoreRect = readWinRect(win);
     win.snapped = 'max';
     win.el.classList.add('max');
-    applyWinRect(win,{x:0,y:4,w:window.innerWidth,h:window.innerHeight - 4});
+    applyWinRect(win,{x:0,y:top,w:window.innerWidth,h:window.innerHeight - top});
   }
   focusDesktopWindow(winId);
 }
@@ -4886,25 +6322,26 @@ function closeDesktopWindow(winId) {
   wm.windows.delete(winId);
   if (wm.activeId === winId) {
     const rest = [...wm.windows.values()].filter(w => !w.minimized);
-    wm.activeId = rest.length ? rest[rest.length - 1].id : null;
-    if (wm.activeId) focusDesktopWindow(wm.activeId);
+    if (rest.length) {focusDesktopWindow(rest[rest.length - 1].id,false); return;}
+    wm.activeId = null;
+    if (!mainWin.minimized && !mainWin.closed) {focusMainWindow(false); return;}
   }
-  renderWmDock();
+  renderTopWinStrip();
 }
 function computeSnapZone(x, y) {
-  const W = window.innerWidth, H = window.innerHeight, top = 4, edge = 26, corner = 96;
+  const W = window.innerWidth, H = window.innerHeight, top = desktopTopY(), edge = 26, corner = 96;
   const hw = Math.round(W / 2), hh = Math.round((H - top) / 2);
   if (x <= edge) {
-    if (y <= corner) return {name:'tl',x:0,y:top,w:hw,h:hh};
+    if (y <= top + corner) return {name:'tl',x:0,y:top,w:hw,h:hh};
     if (y >= H - corner) return {name:'bl',x:0,y:top + hh,w:hw,h:H - top - hh};
     return {name:'left',x:0,y:top,w:hw,h:H - top};
   }
   if (x >= W - edge) {
-    if (y <= corner) return {name:'tr',x:hw,y:top,w:W - hw,h:hh};
+    if (y <= top + corner) return {name:'tr',x:hw,y:top,w:W - hw,h:hh};
     if (y >= H - corner) return {name:'br',x:hw,y:top + hh,w:W - hw,h:H - top - hh};
     return {name:'right',x:hw,y:top,w:W - hw,h:H - top};
   }
-  if (y <= 18) return {name:'max',x:0,y:top,w:W,h:H - top};
+  if (y <= top + 14) return {name:'max',x:0,y:top,w:W,h:H - top};
   return null;
 }
 function showSnapGhost(zone) {
@@ -4919,17 +6356,18 @@ function showSnapGhost(zone) {
 }
 function wireWindowDragAndResize(win, bar) {
   bar.addEventListener('dblclick',event => {
-    if (event.target.closest('button,a')) return;
+    if (event.target.closest('button,a,select,input,.wm-title.editable')) return;
     toggleMaximizeWindow(win.id);
   });
   bar.addEventListener('pointerdown',event => {
-    if (event.button !== 0 || event.target.closest('button,a')) return;
+    if (event.button !== 0 || event.target.closest('button,a,select,input')) return;
     event.preventDefault();
     focusDesktopWindow(win.id);
     const startX = event.clientX, startY = event.clientY;
     let rect = readWinRect(win);
     let offsetX = startX - rect.x, offsetY = startY - rect.y;
     let moved = false, snapZone = null;
+    const minY = desktopTopY();
     document.body.classList.add('wm-dragging');
     const onMove = ev => {
       if (!moved && Math.hypot(ev.clientX - startX,ev.clientY - startY) < 4) return;
@@ -4944,7 +6382,7 @@ function wireWindowDragAndResize(win, bar) {
       }
       moved = true;
       const nx = Math.max(-rect.w + 100,Math.min(window.innerWidth - 100,ev.clientX - offsetX));
-      const ny = Math.max(4,Math.min(window.innerHeight - 40,ev.clientY - offsetY));
+      const ny = Math.max(minY,Math.min(window.innerHeight - 40,ev.clientY - offsetY));
       win.el.style.left = Math.round(nx) + 'px';
       win.el.style.top = Math.round(ny) + 'px';
       snapZone = computeSnapZone(ev.clientX,ev.clientY);
@@ -4976,14 +6414,15 @@ function wireWindowDragAndResize(win, bar) {
       win.snapped = '';
       win.el.classList.remove('max');
       const startX = event.clientX, startY = event.clientY, orig = readWinRect(win);
+      const minY = desktopTopY();
       document.body.classList.add('wm-dragging');
       const onMove = ev => {
         const dx = ev.clientX - startX, dy = ev.clientY - startY;
         let {x,y,w,h:hh} = orig;
-        if (dir.includes('e')) w = Math.max(340,orig.w + dx);
+        if (dir.includes('e')) w = Math.max(380,orig.w + dx);
         if (dir.includes('s')) hh = Math.max(260,orig.h + dy);
-        if (dir.includes('w')) {const nw = Math.max(340,orig.w - dx); x = orig.x + (orig.w - nw); w = nw;}
-        if (dir.includes('n')) {const nh = Math.max(260,orig.h - dy); y = Math.max(4,orig.y + (orig.h - nh)); hh = orig.y + orig.h - y;}
+        if (dir.includes('w')) {const nw = Math.max(380,orig.w - dx); x = orig.x + (orig.w - nw); w = nw;}
+        if (dir.includes('n')) {const nh = Math.max(260,orig.h - dy); y = Math.max(minY,orig.y + (orig.h - nh)); hh = orig.y + orig.h - y;}
         applyWinRect(win,{x,y,w,h:hh});
       };
       const onUp = () => {
@@ -5072,21 +6511,22 @@ function makePanelContext(name, tab, opener, winId) {
 function openDesktopWindow(opts) {
   if (!opts.allowMultiple && opts.singletonKey) {
     for (const existing of wm.windows.values()) {
-      if (existing.singletonKey === opts.singletonKey) {focusDesktopWindow(existing.id); return existing;}
+      if (existing.singletonKey === opts.singletonKey) {focusDesktopWindow(existing.id,true); return existing;}
     }
   }
   const winId = opts.winId || ('win-' + (++wm.seq));
+  const topY = desktopTopY();
   const W = window.innerWidth, H = window.innerHeight;
-  const w = Math.min(opts.w || 700,W - 48), h = Math.min(opts.h || 560,H - 72);
+  const w = Math.min(opts.w || 700,W - 48), h = Math.min(opts.h || 560,H - topY - 24);
   const step = (wm.cascade++ % 6) * 26;
   const x = Math.max(24,Math.min(W - w - 24,W - w - 36 - step));
-  const y = Math.max(20,Math.min(H - h - 56,52 + step));
+  const y = Math.max(topY + 8,Math.min(H - h - 16,topY + 14 + step));
   const el = node(document,'section',null,'wm-win');
   el.dataset.winId = winId;
   el.setAttribute('role','region');
   el.setAttribute('aria-label',opts.title);
   const bar = node(document,'header',null,'wm-bar');
-  bar.title = 'Drag to move · drag to screen edges to snap · double-click to maximize';
+  bar.title = 'Drag to move · drag to screen edges to snap · double-click empty bar to maximize';
   const grip = node(document,'span',null,'wm-grip');
   grip.setAttribute('aria-hidden','true');
   for (let i = 0; i < 6; i++) grip.append(node(document,'i'));
@@ -5096,23 +6536,64 @@ function openDesktopWindow(opts) {
     icWrap.append(icon(opts.icon));
     bar.append(icWrap);
   }
-  const titleEl = node(document,'span',opts.title,'wm-title');
-  bar.append(titleEl);
-  let projBtn = null;
+  const titleWrap = node(document,'span',null,'wm-title-wrap');
+  const titleEl = node(document,'span',opts.title,'wm-title' + (opts.kind === 'chat' ? ' editable' : ''));
+  titleWrap.append(titleEl);
   if (opts.kind === 'chat') {
-    projBtn = node(document,'button',opts.project ? '#' + opts.project : 'Project','wm-proj-btn' + (opts.project ? ' joined' : ''));
-    projBtn.type = 'button';
-    projBtn.title = 'Join or switch joint project room for this chat window';
-    projBtn.onclick = () => {
+    titleEl.title = 'Double-click to rename chat label';
+    const commitWinTitle = val => {
+      const next = val || opts.title;
+      win.title = next;
+      titleEl.textContent = next;
+      el.setAttribute('aria-label',next);
+      const labelKey = win.chatId ? ('chat:' + win.chatId) : ('win:' + winId);
+      setChatLabel(labelKey,val);
+    };
+    const editTitle = event => {
+      event.stopPropagation();
+      startInlineTitleEdit(titleEl,win.title,commitWinTitle);
+    };
+    titleEl.addEventListener('dblclick',editTitle);
+    const editBtn = node(document,'button',null,'wm-edit-btn');
+    editBtn.type = 'button';
+    editBtn.title = 'Rename chat label';
+    editBtn.setAttribute('aria-label','Rename ' + opts.title);
+    editBtn.append(icon('edit'));
+    editBtn.onclick = editTitle;
+    titleWrap.append(editBtn);
+  }
+  bar.append(titleWrap);
+  let projSelect = null;
+  if (opts.kind === 'chat') {
+    projSelect = node(document,'select',null,'wm-proj-select' + (opts.projectFolderId ? ' joined' : ''));
+    projSelect.title = 'Select an existing project or create a new one';
+    projSelect.setAttribute('aria-label','Project for ' + opts.title);
+    populateProjectSelectElement(projSelect,opts.projectFolderId || '');
+    projSelect.onchange = () => {
+      let chosen = projSelect.value;
+      if (chosen === '__new__') {
+        const created = promptNewProjectFolder('');
+        chosen = created ? created.id : (win.projectFolderId || '');
+      }
+      win.projectFolderId = chosen;
+      populateProjectSelectElement(projSelect,chosen);
+      projSelect.classList.toggle('joined',Boolean(chosen));
       try {
-        const wwin = frame.contentWindow;
-        if (wwin && typeof wwin.promptJoinProject === 'function') wwin.promptJoinProject();
+        if (frame.contentWindow) frame.contentWindow.postMessage({type:'wm-select-project',folderId:chosen},location.origin);
       } catch {}
     };
-    bar.append(projBtn);
+    bar.append(projSelect);
   }
   const acts = node(document,'div',null,'wm-acts');
-  if (opts.popoutUrl) {
+  if (opts.kind === 'chat') {
+    const newWinBtn = node(document,'button');
+    newWinBtn.type = 'button';
+    newWinBtn.title = 'Open an additional floating chat window';
+    newWinBtn.setAttribute('aria-label','Open an additional floating chat window');
+    newWinBtn.append(icon('win'));
+    newWinBtn.onclick = () => openChatWindow('','');
+    acts.append(newWinBtn);
+  } else if (opts.popoutUrl) {
     const pop = node(document,'a');
     pop.href = opts.popoutUrl;
     pop.title = 'Open full page';
@@ -5123,7 +6604,7 @@ function openDesktopWindow(opts) {
   }
   const minBtn = node(document,'button');
   minBtn.type = 'button';
-  minBtn.title = 'Minimize';
+  minBtn.title = 'Minimize window (restore from top bar)';
   minBtn.setAttribute('aria-label','Minimize ' + opts.title);
   minBtn.append(icon('min'));
   minBtn.onclick = () => minimizeDesktopWindow(winId);
@@ -5149,7 +6630,7 @@ function openDesktopWindow(opts) {
   body.append(frame,shield);
   el.append(bar,body);
   el.addEventListener('pointerdown',() => focusDesktopWindow(winId),true);
-  const win = {id:winId,singletonKey:opts.singletonKey || '',kind:opts.kind || 'panel',title:opts.title,icon:opts.icon || '',el,frame,projBtn,panel:null,minimized:false,snapped:'',restoreRect:null};
+  const win = {id:winId,chatId:opts.chatId || '',singletonKey:opts.singletonKey || '',kind:opts.kind || 'panel',title:opts.title,defaultTitle:opts.title,icon:opts.icon || '',el,titleEl,frame,projSelect,projectFolderId:opts.projectFolderId || '',panel:null,minimized:false,snapped:'',restoreRect:null};
   applyWinRect(win,{x,y,w,h});
   $('wmLayer').append(el);
   wm.windows.set(winId,win);
@@ -5168,21 +6649,30 @@ function openChatWindow(chatId, title) {
   setPopup('composeMenu','plusBtn',false);
   setPopup('commands',null,false);
   const winId = 'chat-' + (++wm.seq);
-  const proj = state.project.room || '';
+  const activeProj = activeProjectFolder();
+  const projSlug = activeProj ? sanitizeProjectSlug(activeProj.name) : (state.project.room || '');
   const qs = new URLSearchParams({embed:'1',win:winId});
   if (chatId) qs.set('chat',chatId);
-  if (proj) qs.set('project',proj);
-  const label = (title || '').trim() || ('Chat #' + wm.seq);
+  if (projSlug) qs.set('project',projSlug);
+  const labels = readChatLabels();
+  const label = (chatId && labels['chat:' + chatId]) || (title || '').trim() || ('Chat #' + wm.seq);
   const win = openDesktopWindow({
     winId,
+    chatId:chatId || '',
     kind:'chat',
     allowMultiple:true,
     title:label,
     icon:'chat',
     w:620,
     h:600,
-    project:proj,
-    popoutUrl:'/'
+    project:projSlug,
+    projectFolderId:activeProj ? activeProj.id : ''
+  });
+  win.frame.addEventListener('load',() => {
+    try {
+      const fdoc = win.frame.contentDocument;
+      if (fdoc) fdoc.addEventListener('pointerdown',() => focusDesktopWindow(win.id,false),true);
+    } catch {}
   });
   win.frame.src = '/?' + qs.toString();
   return win;
@@ -5213,6 +6703,7 @@ function openPanel(name, tab) {
       sandbox:spec.url ? '' : 'allow-same-origin allow-forms'
     });
     if (win.panel && !win.panel.signal.aborted) {
+      focusDesktopWindow(win.id,true);
       const wanted = tab || (name === 'Settings' ? state.settingsTab : '');
       if (wanted && name === 'Settings') {
         state.settingsTab = '';
@@ -5431,9 +6922,20 @@ async function loadStatus(p) {
     chatConfig.omni_chat ? 'chat routing on' : 'chat routing off'
   ].join(' · ');
   const sessParts = [];
-  if (state.context.used > 0) sessParts.push((state.context.estimate ? '~' : '') + compact(state.context.used) + (state.context.max ? ' / ' + compact(state.context.max) + ' tokens' : ' tokens'));
+  if (state.context.used > 0) sessParts.push((state.context.estimate ? '~' : '') + exactInt(state.context.used) + (state.context.max ? ' / ' + exactInt(state.context.max) + ' tokens' : ' tokens'));
   if (state.telemetry.tps) sessParts.push(state.telemetry.tps.toFixed(1) + ' tok/s');
   if (state.telemetry.cachePct !== null) sessParts.push('KV cache ' + state.telemetry.cachePct + '%');
+  const statusMaxCtx = Number(status.max_context_tokens ?? service.max_context_tokens ?? state.context.max);
+  const libInfo = status.context_library && typeof status.context_library === 'object' ? status.context_library : null;
+  const libActiveCnt = libInfo ? Math.max(0,Number(libInfo.active_file_count ?? libInfo.file_count) || 0) : state.library.active_file_count;
+  const libTotalCnt = libInfo ? Math.max(0,Number(libInfo.file_count) || 0) : state.library.file_count;
+  const libTok = libInfo ? Math.max(0,Number(libInfo.estimated_tokens) || 0) : state.library.estimated_tokens;
+  const libSel = (libInfo && typeof libInfo.active_selection === 'string') ? libInfo.active_selection : state.library.active_selection;
+  const libStatusStr = libSel === 'none'
+    ? 'Off (' + exactInt(libTotalCnt) + ' stored)'
+    : libActiveCnt > 0
+      ? exactInt(libActiveCnt) + ' / ' + exactInt(libTotalCnt) + ' books · ' + exactInt(libTok) + ' tokens'
+      : 'Empty';
   main.append(factBox(doc,'Right now',[
     fact(doc,'Model',status.model),
     fact(doc,'HELIX is',state.busy ? 'Answering you' : working ? 'Working on a task' : 'Idle'),
@@ -5442,7 +6944,8 @@ async function loadStatus(p) {
     autonomy && fact(doc,'Background work',autonomy.enabled ? 'On' : 'Paused',
       autonomy.enabled ? 'HELIX picks its own goals between your messages. Chat always goes first.' : 'Manage under Settings → System.'),
     last && fact(doc,'Last background cycle',ago(last.at) || '—',last.status ? 'Result: ' + humanKey(last.status) : ''),
-    fact(doc,'Context window',service.max_context_tokens ? compact(service.max_context_tokens) + ' tokens' : '—','How much conversation the model can hold at once.')
+    fact(doc,'Context window',statusMaxCtx > 0 ? exactInt(statusMaxCtx) + ' tokens' : '—','Live capacity reported by the connected model server.'),
+    fact(doc,'Context library',libStatusStr,'Active sections and checked books injected into the system prompt.')
   ]));
   const can = [['Live replies',service.streaming],['Reads images',service.vision],['Voice',service.voice],
     ['Tools in chat',features.tools],['Web search',Boolean(features.web_search)],['Listen & Watch',Boolean(features.media_ingest)],
@@ -5553,7 +7056,7 @@ async function loadLearning(p) {
 }
 async function loadMemory(p) {
   const doc = p.doc, main = p.main;
-  const operator = state.identity?.role === 'operator';
+  const operator = hasFullAccess();
   const stats = await p.api('/api/memory/stats');
   main.append(node(doc,'p','What HELIX has kept from its work: notes, results it verified and skills it can repeat. Search it the way you would ask a person.'));
   const form = node(doc,'form',null,'row');
@@ -5775,13 +7278,13 @@ async function loadTools(p) {
 }
 async function loadTeam(p) {
   const doc = p.doc, main = p.main;
-  const operator = state.identity?.role === 'operator';
+  const operator = hasFullAccess();
   const [company,autonomy] = await Promise.all([p.api('/api/company'),p.api('/api/autonomy').catch(() => null)]);
   if (autonomy) {
     const last = autonomy.last;
     const manageBtn = action(doc,'Autonomy settings','gear',() => openPanel('Settings','system'));
     manageBtn.disabled = !operator;
-    manageBtn.title = operator ? 'Configure autonomy under Settings → System' : 'Only an operator can change this';
+    manageBtn.title = 'Configure autonomy under Settings → System';
     const box = factBox(doc,'Background work',[
       fact(doc,'Status',autonomy.enabled ? 'On' : 'Paused',autonomy.enabled ? 'It waits whenever someone is chatting.' : 'HELIX only works when you message it.'),
       fact(doc,'How it picks work',autonomy.mode === 'menu' ? 'A fixed checklist' : 'HELIX decides'),
@@ -5834,7 +7337,7 @@ function openableAddress(url) {
 }
 async function loadMedia(p) {
   const doc = p.doc;
-  const operator = state.identity?.role === 'operator';
+  const operator = hasFullAccess();
   // Native ONE-linked-brain Picture / Video / Stereo Music / Voice generator (/api/omni/generate)
   const omniRun = p.get('omniStudioRun'), omniOut = p.get('omniStudioOut'), omniTune = p.get('omniStudioTune');
   if (omniTune) omniTune.onclick = () => openPanel('Settings','chat');
@@ -6081,7 +7584,7 @@ async function loadAccess(p) {
   }
   main.append(node(doc,'p','HELIX speaks the same API as OpenAI, so most chat apps, coding tools and benchmark runners can use it. Give them these three things.'));
   let key = null;
-  if (state.identity?.role === 'operator') {
+  if (hasFullAccess()) {
     try {
       const rows = (await p.api('/api/settings')).settings || [];
       const row = rows.find(item => item.name === 'inference_api_key');
@@ -6091,10 +7594,9 @@ async function loadAccess(p) {
   main.append(factBox(doc,'Connection details',[
     copyRow('Address',base,'Sometimes called the base URL.'),
     copyRow('Model name','helix','Use helix-research instead to include the research notebook.'),
-    fact(doc,'API key',key === null ? 'Ask the operator' : key ? 'One is set' : 'Not set yet',
-      key === null ? 'The operator of this HELIX holds the key and decides who gets it.'
-        : key ? 'Use the key that was set on the server. HELIX never shows it again.'
-        : 'Set an API key on the server. Other apps cannot connect over the network until one is set.')
+    fact(doc,'API key',key === null ? 'Not set yet' : key ? 'One is set' : 'Not set yet',
+      key ? 'Use the key that was set on the server. HELIX never shows it again.'
+        : 'Set an API key on the server if you want other apps to connect over the network.')
   ]));
   main.append(factBox(doc,'Check the speed',[
     fact(doc,'In chat','Type /bench','Times how fast this server answers. Reply speed in tokens per second shows under every answer.')
@@ -6159,16 +7661,17 @@ async function loadAccount(p) {
   let me = {}, failed = false;
   try {me = await p.api('/api/user/me');}
   catch {failed = true;}
-  const signedIn = Boolean(me.logged_in && !me.legacy);
+  const signedIn = Boolean(me.logged_in);
+  const localOwner = Boolean(me.logged_in && me.legacy);
   // The page may have missed who is signed in (a failed check at start).
   if (signedIn && (!state.identity || state.identity.name !== me.name)) setIdentity(me);
-  const canRegister = Boolean(me.can_register);
+  const canRegister = Boolean(me.can_register || localOwner);
   // "First account" only when there genuinely are no accounts yet, not merely
   // because the viewer is an operator.
   const firstAccount = !signedIn && Boolean(me.registration_open) && !me.open_registration;
   const emailLinks = Boolean(me.magic_link);
   tabs.hidden = signedIn;
-  p.get('logoutRow').hidden = !signedIn;
+  p.get('logoutRow').hidden = !signedIn || localOwner;
   magicBox.hidden = !emailLinks;
   p.get('accountCreateTitle').hidden = !signedIn;
   function show(way) {
@@ -6199,7 +7702,9 @@ async function loadAccount(p) {
     p.notice('Could not check your sign-in. Check that HELIX is running, then try again.');
   } else if (signedIn) {
     hint.hidden = false;
-    hint.textContent = 'Signed in as ' + (me.name || state.identity?.name || 'user') + (me.role ? ' (' + me.role + ').' : '.');
+    hint.textContent = localOwner
+      ? 'Local owner mode (full access). You can use all settings and features directly, or optionally create an account below.'
+      : 'Signed in as ' + (me.name || state.identity?.name || 'user') + (me.role ? ' (' + me.role + ').' : '.');
     login.hidden = true;
     create.hidden = !canRegister;
     register.hidden = !canRegister;
@@ -6212,7 +7717,15 @@ async function loadAccount(p) {
   } else {
     hint.hidden = true;
     p.get('magicSend').textContent = 'Email me a link';
-    tabs.querySelectorAll('button').forEach(tab => {tab.onclick = () => {p.notice(''); show(tab.dataset.way); (tab.dataset.way === 'in' ? p.get('username') : p.get('regName')).focus();};});
+    tabs.querySelectorAll('button').forEach(tab => {
+      tab.onclick = () => {
+        tab.disabled = false;
+        p.notice('');
+        show(tab.dataset.way);
+        if (p.winId) focusDesktopWindow(p.winId,false);
+        (tab.dataset.way === 'in' ? p.get('username') : p.get('regName')).focus();
+      };
+    });
     show(firstAccount ? 'new' : 'in');
     (firstAccount ? p.get('regName') : p.get('username')).focus();
   }
@@ -6288,7 +7801,7 @@ const SETTINGS = {
   chat_max_tokens:{g:'chat',l:'Longest reply',h:'Upper limit for one reply, thinking included. 0 lets the model use all the room it has.',u:'tokens',min:0},
   chat_temperature:{g:'chat',l:'Server default temperature',h:'0 always picks the likeliest next word. Around 0.6 reads naturally. Each person can override this under Model & Omni.',min:0,max:2},
   chat_priority:{g:'chat',l:'Chat comes first',h:'Background work waits while someone is chatting and for two minutes after, so replies start sooner.'},
-  omni_chat:{g:'chat',l:'Route chat through unified Omni brain',h:'Sends chat turns through /api/omni/chat with the verified cortical/4M checkpoint and planner controls.'},
+  omni_chat:{g:'chat',l:'Route chat through unified Omni brain',h:'Sends chat turns through /api/omni/chat with the unified Omni checkpoint and live context window.'},
   omni_planner:{g:'chat',l:'Omni planner control injection (server)',h:'Injects learned bandit, surgeon and fast-memory controls into live chat turns. Off by default to preserve prompt-cache prefix speed.'},
   multiuser:{g:'signin',l:'Separate accounts',h:'Everyone signs in and keeps their own saved chats.'},
   open_registration:{g:'signin',l:'Anyone can create an account',h:'People who can reach this page may sign themselves up. When off, only an operator can add people.',risk:'Anyone who can open this page will be able to create an account.'},
@@ -6504,7 +8017,7 @@ function mailRows(p) {
 }
 async function loadSystemSettings(p) {
   const hint = p.get('systemHint'), box = p.get('systemSettings'), filter = p.get('settingFilter');
-  const operator = state.identity?.role === 'operator';
+  const operator = hasFullAccess();
   const {settings,bounds = {},choices = {}} = await p.api('/api/settings');
   for (const setting of settings) {
     // The server says what each value may be; the page only adds wording.
@@ -6513,7 +8026,7 @@ async function loadSystemSettings(p) {
   }
   const visible = settings.filter(setting => setting.scope !== 'secret');
   const secrets = settings.filter(setting => setting.scope === 'secret' && setting.value === 'set').length;
-  hint.textContent = (operator ? 'Changes apply as soon as you make them.' : 'Only an operator can change these. You can look, but the controls are locked.') +
+  hint.textContent = 'Changes apply as soon as you make them.' +
     (secrets ? ' ' + secrets + ' secret value' + (secrets === 1 ? ' is' : 's are') + ' set on the server and never shown here.' : '');
   filter.hidden = false;
   box.replaceChildren();
@@ -6563,9 +8076,6 @@ function flashSaved(label) {
   tag._timer = setTimeout(() => tag.remove(),1600);
 }
 async function loadSettings(p) {
-  // System settings belong to the operator; the server refuses them to anyone else.
-  const operator = state.identity?.role === 'operator';
-  if (!operator) for (const part of p.doc.querySelectorAll('[data-tab="system"],[data-pane="system"]')) part.remove();
   const tabs = [...p.doc.querySelectorAll('[data-tab]')], panes = [...p.doc.querySelectorAll('[data-pane]')];
   let systemLoaded = false, apiLoaded = false;
   function show(name) {
@@ -6590,7 +8100,12 @@ async function loadSettings(p) {
     }
   }
   tabs.forEach((tab,i) => {
-    tab.onclick = () => show(tab.dataset.tab);
+    tab.onclick = () => {
+      tab.disabled = false;
+      show(tab.dataset.tab);
+      tab.focus();
+      if (p.winId) focusDesktopWindow(p.winId,false);
+    };
     tab.onkeydown = event => {
       if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
       const next = tabs[(i + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
@@ -6631,7 +8146,26 @@ async function loadSettings(p) {
     field(web).hidden = !features.web_search;
     web.onchange = () => {prefs.webSearch = web.checked ? '' : 'false'; savePrefs(); syncToggles(); flashSaved(field(web));};
   }
-  // Wire all per-modality Omni Model Tuning controls (Text/4M, Picture, Video, Music, Voice, 3D, Serving)
+  // Populate live model, context window & library summary banner in Settings -> Model & Omni
+  const syncLiveBanner = () => {
+    const liveMax = Math.max(0,Number(state.context.max) || 0);
+    if (p.get('settingsLiveModel')) p.get('settingsLiveModel').textContent = activeModelName() || 'Default';
+    if (p.get('settingsLiveCtx')) p.get('settingsLiveCtx').textContent = liveMax > 0 ? exactInt(liveMax) + ' tokens' : 'Auto';
+    if (p.get('settingsLiveLib')) {
+      p.get('settingsLiveLib').textContent = state.library.active_selection === 'none'
+        ? 'None (0 tok)'
+        : state.library.active_file_count > 0
+          ? activeLibraryLabel() + ' (' + exactInt(state.library.estimated_tokens) + ' tok)'
+          : 'Empty';
+    }
+    if (p.get('omniTextCtxSummary')) {
+      p.get('omniTextCtxSummary').textContent = liveMax > 0
+        ? 'Text & Context (' + exactInt(liveMax) + ' tokens)'
+        : 'Text & Context';
+    }
+  };
+  syncLiveBanner();
+  // Wire all per-modality Omni Model Tuning controls (Text/Context, Picture, Video, Music, Voice, 3D, Serving)
   const omniSpec = [
     ['omniTextTopP','text_top_p','num'], ['omniTextMinP','text_min_p','num'],
     ['omniTextMaxTokens','text_max_tokens','optint'], ['omniContext4mTopK','context_4m_top_k','int'],
@@ -6965,11 +8499,7 @@ function renderNotes(p, notes) {
 async function loadResearch(p) {
   const stateLabel = p.get('researchState'), interval = p.get('researchInterval'), topic = p.get('researchTopic');
   const start = p.get('researchStart'), stop = p.get('researchStop'), once = p.get('researchOnce');
-  const operator = state.identity?.role === 'operator';
-  if (!operator) {
-    p.get('researchForm').hidden = true;
-    p.get('researchForm').after(node(p.doc,'p','Only an operator can start or stop research. You can read everything it has found below.','hint'));
-  }
+  const operator = hasFullAccess();
   let pending = false, querying = false, initialized = false, queryVersion = 0, lastLatest = null;
   function render(result) {
     const active = result.enabled || result.running;
@@ -7454,6 +8984,10 @@ async function boot() {
   idleStatus();
   if (/Mac|iPhone|iPad/.test(navigator.platform || '')) $('paletteKey').textContent = '⌘K';
   initWmBus();
+  wireMainWindowControls();
+  syncMainWinTitle();
+  renderProjectSelectors();
+  renderContextLibrary();
   wirePopup('menu','menuBtn');
   wirePopup('composeMenu','plusBtn');
   wireCommandsPopup();
@@ -7518,9 +9052,128 @@ async function boot() {
   if ($('researchQuickBtn')) $('researchQuickBtn').onclick = () => {prefs.research = prefs.research === 'true' ? '' : 'true'; savePrefs(); syncToggles();};
   if ($('newWinQuickBtn')) $('newWinQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); openChatWindow('','');};
   if ($('projectQuickBtn')) $('projectQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); promptJoinProject();};
+  if ($('projectSelect')) $('projectSelect').onchange = () => selectProjectById($('projectSelect').value,false);
+  if ($('projectNewBtn')) $('projectNewBtn').onclick = () => {
+    const created = promptNewProjectFolder(state.chat || '');
+    if (created) selectProjectById(created.id,false);
+  };
   if ($('projectShareBtn')) $('projectShareBtn').onclick = () => shareToProject('');
-  if ($('projectLeaveBtn')) $('projectLeaveBtn').onclick = leaveProject;
+  if ($('projectLeaveBtn')) $('projectLeaveBtn').onclick = () => selectProjectById('',false);
   if ($('projectAutoSync')) $('projectAutoSync').onchange = () => {state.project.autoSync = $('projectAutoSync').checked;};
+  if ($('libBtn')) $('libBtn').onclick = () => toggleLibraryDropdown();
+  if ($('libMenuBtn')) $('libMenuBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleContextLibrary(true);};
+  if ($('libCloseBtn')) $('libCloseBtn').onclick = () => toggleContextLibrary(false);
+  if ($('libNewSectionBtn')) $('libNewSectionBtn').onclick = () => createLibrarySection();
+  if ($('libDdNewSecBtn')) $('libDdNewSecBtn').onclick = () => createLibrarySection();
+  if ($('libDdManageBtn')) $('libDdManageBtn').onclick = () => {toggleLibraryDropdown(false); toggleContextLibrary(true);};
+  if ($('libDdUploadBtn')) $('libDdUploadBtn').onclick = () => {
+    state.library.uploadTargetSectionId = defaultLibraryUploadSectionId();
+    $('libFilesInput').click();
+  };
+  if ($('libPopCloseBtn')) $('libPopCloseBtn').onclick = () => closeLibraryBooksPopup();
+  if ($('libPopRenameBtn')) $('libPopRenameBtn').onclick = () => {
+    if (state.library.popupSectionId) renameLibrarySection(state.library.popupSectionId);
+  };
+  if ($('libPopDeleteSecBtn')) $('libPopDeleteSecBtn').onclick = () => {
+    if (state.library.popupSectionId) deleteLibrarySection(state.library.popupSectionId);
+  };
+  if ($('libPopAllBtn')) $('libPopAllBtn').onclick = () => {
+    if (state.library.popupSectionId) setLibrarySectionBooks(state.library.popupSectionId,true);
+  };
+  if ($('libPopNoneBtn')) $('libPopNoneBtn').onclick = () => {
+    if (state.library.popupSectionId) setLibrarySectionBooks(state.library.popupSectionId,false);
+  };
+  if ($('libPopAddFilesBtn')) $('libPopAddFilesBtn').onclick = () => {
+    state.library.uploadTargetSectionId = state.library.popupSectionId || defaultLibraryUploadSectionId();
+    $('libFilesInput').click();
+  };
+  if ($('libPopAddFolderBtn')) $('libPopAddFolderBtn').onclick = () => {
+    state.library.uploadTargetSectionId = state.library.popupSectionId || defaultLibraryUploadSectionId();
+    $('libFolderInput').click();
+  };
+  if ($('libPopFilter')) $('libPopFilter').oninput = renderLibraryBooksPopup;
+  if ($('libFilesBtn')) $('libFilesBtn').onclick = () => {state.library.uploadTargetSectionId = ''; $('libFilesInput').click();};
+  if ($('libFolderBtn')) $('libFolderBtn').onclick = () => {state.library.uploadTargetSectionId = ''; $('libFolderInput').click();};
+  if ($('libClearBtn')) $('libClearBtn').onclick = clearContextLibrary;
+  if ($('libFilter')) $('libFilter').oninput = renderContextLibrary;
+  if ($('libFilesInput')) $('libFilesInput').onchange = () => {
+    const picked = [...($('libFilesInput').files || [])];
+    $('libFilesInput').value = '';
+    if (picked.length) uploadContextLibraryFiles(picked,state.library.uploadTargetSectionId || undefined);
+  };
+  if ($('libFolderInput')) $('libFolderInput').onchange = () => {
+    const picked = [...($('libFolderInput').files || [])];
+    $('libFolderInput').value = '';
+    if (picked.length) uploadContextLibraryFiles(picked,state.library.uploadTargetSectionId || undefined);
+  };
+  const libPanel = $('contextLibraryPanel'), libDrop = $('libDropzone'), libPop = $('libBooksPopup'), libDd = $('libDropdown');
+  if (libDrop) {
+    libDrop.onclick = () => {state.library.uploadTargetSectionId = ''; $('libFilesInput').click();};
+    libDrop.onkeydown = event => {if (event.key === 'Enter' || event.key === ' ') {event.preventDefault(); state.library.uploadTargetSectionId = ''; $('libFilesInput').click();}};
+  }
+  if (libPanel) {
+    const onLibDragOver = event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (libDrop) libDrop.classList.add('drop-hot');
+    };
+    const onLibDragLeave = event => {
+      if (!libPanel.contains(event.relatedTarget) && libDrop) libDrop.classList.remove('drop-hot');
+    };
+    const onLibDrop = async event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepth = 0;
+      $('drop').hidden = true;
+      if (libDrop) libDrop.classList.remove('drop-hot');
+      const items = await collectDroppedLibraryFiles(event.dataTransfer);
+      if (items.length) uploadContextLibraryFiles(items);
+    };
+    libPanel.addEventListener('dragenter',onLibDragOver);
+    libPanel.addEventListener('dragover',onLibDragOver);
+    libPanel.addEventListener('dragleave',onLibDragLeave);
+    libPanel.addEventListener('drop',onLibDrop);
+  }
+  if (libPop) {
+    const onPopDragOver = event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      libPop.classList.add('drop-hot');
+    };
+    const onPopDragLeave = event => {
+      if (!libPop.contains(event.relatedTarget)) libPop.classList.remove('drop-hot');
+    };
+    const onPopDrop = async event => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepth = 0;
+      $('drop').hidden = true;
+      libPop.classList.remove('drop-hot');
+      const items = await collectDroppedLibraryFiles(event.dataTransfer);
+      if (items.length) uploadContextLibraryFiles(items,state.library.popupSectionId || undefined);
+    };
+    libPop.addEventListener('dragenter',onPopDragOver);
+    libPop.addEventListener('dragover',onPopDragOver);
+    libPop.addEventListener('dragleave',onPopDragLeave);
+    libPop.addEventListener('drop',onPopDrop);
+  }
+  document.addEventListener('pointerdown',event => {
+    const t = event.target;
+    const inDd = libDd && !libDd.hidden && libDd.contains(t);
+    const inPop = libPop && !libPop.hidden && libPop.contains(t);
+    const inBtn = $('libBtn') && $('libBtn').contains(t);
+    if (libDd && !libDd.hidden && !inDd && !inPop && !inBtn) toggleLibraryDropdown(false);
+    else if (libPop && !libPop.hidden && !inPop && !inDd && !(libPanel && libPanel.contains(t))) closeLibraryBooksPopup();
+  });
+  document.addEventListener('keydown',event => {
+    if (event.key !== 'Escape') return;
+    if (libPop && !libPop.hidden) {event.preventDefault(); closeLibraryBooksPopup(); return;}
+    if (libDd && !libDd.hidden) {event.preventDefault(); toggleLibraryDropdown(false); $('libBtn')?.focus();}
+  });
   $('jump').onclick = () => {follow(true); $('input').focus();};
   $('log').onscroll = () => {
     const log = $('log');
@@ -7575,7 +9228,7 @@ async function boot() {
   // other Escape handler has closed a menu, so one press does one thing.
   document.addEventListener('keydown',event => {
     if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
-    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || (narrow.matches && navOpen())) return;
+    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || ($('libDropdown') && !$('libDropdown').hidden) || ($('libBooksPopup') && !$('libBooksPopup').hidden) || (narrow.matches && navOpen())) return;
     if (state.stream && !state.stream.stopped) {event.preventDefault(); stopStream();}
     else if (speech.audio) {event.preventDefault(); stopSpeaking();}
   },true);
@@ -7584,7 +9237,23 @@ async function boot() {
     startHero();
     if (!state.busy) setTitle('');
   });
-  window.addEventListener('resize',() => {growInput(); if ($('panel-chat').classList.contains('empty')) drawHero();});
+  window.addEventListener('resize',() => {
+    growInput();
+    if ($('panel-chat').classList.contains('empty')) drawHero();
+    const top = desktopTopY();
+    for (const win of wm.windows.values()) {
+      if (win.minimized) continue;
+      if (win.snapped === 'max') applyWinRect(win,{x:0,y:top,w:window.innerWidth,h:window.innerHeight - top});
+      else {
+        const cur = readWinRect(win);
+        if (cur.y < top) applyWinRect(win,{x:cur.x,y:top,w:cur.w,h:cur.h});
+      }
+    }
+    if (mainWin.mode === 'floating' && !mainWin.minimized && !mainWin.closed) {
+      const b = $('panel-chat').getBoundingClientRect();
+      if (b.top < top) applyMainWinRect({x:b.left,y:top,w:b.width,h:b.height});
+    }
+  });
   try {state.session = JSON.parse(stored('helix.session') || 'null');} catch {}
   const savedDraft = stored('helix.draft');
   if (savedDraft) {stored('helix.draft',null); setDraft(savedDraft,false);}
@@ -7615,7 +9284,7 @@ async function boot() {
     state.online = false;
     syncIdentity();
     feedback('HELIX could not be reached' + (problem && problem.status ? ': ' + problem.message : '.') + ' Reload the page to try again.');
-  } else if (me.logged_in && !me.legacy) {
+  } else if (me.logged_in) {
     setIdentity(me);
     if (IS_EMBED) {
       if (EMBED_PROJECT) joinProject(EMBED_PROJECT,true);

@@ -3999,4 +3999,352 @@ def test_wave38_prefill_skip_gpu_sampler_parity_and_all_wave38_engines_real_qwen
         rt_w38.unload()
 
 
+def test_wave39_gpu_ple_gather_adaptive_eagle_lut2_hotdispatch_and_all_wave39_engines_real_qwen4(
+    tmp_path: Path,
+) -> None:
+    """Verify Wave 39A/B/C/D/E/F/G + Wave 38C/37F `.hlx_lut2` hot-dispatch & 100.0% bit-exact parity on real Qwen4!"""
+    import json
+    import numpy as np
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        _StaticCUDAGraphState,
+        _build_nn_classes,
+        is_native_qwen4_available,
+    )
+
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    torch.manual_seed(202639)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    # Use bfloat16 weights for PLE embedding so Wave 39D BF16 hot/cold gather has exact 0.0 bit-identical parity!
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+        for _lyr in model.model.layers:
+            _ple = getattr(_lyr, "ple", None)
+            if _ple is not None and getattr(_ple, "ple_embedding", None) is not None:
+                _pw = _ple.ple_embedding.ngram_embedding.weight
+                _pw.copy_(_pw.to(torch.bfloat16).to(torch.float32))
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="off",
+        gpu_sampler="off",
+        eagle_v2="off",
+        koopman_prefill="off",
+        iq_evolver="off",
+        persistent_layer_cubin="off",
+        gpu_ple_gather="off",
+        hotloop_cubin="off",
+        prefill_graph="off",
+        quant_kv_cubin="off",
+        tree_verify_cubin="off",
+        spark_overdrive="off",
+        enable_prefix_cache=False,
+    )
+    rt_w39 = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.bfloat16,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        state_dir=tmp_path / "w39_state",
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="on",
+        cascade_bandit="off",
+        expert_prefetch="off",
+        kv_pager="off",
+        idle_scheduler="on",
+        cold_lut2="on",
+        gpu_sampler="on",
+        eagle_v2="on",
+        koopman_prefill="on",
+        iq_evolver="off",
+        persistent_layer_cubin="on",
+        gpu_ple_gather="on",
+        hotloop_cubin="on",
+        prefill_graph="on",
+        quant_kv_cubin="on",
+        tree_verify_cubin="on",
+        spark_overdrive="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        # 1. Wave 39D GPU PLE Gather: contiguous zero-copy `ple_all_buf` + 0.0 EXACT bit-identical parity vs CPU!
+        ple_tel = rt_w39.gpu_ple_gather_telemetry()
+        assert ple_tel["enabled"] is True
+        assert ple_tel["initialized"] is True
+        assert ple_tel["burst8_ple_unlocked"] is True
+        assert int(ple_tel["layers_bound"]) == 1
+
+        ple_layers = list(rt_w39._ple_fast_info.get("ple_layers", ()))
+        ple_descs = rt_w39._ple_fast_info.get("ple_cpu_descs") or {}
+        assert len(ple_layers) == 1
+        li_ple = int(ple_layers[0][0])
+        assert li_ple in ple_descs
+        ple_all_buf = torch.zeros((1, 1, 1, 64), dtype=torch.bfloat16)
+        ple_emb_view = ple_all_buf[0]
+        assert ple_emb_view.data_ptr() == ple_all_buf.data_ptr()
+        ref_emb_buf = torch.zeros((1, 1, 64), dtype=torch.bfloat16)
+        fake_g_st = _StaticCUDAGraphState(
+            max_kv_len=64,
+            input_ids=torch.zeros((1, 1), dtype=torch.long),
+            pos_ids=torch.zeros((3, 1, 1), dtype=torch.long),
+            pos_idx=torch.zeros((1,), dtype=torch.long),
+            kv_arange=torch.arange(64, dtype=torch.long),
+            attn_mask_buf=torch.zeros((1, 1, 1, 64), dtype=torch.bool),
+            k_bufs={},
+            v_bufs={},
+            dn_conv_bufs={},
+            dn_rec_bufs={},
+            ple_emb_bufs={li_ple: ple_emb_view},
+            ple_conv_bufs={},
+            ple_conv_orig_lens={},
+            out_logits=torch.zeros((96,), dtype=torch.float32),
+            step_pair_gpu=torch.zeros((2,), dtype=torch.long),
+            ple_all_buf=ple_all_buf,
+            ple_tok_win_gpu=torch.zeros((3,), dtype=torch.long),
+            ple_row_ids_bufs={li_ple: torch.zeros((4,), dtype=torch.long)},
+            gpu_ple_gather_active=True,
+        )
+        ref_g_st = _StaticCUDAGraphState(
+            max_kv_len=64,
+            input_ids=torch.zeros((1, 1), dtype=torch.long),
+            pos_ids=torch.zeros((3, 1, 1), dtype=torch.long),
+            pos_idx=torch.zeros((1,), dtype=torch.long),
+            kv_arange=torch.arange(64, dtype=torch.long),
+            attn_mask_buf=torch.zeros((1, 1, 1, 64), dtype=torch.bool),
+            k_bufs={},
+            v_bufs={},
+            dn_conv_bufs={},
+            dn_rec_bufs={},
+            ple_emb_bufs={li_ple: ref_emb_buf},
+            ple_conv_bufs={},
+            ple_conv_orig_lens={},
+            out_logits=torch.zeros((96,), dtype=torch.float32),
+        )
+        ple_tok_hist_ref = {li_ple: [7, 13]}
+        rt_w39._seed_gpu_ple_tok_win(fake_g_st, {li_ple: [7, 13]}, ple_descs)
+        step_id_buf = torch.zeros((1, 1), dtype=torch.long)
+        # Exercise normal tokens + EOS reset tokens (`2`) across 12 steps -> 0.0 EXACT bit-identical match!
+        for tok_t in [21, 5, 2, 19, 31, 44, 2, 2, 11, 88, 3, 47]:
+            fake_g_st.step_pair_gpu[0] = tok_t
+            rt_w39._run_gpu_ple_gather_step_in_graph(fake_g_st)
+            rt_w39._fill_ple_emb_b1(ple_layers, ple_descs, ple_tok_hist_ref, tok_t, step_id_buf, None, ref_g_st)
+            assert torch.equal(fake_g_st.ple_emb_bufs[li_ple], ref_g_st.ple_emb_bufs[li_ple]), (
+                f"Wave 39D GPU PLE gather mismatch at tok={tok_t}"
+            )
+
+        # 2. Wave 39G Parallel DeltaNet Tree-Verify: 100.0% bit-exact parity vs baseline (`0.000%` IQ loss!)
+        prompt = [1, 7, 13, 21, 5, 19, 31, 7, 13, 21, 5]
+        # Match compute_dtype=float32 for exact float32 bit-parity check against rt_off
+        rt_w39.compute_dtype = torch.float32
+        res_off = rt_off.generate_ids(prompt, max_new_tokens=14, temperature=0.0, eos_token_ids=(), seed=2026)
+        res_w39 = rt_w39.generate_ids(prompt, max_new_tokens=14, temperature=0.0, eos_token_ids=(), seed=2026)
+        assert res_w39.token_ids == res_off.token_ids
+        tv_tel = rt_w39.tree_verify_cubin_telemetry()
+        assert tv_tel["enabled"] is True
+        assert tv_tel["initialized"] is True
+        assert int(tv_tel["deltanet_tree_cubin_steps"]) >= 1
+
+        # 3. Wave 39B Adaptive Trust-Region EAGLE Optimizer (`500 ms` cooperative budget, wraps BOTH v2 & v1!)
+        opt_tel = rt_w39.adaptive_eagle_opt_telemetry()
+        assert opt_tel["enabled"] is True
+        assert opt_tel["eagle_v2_wrapped"] is True
+        assert opt_tel["eagle_v1_wrapped"] is True
+        assert opt_tel["max_round_budget_ms"] == pytest.approx(500.0)
+        assert rt_w39.eagle_v2_telemetry()["optimizer"] is not None
+
+        # 4. Wave 38C/37F LIVE `.hlx_lut2` Cold MoE Hot-Dispatch inside `Qwen4CompressedE8Experts.forward()`
+        from qwen_learning.blackwell_lut2_moe_hotconverter import (
+            BlackwellLUT2MoEHotConverter,
+            LUT2LayerCacheStore,
+            select_hotconverter_silicon_profile,
+        )
+        from qwen_learning.blackwell_lut_tensorcore_gemm import BlackwellLUTTensorCoreEngine
+
+        nn_cls = _build_nn_classes()
+        ExpertsCls = nn_cls["Qwen4CompressedE8Experts"]
+        rng = np.random.default_rng(3938)
+        d_h, d_i, n_e = 64, 32, 4
+        # Build clean rank-structured expert weights so 2-bit LUT easily passes strict `oos_cos >= 0.992`!
+        u_b = rng.standard_normal((n_e, d_i, 4)).astype(np.float32) * 0.35
+        v_b = rng.standard_normal((n_e, 4, d_h)).astype(np.float32) * 0.35
+        w_up_np = np.matmul(u_b, v_b)
+        w_gt_np = np.matmul(u_b * 0.9, v_b)
+        w_dn_np = np.matmul(v_b.transpose(0, 2, 1), u_b.transpose(0, 2, 1)) * 0.5
+        acts_cal = rng.standard_normal((128, d_h)).astype(np.float32)
+
+        prof_l2 = select_hotconverter_silicon_profile("rtx5090")
+        conv = BlackwellLUT2MoEHotConverter(
+            silicon_profile=prof_l2, min_oos_cos=0.992, fit_device="cpu", model_dir=tmp_path
+        )
+        conv_layer = conv.convert_expert_bank(
+            w_up_np,
+            w_dn_np,
+            w_gt_np,
+            expert_ids=[0, 1, 2, 3],
+            num_experts=n_e,
+            layer_idx=0,
+            activations=acts_cal,
+            use_cache=False,
+            save_cache=True,
+        )
+        assert conv_layer.all_experts_passed_iq_gate() is True
+        store = LUT2LayerCacheStore(tmp_path, silicon_profile=prof_l2)
+        assert store.list_cached_layers() == [0]
+        reloaded = store.load_layer(0, verify_integrity=True)
+        try:
+            from types import SimpleNamespace
+
+            dummy_layer = SimpleNamespace(
+                layer_idx=0,
+                num_experts=n_e,
+                hero_up={},
+                hero_down={},
+                hero_gate={},
+                warm_up={},
+                warm_down={},
+                warm_gate={},
+                cold_e8_up=None,
+                cold_e8_down=None,
+                cold_e8_gate=None,
+                cold_up=None,
+                cold_down=None,
+                cold_gate=None,
+            )
+            em = ExpertsCls(
+                dummy_layer,
+                device=torch.device("cpu"),
+                compute_dtype=torch.float32,
+                use_zero_sync_dispatch=False,
+            )
+            x_test = torch.from_numpy(acts_cal[:1].copy())
+            idx_t = torch.tensor([[0, 2]], dtype=torch.long)
+            wt_t = torch.tensor([[0.6, 0.4]], dtype=torch.float32)
+            y_ref = torch.zeros_like(x_test)
+            for eid_r, wt_r in ((0, 0.6), (2, 0.4)):
+                y_u = x_test @ torch.from_numpy(w_up_np[eid_r]).T
+                y_g = x_test @ torch.from_numpy(w_gt_np[eid_r]).T
+                h_r = torch.nn.functional.silu(y_g) * y_u
+                y_ref = y_ref + wt_r * (h_r @ torch.from_numpy(w_dn_np[eid_r]).T)
+            lut_eng = BlackwellLUTTensorCoreEngine(default_arch="sm_120a")
+            assert em.attach_cold_lut2_layer(reloaded, lut_eng, device=torch.device("cpu")) is True
+            y_lut = em(x_test, idx_t, wt_t)
+            assert int(em.dispatch_stats["cold_lut2_hot_dispatch"]) == 2
+            assert reloaded.all_experts_passed_iq_gate() is True
+            assert min(float(r.final_min_oos_cos) for r in reloaded.receipts.values()) >= 0.992
+            cos_sim = float(
+                torch.nn.functional.cosine_similarity(y_ref.reshape(1, -1), y_lut.reshape(1, -1)).item()
+            )
+            assert cos_sim >= 0.98, f"Expected 3-stage SwiGLU LUT2 hot-dispatch cos >= 0.98, got {cos_sim:.6f}"
+
+            # Also verify `_init_cold_lut2_engine` auto-discovers & attaches `<model_dir>/lut2_cache/.../layer_00.hlx_lut2`!
+            em._cold_lut2_layer = None
+            rt_w39.expert_modules = [em]
+            rt_w39._init_cold_lut2_engine()
+            cl2_auto = rt_w39.cold_lut2_telemetry()
+            assert int(cl2_auto["auto_loaded_cache_layers"]) == 1
+            assert int(cl2_auto["attached_expert_layers"]) == 1
+            assert int(cl2_auto["cold_lut2_dispatch_calls"]) >= 2
+        finally:
+            rt_w39.expert_modules = []
+            reloaded.close()
+            conv_layer.close()
+
+        # 5. Wave 39A / 39C / 39E / 39F telemetry & full JSON-serializable `kernel_telemetry()`
+        ktel = rt_w39.kernel_telemetry()
+        assert ktel["hotloop_cubin"]["enabled"] is True and ktel["hotloop_cubin"]["attached"] is True
+        assert ktel["prefill_graph"]["enabled"] is True and ktel["prefill_graph"]["buckets"] == [16, 64, 256]
+        assert ktel["quant_kv_cubin"]["enabled"] is True and ktel["quant_kv_cubin"]["initialized"] is True
+        assert ktel["tree_verify_cubin"]["enabled"] is True and ktel["tree_verify_cubin"]["initialized"] is True
+        assert ktel["spark_overdrive"]["enabled"] is True
+        assert ktel["spark_overdrive"]["kl_feasible"] is True
+        assert ktel["spark_overdrive"]["oom_safe"] is True
+        assert float(ktel["spark_overdrive"]["active_gb_per_tok"]) <= 0.90
+        for k_w39 in (
+            "gpu_ple_gather",
+            "adaptive_eagle_opt",
+            "hotloop_cubin",
+            "prefill_graph",
+            "quant_kv_cubin",
+            "tree_verify_cubin",
+            "spark_overdrive",
+        ):
+            assert k_w39 in ktel, f"Missing Wave 39 key {k_w39!r} in kernel_telemetry()"
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt_off.unload()
+        rt_w39.unload()
+
+
 

@@ -2502,4 +2502,141 @@ def test_21_wave38_cli_flags_health_and_sse_telemetry() -> None:
         th.join(timeout=5)
 
 
+def test_22_wave39_cli_flags_format_help_and_health_telemetry() -> None:
+    """Verify Wave 39 CLI flags, clean `--help` formatting, and `/health` telemetry for ALL 7 Wave 39 engines."""
+    parser = s5.build_arg_parser()
+    # Regression guard: ensure zero unescaped `%` format errors in `--help`!
+    help_txt = parser.format_help()
+    assert "--gpu-ple-gather" in help_txt
+    assert "--hotloop-cubin" in help_txt
+    assert "--prefill-graph" in help_txt
+    assert "--quant-kv-cubin" in help_txt
+    assert "--tree-verify-cubin" in help_txt
+    assert "--spark-overdrive" in help_txt
+
+    args = parser.parse_args([
+        "--gpu-ple-gather", "on",
+        "--hotloop-cubin", "on",
+        "--prefill-graph", "on",
+        "--quant-kv-cubin", "on",
+        "--tree-verify-cubin", "on",
+        "--spark-overdrive", "on",
+        "--cold-lut2", "on",
+    ])
+    assert args.gpu_ple_gather == "on"
+    assert args.hotloop_cubin == "on"
+    assert args.prefill_graph == "on"
+    assert args.quant_kv_cubin == "on"
+    assert args.tree_verify_cubin == "on"
+    assert args.spark_overdrive == "on"
+    assert args.cold_lut2 == "on"
+
+    class _MockWave39Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "gpu_ple_gather": {
+                    "enabled": True,
+                    "mode": "on",
+                    "initialized": True,
+                    "graph_active": True,
+                    "burst8_ple_unlocked": True,
+                    "layers_bound": 40,
+                    "hot_table_mib": 40.75,
+                    "unified_direct": False,
+                    "cold_uva_pinned": True,
+                    "gather_calls": 64,
+                    "reason": "ready_burst8",
+                },
+                "adaptive_eagle_opt": {
+                    "enabled": True,
+                    "max_round_budget_ms": 500.0,
+                    "eagle_v2_wrapped": True,
+                    "eagle_v1_wrapped": True,
+                    "eagle_v2": {"promotions_count": 5, "rollbacks_count": 0},
+                },
+                "cold_lut2": {
+                    "enabled": True,
+                    "cubin_ready": True,
+                    "min_oos_cos": 0.992,
+                    "cached_hlx_lut2_layers": 40,
+                    "auto_loaded_cache_layers": 40,
+                    "attached_expert_layers": 40,
+                    "cold_lut2_dispatch_calls": 1280,
+                },
+                "hotloop_cubin": {"enabled": True, "mode": "on", "initialized": True, "attached": True},
+                "prefill_graph": {"enabled": True, "mode": "on", "initialized": True, "buckets": [16, 64, 256]},
+                "quant_kv_cubin": {"enabled": True, "mode": "on", "initialized": True, "arch": "sm_120a"},
+                "tree_verify_cubin": {
+                    "enabled": True, "mode": "on", "initialized": True, "deltanet_tree_cubin_steps": 30
+                },
+                "spark_overdrive": {
+                    "enabled": True,
+                    "mode": "on",
+                    "initialized": True,
+                    "active_gb_per_tok": 0.793,
+                    "active_bytes_reduction_ratio": 4.11,
+                    "kl_feasible": True,
+                    "oom_safe": True,
+                    "thermal_cap_c": 75.0,
+                },
+            }
+
+        def prefix_cache_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True}
+
+        def self_critic_telemetry(self) -> dict[str, Any]:
+            return {"enabled": False}
+
+        def lookahead_telemetry(self) -> dict[str, Any]:
+            return {"enabled": False}
+
+        def conformal_routing_telemetry(self) -> dict[str, Any]:
+            return {"enabled": False}
+
+        def tree_spec_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True}
+
+        def eagle_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True}
+
+        def eagle_v2_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True, "optimizer": {"promotions_count": 5, "rollbacks_count": 0}}
+
+        def gpu_sampler_cubin_telemetry(self) -> dict[str, Any]:
+            return {"enabled": True, "burst_tokens": 64, "host_syncs": 8, "sync_reduction_x": 8.0}
+
+    rt = _make_stub_runtime(_MockWave39Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["gpu_ple_gather"]["burst8_ple_unlocked"] is True
+        assert health["gpu_ple_gather"]["layers_bound"] == 40
+        assert health["gpu_sampler_cubin"]["burst_tokens"] == 64
+        assert health["adaptive_eagle_opt"]["eagle_v2_wrapped"] is True
+        assert health["adaptive_eagle_opt"]["max_round_budget_ms"] == pytest.approx(500.0)
+        assert health["eagle_v2"]["optimizer"]["promotions_count"] == 5
+        assert health["cold_lut2"]["attached_expert_layers"] == 40
+        assert health["cold_lut2"]["cold_lut2_dispatch_calls"] == 1280
+        assert health["hotloop_cubin"]["attached"] is True
+        assert health["prefill_graph"]["buckets"] == [16, 64, 256]
+        assert health["quant_kv_cubin"]["initialized"] is True
+        assert health["tree_verify_cubin"]["deltanet_tree_cubin_steps"] == 30
+        assert health["spark_overdrive"]["kl_feasible"] is True
+        assert health["spark_overdrive"]["active_gb_per_tok"] == pytest.approx(0.793)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
 

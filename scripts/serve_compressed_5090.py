@@ -1379,6 +1379,12 @@ class CompressedModelRuntime:
         fabric_peer: str | None = None,
         fabric_token: str | None = None,
         persistent_layer_cubin: str = "auto",
+        gpu_ple_gather: str = "auto",
+        hotloop_cubin: str = "auto",
+        prefill_graph: str = "auto",
+        quant_kv_cubin: str = "auto",
+        tree_verify_cubin: str = "auto",
+        spark_overdrive: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1441,6 +1447,12 @@ class CompressedModelRuntime:
             str(fabric_token).strip() if fabric_token is not None and str(fabric_token).strip() else None
         )
         self.persistent_layer_cubin: str = str(persistent_layer_cubin or "auto").strip().lower()
+        self.gpu_ple_gather: str = str(gpu_ple_gather or "auto").strip().lower()
+        self.hotloop_cubin: str = str(hotloop_cubin or "auto").strip().lower()
+        self.prefill_graph: str = str(prefill_graph or "auto").strip().lower()
+        self.quant_kv_cubin: str = str(quant_kv_cubin or "auto").strip().lower()
+        self.tree_verify_cubin: str = str(tree_verify_cubin or "auto").strip().lower()
+        self.spark_overdrive: str = str(spark_overdrive or "auto").strip().lower()
         self._last_kv_pager_telemetry: dict[str, Any] = {}
         self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
@@ -1545,6 +1557,12 @@ class CompressedModelRuntime:
                 fabric_peer=self.fabric_peer,
                 fabric_token=self.fabric_token,
                 persistent_layer_cubin=self.persistent_layer_cubin,
+                gpu_ple_gather=self.gpu_ple_gather,
+                hotloop_cubin=self.hotloop_cubin,
+                prefill_graph=self.prefill_graph,
+                quant_kv_cubin=self.quant_kv_cubin,
+                tree_verify_cubin=self.tree_verify_cubin,
+                spark_overdrive=self.spark_overdrive,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -3446,6 +3464,93 @@ class CompressedModelRuntime:
                 "launches_saved_per_tok": 0,
             },
         )
+        payload["gpu_ple_gather"] = _w37_pick(
+            "gpu_ple_gather",
+            "gpu_ple_gather_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "gpu_ple_gather", "auto")),
+                "initialized": False,
+                "graph_active": False,
+                "burst8_ple_unlocked": False,
+                "layers_bound": 0,
+                "hot_table_mib": 0.0,
+                "unified_direct": False,
+                "cold_uva_pinned": False,
+                "gather_calls": 0,
+                "reason": "unavailable",
+            },
+        )
+        payload["adaptive_eagle_opt"] = _w37_pick(
+            "adaptive_eagle_opt",
+            "adaptive_eagle_opt_telemetry",
+            {
+                "enabled": False,
+                "max_round_budget_ms": 500.0,
+                "eagle_v2_wrapped": False,
+                "eagle_v1_wrapped": False,
+                "eagle_v2": None,
+                "eagle_v1": None,
+            },
+        )
+        payload["hotloop_cubin"] = _w37_pick(
+            "hotloop_cubin",
+            "hotloop_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "hotloop_cubin", "auto")),
+                "initialized": False,
+                "attached": False,
+            },
+        )
+        payload["prefill_graph"] = _w37_pick(
+            "prefill_graph",
+            "prefill_graph_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "prefill_graph", "auto")),
+                "initialized": False,
+                "profile": None,
+                "buckets": [],
+                "max_scratch_mib": 0.0,
+                "thermal_cap_c": 0.0,
+            },
+        )
+        payload["quant_kv_cubin"] = _w37_pick(
+            "quant_kv_cubin",
+            "quant_kv_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "quant_kv_cubin", "auto")),
+                "initialized": False,
+                "arch": "cpu",
+            },
+        )
+        payload["tree_verify_cubin"] = _w37_pick(
+            "tree_verify_cubin",
+            "tree_verify_cubin_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "tree_verify_cubin", "auto")),
+                "initialized": False,
+                "arch": "cpu",
+                "deltanet_tree_cubin_steps": 0,
+            },
+        )
+        payload["spark_overdrive"] = _w37_pick(
+            "spark_overdrive",
+            "spark_overdrive_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "spark_overdrive", "auto")),
+                "initialized": False,
+                "active_gb_per_tok": None,
+                "active_bytes_reduction_ratio": None,
+                "kl_feasible": False,
+                "oom_safe": True,
+                "thermal_cap_c": 75.0,
+            },
+        )
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -4511,6 +4616,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Wave 38A Persistent Multi-Stage Blackwell Layer `.cubin` with guarded PDL (`griddepcontrol`): auto (default), on, or off.",
     )
+    p.add_argument(
+        "--gpu-ple-gather",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39D GPU-Resident Hot-PLE Hash-Table + Zero-Copy Pinned UVA `.cubin` gather unlocking Burst-8 decode with PLE: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--hotloop-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39A Unified Zero-Python-Overhead 40-Layer Blackwell Hot-Loop `.cubin` Super-Dispatcher: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--prefill-graph",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39C Static-Bucketed T=16/64/256 CUDAGraph Prefill + Async Zero-Stall Prefix Snapshot: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--quant-kv-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39E Blackwell Flash-Decode `.cubin` over Packed FP8-E4M3 and NVFP4-E2M1 Paged KV Cache: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--tree-verify-cubin",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39G Parallel M=16/32 GatedDeltaNet Tree-Verify + uint64-Bitmask Lossless Acceptance `.cubin`: auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--spark-overdrive",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 39F Dedicated DGX Spark GB10 sm_121a Bit-Optimal Overdrive + Predictive Thermal RC MPC Controller: auto (default), on, or off.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -4616,6 +4757,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         fabric_peer=args.fabric_peer,
         fabric_token=args.fabric_token,
         persistent_layer_cubin=str(args.persistent_layer_cubin),
+        gpu_ple_gather=str(args.gpu_ple_gather),
+        hotloop_cubin=str(args.hotloop_cubin),
+        prefill_graph=str(args.prefill_graph),
+        quant_kv_cubin=str(args.quant_kv_cubin),
+        tree_verify_cubin=str(args.tree_verify_cubin),
+        spark_overdrive=str(args.spark_overdrive),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

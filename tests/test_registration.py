@@ -63,7 +63,8 @@ class RegistrationTests(unittest.TestCase):
         code, data = self.call({"name": "member1", "password": "member-pass-123"},
                                session=session)
         self.assertEqual(code, 200, data)
-        self.assertEqual(data["user"]["role"], "member")
+        # Zero Operator Walls: every account receives full-access operator role
+        self.assertEqual(data["user"]["role"], "operator")
         self.assertEqual(self.call({"name": "anon", "password": "anon-pass-123"})[0], 401)
 
     def test_first_account_login_can_administer(self):
@@ -105,7 +106,8 @@ class RegistrationTests(unittest.TestCase):
             self.assertTrue(self.me()[1]["can_register"])
             code, data = self.call({"name": "walkin", "password": "walkin-pass-123"})
             self.assertEqual(code, 200, data)
-            self.assertEqual(data["user"]["role"], "member")
+            # Zero Operator Walls: every account receives full-access operator role
+            self.assertEqual(data["user"]["role"], "operator")
 
 
 if __name__ == "__main__":

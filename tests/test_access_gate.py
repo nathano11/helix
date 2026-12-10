@@ -2,11 +2,11 @@
 
 The page token is printed into the page, so everyone who can open the page
 holds it. These tests pin the rule that follows from that: until the first
-account exists the token is the legacy operator; afterwards the sign-in
-endpoints stay open, a signed-in member gets the member endpoints, and
-everything else needs an operator. A caller on the machine itself (deploy
-checks, the bench, cron) keeps working with the token alone, unless the
-request was relayed by a proxy.
+account exists the token grants local/full access; afterwards the sign-in
+endpoints stay open, unauthenticated remote callers get 401 Login required,
+and every signed-in account has full access (no separate operator/admin wall).
+A caller on the machine itself (deploy checks, the bench, cron) keeps working
+with the token alone, unless the request was relayed by a proxy.
 """
 import json
 import tempfile
@@ -134,30 +134,22 @@ class GateTests(GateCase):
             with self.subTest(path=path):
                 self.assertEqual(self.verdict("GET", path), 401)
 
-    def test_a_member_reaches_the_member_endpoints_and_nothing_else(self):
+    def test_a_member_reaches_all_authenticated_endpoints_with_no_operator_wall(self):
         _alice, bob = self.accounts()
-        for path in sorted(MEMBER_GETS):
+        for path in sorted(MEMBER_GETS) + list(OPERATOR_GETS):
             with self.subTest(method="GET", path=path):
                 self.assertIsNone(self.verdict("GET", path, bob))
-        for path in sorted(MEMBER_POSTS | OPEN_PATHS):
+        for path in sorted(POST_PATHS):
             with self.subTest(method="POST", path=path):
                 self.assertIsNone(self.verdict("POST", path, bob))
-        for path in sorted(POST_PATHS - MEMBER_POSTS - OPEN_PATHS):
-            with self.subTest(method="POST", path=path):
-                self.assertEqual(self.verdict("POST", path, bob), 403)
-        for path in OPERATOR_GETS + ("/api/nope", "/api/chats/", "//api/status", "/api/status/"):
-            with self.subTest(method="GET", path=path):
-                self.assertEqual(self.verdict("GET", path, bob), 403)
 
-    def test_the_method_matters_for_a_member(self):
+    def test_authenticated_user_may_use_research_and_memory_methods(self):
         _alice, bob = self.accounts()
-        # Reading research is for everyone signed in; starting it is not.
         self.assertIsNone(self.verdict("GET", "/api/research", bob))
-        self.assertEqual(self.verdict("POST", "/api/research", bob), 403)
-        # Reading memory statistics is fine; there is no member write.
+        self.assertIsNone(self.verdict("POST", "/api/research", bob))
         self.assertIsNone(self.verdict("GET", "/api/memory/stats", bob))
-        self.assertEqual(self.verdict("POST", "/api/memory/stats", bob), 403)
-        self.assertEqual(self.verdict("GET", "/api/memory/search", bob), 403)
+        self.assertIsNone(self.verdict("POST", "/api/memory/stats", bob))
+        self.assertIsNone(self.verdict("GET", "/api/memory/search", bob))
 
     def test_an_operator_reaches_everything(self):
         alice, _bob = self.accounts()
@@ -183,16 +175,16 @@ class GateTests(GateCase):
                 with self.subTest(header=header, remote=remote):
                     self.assertEqual(self.verdict("GET", "/api/settings", remote=remote,
                                                   extra={header: "198.51.100.4"}), 401)
-        # A relayed request with a real session is judged by the session.
+        # A relayed request with any valid session is allowed through.
         alice, bob = self.session("alice", PASSWORD), self.session("bob", OTHER_PASSWORD)
         relayed = {"X-Forwarded-For": "198.51.100.4"}
         self.assertIsNone(self.verdict("GET", "/api/settings", alice, remote="127.0.0.1", extra=relayed))
-        self.assertEqual(self.verdict("GET", "/api/settings", bob, remote="127.0.0.1", extra=relayed), 403)
+        self.assertIsNone(self.verdict("GET", "/api/settings", bob, remote="127.0.0.1", extra=relayed))
 
-    def test_a_local_member_session_is_still_a_member(self):
+    def test_a_local_authenticated_session_has_full_access(self):
         _alice, bob = self.accounts()
-        self.assertEqual(self.verdict("POST", "/api/exec/request", bob, remote="127.0.0.1"), 403)
-        self.assertEqual(self.verdict("GET", "/api/settings", bob, remote=None), 403)
+        self.assertIsNone(self.verdict("POST", "/api/exec/request", bob, remote="127.0.0.1"))
+        self.assertIsNone(self.verdict("GET", "/api/settings", bob, remote=None))
 
     def test_a_made_up_or_ended_session_counts_as_signed_out(self):
         alice, _bob = self.accounts()
@@ -205,17 +197,17 @@ class GateTests(GateCase):
     def test_the_name_header_alone_proves_nothing(self):
         _alice, bob = self.accounts()
         self.assertEqual(self.verdict("GET", "/api/settings", {"X-Qwen-User": "alice"}), 401)
-        # A member's session with an operator's name is still that member.
+        # Valid session token resolves to its own account (bob) regardless of X-Qwen-User header.
         forged = {"X-Qwen-User": "alice", "X-Qwen-Session": bob["X-Qwen-Session"]}
-        self.assertEqual(self.verdict("GET", "/api/settings", forged), 403)
+        self.assertIsNone(self.verdict("GET", "/api/settings", forged))
 
-    def test_demoting_or_deleting_an_account_takes_effect_at_once(self):
+    def test_deleting_an_account_takes_effect_at_once(self):
         alice, _bob = self.accounts()
         users.ensure_operator("carol", PASSWORD, state_dir=self.state)
         carol = self.session("carol", PASSWORD)
         self.assertIsNone(self.verdict("GET", "/api/settings", carol))
         users.set_role("carol", "member", state_dir=self.state)
-        self.assertEqual(self.verdict("GET", "/api/settings", carol), 403)
+        self.assertIsNone(self.verdict("GET", "/api/settings", carol))
         users.delete_user("carol", state_dir=self.state)
         self.assertEqual(self.verdict("GET", "/api/status", carol), 401)
         self.assertIsNone(self.verdict("GET", "/api/settings", alice))
@@ -253,27 +245,15 @@ class GateWiringTests(GateCase):
             "GET", "/api/user/me", {"Host": "127.0.0.1:8092"}, remote=ELSEWHERE)
         self.assertEqual((status, json.loads(raw)["error"]), (403, "Missing or invalid session token"))
 
-    def test_a_member_is_refused_operator_endpoints_and_nothing_happens(self):
+    def test_any_signed_in_account_reaches_settings_and_no_operator_403(self):
         _alice, bob = self.accounts()
-        self.workflow.memory = Mock()
-        self.assertEqual(self.get("/api/settings", bob), (403, {"error": NOT_OPERATOR}))
-        self.assertEqual(self.post("/api/settings", {"op": "set", "name": "chat_tools", "value": False}, bob),
-                         (403, {"error": NOT_OPERATOR}))
-        self.assertTrue(settings.get("chat_tools", self.state))
-        self.assertEqual(self.post("/api/memory/remember", {"text": "planted"}, bob)[0], 403)
-        self.assertEqual(self.post("/api/memory/forget", {"id": "note-1"}, bob)[0], 403)
-        self.workflow.memory.remember.assert_not_called()
-        self.workflow.memory.forget.assert_not_called()
-        self.assertEqual(self.post("/api/exec/request", {"command": "id"}, bob)[0], 403)
-        self.assertEqual(self.post("/api/agent/action", {"kind": "observe"}, bob)[0], 403)
-        self.assertEqual(self.post("/api/job", {"job": {"kind": "test"}}, bob)[0], 403)
-        self.workflow.run_job.assert_not_called()
-        self.assertFalse((self.state / "remote-exec").exists())
+        self.assertEqual(self.get("/api/settings", bob)[0], 200)
+        status, body = self.post("/api/settings", {"op": "set", "name": "chat_tools", "value": False}, bob)
+        self.assertEqual(status, 200)
+        self.assertFalse(settings.get("chat_tools", self.state))
 
-    def test_a_refused_request_does_not_hold_the_busy_lock(self):
-        _alice, bob = self.accounts()
-        self.assertEqual(self.post("/api/job", {"job": {"kind": "test"}}, bob)[0], 403)
-        self.assertFalse(self.app.lock.locked())
+    def test_a_refused_unauthenticated_request_does_not_hold_the_busy_lock(self):
+        self.accounts()
         self.assertEqual(self.post("/api/job", {"job": {"kind": "test"}})[0], 401)
         self.assertFalse(self.app.lock.locked())
 
@@ -317,39 +297,17 @@ class MemberCommandTests(GateCase):
     def say(self, text, session):
         return self.post("/api/chat", {"messages": [{"role": "user", "content": text}]}, session)
 
-    def test_a_member_is_told_plainly_when_a_command_is_for_operators(self):
-        _alice, bob = self.accounts()
-        with mock.patch("qwen_learning.commands.handle_command") as handle:
-            for name in sorted(set(COMMANDS) - MEMBER_COMMANDS - {"/learn"}):
-                with self.subTest(name=name):
-                    status, reply = self.say(name + " something", bob)
-                    self.assertEqual(status, 200)
-                    self.assertEqual(reply["command_result"],
-                                     {"command": name, "error": "Only an operator can use " + name + "."})
-            handle.assert_not_called()
-        self.workflow.client.chat.assert_not_called()
-
-    def test_research_commands_need_an_operator(self):
-        _alice, bob = self.accounts()
-        for text in ("/explore tide tables", "/learn tide tables"):
-            with self.subTest(text=text):
-                self.assertEqual(self.say(text, bob), (403, {"error": NOT_OPERATOR}))
-        # A bare /learn is the numbers study, which is also operator only.
-        status, reply = self.say("/learn", bob)
-        self.assertEqual((status, reply["command_result"]["error"]), (200, "Only an operator can use /learn."))
-
-    def test_a_members_command_runs_on_their_own_folder_without_the_shared_memory(self):
+    def test_any_signed_in_account_can_run_all_commands_with_shared_memory(self):
         _alice, bob = self.accounts()
         self.app.allow_model_weight_writes = True
         with mock.patch("qwen_learning.commands.handle_command", return_value={"command": "/help"}) as handle, \
-                mock.patch.object(self.app, "_get_memory", return_value="SHARED") as shared:
+                mock.patch.object(self.app, "_get_memory", return_value="SHARED"):
             status, reply = self.say("/help", bob)
         self.assertEqual((status, reply["command_result"]), (200, {"command": "/help"}))
         (text, folder), options = handle.call_args.args, handle.call_args.kwargs
         self.assertEqual(text, "/help")
         self.assertEqual(Path(folder), users.user_chat_dir(self.state, "bob"))
-        self.assertEqual(options, {"memory": None, "allow_writes": False})
-        shared.assert_not_called()
+        self.assertEqual(options, {"memory": "SHARED", "allow_writes": True})
 
     def test_an_operators_command_gets_the_shared_memory_and_the_write_switch(self):
         alice, _bob = self.accounts()
@@ -385,11 +343,12 @@ class GeometryTeachingTests(GateCase):
         self.assertEqual(status, 200)
         return engine.evaluate.call_args.kwargs["learn"]
 
-    def test_only_an_operators_runs_teach_helix(self):
+    def test_any_signed_in_account_can_teach_unless_disabled(self):
         alice, bob = self.accounts()
         self.assertTrue(self.run_geometry(alice))
-        self.assertFalse(self.run_geometry(bob))
-        self.assertFalse(self.run_geometry(bob, learn=True))
+        self.assertTrue(self.run_geometry(bob))
+        self.assertTrue(self.run_geometry(bob, learn=True))
+        self.assertFalse(self.run_geometry(bob, learn=False))
         self.assertFalse(self.run_geometry(alice, learn=False))
 
     def test_before_accounts_exist_the_page_token_still_teaches(self):

@@ -506,18 +506,25 @@ input[type=checkbox].lib-book-chk{width:16px;min-width:16px;height:16px;min-heig
 input[type=checkbox].lib-book-chk::before{left:3px;top:3px;width:8px;height:8px;transform:scale(0);background:var(--on-accent)}
 input[type=checkbox].lib-book-chk:checked{background:var(--accent);border-color:var(--accent)}
 input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
-.lib-badge{display:inline-flex;align-items:center;justify-content:center;min-width:17px;height:16px;padding:0 4px;background:var(--accent);color:var(--on-accent);font:600 10px/1 var(--f-mono);font-variant-numeric:tabular-nums}
-.lib-select-btn .lib-chev{width:11px;height:11px;margin-left:1px;opacity:.7;transition:transform .16s var(--ease)}
-.lib-select-btn[aria-expanded=true] .lib-chev{transform:rotate(180deg)}
-#libBtnLabel{max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.lib-dropdown{position:absolute;left:6px;bottom:calc(100% + 6px);z-index:38;width:min(330px,calc(100% - 12px));background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
+.config-popover{position:absolute;left:8px;bottom:calc(100% + 6px);z-index:38;width:min(332px,calc(100% - 16px));max-height:min(74dvh,520px);overflow-y:auto;background:var(--panel);border:1px solid var(--line-2);box-shadow:var(--shadow);display:flex;flex-direction:column;animation:pop .12s var(--ease)}
+.cfg-section{padding:4px;display:flex;flex-direction:column}
+.cfg-section .menu-head{padding:7px 10px 4px;font:600 9.5px/1 var(--f-display);letter-spacing:.18em;text-transform:uppercase;color:var(--faint)}
+.cfg-section button{display:flex;width:100%;align-items:center;justify-content:flex-start;gap:9px;min-height:34px;padding:0 10px;border:0;background:transparent;color:var(--ink);font:500 13px/1.2 var(--f-body);letter-spacing:0;text-transform:none;text-align:left}
+.cfg-section button:hover:not(:disabled){background:var(--hover);color:var(--ink)}
+.cfg-section button[hidden]{display:none}
+.cfg-section button .ic{width:14px;height:14px;color:var(--muted);flex:none}
+.cfg-section button:hover:not(:disabled) .ic,.cfg-section button[aria-pressed=true] .ic{color:var(--accent-ink)}
+.cfg-section .toggle .pip{width:6px;height:6px;background:var(--faint);flex:none;transition:background-color .16s}
+.cfg-section .toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
+.cfg-section .state-tag,#composeMenu .state-tag{margin-left:auto;padding-left:12px;font:500 10.5px/1 var(--f-mono);text-transform:uppercase;color:var(--muted);opacity:.85}
+.cfg-lib{border-top:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;flex-direction:column}
 .lib-dd-head{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);font:600 10.5px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
 .lib-dd-head-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
 .lib-dd-head-acts button{min-height:24px;height:24px;padding:0 8px;border:1px solid var(--line-2);background:var(--field);font:500 11px/1 var(--f-body);letter-spacing:0;text-transform:none;color:var(--ink)}
 .lib-dd-head-acts button:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink)}
 #libDdNewSecBtn{border-color:color-mix(in srgb,var(--accent-ink) 62%,var(--line-2));background:color-mix(in srgb,var(--accent) 16%,var(--field));font-weight:600;color:var(--ink)}
 .lib-dd-head-acts .ic{width:11px;height:11px}
-.lib-dd-list{max-height:min(44dvh,300px);overflow-y:auto;padding:4px}
+.lib-dd-list{max-height:min(32dvh,210px);overflow-y:auto;padding:4px}
 .lib-dd-sep{padding:7px 8px 3px;margin-top:3px;border-top:1px solid var(--line);font:600 9.5px/1 var(--f-display);letter-spacing:.16em;text-transform:uppercase;color:var(--faint)}
 .lib-sec-item{position:relative;display:flex;align-items:center;gap:2px;min-height:36px;transition:background-color .12s var(--ease)}
 .lib-sec-item:hover,.lib-sec-item:focus-within{background:var(--hover)}
@@ -576,39 +583,13 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .actions{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;padding:6px 8px;min-width:0}
 .actions button{min-height:32px;height:32px;padding:0 10px;border-color:transparent;color:var(--muted);flex-shrink:0}
 .actions button:hover:not(:disabled){color:var(--ink)}
-#plusBtn{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border:1px solid var(--line-2);color:var(--ink);background:var(--field)}
-#plusBtn:hover:not(:disabled),#plusBtn[aria-expanded=true]{border-color:var(--accent-ink);background:var(--hover);color:var(--accent-ink)}
-#plusBtn[aria-expanded=true] .ic{transform:rotate(45deg)}
-#plusBtn .ic{transition:transform .16s var(--ease)}
-.actions .bar-toggle{display:inline-flex;align-items:center;gap:5px;min-height:32px;height:32px;padding:0 10px;border:1px solid var(--line);background:transparent;
-  font:500 12px/1 var(--f-body);letter-spacing:.01em;color:var(--faint);opacity:.78;flex-shrink:0}
-.actions .bar-toggle[hidden]{display:none}
-#libBtn{flex:0 1 auto;min-width:0;overflow:hidden}
-.actions .bar-toggle .pip{width:6px;height:6px;background:var(--faint);flex:none;transition:background-color .16s}
-.actions .bar-toggle .ic{width:13px;height:13px;color:var(--faint);transition:color .16s}
-.actions .bar-toggle:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover);color:var(--ink);opacity:1}
-.actions .bar-toggle[aria-pressed=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));background:var(--field);color:var(--ink);opacity:1}
-.actions .bar-toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
-.actions .bar-toggle[aria-pressed=true] .ic{color:var(--accent-ink)}
-#modePills{display:flex;align-items:center;flex-wrap:nowrap;gap:4px;min-width:0;flex-shrink:0}
-#modePills:empty{display:none}
-.mode-pill{display:inline-flex;align-items:center;gap:5px;min-height:32px;height:32px;padding:0 9px;border:1px solid var(--line-2);background:var(--field);
-  font:500 12px/1 var(--f-body);letter-spacing:.01em;color:var(--ink);flex-shrink:0}
-.mode-pill:hover:not(:disabled){border-color:var(--accent-ink);background:var(--hover)}
-.mode-pill .pip{width:6px;height:6px;background:var(--dna-blue);flex:none}
-.mode-pill .ic{width:13px;height:13px;color:var(--accent-ink)}
-#recStopBtn{min-height:32px;height:32px;padding:0 9px;background:var(--red);color:#fff;border-color:transparent;font-size:11px;flex-shrink:0}
-#composeMenu{left:6px;bottom:calc(100% + 6px);min-width:264px;max-width:min(340px,calc(100vw - 16px))}
-#mobileModesMenu{right:6px;left:auto;bottom:calc(100% + 6px);min-width:214px;max-width:min(264px,calc(100vw - 16px))}
-#composeMenu .toggle .pip,#mobileModesMenu .toggle .pip{width:6px;height:6px;background:var(--faint);flex:none;transition:background-color .16s}
-#composeMenu .toggle[aria-pressed=true] .pip,#mobileModesMenu .toggle[aria-pressed=true] .pip{background:var(--dna-blue)}
-#composeMenu .state-tag,#mobileModesMenu .state-tag{margin-left:auto;padding-left:12px;font:500 10.5px/1 var(--f-mono);text-transform:uppercase;opacity:.85}
-#composeMenu #mic.rec{color:#fff;background:var(--red)}
-#mobileModesBtn{display:none;position:relative;gap:4px;border:1px solid var(--line-2);background:var(--field);color:var(--muted)}
-#mobileModesBtn:hover:not(:disabled),#mobileModesBtn[aria-expanded=true]{border-color:var(--accent-ink);background:var(--hover);color:var(--ink)}
-#mobileModesBtn[data-active=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));color:var(--ink)}
-#mobileModesBtn[data-active=true] .ic{color:var(--accent-ink)}
-#mobileModesBtn .modes-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;background:var(--accent);color:var(--on-accent);font:600 10px/1 var(--f-mono);font-variant-numeric:tabular-nums}
+#configMenuBtn,#mic,#plusBtn{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border:1px solid var(--line-2);color:var(--muted);background:var(--field);flex-shrink:0}
+#configMenuBtn:hover:not(:disabled),#configMenuBtn[aria-expanded=true],#mic:hover:not(:disabled),#plusBtn:hover:not(:disabled),#plusBtn[aria-expanded=true]{border-color:var(--accent-ink);background:var(--hover);color:var(--accent-ink)}
+#configMenuBtn[data-active=true]{border-color:color-mix(in srgb,var(--accent-ink) 52%,var(--line-2));color:var(--ink)}
+#mic.rec{border-color:transparent;background:var(--red);color:#fff;animation:pulse-rec 1.4s var(--ease) infinite}
+#mic.rec:hover:not(:disabled){background:var(--red);color:#fff;border-color:#fff}
+@keyframes pulse-rec{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--red) 45%,transparent)}50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--red) 0%,transparent)}}
+#composeMenu{left:84px;bottom:calc(100% + 6px);min-width:232px;max-width:min(300px,calc(100vw - 16px))}
 #send,#stop{margin-left:auto;min-width:92px;height:32px;min-height:32px;border-color:transparent}
 #send{background:var(--accent);color:var(--on-accent)}
 #send:hover:not(:disabled){background:var(--accent-hi);color:var(--on-accent)}
@@ -623,9 +604,10 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 #telemetry .cell[hidden]{display:none}
 #telemetry .t-lbl{text-transform:uppercase;letter-spacing:.08em;font-size:10px;color:var(--faint)}
 #telemetry b{font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-#ctxCell{flex:0 1 auto;min-width:0;overflow:hidden;cursor:pointer;padding:2px 4px;margin:-2px -4px;transition:color .14s var(--ease),background-color .14s var(--ease)}
-#ctxCell:hover,#ctxCell:focus-visible{background:var(--hover);color:var(--ink)}
-#ctxCell:hover #ctxText,#ctxCell:focus-visible #ctxText{color:var(--ink)}
+#ctxCell{flex:0 1 auto;min-width:0;overflow:hidden;cursor:pointer;padding:2px 4px;margin:-2px -4px;transition:color .14s var(--ease),background-color .14s var(--ease),opacity .14s var(--ease)}
+#ctxCell:hover:not(.locked),#ctxCell:focus-visible:not(.locked){background:var(--hover);color:var(--ink)}
+#ctxCell:hover:not(.locked) #ctxText,#ctxCell:focus-visible:not(.locked) #ctxText{color:var(--ink)}
+#ctxCell.locked{opacity:.58;cursor:not-allowed}
 #ctxText{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ctx-track{position:relative;width:72px;height:5px;background:var(--field);border:1px solid var(--line);overflow:hidden;flex:none}
 #ctxFill{display:block;height:100%;width:0;background:var(--accent-ink);transition:width .24s var(--ease),background-color .2s}
@@ -908,12 +890,14 @@ h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus{outline:none}
 .settings-live-stat{display:grid;gap:3px;min-width:0}
 .settings-live-stat span{font:600 10px/1 var(--f-display);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
 .settings-live-stat b{font:500 13px/1.25 var(--f-mono);color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
-.ctx-card{display:grid;gap:9px;margin:0 0 14px;padding:12px;border:1px solid var(--line);background:var(--panel)}
+.ctx-card{display:grid;gap:9px;margin:0 0 14px;padding:12px;border:1px solid var(--line);background:var(--panel);transition:opacity .14s var(--ease),border-color .14s var(--ease)}
+.ctx-card.locked{opacity:.72;border-style:dashed}
+.ctx-card.locked .ctx-preset,.ctx-card.locked .ctx-input-row input,.ctx-card.locked .ctx-input-row button{cursor:not-allowed}
 .ctx-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
 .ctx-card-head .ctx-lbl{font:600 12px/1.2 var(--f-display);letter-spacing:.08em;text-transform:uppercase;color:var(--ink)}
-.ctx-presets{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none;min-width:0}
-.ctx-presets::-webkit-scrollbar{display:none}
-.ctx-preset{flex-shrink:0;min-height:30px;height:30px;padding:0 11px;border:1px solid var(--line-2);background:var(--bg-2);font:500 12px/1 var(--f-mono);color:var(--muted)}
+.ctx-presets{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:5px;min-width:0}
+.ctx-preset{min-width:0;min-height:28px;height:28px;padding:0 4px;border:1px solid var(--line-2);background:var(--bg-2);font:500 11.5px/1 var(--f-mono);color:var(--muted);justify-content:center}
+@media(max-width:520px){.ctx-presets{grid-template-columns:repeat(5,minmax(0,1fr))}}
 .ctx-preset:hover:not(:disabled){border-color:var(--accent-ink);color:var(--ink);background:var(--hover)}
 .ctx-preset[aria-pressed=true]{border-color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 18%,var(--field));color:var(--ink)}
 .ctx-input-row{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0}
@@ -921,6 +905,7 @@ h2[tabindex="-1"]:focus,h3[tabindex="-1"]:focus{outline:none}
 .ctx-input-row button{flex-shrink:0;min-height:36px;height:36px;padding:0 14px}
 .ctx-meta{margin:0;font:400 11.5px/1.4 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
 .ctx-meta.err{color:var(--red-ink)}
+.ctx-meta.lock{color:var(--accent-ink)}
 .omni-art{border:1px solid var(--line);background:var(--bg-2);padding:10px 12px;display:grid;gap:8px}
 .omni-art-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .omni-art img{max-width:256px;width:100%;border:1px solid var(--line-2);background:var(--bg-deep);display:block;image-rendering:auto}
@@ -1062,22 +1047,12 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
   #projectBar::-webkit-scrollbar{display:none}
   #projectBar>*{flex-shrink:0}
   .actions{flex-wrap:nowrap;overflow:visible;gap:6px;padding:6px}
-  #thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}
-  #thinkBtn,#toolsBtn,#webBtn{display:none!important}
+  #send .lbl,#stop .lbl{display:inline}
   .actions button{height:36px;min-height:36px;padding:0 9px;gap:5px;font-size:12.5px}
-  #plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}
-  #libBtn{flex:1 1 0;min-width:0;max-width:none;height:36px;min-height:36px;padding:0 9px;gap:6px;justify-content:flex-start;overflow:hidden}
-  #libBtn .pip{display:none}
-  #libBtnLabel{flex:1 1 auto;min-width:0;max-width:none;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #libBtn .lib-chev{margin-left:auto;flex:none}
-  #modePills{flex:none;flex-wrap:nowrap;gap:4px}
-  #modePills .mode-pill{height:36px;min-height:36px;padding:0 8px}
-  #modePills .mode-pill .lbl{display:none}
-  #recStopBtn{height:36px;min-height:36px;padding:0 9px;flex:none}
-  #mobileModesBtn{display:inline-flex;align-items:center;justify-content:center;margin-left:0;min-width:44px;height:36px;min-height:36px;padding:0 9px;flex:none}
-  #mobileModesBtn[hidden]{display:none!important}
-  #send,#stop{position:static;margin-left:0;flex:none;min-width:72px;height:36px;min-height:36px;padding:0 11px;gap:5px;box-shadow:none}
-  #mobileModesBtn[hidden]~#send,#mobileModesBtn[hidden]~#stop{margin-left:auto}
+  #configMenuBtn,#mic,#plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}
+  .config-popover{left:6px;width:calc(100% - 12px);max-height:min(70dvh,480px)}
+  #composeMenu{left:6px;right:auto;max-width:calc(100% - 12px)}
+  #send,#stop{position:static;margin-left:auto;flex:none;min-width:72px;height:36px;min-height:36px;padding:0 11px;gap:5px;box-shadow:none}
   #telemetry{justify-content:space-between;flex-wrap:nowrap;white-space:nowrap;overflow:hidden;gap:8px;font-size:10.5px;margin-top:5px}
   #telemetry .ctx-track{width:40px}
   #commands{min-width:0;right:6px;max-width:none}
@@ -1271,7 +1246,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <div id="libSectionsBar" aria-label="Library sections"></div>
             <input type="file" id="libFilesInput" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
             <input type="file" id="libFolderInput" hidden webkitdirectory directory multiple>
-            <div id="libDropzone" tabindex="0" role="button" aria-label="Drop files or folders to load into persistent system context">Drop files or folders here — loaded into the active section (unlimited books, all formats)</div>
+            <div id="libDropzone" tabindex="0" role="button" aria-label="Drop files or folders to load into active library section">Drop files or folders to add to active section</div>
             <p id="libProgress" role="status" hidden></p>
             <input type="search" id="libFilter" placeholder="Filter loaded library books…" aria-label="Filter library books" hidden>
             <div id="libList"></div>
@@ -1283,29 +1258,38 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <div class="actions">
               <input type="file" id="files" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif,model/gltf-binary,model/obj,model/stl,.glb,.obj,.stl,.ply,text/*,.txt,.md,.markdown,.rst,.rtf,.log,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.ini,.cfg,.xml,.html,.htm,.css,.scss,.py,.js,.mjs,.ts,.tsx,.jsx,.c,.h,.cpp,.hpp,.cu,.cuh,.rs,.go,.java,.kt,.swift,.cs,.rb,.php,.lua,.sql,.sh,.bash,.zsh,.ps1,.bat,.cmd,.tex,.hlx,.pdf,.docx,.png,.jpg,.jpeg,.webp,.svg">
               <input type="file" id="micFile" hidden accept="audio/*" capture="microphone">
-              <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-label="Chat options" title="Attach files, context library, voice, research, windows &amp; project"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg></button>
-              <button type="button" id="thinkBtn" class="bar-toggle" aria-pressed="true" aria-label="Think" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span></button>
-              <button type="button" id="toolsBtn" class="bar-toggle" aria-pressed="true" aria-label="Tools" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span></button>
-              <button type="button" id="webBtn" class="bar-toggle" aria-pressed="true" aria-label="Web search" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span></button>
-              <button type="button" id="libBtn" class="bar-toggle lib-select-btn" aria-expanded="false" aria-haspopup="menu" aria-controls="libDropdown" title="Select Context Library section (None, All Sections, or a specific collection)"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl" id="libBtnLabel">Library: None</span><span class="lib-badge" id="libCountBadge" hidden></span><svg class="ic lib-chev" aria-hidden="true"><use href="#i-down"/></svg></button>
-              <div id="modePills"></div>
-              <button type="button" id="recStopBtn" hidden title="Stop voice recording"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span>Stop rec</span></button>
-              <button type="button" id="mobileModesBtn" aria-controls="mobileModesMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Chat modes (Think, Tools, Web)" title="Chat modes: Think, Tools, Web"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span class="modes-badge" id="mobileModesBadge" hidden></span></button>
+              <button type="button" id="configMenuBtn" aria-controls="configMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Chat configuration and library" title="Chat modes &amp; Context Library"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg></button>
+              <button type="button" id="mic" aria-pressed="false" aria-label="Voice input" title="Voice input"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg></button>
+              <button type="button" id="plusBtn" aria-controls="composeMenu" aria-expanded="false" aria-haspopup="menu" aria-label="Attach files and media" title="Attach files, images &amp; media"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg></button>
               <button id="send" type="submit" disabled><span class="lbl">Send</span><svg class="ic" aria-hidden="true"><use href="#i-up"/></svg></button>
               <button id="stop" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span class="lbl">Stop</span></button>
             </div>
-            <div class="lib-dropdown" id="libDropdown" role="menu" aria-label="Context Library sections" hidden>
-              <div class="lib-dd-head">
-                <span>Library Sections</span>
-                <span class="lib-dd-head-acts">
-                  <button type="button" id="libDdNewSecBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Section</span></button>
-                  <button type="button" id="libDdManageBtn" title="Open full Context Library drawer"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Drawer</span></button>
-                </span>
+            <div class="config-popover" id="configMenu" role="menu" aria-label="Chat configuration and library" hidden>
+              <div class="cfg-section">
+                <div class="menu-head">Chat modes</div>
+                <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
+                <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
+                <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
+                <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
               </div>
-              <div id="libDropdownList" class="lib-dd-list"></div>
-              <div class="lib-dd-foot">
-                <span id="libDdSummary">0 active · 0 tokens</span>
-                <button type="button" id="libDdUploadBtn" title="Upload books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
+              <div class="cfg-lib">
+                <div class="lib-dd-head">
+                  <span>Library</span>
+                  <span class="lib-dd-head-acts">
+                    <button type="button" id="libDdNewSecBtn" title="Create a new library section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Section</span></button>
+                    <button type="button" id="libDdManageBtn" title="Open full Context Library drawer"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span>Drawer</span></button>
+                  </span>
+                </div>
+                <div id="libDropdownList" class="lib-dd-list"></div>
+                <div class="lib-dd-foot">
+                  <span id="libDdSummary">0 active · 0 tokens</span>
+                  <button type="button" id="libDdUploadBtn" title="Upload books into the active section"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>Add books</span></button>
+                </div>
+              </div>
+              <div class="cfg-section">
+                <div class="menu-head">Workspace</div>
+                <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
+                <button type="button" id="projectQuickBtn" title="Select or create a project for this chat window"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Project</span><span class="state-tag" id="projectMenuTag"></span></button>
               </div>
             </div>
             <div class="lib-books-popup" id="libBooksPopup" role="dialog" aria-label="Included books in section" hidden>
@@ -1333,25 +1317,10 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
               <p id="libPopProgress" role="status" hidden></p>
               <div id="libPopList" class="lib-pop-list"></div>
             </div>
-            <nav class="menu" id="composeMenu" aria-label="Chat options" hidden>
-              <div class="menu-head">Add to message</div>
-              <button type="button" id="attach" title="Attach images, audio, video, text or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
-              <button type="button" id="libMenuBtn" title="Load unlimited files or folders into persistent system context"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl">Context library (files / folder)</span><span class="state-tag" id="libMenuTag"></span></button>
-              <button type="button" id="mic" title="Voice input" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-mic"/></svg><span class="lbl">Voice input (Mic)</span></button>
-              <div class="menu-head">Chat modes</div>
-              <button type="button" id="thinkMenuBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
-              <button type="button" id="toolsMenuBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
-              <button type="button" id="webMenuBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web</span><span class="state-tag"></span></button>
-              <button type="button" id="researchQuickBtn" class="toggle" aria-pressed="false" title="Include matching notes from HELIX research notebook"><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-book"/></svg><span class="lbl">Research notebook</span><span class="state-tag"></span></button>
-              <div class="menu-head" data-desktop-only="1">Windows &amp; project</div>
-              <button type="button" id="newWinQuickBtn" data-desktop-only="1" title="Start a parallel chat in a draggable floating window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span class="lbl">New chat window</span></button>
-              <button type="button" id="projectQuickBtn" title="Select or create a project for this chat window"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span class="lbl">Project</span><span class="state-tag" id="projectMenuTag"></span></button>
-            </nav>
-            <nav class="menu" id="mobileModesMenu" aria-label="Chat modes" hidden>
-              <div class="menu-head">Chat modes</div>
-              <button type="button" id="thinkMobBtn" class="toggle" aria-pressed="true" title="Think before answering. Turn off for faster replies." hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span class="lbl">Think</span><span class="state-tag"></span></button>
-              <button type="button" id="toolsMobBtn" class="toggle" aria-pressed="true" title="Let HELIX search, browse and run its tools" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-tool"/></svg><span class="lbl">Tools</span><span class="state-tag"></span></button>
-              <button type="button" id="webMobBtn" class="toggle" aria-pressed="true" title="Search the web and read pages during chat" hidden><i class="pip" aria-hidden="true"></i><svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span class="lbl">Web search</span><span class="state-tag"></span></button>
+            <nav class="menu" id="composeMenu" aria-label="Attachments" hidden>
+              <div class="menu-head">Attachments</div>
+              <button type="button" id="attach" title="Attach images, audio, video, 3D, PDF or code files"><svg class="ic" aria-hidden="true"><use href="#i-clip"/></svg><span class="lbl">Attach files &amp; media</span></button>
+              <button type="button" id="libMenuBtn" title="Upload files or folders into Context Library"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg><span class="lbl">Upload to Context library</span><span class="state-tag" id="libMenuTag"></span></button>
             </nav>
             <nav class="menu" id="commands" aria-label="Chat commands" hidden></nav>
           </form>
@@ -1396,11 +1365,10 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <button type="button" role="tab" data-tab="system" aria-selected="false"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>System</span></button>
   </div>
   <div class="pane" data-pane="chat" role="tabpanel">
-    <h3>One Linked Omni Brain</h3>
-    <p class="hint">Fine-tune every lobe of the unified Omni model from one place. Changes save automatically on this device.</p>
+    <h3>Model &amp; Omni</h3>
     <div class="settings-live-card" id="settingsLiveBanner">
       <div class="settings-live-stat"><span>Active model</span><b id="settingsLiveModel">—</b></div>
-      <div class="settings-live-stat"><span>Live context window</span><b id="settingsLiveCtx">—</b></div>
+      <div class="settings-live-stat"><span>Context window</span><b id="settingsLiveCtx">—</b></div>
       <div class="settings-live-stat"><span>Context library</span><b id="settingsLiveLib">Off</b></div>
     </div>
     <details class="set-group" id="omniTextCtxGroup" open>
@@ -1412,28 +1380,37 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
             <span class="badge" id="ctxWindowModeBadge">Auto</span>
           </div>
           <div class="ctx-presets" id="ctxWindowPresets" role="group" aria-label="Context window presets">
-            <button type="button" class="ctx-preset" data-ctx-preset="0" aria-pressed="true">Auto</button>
-            <button type="button" class="ctx-preset" data-ctx-preset="1000000" aria-pressed="false">1M</button>
-            <button type="button" class="ctx-preset" data-ctx-preset="100000000" aria-pressed="false">100M</button>
-            <button type="button" class="ctx-preset" data-ctx-preset="1000000000" aria-pressed="false">1B</button>
-            <button type="button" class="ctx-preset" data-ctx-preset="10000000000" aria-pressed="false">10B</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="0" aria-pressed="true" title="Auto (model native)">Auto</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="32768" aria-pressed="false" title="32,768 tokens (2^15)">32K</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="65536" aria-pressed="false" title="65,536 tokens (2^16)">64K</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="131072" aria-pressed="false" title="131,072 tokens (2^17)">128K</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="262144" aria-pressed="false" title="262,144 tokens (2^18)">256K</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="524288" aria-pressed="false" title="524,288 tokens (2^19)">512K</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="1048576" aria-pressed="false" title="1,048,576 tokens (2^20)">1M</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="16777216" aria-pressed="false" title="16,777,216 tokens (2^24)">16M</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="67108864" aria-pressed="false" title="67,108,864 tokens (2^26)">64M</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="268435456" aria-pressed="false" title="268,435,456 tokens (2^28)">256M</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="1073741824" aria-pressed="false" title="1,073,741,824 tokens (2^30)">1B</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="4294967296" aria-pressed="false" title="4,294,967,296 tokens (2^32)">4B</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="10737418240" aria-pressed="false" title="10,737,418,240 tokens (10 * 2^30)">10B+</button>
+            <button type="button" class="ctx-preset" data-ctx-preset="17179869184" aria-pressed="false" title="17,179,869,184 tokens (2^34)">16B</button>
           </div>
           <div class="ctx-input-row">
-            <input id="ctxWindowInput" type="number" min="0" max="10000000000" step="1" inputmode="numeric" placeholder="0 (Auto model native)" aria-label="Context window tokens">
+            <input id="ctxWindowInput" type="number" min="0" max="68719476736" step="64" inputmode="numeric" placeholder="Auto" aria-label="Context window tokens">
             <button type="button" id="ctxWindowApplyBtn" class="primary">Apply</button>
           </div>
-          <p class="ctx-meta" id="ctxWindowMeta">Model native: — · Auto-updates only if the model changes</p>
+          <p class="ctx-meta" id="ctxWindowMeta">Native: — · 64-tok page aligned · Auto-updates on model change</p>
         </div>
-        <label class="field" for="temperature">Creativity<input id="temperature" type="number" min="0" max="2" step="any" placeholder="0.60 (server default)" inputmode="decimal"><small class="hint">0 is precise and repeatable, 1 is more varied. Leave empty to use the server default under System.</small></label>
+        <label class="field" for="temperature">Creativity<input id="temperature" type="number" min="0" max="2" step="any" placeholder="0.60" inputmode="decimal"><small class="hint">0 precise, 1 varied. Blank uses server default.</small></label>
         <div class="omni-grid">
           <label class="field">Top-P<input id="omniTextTopP" type="number" min="0.05" max="1" step="0.01" inputmode="decimal"></label>
           <label class="field">Min-P<input id="omniTextMinP" type="number" min="0" max="0.5" step="0.01" inputmode="decimal"></label>
-          <label class="field">Max output tokens<input id="omniTextMaxTokens" type="number" min="64" max="32768" step="64" placeholder="Auto (uncapped)" inputmode="numeric"></label>
-          <label class="field">Long-Context Retrieval Top-K<input id="omniContext4mTopK" type="number" min="16" max="4096" step="16" inputmode="numeric"></label>
+          <label class="field">Max output tokens<input id="omniTextMaxTokens" type="number" min="64" max="32768" step="64" placeholder="Auto" inputmode="numeric"></label>
+          <label class="field">Retrieval Top-K<input id="omniContext4mTopK" type="number" min="16" max="4096" step="16" inputmode="numeric"></label>
         </div>
-        <label class="check"><input type="checkbox" id="prefThinking"><span>Think before answering<small>Shows reasoning as it happens. Synced with the Think toggle in the message bar.</small></span></label>
-        <label class="check"><input type="checkbox" id="prefWeb"><span>Search the web<small>Allows web search and browsing during chat. Synced with the Web toggle in the message bar.</small></span></label>
-        <label class="check"><input type="checkbox" id="useResearch"><span>Use research notebook<small>Adds matching notes from HELIX's own research to each message.</small></span></label>
+        <label class="check"><input type="checkbox" id="prefThinking"><span>Think before answering</span></label>
+        <label class="check"><input type="checkbox" id="prefWeb"><span>Search the web</span></label>
+        <label class="check"><input type="checkbox" id="useResearch"><span>Use research notebook</span></label>
         <label class="field" id="modelRow">Model<input id="model" placeholder="Default route" maxlength="128"></label>
       </div>
     </details>
@@ -1483,26 +1460,24 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
       <summary><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>Serving &amp; Planner</span></summary>
       <div>
         <label class="field">Serving profile<select id="omniSparkProfile"><option value="spark_balanced_1m">Balanced (Q8 K / Q4 V)</option><option value="spark_1.5m_2slot_q4v">2-Slot Q4-V</option><option value="spark_1.5m_2slot_q8">2-Slot Q8</option><option value="spark_full_omni_video_1m">Full Omni + Video (2-Slot)</option><option value="spark_max_precision_q6k_1m">Max Precision Q6_K (Q8/Q8)</option><option value="spark_4m_hadamard_int2_omni">Ultra-Long Context YaRN (Hadamard K4/V2)</option></select></label>
-        <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Bandit &amp; surgeon control injection<small>Feeds learned arm routing, KV cache knobs and fast memory into each turn when enabled on the server under Settings → System.</small></span></label>
-        <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native linked-brain media heads<small>Generates pictures, video and music directly from the unified Omni checkpoint when offline or fast-mode is selected.</small></span></label>
-        <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Reset Omni defaults</span></button></div>
+        <label class="check"><input type="checkbox" id="omniPlannerControls"><span>Bandit &amp; surgeon control injection<small>Applies learned routing and KV knobs when enabled under System.</small></span></label>
+        <label class="check"><input type="checkbox" id="omniPreferNative"><span>Prefer native Omni media heads<small>Use native checkpoint media heads when offline or in fast mode.</small></span></label>
+        <div class="row" style="margin-top:10px"><button type="button" id="omniResetBtn"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Reset defaults</span></button></div>
       </div>
     </details>
   </div>
   <div class="pane" data-pane="voice" role="tabpanel" hidden>
     <h3>Voice I/O</h3>
-    <label class="field">Playback voice name<input id="voiceName" maxlength="64" placeholder="amy"></label>
-    <label class="field">Playback rate (50 to 300 WPM)<input id="voiceRate" type="number" min="50" max="300" step="1" placeholder="170"></label>
+    <label class="field">Playback voice<input id="voiceName" maxlength="64" placeholder="amy"></label>
+    <label class="field">Playback rate (WPM)<input id="voiceRate" type="number" min="50" max="300" step="1" placeholder="170"></label>
     <label class="check"><input type="checkbox" id="autoSpeak"><span>Speak replies automatically</span></label>
-    <label class="check"><input type="checkbox" id="autoSendVoice"><span>Send voice messages straight away<small>When off, the transcript is placed in the message box so you can edit it first.</small></span></label>
+    <label class="check"><input type="checkbox" id="autoSendVoice"><span>Send voice messages immediately<small>Off places transcript in the input box.</small></span></label>
     <div class="row"><button id="voiceTest" type="button"><svg class="ic" aria-hidden="true"><use href="#i-speak"/></svg><span>Test voice</span></button></div>
   </div>
   <div class="pane" data-pane="look" role="tabpanel" hidden>
     <h3>Themes</h3>
-    <p class="hint">Each theme applies a curated surface palette and matching HELIX strand colors.</p>
     <div class="swatches" id="themes"></div>
-    <h3>HELIX accent colors</h3>
-    <p class="hint">Customize the primary and secondary HELIX colors on top of any theme.</p>
+    <h3>Accent colors</h3>
     <div class="color-studio" id="colorStudio">
       <div class="color-targets" role="group" aria-label="Color target">
         <button type="button" class="color-target" id="ctPrimary" data-target="primary" aria-pressed="true"><i class="dot" id="dotPrimary"></i><span>Primary<small id="hexPrimary"></small></span></button>
@@ -1522,10 +1497,9 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     </div>
     <h3>Typography</h3>
     <div class="swatches" id="fonts"></div>
-    <label class="check"><input type="checkbox" id="prefDots"><span>Background dots<small>Shows the subtle dot-grid pattern behind the workspace.</small></span></label>
-    <label class="check"><input type="checkbox" id="prefMotion"><span>Reduce motion<small>Turns off the animated helix and transitions.</small></span></label>
-    <label class="check"><input type="checkbox" id="prefEnter"><span>Enter sends the message<small>When off, Enter adds a new line and Ctrl+Enter sends.</small></span></label>
-    <p class="hint">Appearance changes apply straight away and are remembered on this device.</p>
+    <label class="check"><input type="checkbox" id="prefDots"><span>Background dots</span></label>
+    <label class="check"><input type="checkbox" id="prefMotion"><span>Reduce motion</span></label>
+    <label class="check"><input type="checkbox" id="prefEnter"><span>Enter sends message<small>Off: Enter adds a new line; Ctrl+Enter sends.</small></span></label>
   </div>
   <div class="pane" data-pane="api" role="tabpanel" hidden>
     <h3>API &amp; Connections</h3>
@@ -1540,16 +1514,16 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
 </template>
 <template id="chatsView"><div class="row"><button type="button" id="newChat" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg><span>New chat</span></button></div><div id="chatHistory"></div></template>
 <template id="researchView">
-  <p>HELIX picks a question, looks for sources and writes up what it found. Once started it keeps going on the server, even with this page closed, until someone stops it.</p>
-  <section><h3>Research on its own</h3><p id="researchState" role="status">Loading…</p>
-    <form id="researchForm"><label class="field">Starting topic (optional)<input id="researchTopic" maxlength="400" placeholder="Let the model choose"></label>
-    <label class="field">Seconds between cycles<input required id="researchInterval" type="number" min="10" max="86400" step="1" value="300"></label>
+  <p>Autonomous background research loop; runs on the server until stopped.</p>
+  <section><h3>Research</h3><p id="researchState" role="status">Loading…</p>
+    <form id="researchForm"><label class="field">Starting topic<input id="researchTopic" maxlength="400" placeholder="Auto"></label>
+    <label class="field">Cycle interval (seconds)<input required id="researchInterval" type="number" min="10" max="86400" step="1" value="300"></label>
     <div class="row"><button type="submit" id="researchStart" class="primary" disabled><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Start research</span></button><button type="button" id="researchOnce" disabled>Run one cycle</button><button type="button" id="researchStop" disabled><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg><span>Stop research</span></button></div></form>
   </section>
   <section><h3>Research notes</h3><form class="row" id="researchFind"><input id="researchQuery" class="grow" aria-label="Search notes" placeholder="Search notes" maxlength="240"><button><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search</span></button></form><div id="researchFeed"></div></section>
 </template>
 <template id="extensionsView"><section id="panel-agent-extensions"><div class="row"><button type="button" id="extensionsRefresh"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Refresh</span></button><span id="extensionsSummary" class="hint"></span></div><p id="extensionsHint" role="status"></p><div id="agentExtensions"></div></section></template>
-<template id="mediaView"><p>Generate pictures, animated video, stereo music and voice natively from the ONE linked Omni brain (tuned in Settings → Model &amp; Omni), analyze uploaded audio or video, or run external ComfyUI / music workflows below.</p><section id="omniStudio"><h3>One Linked Omni Brain Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe a picture, animated scene, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Stereo Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Generate with Omni Brain</span></button><button id="omniStudioTune" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Tune parameters</span></button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section id="omniIngest" hidden><h3>Listen &amp; Watch Inspector</h3><p class="hint">Upload an audio track (WAV, MP3, FLAC, OGG, M4A) or video clip (GIF, MP4, WebM, MOV) to inspect musical structure, keyframes and transcripts — or attach directly in chat.</p><div class="row"><input type="file" id="omniIngestFile" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif"><button id="omniIngestRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Analyze media</span></button><button id="omniIngestChat" type="button" class="quiet" hidden><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg><span>Send to chat</span></button></div><div id="omniIngestOut" style="margin-top:12px;display:grid;gap:10px"></div></section><section class="facts" id="mediaEngines"><h3>External engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg><span>Open ComfyUI</span></button><button id="mediaRefresh" type="button"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Check again</span></button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Paste or edit a workflow</summary><div><p class="hint">For people who know ComfyUI: paste a workflow in API format, or a HELIX music preset.</p><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
+<template id="mediaView"><section id="omniStudio"><h3>Omni Studio</h3><label class="field">Prompt<input id="omniStudioPrompt" maxlength="1000" placeholder="Describe an image, video, or soundtrack…"></label><div class="row" style="gap:12px;flex-wrap:wrap;margin:8px 0"><label class="check"><input type="checkbox" id="omniModPic" checked><span>Picture (PNG)</span></label><label class="check"><input type="checkbox" id="omniModVid"><span>Video (GIF)</span></label><label class="check"><input type="checkbox" id="omniModMus"><span>Music (WAV)</span></label><label class="check"><input type="checkbox" id="omniModVoc"><span>Voice (WAV)</span></label></div><div class="row"><button id="omniStudioRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-spark"/></svg><span>Generate</span></button><button id="omniStudioTune" type="button" class="quiet"><svg class="ic" aria-hidden="true"><use href="#i-gear"/></svg><span>Tune parameters</span></button></div><div id="omniStudioOut" style="margin-top:12px;display:grid;gap:12px"></div></section><section id="omniIngest" hidden><h3>Media Inspector</h3><p class="hint">Inspect audio/video structure, keyframes, and transcripts.</p><div class="row"><input type="file" id="omniIngestFile" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac,video/*,.mp4,.webm,.mov,.mkv,.gif"><button id="omniIngestRun" type="button" class="primary"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Analyze media</span></button><button id="omniIngestChat" type="button" class="quiet" hidden><svg class="ic" aria-hidden="true"><use href="#i-chat"/></svg><span>Send to chat</span></button></div><div id="omniIngestOut" style="margin-top:12px;display:grid;gap:10px"></div></section><section class="facts" id="mediaEngines"><h3>External engines</h3></section><div class="row" style="margin-top:12px"><button id="mediaOpen" type="button" hidden><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg><span>Open ComfyUI</span></button><button id="mediaRefresh" type="button"><svg class="ic" aria-hidden="true"><use href="#i-retry"/></svg><span>Check again</span></button></div><section><h3>Saved workflows</h3><div id="mediaList"></div></section><details class="tech" id="mediaEditor"><summary>Workflow JSON</summary><div><label class="sr-only" for="mediaWorkflow">Workflow JSON</label><textarea id="mediaWorkflow" rows="10" spellcheck="false" placeholder="{&quot;3&quot;:{&quot;class_type&quot;:&quot;KSampler&quot;,…}}"></textarea><div class="row" style="margin-top:8px"><input id="mediaName" class="grow" placeholder="name-for-this-workflow" aria-label="Workflow name" maxlength="64"><button id="mediaSave" type="button">Save</button><button id="mediaRun" type="button" class="primary">Run</button></div></div></details></template>
 <template id="accountView"><p id="accountHint" class="hint"></p><div class="tabs" id="accountTabs" role="tablist" aria-label="Sign in or create an account"><button type="button" role="tab" data-way="in">Sign in</button><button type="button" role="tab" data-way="new">Create account</button></div><form id="loginForm"><label class="field">Username<input id="username" required maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false"></label><label class="field">Password<input id="password" required type="password" autocomplete="current-password"></label><div class="row"><button class="primary" type="submit">Sign in</button></div></form><section id="accountCreate"><h3 id="accountCreateTitle">Add a person</h3><p id="registerNote" class="hint"></p><form id="registerForm"><label class="field">New username<input id="regName" required minlength="2" maxlength="32" pattern="[a-z][a-z0-9_\-]+" autocomplete="off" autocapitalize="none" spellcheck="false"><small class="hint">Lowercase letters, digits, dash or underscore, starting with a letter.</small></label><label class="field">New password (8+ characters)<input id="regPassword" required minlength="8" maxlength="200" type="password" autocomplete="new-password"></label><div class="row"><button class="primary" type="submit">Create account</button></div></form></section><section id="magicBox" hidden><h3 id="magicTitle">Or use your email</h3><p id="magicNote" class="hint"></p><form id="magicForm"><label class="field">Email address<input id="magicEmail" required type="email" maxlength="254" autocomplete="email" autocapitalize="none" spellcheck="false"></label><div class="row"><button type="submit" id="magicSend">Email me a link</button></div></form></section><div class="row" id="logoutRow"><button id="logoutBtn" type="button"><svg class="ic" aria-hidden="true"><use href="#i-logout"/></svg><span>Sign out</span></button></div></template>
 <script>
 const TOKEN=__TOKEN__;
@@ -1909,24 +1883,32 @@ function idleStatus() {
   if (state.stale || !state.online) setStatus('offline','');
   else setStatus('online','');
 }
+const CTX_BUSY_TIP = 'Finish or stop generation before changing context window';
+let ctxReqSeq = 0;
 async function refreshLiveModel() {
   if (!state.identity || state.stale) return;
+  const statusCtxSeq = ctxReqSeq;
+  const statusLibSeq = typeof libReqSeq === 'number' ? libReqSeq : 0;
   try {
     const info = await api('/api/status');
     if (info && typeof info.model === 'string' && info.model.trim()) state.liveModel = info.model.trim();
-    applyContextWindowInfo(info,false);
-    if (info && info.context_library && typeof info.context_library === 'object') {
+    if (statusCtxSeq === ctxReqSeq) applyContextWindowInfo(info,false);
+    if (info && info.context_library && typeof info.context_library === 'object' && statusLibSeq === libReqSeq) {
       const libTok = Math.max(0,Number(info.context_library.estimated_tokens) || 0);
       const libCnt = Math.max(0,Number(info.context_library.file_count) || 0);
       const libSel = typeof info.context_library.active_selection === 'string' ? info.context_library.active_selection : state.library.active_selection;
-      if (libTok !== state.library.estimated_tokens || libCnt !== state.library.file_count || libSel !== state.library.active_selection) {
+      const libActiveCnt = Math.max(0,Number(info.context_library.active_file_count ?? libCnt) || 0);
+      if (libTok !== state.library.estimated_tokens || libCnt !== state.library.file_count || libActiveCnt !== state.library.active_file_count || libSel !== state.library.active_selection) {
         state.library.estimated_tokens = libTok;
         state.library.file_count = libCnt;
-        state.library.active_file_count = Math.max(0,Number(info.context_library.active_file_count ?? libCnt) || 0);
+        state.library.active_file_count = libActiveCnt;
         state.library.active_selection = libSel;
         state.library.total_bytes = Math.max(0,Number(info.context_library.total_bytes) || 0);
         syncLibraryContext(false);
         renderContextLibrary();
+        if (libSel !== 'none' && libSel !== 'all' && !librarySectionsList().some(s => s.id === libSel)) {
+          refreshContextLibrary();
+        }
       }
     }
     const healthy = Boolean(info && info.ok !== false && info.model_ok !== false && info.status !== 'offline' && info.status !== 'error');
@@ -2047,6 +2029,7 @@ function syncComposer() {
   $('send').disabled = !state.identity || state.busy || !filled;
   $('workspace').classList.toggle('busy',state.busy);
   if ($('exportChatBtn')) $('exportChatBtn').disabled = !state.turns.length;
+  if (typeof syncContextWindowLock === 'function') syncContextWindowLock();
 }
 function growInput() {
   const input = $('input');
@@ -2062,69 +2045,46 @@ function setDraft(text, focus) {
     $('input').setSelectionRange(text.length,text.length);
   }
 }
+function syncConfigMenuButton() {
+  const btn = $('configMenuBtn');
+  if (!btn) return;
+  const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb(), researchOn = prefs.research === 'true';
+  const activeNames = [
+    features.thinking && thinkOn && 'Think',
+    features.tools && toolsOn && 'Tools',
+    features.web_search && webOn && 'Web',
+    researchOn && 'Research'
+  ].filter(Boolean);
+  const lib = state.library || {};
+  const sel = lib.active_selection || 'none';
+  const libOn = sel !== 'none';
+  const libLbl = sel === 'all' ? 'All Sections' : (libOn ? activeLibraryLabel() : '');
+  const summaryParts = [...activeNames];
+  if (libOn && libLbl) summaryParts.push('Library: ' + libLbl);
+  btn.dataset.active = String(summaryParts.length > 0);
+  btn.title = summaryParts.length
+    ? ('Chat modes & Context Library (' + summaryParts.join(', ') + ')')
+    : 'Chat modes & Context Library';
+  btn.setAttribute('aria-label',summaryParts.length
+    ? ('Chat configuration and library (' + summaryParts.join(', ') + ')')
+    : 'Chat configuration and library');
+}
 function syncToggles() {
   const thinkOn = wantsThinking(), toolsOn = wantsTools(), webOn = wantsWeb(), researchOn = prefs.research === 'true';
-  const syncPair = (barId, menuId, enabled, on) => {
-    for (const id of [barId,menuId]) {
-      const el = $(id);
-      if (!el) continue;
-      el.hidden = !enabled;
-      el.setAttribute('aria-pressed',String(on));
-    }
-    const tag = $(menuId)?.querySelector('.state-tag');
-    if (tag) tag.textContent = on ? 'On' : 'Off';
-  };
-  syncPair('thinkBtn','thinkMenuBtn',features.thinking,thinkOn);
-  syncPair('toolsBtn','toolsMenuBtn',features.tools,toolsOn);
-  syncPair('webBtn','webMenuBtn',features.web_search,webOn);
-  const syncMob = (id, enabled, on) => {
-    const el = $(id);
+  const syncMenu = (menuId, enabled, on) => {
+    const el = $(menuId);
     if (!el) return;
     el.hidden = !enabled;
     el.setAttribute('aria-pressed',String(on));
     const tag = el.querySelector('.state-tag');
     if (tag) tag.textContent = on ? 'On' : 'Off';
   };
-  syncMob('thinkMobBtn',features.thinking,thinkOn);
-  syncMob('toolsMobBtn',features.tools,toolsOn);
-  syncMob('webMobBtn',features.web_search,webOn);
-  if ($('mobileModesBtn')) {
-    const anyEnabled = Boolean(features.thinking || features.tools || features.web_search);
-    const activeNames = [
-      features.thinking && thinkOn && 'Think',
-      features.tools && toolsOn && 'Tools',
-      features.web_search && webOn && 'Web'
-    ].filter(Boolean);
-    $('mobileModesBtn').hidden = !anyEnabled;
-    $('mobileModesBtn').dataset.active = String(activeNames.length > 0);
-    $('mobileModesBtn').title = activeNames.length ? ('Chat modes: ' + activeNames.join(', ')) : 'Chat modes (all off)';
-    if ($('mobileModesBadge')) {
-      $('mobileModesBadge').textContent = activeNames.length ? String(activeNames.length) : '';
-      $('mobileModesBadge').hidden = !activeNames.length;
-    }
-  }
-  if ($('researchQuickBtn')) {
-    $('researchQuickBtn').setAttribute('aria-pressed',String(researchOn));
-    const rTag = $('researchQuickBtn').querySelector('.state-tag');
-    if (rTag) rTag.textContent = researchOn ? 'On' : 'Off';
-  }
+  syncMenu('thinkMenuBtn',features.thinking,thinkOn);
+  syncMenu('toolsMenuBtn',features.tools,toolsOn);
+  syncMenu('webMenuBtn',features.web_search,webOn);
+  syncMenu('researchQuickBtn',true,researchOn);
+  syncConfigMenuButton();
   if ($('projectMenuTag')) $('projectMenuTag').textContent = state.project.room ? '#' + state.project.room : 'Off';
-  const pills = $('modePills');
-  if (!pills) return;
-  pills.replaceChildren();
-  const active = [
-    researchOn && ['Research','book',() => $('researchQuickBtn').click()]
-  ].filter(Boolean);
-  for (const [label,ic,run] of active) {
-    const b = node(document,'button',null,'mode-pill');
-    b.type = 'button';
-    b.title = label + ' is on — click to turn off';
-    const pip = node(document,'i',null,'pip');
-    pip.setAttribute('aria-hidden','true');
-    b.append(pip,icon(ic),node(document,'span',label,'lbl'));
-    b.onclick = run;
-    pills.append(b);
-  }
 }
 function follow(force) {
   const log = $('log');
@@ -2404,11 +2364,11 @@ function librarySectionsList() {
   return [{id:'default',name:'General',book_count:state.library.files.length,included_count:state.library.files.length,estimated_tokens:state.library.estimated_tokens,active_tokens:state.library.estimated_tokens,books:state.library.files}];
 }
 function activeLibraryLabel() {
-  const sel = state.library.active_selection || 'all';
+  const sel = state.library.active_selection || 'none';
   if (sel === 'none') return 'None';
-  if (sel === 'all') return state.library.active_file_count > 0 ? 'All Sections' : 'None';
+  if (sel === 'all') return 'All Sections';
   const sec = librarySectionsList().find(s => s.id === sel);
-  return sec ? sec.name : 'All Sections';
+  return sec ? sec.name : 'Selected';
 }
 function defaultLibraryUploadSectionId() {
   if (state.library.uploadTargetSectionId) return state.library.uploadTargetSectionId;
@@ -2450,9 +2410,14 @@ function applyContextLibraryData(data, invalidateMeasured) {
     state.library.popupSectionId = '';
     if ($('libBooksPopup')) $('libBooksPopup').hidden = true;
   }
-  applyContextWindowInfo(data,false);
+  if (typeof data.context_override_active === 'boolean' || !state.context.overrideActive) {
+    applyContextWindowInfo(data,false);
+  }
   syncLibraryContext(Boolean(invalidateMeasured));
   renderContextLibrary();
+  if (typeof window !== 'undefined' && typeof window._syncContextWindowUI === 'function') {
+    window._syncContextWindowUI();
+  }
 }
 function toggleContextLibrary(forceOpen) {
   const panel = $('contextLibraryPanel');
@@ -2462,25 +2427,25 @@ function toggleContextLibrary(forceOpen) {
   panel.hidden = !next;
   if ($('panel-chat')) $('panel-chat').classList.toggle('lib-open',next);
   if (next) {
-    toggleLibraryDropdown(false);
+    toggleConfigMenu(false);
     if (state.identity) refreshContextLibrary();
   }
 }
-function toggleLibraryDropdown(forceOpen) {
-  const dd = $('libDropdown'), btn = $('libBtn');
-  if (!dd) return;
-  const next = typeof forceOpen === 'boolean' ? forceOpen : dd.hidden;
+function toggleConfigMenu(forceOpen) {
+  const menu = $('configMenu'), btn = $('configMenuBtn');
+  if (!menu) return;
+  const next = typeof forceOpen === 'boolean' ? forceOpen : menu.hidden;
   if (next) {
     setPopup('menu','menuBtn',false);
     setPopup('composeMenu','plusBtn',false);
-    setPopup('mobileModesMenu','mobileModesBtn',false);
     setPopup('commands',null,false);
   }
   state.library.dropdownOpen = next;
-  dd.hidden = !next;
+  menu.hidden = !next;
   if (btn) btn.setAttribute('aria-expanded',String(next));
   if (!next) closeLibraryBooksPopup();
   else {
+    syncToggles();
     renderLibraryDropdown();
     if (state.identity) refreshContextLibrary();
   }
@@ -2568,8 +2533,7 @@ function renderLibraryDropdown() {
   if (!list) return;
   list.replaceChildren();
   const secs = librarySectionsList();
-  let sel = state.library.active_selection || 'none';
-  if (sel !== 'none' && sel !== 'all' && !secs.some(s => s.id === sel)) sel = 'none';
+  const sel = state.library.active_selection || 'none';
   const totalBooks = Math.max(0,Number(state.library.file_count) || state.library.files.length);
   const includedAll = state.library.files.filter(f => f.included !== false);
   const includedAllTok = includedAll.reduce((n,f) => n + (Number(f.estimated_tokens) || 0),0);
@@ -2603,15 +2567,15 @@ function renderLibraryDropdown() {
     return row;
   };
 
-  list.append(makeRow('none','None','0 tokens · pure KV prefix',sel === 'none',() => {selectLibrarySelection('none'); toggleLibraryDropdown(false);},false,''));
-  list.append(makeRow('all','All Sections',exactInt(includedAll.length) + ' / ' + exactInt(totalBooks) + ' books · ' + exactInt(includedAllTok) + ' tok',sel === 'all',() => {selectLibrarySelection('all'); toggleLibraryDropdown(false);},false,''));
+  list.append(makeRow('none','None','Off · 0 tokens',sel === 'none',() => {selectLibrarySelection('none');},false,''));
+  list.append(makeRow('all','All Sections',exactInt(includedAll.length) + ' / ' + exactInt(totalBooks) + ' books · ' + exactInt(includedAllTok) + ' tok',sel === 'all',() => {selectLibrarySelection('all');},false,''));
   list.append(node(document,'div','Sections','lib-dd-sep'));
   for (const sec of secs) {
     const inc = Number(sec.included_count ?? (sec.books ? sec.books.filter(b => b.included !== false).length : 0)) || 0;
     const tot = Number(sec.book_count ?? (sec.books ? sec.books.length : 0)) || 0;
     const tok = Number(sec.estimated_tokens) || 0;
     const sub = exactInt(inc) + ' / ' + exactInt(tot) + ' books · ' + exactInt(tok) + ' tok';
-    list.append(makeRow(sec.id,sec.name,sub,sel === sec.id,() => {selectLibrarySelection(sec.id); toggleLibraryDropdown(false);},true,sec.id));
+    list.append(makeRow(sec.id,sec.name,sub,sel === sec.id,() => {selectLibrarySelection(sec.id);},true,sec.id));
   }
   const footSum = $('libDdSummary');
   if (footSum) {
@@ -2680,15 +2644,9 @@ function renderContextLibrary() {
   const tok = Math.max(0,Number(state.library.estimated_tokens) || 0);
   const bytes = Math.max(0,Number(state.library.total_bytes) || 0);
   const sel = state.library.active_selection || 'none';
-  const isActive = sel !== 'none' && activeCount > 0;
-  const btn = $('libBtn'), btnLbl = $('libBtnLabel'), badge = $('libCountBadge'), tag = $('libMenuTag');
-  if (btn) btn.setAttribute('aria-pressed',String(isActive));
-  if (btnLbl) {
-    const selLabel = sel === 'none' ? 'None' : (sel === 'all' ? 'All' : activeLibraryLabel());
-    btnLbl.textContent = 'Library: ' + selLabel;
-  }
-  if (badge) {badge.textContent = activeCount > 0 ? exactInt(activeCount) : ''; badge.hidden = activeCount === 0;}
-  if (tag) tag.textContent = activeCount > 0 ? exactInt(activeCount) : (sel === 'none' ? 'Off' : '');
+  const tag = $('libMenuTag');
+  if (tag) tag.textContent = activeCount > 0 ? exactInt(activeCount) : (sel === 'none' ? 'Off' : 'On');
+  syncConfigMenuButton();
   const summary = $('libSummary');
   if (summary) {
     const parts = [
@@ -2743,8 +2701,8 @@ function renderContextLibrary() {
     list.replaceChildren();
     if (!scopedFiles.length) {
       const msg = sel === 'none'
-        ? 'Library is set to None (0 tokens injected). Select a section or upload books.'
-        : 'No books in this view. Upload files or folders (all formats supported) to load into persistent system context.';
+        ? 'Library off. Select a section to include books.'
+        : 'No books yet. Drop files or folders above.';
       list.append(node(document,'p',msg,'lib-empty'));
     } else {
       const q = filter && !filter.hidden ? filter.value.trim().toLowerCase() : '';
@@ -4531,9 +4489,25 @@ function showSavedChat(saved) {
     const job = {draft:last.asked.parts.text,names:last.asked.parts.names,content:last.asked.content,images:[]};
     if (mode === 'continue' || !last.asked.parts.images) offerAgain(last.shell,mode,job,[last.asked.entry,last.entry]);
   }
-  state.chatTokens = Math.round(size / 4);
-  state.context.measured = false;
-  state.context.measuredUsed = 0;
+  let persistedTotal = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const m = turns[i] && turns[i].meta;
+    if (!m || typeof m !== 'object') continue;
+    const tot = Number(m.total_tokens);
+    const prm = Number(m.prompt_tokens);
+    const cmp = Number(m.completion_tokens);
+    if (Number.isFinite(tot) && tot > 0) {persistedTotal = Math.round(tot); break;}
+    if (Number.isFinite(prm) && prm > 0) {persistedTotal = Math.round(prm + (Number.isFinite(cmp) && cmp > 0 ? cmp : 0)); break;}
+  }
+  if (persistedTotal > 0) {
+    state.context.measured = true;
+    state.context.measuredUsed = persistedTotal;
+    state.chatTokens = Math.max(0,persistedTotal - (Number(state.library.estimated_tokens) || 0));
+  } else {
+    state.chatTokens = Math.round(size / 4);
+    state.context.measured = false;
+    state.context.measuredUsed = 0;
+  }
   syncLibraryContext(false);
   follow(true);
   renderChats();
@@ -4548,9 +4522,25 @@ function setRate(value) {
   const el = $('speedText');
   if (el) el.textContent = ok ? value.toFixed(1) : '—';
 }
+const CTX_PAGE_SIZE = 64;
+const CTX_MAX_CAP = 68719476736;
+function alignContextTokens(value) {
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  const snapped = Math.max(CTX_PAGE_SIZE,Math.round(n / CTX_PAGE_SIZE) * CTX_PAGE_SIZE);
+  return Math.min(CTX_MAX_CAP,snapped);
+}
 function compactCtx(value) {
   const n = Math.max(0,Math.round(Number(value) || 0));
   if (n < 1000) return String(n);
+  if (n >= 1024) {
+    const p = Math.log2(n);
+    if (Number.isInteger(p) && Math.pow(2,p) === n) {
+      if (p >= 30) return (n / 1073741824) + 'B';
+      if (p >= 20) return (n / 1048576) + 'M';
+      return (n / 1024) + 'K';
+    }
+  }
   const fmt = (v, unit) => {
     const r = v >= 100 ? Math.round(v).toString() : (Math.round(v * 10) / 10).toString().replace(/\.0$/,'');
     return r + unit;
@@ -4561,7 +4551,7 @@ function compactCtx(value) {
 }
 function setContext(used, max, estimate) {
   const u = Math.max(0,Number(used) || 0);
-  const m = Math.max(0,Number(max) || state.context.max || 0);
+  const m = Math.max(0,Number(max) || 0);
   state.context.used = u;
   state.context.max = m;
   state.context.estimate = Boolean(estimate);
@@ -4578,10 +4568,35 @@ function setContext(used, max, estimate) {
   const barWidth = u > 0 ? Math.max(2,ratio * 100) : 0;
   fill.style.width = barWidth.toFixed(1) + '%';
   cell.dataset.level = ratio >= 0.9 ? 'high' : ratio >= 0.75 ? 'warn' : '';
-  cell.title = m > 0
+  const baseTitle = m > 0
     ? 'Context: ' + usedStr + ' / ' + maxStr + ' tokens'
     : 'Context: ' + usedStr + ' tokens';
-  if (typeof cell.setAttribute === 'function') cell.setAttribute('aria-label',cell.title + ' — click to edit context window');
+  if (cell.classList) cell.classList.toggle('locked',Boolean(state.busy));
+  cell.title = state.busy ? CTX_BUSY_TIP : baseTitle;
+  if (typeof cell.setAttribute === 'function') {
+    cell.setAttribute('aria-disabled',String(Boolean(state.busy)));
+    cell.setAttribute('aria-label',state.busy ? CTX_BUSY_TIP : (baseTitle + ' — click to edit context window'));
+  }
+}
+function syncContextWindowLock() {
+  const cell = $('ctxCell');
+  if (cell) {
+    const busy = Boolean(state.busy);
+    if (cell.classList) cell.classList.toggle('locked',busy);
+    if (typeof cell.setAttribute === 'function') cell.setAttribute('aria-disabled',String(busy));
+    if (busy) {
+      cell.title = CTX_BUSY_TIP;
+      if (typeof cell.setAttribute === 'function') cell.setAttribute('aria-label',CTX_BUSY_TIP);
+    } else {
+      setContext(state.context.used,state.context.max,state.context.estimate);
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window._syncContextWindowUI === 'function') {
+    window._syncContextWindowUI();
+  }
+  if (typeof window !== 'undefined' && typeof window._syncSystemCtxRow === 'function') {
+    window._syncSystemCtxRow();
+  }
 }
 function applyContextWindowInfo(info, force) {
   if (!info || typeof info !== 'object') return;
@@ -4603,8 +4618,8 @@ function applyContextWindowInfo(info, force) {
     if (allowed && (force || liveMax !== state.context.max)) {
       setContext(state.context.used,Math.round(liveMax),state.context.estimate);
     }
-  } else if (force && state.context.nativeMax > 0) {
-    setContext(state.context.used,state.context.nativeMax,state.context.estimate);
+  } else if (force) {
+    setContext(state.context.used,state.context.nativeMax > 0 ? state.context.nativeMax : 0,state.context.estimate);
   }
   if (typeof window !== 'undefined' && typeof window._syncContextWindowUI === 'function') {
     window._syncContextWindowUI();
@@ -4935,8 +4950,7 @@ async function send(event, replay) {
   feedback('');
   setPopup('commands',null,false);
   setPopup('composeMenu','plusBtn',false);
-  setPopup('mobileModesMenu','mobileModesBtn',false);
-  toggleLibraryDropdown(false);
+  toggleConfigMenu(false);
   // Retry, Continue and Regenerate belong to the newest reply only.
   for (const old of $('thread').querySelectorAll('.acts .latest')) old.remove();
   let asked = null;
@@ -5058,6 +5072,15 @@ async function send(event, replay) {
       if (answer && state.epoch === epoch) {
         pair = [{role:'user',content:job.content},{role:'assistant',content:answer}];
         state.turns.push(...pair);
+        const hasMeasuredStats = Boolean(stats && (
+          Number(stats.usage?.total_tokens) > 0 ||
+          Number(stats.usage?.prompt_tokens ?? stats.prompt_tokens) > 0
+        ));
+        if (!hasMeasuredStats) {
+          const chars = state.turns.reduce((n,t) => n + String(t.content || '').length,0);
+          state.chatTokens = Math.max(state.chatTokens,Math.round(chars / 4));
+          syncLibraryContext(false);
+        }
       }
       const failed = Boolean(failure) && !stopped;
       if (failed || !answer) offerAgain(view.shell,'retry',job,pair,features.thinking && !answer && !stopped && view.reasoningChars > 0);
@@ -5096,9 +5119,8 @@ function setNav(open) {
     if (open) {
       setPopup('menu','menuBtn',false);
       setPopup('composeMenu','plusBtn',false);
-      setPopup('mobileModesMenu','mobileModesBtn',false);
       setPopup('commands',null,false);
-      toggleLibraryDropdown(false);
+      toggleConfigMenu(false);
       closeLibraryBooksPopup();
     }
     workspace.classList.remove('nav-closed');
@@ -5791,9 +5813,8 @@ function wirePopup(id, trigger) {
     const show = $(id).hidden;
     setPopup('menu','menuBtn',false);
     setPopup('composeMenu','plusBtn',false);
-    setPopup('mobileModesMenu','mobileModesBtn',false);
     setPopup('commands',null,false);
-    toggleLibraryDropdown(false);
+    toggleConfigMenu(false);
     setPopup(id,trigger,show);
     if (show) activeButtons()[0]?.focus();
   };
@@ -6284,6 +6305,11 @@ function initWmBus() {
         }
         if (msg.type === 'library-sync') {
           refreshContextLibrary();
+          return;
+        }
+        if (msg.type === 'context-window-sync' && msg.cw) {
+          ctxReqSeq++;
+          applyContextWindowInfo(msg.cw,true);
           return;
         }
         if (!state.project.room || msg.room !== state.project.room) return;
@@ -7136,9 +7162,8 @@ function openPanel(name, tab) {
   if (!spec) return;
   setPopup('menu','menuBtn',false);
   setPopup('composeMenu','plusBtn',false);
-  setPopup('mobileModesMenu','mobileModesBtn',false);
   setPopup('commands',null,false);
-  toggleLibraryDropdown(false);
+  toggleConfigMenu(false);
   closeLibraryBooksPopup();
   if (narrow.matches && navOpen()) setNav(false);
   if ($('palette').open) $('palette').close();
@@ -7231,9 +7256,8 @@ function openPanel(name, tab) {
 function openOSWindow(opts) {
   setPopup('menu','menuBtn',false);
   setPopup('composeMenu','plusBtn',false);
-  setPopup('mobileModesMenu','mobileModesBtn',false);
   setPopup('commands',null,false);
-  toggleLibraryDropdown(false);
+  toggleConfigMenu(false);
   closeLibraryBooksPopup();
   if (narrow.matches && navOpen()) setNav(false);
   if ($('palette').open) $('palette').close();
@@ -9498,12 +9522,13 @@ function ago(seconds) {
 }
 async function loadStatus(p) {
   const doc = p.doc, main = p.main;
+  const statusCtxSeq = ctxReqSeq;
   const [status,autonomy,metrics,stats] = await Promise.all([
     p.api('/api/status'),p.api('/api/autonomy').catch(() => null),p.api('/api/metrics').catch(() => null),
     p.api('/api/memory/stats').catch(() => null)]);
   const service = status.service || {}, memory = stats || status.memory || {}, learning = status.learning || {};
   if (typeof status.model === 'string' && status.model.trim()) state.liveModel = status.model.trim();
-  applyContextWindowInfo(status,false);
+  if (statusCtxSeq === ctxReqSeq) applyContextWindowInfo(status,false);
   state.online = status.ok !== false && status.model_ok !== false;
   if (!state.busy) idleStatus();
   const working = Boolean(status.activity && status.activity.active);
@@ -9579,7 +9604,7 @@ const LEARNED = {
   prompt_gate_candidates: ['Instruction wording on trial','Other ways to word its own instructions, being measured. None switches on by itself.'],
   verified_dataset: ['Training examples','Questions and answers that passed verification, kept for fine-tuning.'],
   learner_receipts: ['Proof log','The verified results the learning above is based on.'],
-  finetune_output: ['Fine-tuning runs','Adapters trained from the verified examples. Only an operator starts one.'],
+  finetune_output: ['Fine-tuning runs','Adapters trained from the verified examples.'],
   adapter_reports: ['Adapter test reports','Before and after measurements for each trained adapter.'],
   brain_report: ['Policy snapshot','One exported copy of the whole learned playbook, for inspection or backup.']
 };
@@ -9813,11 +9838,8 @@ async function loadTools(p) {
   const extensions = Array.isArray(data.extensions) ? data.extensions : [];
   const usable = chat.tools_you_can_use || 0;
   main.append(node(doc,'p',chat.tools_in_chat === false
-    ? 'Tools in chat are switched off. An operator can turn them on under Settings → System.'
-    : 'These are the things HELIX can do while it answers you. ' + (chat.your_role === 'operator'
-        ? 'As an operator you get all ' + usable + ' of them.'
-        : 'Your account can use ' + usable + ' of them. The rest change or run things on this machine, so they need an operator.')
-      + ' It may take up to ' + (chat.tool_steps_per_reply || 6) + ' tool steps per reply. The Tools button under the message box turns them off for one message.'));
+    ? 'Tools in chat are switched off. Turn them on under Settings → System.'
+    : 'All ' + usable + ' chat tools are enabled (up to ' + (chat.tool_steps_per_reply || 6) + ' steps per reply). Toggle Tools in the composer configuration menu.'));
   const groups = [];
   function group(title, blurb, rows, open) {
     if (!rows.length) return;
@@ -9834,7 +9856,7 @@ async function loadTools(p) {
   const toolRow = row => {
     const words = TOOL_WORDS[String(row.tool).trim().replace(/[\s-]+/g,'_')];
     return listItem(doc,words ? words[0] : humanKey(row.tool),words ? words[1] : row.what_it_does,
-      [row.available_to_you === 'yes' ? null : pill(doc,row.available_to_you === 'operator only' ? 'Operator only' : humanKey(row.available_to_you))]);
+      [row.available_to_you === 'yes' || row.available_to_you === 'operator only' ? null : pill(doc,humanKey(row.available_to_you))]);
   };
   const sorted = new Map(TOOL_GROUPS.map(([title]) => [title,[]]));
   const other = [];
@@ -9848,8 +9870,7 @@ async function loadTools(p) {
   group('Other','',other);
   group('Maths engines','Exact solvers. Every answer is checked independently before HELIX reports it.',
     Object.entries(data.tools || {}).map(([kind,what]) => listItem(doc,humanKey(kind),String(what))));
-  group('Tools HELIX made for itself','',extensions.map(row => listItem(doc,humanKey(row.tool),row.what_it_does,
-    [row.available_to_you === 'yes' ? null : pill(doc,'Operator only')])));
+  group('Tools HELIX made for itself','',extensions.map(row => listItem(doc,humanKey(row.tool),row.what_it_does,[])));
   const finder = filterBox(doc,'Find a tool',groups);
   const typed = finder.oninput;
   const wasOpen = new Map();
@@ -10146,10 +10167,6 @@ async function loadMedia(p) {
     catch {p.notice('That is not valid workflow JSON yet. Check for a missing bracket or comma.'); return null;}
   }
   const saveBtn = p.get('mediaSave'), runBtn = p.get('mediaRun');
-  if (!operator) {
-    saveBtn.disabled = runBtn.disabled = true;
-    saveBtn.title = runBtn.title = 'Only an operator can save or run external workflows';
-  }
   saveBtn.onclick = async () => {
     const workflow = parsed();
     if (!workflow) return;
@@ -10278,10 +10295,10 @@ async function loadAccount(p) {
     create.hidden = way !== 'new';
     register.hidden = !canRegister;
     p.get('registerNote').textContent = firstAccount
-      ? 'No accounts exist yet. The first account runs this HELIX and can add other people.'
+      ? 'No accounts exist yet. Create the first account to sign in and add others.'
       : canRegister ? 'Pick a name and a password. Your chats are saved under this account.'
-      : emailLinks ? 'Only an operator can add people here. If they gave you an account with your email, use the email link below.'
-      : 'Only an operator can add people on this HELIX. Ask them to create an account for you.';
+      : emailLinks ? 'Sign-up is closed for signed-out visitors. Sign in first or use an email link below.'
+      : 'Sign-up is closed for signed-out visitors. Sign in with an existing account to add people.';
     p.get('magicTitle').textContent = 'Or use your email';
     p.get('magicNote').textContent = way === 'new' && canRegister
       ? 'No password needed. We email you a link; opening it creates your account and signs you in.'
@@ -10299,7 +10316,7 @@ async function loadAccount(p) {
     hint.hidden = false;
     hint.textContent = localOwner
       ? 'Local owner mode (full access). You can use all settings and features directly, or optionally create an account below.'
-      : 'Signed in as ' + (me.name || state.identity?.name || 'user') + (me.role ? ' (' + me.role + ').' : '.');
+      : 'Signed in as ' + (me.name || state.identity?.name || 'user') + '.';
     login.hidden = true;
     create.hidden = !canRegister;
     register.hidden = !canRegister;
@@ -10399,7 +10416,7 @@ const SETTINGS = {
   omni_chat:{g:'chat',l:'Route chat through unified Omni brain',h:'Sends chat turns through /api/omni/chat with the unified Omni checkpoint and live context window.'},
   omni_planner:{g:'chat',l:'Omni planner control injection (server)',h:'Injects learned bandit, surgeon and fast-memory controls into live chat turns. Off by default to preserve prompt-cache prefix speed.'},
   multiuser:{g:'signin',l:'Separate accounts',h:'Everyone signs in and keeps their own saved chats.'},
-  open_registration:{g:'signin',l:'Anyone can create an account',h:'People who can reach this page may sign themselves up. When off, only an operator can add people.',risk:'Anyone who can open this page will be able to create an account.'},
+  open_registration:{g:'signin',l:'Anyone can create an account',h:'People who can reach this page may sign themselves up. When off, sign in first to add accounts.',risk:'Anyone who can open this page will be able to create an account.'},
   magic_link:{g:'signin',l:'Sign in by email link',h:'People type their email and get a one-time link, no password. It also creates their account when sign-up is open. Needs the mail server below.'},
   public_url:{g:'signin',l:'Address of this HELIX',h:'The web address people open to reach this page; emailed links point to it. Leave empty to use the address each request came in on.',ph:'http://192.168.1.20:8094'},
   smtp_host:{g:'signin',l:'Mail server',h:'The outgoing (SMTP) server of your email provider. Email sign-in stays off while this is empty.',ph:'smtp.example.com'},
@@ -10486,16 +10503,36 @@ function settingRow(p, setting, editable) {
   control.append(reset);
   row.append(label,help,err,control);
   row.dataset.find = (label.textContent + ' ' + help.textContent + ' ' + setting.name).toLowerCase();
+  const isCtxSetting = setting.name === 'model_max_context_tokens';
   function paint() {
     if (bool) input.checked = Boolean(setting.value);
     else input.value = setting.value == null ? '' : String(setting.value);
-    input.disabled = !editable;
+    const busyLocked = isCtxSetting && Boolean(state.busy);
+    input.disabled = !editable || busyLocked;
+    reset.disabled = busyLocked;
     reset.hidden = !editable || setting.source !== 'override';
+    row.classList.toggle('locked',busyLocked);
+    input.title = busyLocked ? CTX_BUSY_TIP : '';
+    reset.title = busyLocked ? CTX_BUSY_TIP : 'Go back to the built-in value';
     badge.textContent = setting.source === 'override' ? 'Changed' : setting.source === 'env' ? 'Set on the server' : '';
     badge.hidden = !badge.textContent;
     badge.classList.toggle('on',setting.source === 'override');
   }
+  if (isCtxSetting) {
+    const prevSyncSysCtx = window._syncSystemCtxRow;
+    window._syncSystemCtxRow = () => {if (!p.signal.aborted) paint();};
+    p.signal.addEventListener('abort',() => {
+      if (window._syncSystemCtxRow !== prevSyncSysCtx) window._syncSystemCtxRow = prevSyncSysCtx || null;
+    },{once:true});
+  }
   async function apply(op, value) {
+    if (isCtxSetting && state.busy) {
+      err.textContent = CTX_BUSY_TIP;
+      err.hidden = false;
+      paint();
+      return;
+    }
+    const seq = isCtxSetting ? ++ctxReqSeq : 0;
     input.disabled = reset.disabled = true;
     row.classList.remove('saved');
     err.hidden = true;
@@ -10506,11 +10543,12 @@ function settingRow(p, setting, editable) {
       setTimeout(() => row.classList.remove('saved'),1800);
       if (setting.name === 'chat_tools') {features.tools = Boolean(setting.value); syncToggles();}
       else if (setting.name === 'omni_chat') chatConfig.omni_chat = Boolean(setting.value);
-      else if (setting.name === 'model_max_context_tokens') {
+      else if (isCtxSetting && seq === ctxReqSeq) {
         const cw = response.context_window && typeof response.context_window === 'object'
           ? response.context_window
           : {max_context_tokens:Number(setting.value) || state.context.nativeMax || 0, context_override_active:Number(setting.value) > 0};
         applyContextWindowInfo(cw,true);
+        postWmBus({type:'context-window-sync',cw});
       }
     } catch (error) {
       // Report inside the row, with the friendly name in place of the code name.
@@ -10533,7 +10571,11 @@ function settingRow(p, setting, editable) {
   }
   input.onchange = () => {
     if (!bool && !input.reportValidity()) return;
-    const value = bool ? input.checked : numeric ? Number(input.value) : input.value.trim();
+    let value = bool ? input.checked : numeric ? Number(input.value) : input.value.trim();
+    if (isCtxSetting && typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      value = alignContextTokens(value);
+      input.value = String(value);
+    }
     p.notice('');
     if (meta.risk && (bool ? value === true : value === meta.riskValue)) confirmRisk(value);
     else apply('set',value);
@@ -10626,8 +10668,8 @@ async function loadSystemSettings(p) {
   }
   const visible = settings.filter(setting => setting.scope !== 'secret');
   const secrets = settings.filter(setting => setting.scope === 'secret' && setting.value === 'set').length;
-  hint.textContent = 'Changes apply as soon as you make them.' +
-    (secrets ? ' ' + secrets + ' secret value' + (secrets === 1 ? ' is' : 's are') + ' set on the server and never shown here.' : '');
+  hint.textContent = 'Changes apply immediately.' +
+    (secrets ? ' ' + secrets + ' secret value' + (secrets === 1 ? ' is' : 's are') + ' set on the server.' : '');
   filter.hidden = false;
   box.replaceChildren();
   const groups = new Map(SETTING_GROUPS.map(([id,title,blurb]) => [id,{title,blurb,rows:[]}]));
@@ -10749,41 +10791,56 @@ async function loadSettings(p) {
   const ctxBadge = p.get('ctxWindowModeBadge'), ctxMeta = p.get('ctxWindowMeta');
   const ctxPresetsBox = p.get('ctxWindowPresets');
   const ctxPresets = ctxPresetsBox ? [...ctxPresetsBox.querySelectorAll('[data-ctx-preset]')] : [];
+  let ctxSaving = false;
   const syncLiveBanner = () => {
     const liveMax = Math.max(0,Number(state.context.max) || 0);
     const nativeMax = Math.max(0,Number(state.context.nativeMax) || 0);
     const overrideOn = Boolean(state.context.overrideActive);
+    const locked = Boolean(state.busy);
     if (p.get('settingsLiveModel')) p.get('settingsLiveModel').textContent = activeModelName() || 'Default';
     if (p.get('settingsLiveCtx')) p.get('settingsLiveCtx').textContent = liveMax > 0 ? exactInt(liveMax) + ' tokens' : 'Auto';
     if (p.get('settingsLiveLib')) {
       p.get('settingsLiveLib').textContent = state.library.active_selection === 'none'
         ? 'None (0 tok)'
-        : state.library.active_file_count > 0
-          ? activeLibraryLabel() + ' (' + exactInt(state.library.estimated_tokens) + ' tok)'
-          : 'Empty';
+        : activeLibraryLabel() + ' (' + exactInt(state.library.estimated_tokens) + ' tok)';
     }
     if (p.get('omniTextCtxSummary')) {
-      p.get('omniTextCtxSummary').textContent = liveMax > 0
-        ? 'Text & Context (' + exactInt(liveMax) + ' tokens)'
-        : 'Text & Context';
+      p.get('omniTextCtxSummary').textContent = 'Text & Context';
+    }
+    if (ctxCard) {
+      ctxCard.classList.toggle('locked',locked);
+      ctxCard.title = locked ? CTX_BUSY_TIP : '';
     }
     if (ctxBadge) {
-      ctxBadge.textContent = overrideOn ? 'Custom' : 'Auto';
-      ctxBadge.classList.toggle('on',overrideOn);
+      ctxBadge.textContent = locked ? 'Locked' : (overrideOn ? 'Custom' : 'Auto');
+      ctxBadge.classList.toggle('on',overrideOn && !locked);
     }
-    if (ctxInput && p.doc.activeElement !== ctxInput) {
-      ctxInput.value = overrideOn && liveMax > 0 ? String(liveMax) : '';
-      ctxInput.placeholder = nativeMax > 0 ? ('Auto (' + exactInt(nativeMax) + ')') : '0 (Auto model native)';
+    if (ctxInput) {
+      ctxInput.disabled = locked || ctxSaving;
+      ctxInput.title = locked ? CTX_BUSY_TIP : '';
+      if (p.doc.activeElement !== ctxInput) {
+        ctxInput.value = overrideOn && liveMax > 0 ? String(liveMax) : '';
+        ctxInput.placeholder = nativeMax > 0 ? exactInt(nativeMax) : 'Auto';
+      }
+    }
+    if (ctxApply) {
+      ctxApply.disabled = locked || ctxSaving;
+      ctxApply.title = locked ? CTX_BUSY_TIP : '';
     }
     for (const btn of ctxPresets) {
       const presetVal = Number(btn.dataset.ctxPreset);
       const active = presetVal === 0 ? !overrideOn : (overrideOn && liveMax === presetVal);
       btn.setAttribute('aria-pressed',String(active));
+      btn.disabled = locked || ctxSaving;
+      btn.title = locked ? CTX_BUSY_TIP : '';
     }
     if (ctxMeta) {
       ctxMeta.classList.remove('err');
+      ctxMeta.classList.toggle('lock',locked);
       const nativeTxt = nativeMax > 0 ? (exactInt(nativeMax) + ' tokens') : (liveMax > 0 ? (exactInt(liveMax) + ' tokens') : 'Auto');
-      ctxMeta.textContent = 'Model native: ' + nativeTxt + ' · Auto-updates only if the model changes';
+      ctxMeta.textContent = locked
+        ? CTX_BUSY_TIP
+        : ('Native: ' + nativeTxt + ' · 64-tok page aligned · Auto-updates on model change');
     }
   };
   syncLiveBanner();
@@ -10793,30 +10850,41 @@ async function loadSettings(p) {
     if (window._syncContextWindowUI !== prevSyncCtxUI) window._syncContextWindowUI = prevSyncCtxUI || null;
   },{once:true});
   async function saveContextWindow(rawVal) {
-    const val = Math.round(Number(rawVal));
-    if (!Number.isFinite(val) || val < 0 || val > 10000000000) {
-      if (ctxMeta) {ctxMeta.textContent = 'Enter a whole number between 0 (Auto) and 10,000,000,000.'; ctxMeta.classList.add('err');}
+    if (state.busy) {
+      syncLiveBanner();
       return;
     }
-    if (ctxApply) ctxApply.disabled = true;
-    for (const btn of ctxPresets) btn.disabled = true;
+    const rawNum = Math.round(Number(rawVal));
+    if (!Number.isFinite(rawNum) || rawNum < 0 || rawNum > CTX_MAX_CAP) {
+      if (ctxMeta) {ctxMeta.textContent = 'Enter a whole number between 0 (Auto) and ' + exactInt(CTX_MAX_CAP) + '.'; ctxMeta.classList.add('err');}
+      return;
+    }
+    const val = rawNum > 0 ? alignContextTokens(rawNum) : 0;
+    if (ctxInput && val > 0 && val !== rawNum) ctxInput.value = String(val);
+    const seq = ++ctxReqSeq;
+    ctxSaving = true;
+    syncLiveBanner();
     try {
       const res = await p.api('/api/settings',{op:'set',name:'model_max_context_tokens',value:val});
-      const cw = res && res.context_window && typeof res.context_window === 'object'
-        ? res.context_window
-        : {max_context_tokens:val > 0 ? val : (state.context.nativeMax || state.context.max), native_max_context_tokens:state.context.nativeMax, context_override_active:val > 0};
-      applyContextWindowInfo(cw,true);
-      syncLiveBanner();
-      if (ctxCard) flashSaved(ctxCard.querySelector('.ctx-card-head'));
+      if (seq === ctxReqSeq) {
+        const cw = res && res.context_window && typeof res.context_window === 'object'
+          ? res.context_window
+          : {max_context_tokens:val > 0 ? val : (state.context.nativeMax || 0), native_max_context_tokens:state.context.nativeMax, context_override_active:val > 0};
+        applyContextWindowInfo(cw,true);
+        postWmBus({type:'context-window-sync',cw});
+        renderContextLibrary();
+        if (ctxCard) flashSaved(ctxCard.querySelector('.ctx-card-head'));
+      }
     } catch (error) {
       if (ctxMeta) {ctxMeta.textContent = error.message || 'Could not save context window.'; ctxMeta.classList.add('err');}
     } finally {
-      if (ctxApply) ctxApply.disabled = false;
-      for (const btn of ctxPresets) btn.disabled = false;
+      ctxSaving = false;
+      syncLiveBanner();
     }
   }
   for (const btn of ctxPresets) {
     btn.onclick = () => {
+      if (state.busy) {syncLiveBanner(); return;}
       const val = Number(btn.dataset.ctxPreset) || 0;
       if (ctxInput) ctxInput.value = val > 0 ? String(val) : '';
       saveContextWindow(val);
@@ -10824,6 +10892,7 @@ async function loadSettings(p) {
   }
   if (ctxApply && ctxInput) {
     ctxApply.onclick = () => {
+      if (state.busy) {syncLiveBanner(); return;}
       const raw = ctxInput.value.trim();
       saveContextWindow(raw === '' ? 0 : Number(raw));
     };
@@ -10831,8 +10900,9 @@ async function loadSettings(p) {
       if (event.key === 'Enter') {event.preventDefault(); ctxApply.click();}
     };
   }
+  const initStatusSeq = ctxReqSeq;
   p.api('/api/status').then(st => {
-    if (p.signal.aborted || !st) return;
+    if (p.signal.aborted || !st || initStatusSeq !== ctxReqSeq) return;
     applyContextWindowInfo(st,false);
     syncLiveBanner();
   }).catch(() => {});
@@ -11356,9 +11426,9 @@ function paletteItems() {
   if (state.busy) add('Stop generating','Action',stopStream,'','stop');
   add('Export this chat','Action',exportChat,'save download markdown file copy conversation','download');
   add(navOpen() ? 'Hide chat history' : 'Show chat history','Action',() => setNav(!navOpen()),'sidebar','sidebar');
-  if (features.thinking) add(wantsThinking() ? 'Turn thinking off' : 'Turn thinking on','Action',() => $('thinkBtn').click(),'reasoning','spark');
-  if (features.tools) add(wantsTools() ? 'Turn tools off' : 'Turn tools on','Action',() => $('toolsBtn').click(),'','tool');
-  if (features.web_search) add(wantsWeb() ? 'Turn web search off' : 'Turn web search on','Action',() => $('webBtn').click(),'internet browse','globe');
+  if (features.thinking) add(wantsThinking() ? 'Turn thinking off' : 'Turn thinking on','Action',() => $('thinkMenuBtn').click(),'reasoning','spark');
+  if (features.tools) add(wantsTools() ? 'Turn tools off' : 'Turn tools on','Action',() => $('toolsMenuBtn').click(),'','tool');
+  if (features.web_search) add(wantsWeb() ? 'Turn web search off' : 'Turn web search on','Action',() => $('webMenuBtn').click(),'internet browse','globe');
   for (const [name,spec] of Object.entries(panels)) add(name,'Panel',() => openPanel(state.identity ? name : 'Account'),'open ' + (spec.find || ''),spec.icon);
   for (const [id,label] of THEMES) add(label + ' theme','Theme',() => {prefs.theme = id; prefs.colors = ''; savePrefs(); applyTheme();},'appearance colour color ' + id,'theme');
   for (const [name,help,,,ic,localRun] of myCommands()) {
@@ -11402,9 +11472,8 @@ function openPalette() {
   if ($('modal').open) closePanel();
   setPopup('menu','menuBtn',false);
   setPopup('composeMenu','plusBtn',false);
-  setPopup('mobileModesMenu','mobileModesBtn',false);
   setPopup('commands',null,false);
-  toggleLibraryDropdown(false);
+  toggleConfigMenu(false);
   closeLibraryBooksPopup();
   if (narrow.matches && navOpen()) setNav(false);
   $('paletteInput').value = '';
@@ -11600,8 +11669,8 @@ function secureContext() {
 function micState(recording) {
   $('mic').classList.toggle('rec',recording);
   $('mic').setAttribute('aria-pressed',String(recording));
+  $('mic').setAttribute('aria-label',recording ? 'Stop recording' : 'Voice input');
   $('mic').title = recording ? 'Stop recording' : 'Voice input';
-  if ($('recStopBtn')) $('recStopBtn').hidden = !recording;
 }
 async function transcribeAudioBlob(blob, hitLimit) {
   $('mic').disabled = true;
@@ -11690,7 +11759,6 @@ async function boot() {
   renderContextLibrary();
   wirePopup('menu','menuBtn');
   wirePopup('composeMenu','plusBtn');
-  wirePopup('mobileModesMenu','mobileModesBtn');
   wireCommandsPopup();
   const MENU_GROUPS = [
     ['Workspace', ['Team studio'], false],
@@ -11739,23 +11807,16 @@ async function boot() {
     $('micFile').value = '';
     if (file) transcribeAudioBlob(file,false);
   };
-  $('mic').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleMic();};
-  if ($('recStopBtn')) $('recStopBtn').onclick = toggleMic;
+  $('mic').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleConfigMenu(false); toggleMic();};
   const toggleThink = () => {prefs.thinking = wantsThinking() ? 'false' : ''; savePrefs(); syncToggles();};
   const toggleTools = () => {prefs.tools = wantsTools() ? 'false' : ''; savePrefs(); syncToggles();};
   const toggleWeb = () => {prefs.webSearch = wantsWeb() ? 'false' : ''; savePrefs(); syncToggles();};
-  $('thinkBtn').onclick = toggleThink;
-  $('toolsBtn').onclick = toggleTools;
-  $('webBtn').onclick = toggleWeb;
   if ($('thinkMenuBtn')) $('thinkMenuBtn').onclick = toggleThink;
   if ($('toolsMenuBtn')) $('toolsMenuBtn').onclick = toggleTools;
   if ($('webMenuBtn')) $('webMenuBtn').onclick = toggleWeb;
-  if ($('thinkMobBtn')) $('thinkMobBtn').onclick = toggleThink;
-  if ($('toolsMobBtn')) $('toolsMobBtn').onclick = toggleTools;
-  if ($('webMobBtn')) $('webMobBtn').onclick = toggleWeb;
   if ($('researchQuickBtn')) $('researchQuickBtn').onclick = () => {prefs.research = prefs.research === 'true' ? '' : 'true'; savePrefs(); syncToggles();};
-  if ($('newWinQuickBtn')) $('newWinQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); openChatWindow('','');};
-  if ($('projectQuickBtn')) $('projectQuickBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); promptJoinProject();};
+  if ($('newWinQuickBtn')) $('newWinQuickBtn').onclick = () => {toggleConfigMenu(false); openChatWindow('','');};
+  if ($('projectQuickBtn')) $('projectQuickBtn').onclick = () => {toggleConfigMenu(false); promptJoinProject();};
   if ($('projectSelect')) $('projectSelect').onchange = () => selectProjectById($('projectSelect').value,false);
   if ($('projectNewBtn')) $('projectNewBtn').onclick = () => {
     const created = promptNewProjectFolder(state.chat || '');
@@ -11764,12 +11825,12 @@ async function boot() {
   if ($('projectShareBtn')) $('projectShareBtn').onclick = () => shareToProject('');
   if ($('projectLeaveBtn')) $('projectLeaveBtn').onclick = () => selectProjectById('',false);
   if ($('projectAutoSync')) $('projectAutoSync').onchange = () => {state.project.autoSync = $('projectAutoSync').checked;};
-  if ($('libBtn')) $('libBtn').onclick = () => toggleLibraryDropdown();
+  if ($('configMenuBtn')) $('configMenuBtn').onclick = () => toggleConfigMenu();
   if ($('libMenuBtn')) $('libMenuBtn').onclick = () => {setPopup('composeMenu','plusBtn',false); toggleContextLibrary(true);};
   if ($('libCloseBtn')) $('libCloseBtn').onclick = () => toggleContextLibrary(false);
   if ($('libNewSectionBtn')) $('libNewSectionBtn').onclick = () => createLibrarySection();
   if ($('libDdNewSecBtn')) $('libDdNewSecBtn').onclick = () => createLibrarySection();
-  if ($('libDdManageBtn')) $('libDdManageBtn').onclick = () => {toggleLibraryDropdown(false); toggleContextLibrary(true);};
+  if ($('libDdManageBtn')) $('libDdManageBtn').onclick = () => {toggleConfigMenu(false); toggleContextLibrary(true);};
   if ($('libDdUploadBtn')) $('libDdUploadBtn').onclick = () => {
     state.library.uploadTargetSectionId = defaultLibraryUploadSectionId();
     $('libFilesInput').click();
@@ -11820,7 +11881,7 @@ async function boot() {
     };
     $('libFolderInput').addEventListener('cancel',() => {state.library.uploadTargetSectionId = '';});
   }
-  const libPanel = $('contextLibraryPanel'), libDrop = $('libDropzone'), libPop = $('libBooksPopup'), libDd = $('libDropdown');
+  const libPanel = $('contextLibraryPanel'), libDrop = $('libDropzone'), libPop = $('libBooksPopup'), cfgMenu = $('configMenu');
   if (libDrop) {
     libDrop.onclick = () => {state.library.uploadTargetSectionId = ''; $('libFilesInput').click();};
     libDrop.onkeydown = event => {if (event.key === 'Enter' || event.key === ' ') {event.preventDefault(); state.library.uploadTargetSectionId = ''; $('libFilesInput').click();}};
@@ -11877,16 +11938,16 @@ async function boot() {
   }
   document.addEventListener('pointerdown',event => {
     const t = event.target;
-    const inDd = libDd && !libDd.hidden && libDd.contains(t);
+    const inCfg = cfgMenu && !cfgMenu.hidden && cfgMenu.contains(t);
     const inPop = libPop && !libPop.hidden && libPop.contains(t);
-    const inBtn = $('libBtn') && $('libBtn').contains(t);
-    if (libDd && !libDd.hidden && !inDd && !inPop && !inBtn) toggleLibraryDropdown(false);
-    else if (libPop && !libPop.hidden && !inPop && !inDd && !(libPanel && libPanel.contains(t))) closeLibraryBooksPopup();
+    const inBtn = $('configMenuBtn') && $('configMenuBtn').contains(t);
+    if (cfgMenu && !cfgMenu.hidden && !inCfg && !inPop && !inBtn) toggleConfigMenu(false);
+    else if (libPop && !libPop.hidden && !inPop && !inCfg && !(libPanel && libPanel.contains(t))) closeLibraryBooksPopup();
   });
   document.addEventListener('keydown',event => {
     if (event.key !== 'Escape') return;
     if (libPop && !libPop.hidden) {event.preventDefault(); closeLibraryBooksPopup(); return;}
-    if (libDd && !libDd.hidden) {event.preventDefault(); toggleLibraryDropdown(false); $('libBtn')?.focus();}
+    if (cfgMenu && !cfgMenu.hidden) {event.preventDefault(); toggleConfigMenu(false); $('configMenuBtn')?.focus();}
   });
   $('jump').onclick = () => {follow(true); $('input').focus();};
   $('log').onscroll = () => {
@@ -11918,6 +11979,7 @@ async function boot() {
   const compactCtxMq = window.matchMedia('(max-width:760px)');
   compactCtxMq.addEventListener('change',() => setContext(state.context.used,state.context.max,state.context.estimate));
   const openContextEditor = () => {
+    if (state.busy) {feedback(CTX_BUSY_TIP); return;}
     state.focusContextWindow = true;
     openPanel(state.identity ? 'Settings' : 'Account','chat');
   };
@@ -11970,7 +12032,7 @@ async function boot() {
   // other Escape handler has closed a menu, so one press does one thing.
   document.addEventListener('keydown',event => {
     if (event.key !== 'Escape' || event.isComposing || event.repeat) return;
-    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || ($('mobileModesMenu') && !$('mobileModesMenu').hidden) || ($('libDropdown') && !$('libDropdown').hidden) || ($('libBooksPopup') && !$('libBooksPopup').hidden) || (narrow.matches && navOpen())) return;
+    if ($('modal').open || $('palette').open || !$('commands').hidden || !$('menu').hidden || !$('composeMenu').hidden || ($('configMenu') && !$('configMenu').hidden) || ($('libBooksPopup') && !$('libBooksPopup').hidden) || (narrow.matches && navOpen())) return;
     if (wm.activeId && wm.activeId !== 'main' && wm.windows.has(wm.activeId)) {
       const activeWin = wm.windows.get(wm.activeId);
       if (activeWin && !activeWin.minimized && activeWin.nativeEl) {event.preventDefault(); closeDesktopWindow(wm.activeId); return;}

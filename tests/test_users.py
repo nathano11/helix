@@ -143,15 +143,21 @@ class AccountTests(UsersCase):
     def test_create_list_get_public_view(self):
         alice = self.operator()
         bob = self.member()
+        carol = users.create_user("carol", OTHER_PASSWORD, state_dir=self.state)
         self.assertEqual(alice["role"], "operator")
         self.assertEqual(bob["role"], "member")
+        self.assertEqual(carol["role"], "operator")
         listed = users.list_users(self.state)
-        self.assertEqual([row["name"] for row in listed], ["alice", "bob"])
+        self.assertEqual([row["name"] for row in listed], ["alice", "carol", "bob"])
         fetched = users.get_user("bob", state_dir=self.state)
         self.assertEqual(set(fetched), {"name", "role", "created_at", "last_login"})
         self.assertNotIn("password", json.dumps(listed))
         self.assertIsNone(users.get_user("nobody", state_dir=self.state))
         self.assertIsNone(users.get_user("BOB", state_dir=self.state))
+        # Email sign-in created accounts also default to full-access operator
+        em = users.sign_in_with_email("dave@example.com", state_dir=self.state, allow_new=True)
+        self.assertTrue(em["ok"])
+        self.assertEqual(em["role"], "operator")
 
     def test_duplicate_name_and_name_validation(self):
         self.operator()

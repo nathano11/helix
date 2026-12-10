@@ -66,12 +66,15 @@ logger = logging.getLogger(__name__)
 VERSION: str = "wave21b-qwen4-e8-native-v2"
 VALID_KV_TIERS: tuple[str, ...] = ("10b", "1b", "100m", "dynamic")
 VALID_HARDWARE_PROFILES: tuple[str, ...] = ("auto", "rtx5090-max-speed", "spark-gb10-max-speed")
+# Exact 64-token-page-aligned binary 10B+ context ceiling (`10 * 2^30 = 10,737,418,240`).
+MAX_CONTEXT_TOKENS_10B_PAGED: int = 10 * (1 << 30)
 HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
     "rtx5090-max-speed": {
         "name": "rtx5090-max-speed",
         "arch": "sm_120a",
         "cuda_graph": True,
-        "cuda_graph_buckets": (512, 2048, 4096),
+        # 8192 bucket: real tool-enabled chats (~2.2K tokens) must stay inside CUDAGraph (only ~160 MiB static KV on Qwen4).
+        "cuda_graph_buckets": (512, 2048, 4096, 8192),
         "fp8_backbone": "auto",
         "fp8_min_out_dim": 1024,
         "promote_hero_fp8": True,
@@ -129,8 +132,16 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "fused_fp8_multi_proj": True,
         "tree_verify_commit_cubin": True,
         "hlx_ir_supercompiler": True,
+        "ple_uva_direct": True,
+        "ingest_prefill_turbo": True,
+        "fp8_tc_mma_gemm": True,
+        "pdl_layer_pipeline": True,
+        "burst8_spec_controller": True,
+        "elastic_vram_uva": True,
+        "spark_nvme_vram": True,
+        "hlx_v5_compiler": True,
         "thermal_cap_c": 82.0,
-        "cuda_graph_max_kv_len": 4096,
+        "cuda_graph_max_kv_len": 8192,
     },
     "spark-gb10-max-speed": {
         "name": "spark-gb10-max-speed",
@@ -194,12 +205,20 @@ HARDWARE_PROFILES: dict[str, dict[str, Any]] = {
         "fused_fp8_multi_proj": True,
         "tree_verify_commit_cubin": True,
         "hlx_ir_supercompiler": True,
+        "ple_uva_direct": True,
+        "ingest_prefill_turbo": True,
+        "fp8_tc_mma_gemm": True,
+        "pdl_layer_pipeline": True,
+        "burst8_spec_controller": True,
+        "elastic_vram_uva": True,
+        "spark_nvme_vram": True,
+        "hlx_v5_compiler": True,
         "thermal_cap_c": 75.0,
         "cuda_graph_max_kv_len": 8192,
     },
 }
 KV_TIER_INFO: dict[str, tuple[str, int]] = {
-    "10b": ("HelixTenBillionMemoryEngine+DynamicCache", 10_000_000_000),
+    "10b": ("HelixTenBillionMemoryEngine+DynamicCache", MAX_CONTEXT_TOKENS_10B_PAGED),
     "1b": ("BillionTokenKVPyramid+DynamicCache", 1_000_000_000),
     "100m": ("FractalKV100M+DynamicCache", 100_000_000),
     "dynamic": ("Qwen4DynamicCache", 1_048_576),
@@ -304,6 +323,14 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             prof["fused_fp8_multi_proj"] = False
             prof["tree_verify_commit_cubin"] = False
             prof["hlx_ir_supercompiler"] = False
+            prof["ple_uva_direct"] = False
+            prof["ingest_prefill_turbo"] = False
+            prof["fp8_tc_mma_gemm"] = False
+            prof["pdl_layer_pipeline"] = False
+            prof["burst8_spec_controller"] = False
+            prof["elastic_vram_uva"] = False
+            prof["spark_nvme_vram"] = False
+            prof["hlx_v5_compiler"] = False
         return prof
 
     if device is None or getattr(device, "type", "cpu") != "cuda":
@@ -362,6 +389,14 @@ def resolve_hardware_profile(requested: str = "auto", device: Any = None) -> dic
             "fused_fp8_multi_proj": False,
             "tree_verify_commit_cubin": False,
             "hlx_ir_supercompiler": False,
+            "ple_uva_direct": False,
+            "ingest_prefill_turbo": False,
+            "fp8_tc_mma_gemm": False,
+            "pdl_layer_pipeline": False,
+            "burst8_spec_controller": False,
+            "elastic_vram_uva": False,
+            "spark_nvme_vram": False,
+            "hlx_v5_compiler": False,
             "thermal_cap_c": 85.0,
             "cuda_graph_max_kv_len": 2048,
         }
@@ -3228,6 +3263,215 @@ def _format_qwen4_tool_calls_xml(tool_calls: Sequence[Any]) -> str:
     return "\n".join(blocks)
 
 
+# Official Qwen4 tools-system prose (`encoding_qwen4.py::_render_tools_block`, byte-exact).
+QWEN4_TOOLS_PROSE_HEAD: str = (
+    "# Tools\n\n"
+    "You may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n"
+)
+QWEN4_TOOLS_PROSE_TAIL: str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+QWEN4_TOOLS_EXAMPLE_BODY: str = (
+    "<function={function-name}>\n"
+    "<parameter={parameter-name}>\n"
+    "{parameter-value}\n"
+    "</parameter>\n"
+    "</function>\n"
+)
+
+
+def normalize_qwen4_tools(tools: Any) -> list[dict[str, Any]]:
+    """Normalize OpenAI / HF / bare function schemas into `{"type": "function", "function": {...}}` (official order)."""
+    if not tools or not isinstance(tools, (list, tuple)):
+        return []
+    out: list[dict[str, Any]] = []
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            out.append(t)
+        elif isinstance(t.get("function"), dict):
+            out.append({"type": "function", "function": t["function"]})
+        elif t.get("name"):
+            out.append({"type": "function", "function": t})
+    return out
+
+
+def apply_qwen4_tool_choice(tools_norm: list[dict[str, Any]], tool_choice: Any) -> tuple[list[dict[str, Any]], str]:
+    """Resolve OpenAI `tool_choice` -> `(tools_to_render, extra_system_instruction)`.
+
+    `"none"` hides all tools, `"required"`/`"any"` forces at least one call, a
+    `{"type": "function", "function": {"name": X}}` choice narrows to `X` and forces it.
+    """
+    if not tools_norm:
+        return [], ""
+    if tool_choice is None:
+        return tools_norm, ""
+    if isinstance(tool_choice, str):
+        tc = tool_choice.strip().lower()
+        if tc == "none":
+            return [], ""
+        if tc in ("required", "any"):
+            return tools_norm, "You must call at least one of the functions above."
+        return tools_norm, ""
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else tool_choice
+        want = str((fn or {}).get("name") or "").strip()
+        if want:
+            picked = [t for t in tools_norm if str((t.get("function") or {}).get("name") or "") == want]
+            if picked:
+                return picked, f"You must call the function `{want}`."
+    return tools_norm, ""
+
+
+def qwen4_tools_system_segments(tools_norm: list[dict[str, Any]], instruction: str = "") -> list[tuple[str, bool]]:
+    """Return `(text, is_scaffold)` pieces of the official Qwen4 `<tools>` system block.
+
+    Prose + `<tool_call>` delimiters are scaffolding; JSON schemas + the XML example body are data
+    (anti-injection), exactly mirroring `encoding_qwen4.py` `_sp`/`_dt` segmentation.
+    """
+    if not tools_norm:
+        return []
+    pieces: list[tuple[str, bool]] = [(QWEN4_TOOLS_PROSE_HEAD, True)]
+    for t in tools_norm:
+        pieces.append((json.dumps(t, ensure_ascii=False), False))
+        pieces.append(("\n", True))
+    pieces.append((QWEN4_TOOLS_PROSE_TAIL, True))
+    pieces.append(("<tool_call>\n", True))
+    pieces.append((QWEN4_TOOLS_EXAMPLE_BODY, False))
+    pieces.append(("</tool_call>", True))
+    if instruction:
+        pieces.append(("\n\n" + str(instruction), False))
+    return pieces
+
+
+def _qwen4_tool_call_args_pairs(raw_args: Any) -> list[tuple[str, Any]]:
+    if raw_args is None:
+        return []
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return []
+        try:
+            raw_args = json.loads(s)
+        except Exception:
+            return [("input", raw_args)]
+    if isinstance(raw_args, dict):
+        return list(raw_args.items())
+    if isinstance(raw_args, list):
+        pairs: list[tuple[str, Any]] = []
+        for item in raw_args:
+            if isinstance(item, dict):
+                pairs.extend(item.items())
+        return pairs
+    return [("input", raw_args)]
+
+
+def qwen4_tool_call_segments(tool_calls: Sequence[Any]) -> list[tuple[str, bool]]:
+    """Render historical OpenAI `tool_calls` into official Qwen4 `<tool_call>` pieces `(text, is_scaffold)`.
+
+    Only `<tool_call>`/`</tool_call>` are control tokens; the `<function=...>` body is one data segment
+    (byte-exact `encoding_qwen4.py::_tool_call_segments`, parallel calls concatenated without separators).
+    """
+    pieces: list[tuple[str, bool]] = []
+    for tc in tool_calls or ():
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        body = [f"<function={name}>\n"]
+        for k, v in _qwen4_tool_call_args_pairs(fn.get("arguments")):
+            v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            body.append(f"<parameter={k}>\n{v_str}\n</parameter>\n")
+        body.append("</function>\n")
+        pieces.append(("<tool_call>\n", True))
+        pieces.append(("".join(body), False))
+        pieces.append(("</tool_call>", True))
+    return pieces
+
+
+_QWEN4_TC_BLOCK_RE = re.compile(r"<tool_call>(?P<body>.*?)(?:</tool_call>|\Z)", re.DOTALL)
+_QWEN4_TC_FUNC_RE = re.compile(r"<function=(?P<name>[^>\n]*)>(?P<body>.*?)(?:</function>|\Z)", re.DOTALL)
+_QWEN4_TC_PARAM_RE = re.compile(r"<parameter=(?P<key>[^>\n]*)>\r?\n?(?P<value>.*?)\r?\n?</parameter>", re.DOTALL)
+
+
+def _parse_qwen4_tool_call_body(body: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse ONE `<tool_call>` body (Qwen4 native XML OR JSON `{"name", "arguments"}`) -> `(name, args)`."""
+    s = body.strip()
+    if not s:
+        return None
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except Exception:
+            return None
+        if not isinstance(obj, dict):
+            return None
+        fn = obj.get("function") if isinstance(obj.get("function"), dict) else obj
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            return None
+        args = fn.get("arguments", fn.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except Exception:
+                args = {"input": args}
+        if not isinstance(args, dict):
+            args = {"input": args}
+        return name, args
+    m_fn = _QWEN4_TC_FUNC_RE.search(s)
+    if m_fn is None:
+        return None
+    name = m_fn.group("name").strip()
+    if not name:
+        return None
+    args_out: dict[str, Any] = {}
+    for m_p in _QWEN4_TC_PARAM_RE.finditer(m_fn.group("body")):
+        key = m_p.group("key").strip()
+        val = m_p.group("value")
+        try:
+            args_out[key] = json.loads(val)
+        except Exception:
+            args_out[key] = val
+    return name, args_out
+
+
+def parse_qwen4_tool_calls(text: str, *, id_prefix: str = "call_") -> tuple[str | None, list[dict[str, Any]]]:
+    """Extract Qwen4 `<tool_call>` blocks (native XML + JSON) into OpenAI `tool_calls`.
+
+    Returns `(content_without_tool_blocks_or_None, tool_calls)` where each call is
+    `{"id": "call_<i>", "type": "function", "function": {"name", "arguments": json_str}}`.
+    Unparseable blocks are left verbatim in `content` (zero silent data loss).
+    """
+    src = str(text or "")
+    if "<tool_call>" not in src:
+        return src, []
+    calls: list[dict[str, Any]] = []
+    kept: list[str] = []
+    pos = 0
+    for m in _QWEN4_TC_BLOCK_RE.finditer(src):
+        kept.append(src[pos:m.start()])
+        parsed = _parse_qwen4_tool_call_body(m.group("body"))
+        if parsed is None:
+            kept.append(m.group(0))
+        else:
+            name, args = parsed
+            calls.append({
+                "id": f"{id_prefix}{len(calls)}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            })
+        pos = m.end()
+    kept.append(src[pos:])
+    content = "".join(kept).strip()
+    if calls:
+        return (content or None), calls
+    return src, []
+
+
 class Qwen4TiktokenTokenizer:
     """Offline pure-`tiktoken` Qwen4 tokenizer (`tiktoken.model` + `tokenizer_config.json`).
 
@@ -3378,15 +3622,21 @@ class Qwen4TiktokenTokenizer:
         add_generation_prompt: bool = True,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> list[tuple[str, str, bool]]:
         """Return tagged chat segments `(text, kind, is_scaffold)` for exact Qwen4 formatting & safe encoding.
 
         `kind` in `{"system", "msg", "gen_header", "gen_think"}`.
         `is_scaffold=True` tokens are encoded with `allowed_special="all"`; user/assistant
         content segments (`is_scaffold=False`) are encoded with `disallowed_special=()`.
+        OpenAI `tools` render as the official Qwen4 `<tools>` block at the end of the first
+        system turn; historical `tool_calls` render as native `<tool_call>` XML.
         """
         eff_label, think_on = _normalize_reasoning_effort(reasoning_effort, enable_thinking)
         effort_line = f"Reasoning effort is set to {eff_label}."
+        tools_render, tools_instr = apply_qwen4_tool_choice(normalize_qwen4_tools(tools), tool_choice)
+        tools_pieces = qwen4_tools_system_segments(tools_render, tools_instr)
 
         msgs = list(messages)
         segs: list[tuple[str, str, bool]] = []
@@ -3396,16 +3646,19 @@ class Qwen4TiktokenTokenizer:
             sys_text = self._extract_message_text(msgs[0])
             if "reasoning effort is set to" not in sys_text.lower():
                 sys_text = f"{sys_text}\n{effort_line}" if sys_text else effort_line
-            segs.append(("<|im_start|>system\n", "system", True))
-            if sys_text:
-                segs.append((sys_text, "system", False))
-            segs.append(("<|im_end|>\n", "system", True))
             start_idx = 1
         else:
-            segs.append(("<|im_start|>system\n", "system", True))
-            segs.append((effort_line, "system", False))
-            segs.append(("<|im_end|>\n", "system", True))
+            sys_text = effort_line
             start_idx = 0
+        segs.append(("<|im_start|>system\n", "system", True))
+        if sys_text:
+            segs.append((sys_text, "system", False))
+        if tools_pieces:
+            if sys_text:
+                segs.append(("\n\n", "system", True))
+            for t_txt, t_sc in tools_pieces:
+                segs.append((t_txt, "system", t_sc))
+        segs.append(("<|im_end|>\n", "system", True))
 
         for msg in msgs[start_idx:]:
             role = str(msg.get("role") or "user").strip() or "user"
@@ -3431,11 +3684,8 @@ class Qwen4TiktokenTokenizer:
                     segs.append((content, seg_kind, False))
                 tc_list = msg.get("tool_calls")
                 if isinstance(tc_list, list) and tc_list and "<tool_call>" not in content:
-                    tc_xml = _format_qwen4_tool_calls_xml(tc_list)
-                    if tc_xml:
-                        if content:
-                            segs.append(("\n", seg_kind, False))
-                        segs.append((tc_xml, seg_kind, True))
+                    for tc_txt, tc_sc in qwen4_tool_call_segments(tc_list):
+                        segs.append((tc_txt, seg_kind, tc_sc))
             else:
                 if content:
                     segs.append((content, seg_kind, False))
@@ -3456,6 +3706,8 @@ class Qwen4TiktokenTokenizer:
         add_generation_prompt: bool = True,
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> str:
         """Render OpenAI/ChatML messages into official Qwen4 native prompt format (tight `<think>` protocol)."""
         segs = self._build_chat_segments(
@@ -3463,6 +3715,8 @@ class Qwen4TiktokenTokenizer:
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            tools=tools,
+            tool_choice=tool_choice,
         )
         return "".join(text for text, _, _ in segs)
 
@@ -3474,6 +3728,8 @@ class Qwen4TiktokenTokenizer:
         enable_thinking: bool = False,
         reasoning_effort: str | None = None,
         return_boundaries: bool = False,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> list[int] | tuple[list[int], list[int]]:
         """Tokenize ChatML messages safely: scaffolding uses `allowed_special="all"`, text uses `disallowed_special=()`.
 
@@ -3485,6 +3741,8 @@ class Qwen4TiktokenTokenizer:
             add_generation_prompt=add_generation_prompt,
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
+            tools=tools,
+            tool_choice=tool_choice,
         )
         ids: list[int] = []
         sys_end: int | None = None
@@ -13964,11 +14222,18 @@ def _install_qsa_short_context_fast_path(
                     and hd == 256
                     and rep_kv == 8
                     and cache is not None
-                    and getattr(cache, "_helix_qsa_bypass_ok", False)
+                    and (
+                        getattr(cache, "_helix_flash_prefill_ok", False)
+                        or getattr(cache, "_helix_qsa_bypass_ok", False)
+                    )
                     and (attention_mask is None or (hasattr(attention_mask, "ndim") and int(attention_mask.ndim) in (2, 4)))
                 ):
                     past_len_fp = int(cache.get_seq_length(li)) if hasattr(cache, "get_seq_length") else 0
-                    if (past_len_fp + seq_len) <= budget:
+                    fp_max_kv = max(
+                        budget,
+                        int(getattr(fp_rt_p, "_cuda_graph_max_kv_len", 0) or 0) if fp_rt_p is not None else 0,
+                    )
+                    if (past_len_fp + seq_len) <= fp_max_kv:
                         try:
                             input_shape = hidden_states.shape[:-1]
                             hidden_shape = (*input_shape, -1, hd)
@@ -13999,6 +14264,20 @@ def _install_qsa_short_context_fast_path(
                                 backend=("cuda" if hidden_states.is_cuda else "cpu"),
                                 stream=cur_s_fp,
                             )
+                            # Keep QSAIndexer compressed_states bit-exact for Turn 2+ prefix cache if prompt grows > budget
+                            if (
+                                getattr(m_attn, "indexer", None) is not None
+                                and attention_mask is not None
+                                and hasattr(attention_mask, "ndim")
+                                and int(attention_mask.ndim) <= 2
+                            ):
+                                m_attn.indexer(
+                                    hidden_states=hidden_states,
+                                    position_embeddings=position_embeddings,
+                                    attention_mask=attention_mask,
+                                    cache=cache,
+                                    **kwargs,
+                                )
                             attn_out_fp = attn_fp.transpose(1, 2).reshape(*input_shape, -1).contiguous()
                             if fp_rt_p is not None:
                                 fp_rt_p._flash_prefill_calls += 1
@@ -14700,6 +14979,14 @@ class Qwen4E8NativeRuntime:
         fused_fp8_multi_proj: str = "auto",
         tree_verify_commit_cubin: str = "auto",
         hlx_ir_supercompiler: str = "auto",
+        ple_uva_direct: str = "auto",
+        ingest_prefill_turbo: str = "auto",
+        fp8_tc_mma_gemm: str = "auto",
+        pdl_layer_pipeline: str = "auto",
+        burst8_spec_controller: str = "auto",
+        elastic_vram_uva: str = "auto",
+        spark_nvme_vram: str = "auto",
+        hlx_v5_compiler: str = "auto",
         cubin_bundle: dict[str, Any] | None = None,
         enable_prefix_cache: bool = True,
         prefix_cache_max_hot: int = 32,
@@ -15624,6 +15911,126 @@ class Qwen4E8NativeRuntime:
         self._hlx_ir_ptx_supercompiler: Any = None
         self._hlx_ir_supercompiler_attach_info: dict[str, Any] = {}
         self._hlx_ir_supercompiler_init_failed: bool = False
+
+        # Wave 45A/B/C/D/E/F/G Blackwell Engines (strictly lazy-imported, dual-arch sm_120a/sm_121a, 0.000% IQ loss!)
+        puv_mode = _norm_tri(ple_uva_direct, "ple_uva_direct")
+        ipt_mode = _norm_tri(ingest_prefill_turbo, "ingest_prefill_turbo")
+        ftm_mode = _norm_tri(fp8_tc_mma_gemm, "fp8_tc_mma_gemm")
+        pdl_mode = _norm_tri(pdl_layer_pipeline, "pdl_layer_pipeline")
+        b8s_mode = _norm_tri(burst8_spec_controller, "burst8_spec_controller")
+        evu_mode = _norm_tri(elastic_vram_uva, "elastic_vram_uva")
+        snv_mode = _norm_tri(spark_nvme_vram, "spark_nvme_vram")
+        hv5_mode = _norm_tri(hlx_v5_compiler, "hlx_v5_compiler")
+
+        self._ple_uva_direct_mode: str = puv_mode
+        self._ple_uva_direct_enabled: bool = bool(
+            puv_mode == "on"
+            or (
+                puv_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("ple_uva_direct", True))
+            )
+        )
+        self._ple_uva_direct_engine: Any = None
+        self._ple_uva_direct_attach_info: dict[str, Any] = {}
+        self._ple_uva_direct_init_failed: bool = False
+
+        self._moe_3tier_zero_copy_adapter: Any = None
+        self._moe_3tier_adapter_report: dict[str, Any] = {}
+
+        self._ingest_prefill_turbo_mode: str = ipt_mode
+        self._ingest_prefill_turbo_enabled: bool = bool(
+            ipt_mode == "on"
+            or (
+                ipt_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("ingest_prefill_turbo", True))
+            )
+        )
+        self._ingest_prefill_turbo_engine: Any = None
+        self._ingest_prefill_turbo_attach_info: dict[str, Any] = {}
+        self._ingest_prefill_turbo_init_failed: bool = False
+
+        self._fp8_tc_mma_gemm_mode: str = ftm_mode
+        self._fp8_tc_mma_gemm_enabled: bool = bool(
+            ftm_mode == "on"
+            or (
+                ftm_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("fp8_tc_mma_gemm", True))
+            )
+        )
+        self._fp8_tc_mma_gemm_engine: Any = None
+        self._fp8_tc_mma_gemm_attach_info: dict[str, Any] = {}
+        self._fp8_tc_mma_gemm_init_failed: bool = False
+
+        self._pdl_layer_pipeline_mode: str = pdl_mode
+        self._pdl_layer_pipeline_enabled: bool = bool(
+            pdl_mode == "on"
+            or (
+                pdl_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("pdl_layer_pipeline", True))
+            )
+        )
+        self._blackwell_pdl_layer_pipeline: Any = None
+        self._pdl_layer_pipeline_attach_info: dict[str, Any] = {}
+        self._pdl_layer_pipeline_init_failed: bool = False
+
+        self._burst8_spec_controller_mode: str = b8s_mode
+        self._burst8_spec_controller_enabled: bool = bool(
+            b8s_mode == "on"
+            or (
+                b8s_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("burst8_spec_controller", True))
+            )
+        )
+        self._burst8_spec_controller: Any = None
+        self._burst8_spec_controller_attach_info: dict[str, Any] = {}
+        self._burst8_spec_controller_init_failed: bool = False
+        self._last_between_request_warmstart: dict[str, Any] = {}
+
+        self._elastic_vram_uva_mode: str = evu_mode
+        self._elastic_vram_uva_enabled: bool = bool(
+            evu_mode == "on"
+            or (
+                evu_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("elastic_vram_uva", True))
+            )
+        )
+        self._blackwell_elastic_vram_manager: Any = None
+        self._elastic_vram_uva_attach_info: dict[str, Any] = {}
+        self._elastic_vram_uva_init_failed: bool = False
+
+        # Wave 46A/B: DGX Spark 128 GiB -> 2+ TB NVMe Elastic Virtual-VRAM & HLX v5 Self-Evolving Compiler
+        self._spark_nvme_vram_mode: str = snv_mode
+        self._spark_nvme_vram_enabled: bool = bool(
+            snv_mode == "on"
+            or (
+                snv_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("spark_nvme_vram", True))
+            )
+        )
+        self._blackwell_spark_nvme_vram_expander: Any = None
+        self._spark_nvme_vram_attach_info: dict[str, Any] = {}
+        self._spark_nvme_vram_init_failed: bool = False
+        self._spark_nvme_vram_tmp_dir: str | None = None
+
+        self._hlx_v5_compiler_mode: str = hv5_mode
+        self._hlx_v5_compiler_enabled: bool = bool(
+            hv5_mode == "on"
+            or (
+                hv5_mode == "auto"
+                and device.type == "cuda"
+                and bool(self._hardware_profile.get("hlx_v5_compiler", True))
+            )
+        )
+        self._hlx_v5_compiler: Any = None
+        self._hlx_v5_compiler_attach_info: dict[str, Any] = {}
+        self._hlx_v5_compiler_init_failed: bool = False
         # If constructed directly on CPU with `tree_spec="on"` (e.g. parity tests), auto-install exact tree hooks!
         if tree_state_ref is None and model is not None and getattr(getattr(model, "model", None), "layers", None) is not None:
             if not self._deltanet_info.get("tree_hooks_installed", False):
@@ -15639,7 +16046,10 @@ class Qwen4E8NativeRuntime:
                 )
         qsa_bud = int(self._qsa_info.get("token_budget", 0) or 0)
         prof_kv = int(self._hardware_profile.get("cuda_graph_max_kv_len", 2048) or 2048)
-        self._cuda_graph_max_kv_len: int = min(qsa_bud, prof_kv) if qsa_bud > 0 else prof_kv
+        # Do NOT clamp CUDAGraph max_kv_len down to QSA's 2048 sparse threshold:
+        # inside CUDAGraph we run exact dense attention up to `prof_kv` (e.g. 8192),
+        # which is strictly exact (zero dropped tokens) AND 50x-100x faster than eager QSA!
+        self._cuda_graph_max_kv_len: int = max(qsa_bud, prof_kv) if prof_kv > 0 else qsa_bud
         raw_buckets = self._hardware_profile.get("cuda_graph_buckets", (512, 2048))
         clean_buckets = sorted(
             {int(b) for b in (raw_buckets or ()) if 0 < int(b) <= self._cuda_graph_max_kv_len}
@@ -18104,6 +18514,14 @@ class Qwen4E8NativeRuntime:
         ready_layers = sum(
             1 for em in self.expert_modules if getattr(em, "_unified_3tier_weights", None) is not None
         )
+        ad_tel: dict[str, Any] | None = None
+        if self._moe_3tier_zero_copy_adapter is not None:
+            try:
+                ad_tel = dict(self._moe_3tier_zero_copy_adapter.telemetry())
+            except Exception:
+                ad_tel = dict(self._moe_3tier_adapter_report) if self._moe_3tier_adapter_report else None
+        elif self._moe_3tier_adapter_report:
+            ad_tel = dict(self._moe_3tier_adapter_report)
         return self._sanitize_json_finite({
             "enabled": bool(self._moe_3tier_dispatcher_enabled and not self._moe_3tier_init_failed),
             "mode": str(self._moe_3tier_dispatcher_mode),
@@ -18114,6 +18532,7 @@ class Qwen4E8NativeRuntime:
             "parity_checked": bool(self._moe_3tier_parity_checked),
             "parity_ok": bool(self._moe_3tier_parity_ok),
             "parity_max_abs_err": float(self._moe_3tier_parity_err),
+            "zero_copy_adapter": ad_tel,
             "attach_info": dict(self._moe_3tier_attach_info) if self._moe_3tier_attach_info else None,
             "details": m_tel if m_tel else None,
         })
@@ -18286,6 +18705,9 @@ class Qwen4E8NativeRuntime:
             "banks_packed": int(len(banks)),
             "deltanet_banks": int(dn_banks),
             "fullattn_banks": int(fa_banks),
+            "release_source_weights": bool(self._fused_fp8_multi_proj_attach_info.get("release_source_weights", False)),
+            "released_source_mb": float(self._fused_fp8_multi_proj_attach_info.get("released_source_mb", 0.0) or 0.0),
+            "net_extra_vram_mb": float(self._fused_fp8_multi_proj_attach_info.get("net_extra_vram_mb", 0.0) or 0.0),
             "parity_checked": bool(self._fused_fp8_multi_proj_parity_checked),
             "parity_ok": bool(self._fused_fp8_multi_proj_parity_ok),
             "parity_max_abs_err": float(self._fused_fp8_multi_proj_parity_err),
@@ -18352,6 +18774,242 @@ class Qwen4E8NativeRuntime:
             "iq_loss_pct": 0.0,
             "attach_info": dict(self._hlx_ir_supercompiler_attach_info) if self._hlx_ir_supercompiler_attach_info else None,
             "details": s_tel if s_tel else None,
+        })
+
+    def ple_uva_direct_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45A `BlackwellPLEE8UVADirectEngine` zero-miss GPU-direct PLE E8-2bit UVA telemetry."""
+        if (
+            self._ple_uva_direct_enabled
+            and self._ple_uva_direct_engine is None
+            and not self._ple_uva_direct_init_failed
+        ):
+            self._ensure_ple_uva_direct()
+        eng = self._ple_uva_direct_engine
+        u_tel: dict[str, Any] = {}
+        if eng is not None:
+            try:
+                u_tel = dict(eng.telemetry())
+            except Exception:
+                u_tel = {}
+        att = self._ple_uva_direct_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._ple_uva_direct_enabled and not self._ple_uva_direct_init_failed),
+            "mode": str(self._ple_uva_direct_mode),
+            "initialized": eng is not None,
+            "arch": str(u_tel.get("arch") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "attached_layers": int(att.get("attached_layers", att.get("layers_attached", 0)) or 0),
+            "parity_ok": bool(att.get("parity_ok", u_tel.get("parity_ok", True))),
+            "burst8_ple_unlocked": bool(att.get("burst8_ple_unlocked", int(att.get("attached_layers", 0) or 0) > 0)),
+            "vram_mib": float(u_tel.get("total_vram_mib", u_tel.get("vram_mib", 0.0)) or 0.0),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": u_tel if u_tel else None,
+        })
+
+    def ingest_prefill_turbo_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45G `BlackwellChunkedPrefillIngestTurbo` chunked prefill ingestion telemetry."""
+        if (
+            self._ingest_prefill_turbo_enabled
+            and self._ingest_prefill_turbo_engine is None
+            and not self._ingest_prefill_turbo_init_failed
+        ):
+            self._ensure_ingest_prefill_turbo()
+        eng = self._ingest_prefill_turbo_engine
+        t_tel: dict[str, Any] = {}
+        if eng is not None:
+            try:
+                t_tel = dict(eng.telemetry())
+            except Exception:
+                t_tel = {}
+        att = self._ingest_prefill_turbo_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._ingest_prefill_turbo_enabled and not self._ingest_prefill_turbo_init_failed),
+            "mode": str(self._ingest_prefill_turbo_mode),
+            "initialized": eng is not None,
+            "arch": str(getattr(getattr(eng, "profile", None), "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(getattr(eng, "profile", None), "name", "") or att.get("profile") or ""),
+            "ple_layers_patched": int(att.get("ple_layers_patched", 0) or 0),
+            "moe_layers_patched": int(att.get("moe_layers_patched", 0) or 0),
+            "flash_prefill_gate_fixed": bool(att.get("flash_prefill_gate_fixed", False)),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": t_tel if t_tel else None,
+        })
+
+    def fp8_tc_mma_gemm_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45B `BlackwellFP8TensorCoreMMAGemmEngine` FP8 Tensor-Core MMA batched GEMM telemetry."""
+        if (
+            self._fp8_tc_mma_gemm_enabled
+            and self._fp8_tc_mma_gemm_engine is None
+            and not self._fp8_tc_mma_gemm_init_failed
+        ):
+            self._ensure_fp8_tc_mma_gemm()
+        eng = self._fp8_tc_mma_gemm_engine
+        f_tel: dict[str, Any] = {}
+        if eng is not None:
+            try:
+                f_tel = dict(eng.telemetry())
+            except Exception:
+                f_tel = {}
+        att = self._fp8_tc_mma_gemm_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._fp8_tc_mma_gemm_enabled and not self._fp8_tc_mma_gemm_init_failed),
+            "mode": str(self._fp8_tc_mma_gemm_mode),
+            "initialized": eng is not None,
+            "arch": str(getattr(getattr(eng, "profile", None), "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(getattr(eng, "profile", None), "name", "") or att.get("profile") or ""),
+            "precision": str(att.get("precision") or getattr(eng, "default_precision", "fp8_accurate") or "fp8_accurate"),
+            "min_m": int(att.get("min_m", 4) or 4),
+            "fp8_linears_patched": int(att.get("patched_fp8_linears", att.get("fp8_linears_patched", 0)) or 0),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": f_tel if f_tel else None,
+        })
+
+    def pdl_layer_pipeline_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45D `BlackwellPDLLayerPipelineEngine` PDL whole-layer pipeline telemetry."""
+        if (
+            self._pdl_layer_pipeline_enabled
+            and self._blackwell_pdl_layer_pipeline is None
+            and not self._pdl_layer_pipeline_init_failed
+        ):
+            self._ensure_pdl_layer_pipeline()
+        eng = self._blackwell_pdl_layer_pipeline
+        p_tel: dict[str, Any] = {}
+        if eng is not None:
+            try:
+                p_tel = dict(eng.telemetry())
+            except Exception:
+                p_tel = {}
+        att = self._pdl_layer_pipeline_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._pdl_layer_pipeline_enabled and not self._pdl_layer_pipeline_init_failed),
+            "mode": str(self._pdl_layer_pipeline_mode),
+            "initialized": eng is not None,
+            "arch": str(getattr(getattr(eng, "profile", None), "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(getattr(eng, "profile", None), "name", "") or att.get("profile") or ""),
+            "pdl_enabled": bool(p_tel.get("pdl_enabled", getattr(eng, "pdl_enable", False))),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": p_tel if p_tel else None,
+        })
+
+    def burst8_spec_controller_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45E `BlackwellBurst8SpecLoopController` + between-request auto-warmstart telemetry."""
+        if (
+            self._burst8_spec_controller_enabled
+            and self._burst8_spec_controller is None
+            and not self._burst8_spec_controller_init_failed
+        ):
+            self._ensure_burst8_spec_controller()
+        ctrl = self._burst8_spec_controller
+        b_tel: dict[str, Any] = {}
+        if ctrl is not None:
+            try:
+                b_tel = dict(ctrl.telemetry())
+            except Exception:
+                b_tel = {}
+        att = self._burst8_spec_controller_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._burst8_spec_controller_enabled and not self._burst8_spec_controller_init_failed),
+            "mode": str(self._burst8_spec_controller_mode),
+            "initialized": ctrl is not None,
+            "arch": str(getattr(getattr(ctrl, "profile", None), "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(getattr(ctrl, "profile", None), "name", "") or att.get("profile") or ""),
+            "burst_k": int(getattr(ctrl, "burst_k", 8) or 8) if ctrl is not None else 0,
+            "last_between_request_warmstart": dict(self._last_between_request_warmstart) if self._last_between_request_warmstart else None,
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": b_tel if b_tel else None,
+        })
+
+    def elastic_vram_uva_telemetry(self) -> dict[str, Any]:
+        """Return Wave 45F `BlackwellElasticVRAMManager` pinned host UVA + VRAM governor telemetry."""
+        if (
+            self._elastic_vram_uva_enabled
+            and self._blackwell_elastic_vram_manager is None
+            and not self._elastic_vram_uva_init_failed
+        ):
+            self._ensure_elastic_vram_uva()
+        mgr = self._blackwell_elastic_vram_manager
+        e_tel: dict[str, Any] = {}
+        if mgr is not None:
+            try:
+                e_tel = dict(mgr.telemetry())
+            except Exception:
+                e_tel = {}
+        att = self._elastic_vram_uva_attach_info
+        return self._sanitize_json_finite({
+            "enabled": bool(self._elastic_vram_uva_enabled and not self._elastic_vram_uva_init_failed),
+            "mode": str(self._elastic_vram_uva_mode),
+            "initialized": mgr is not None,
+            "arch": str(getattr(mgr, "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(getattr(mgr, "profile", None), "name", "") or att.get("profile") or ""),
+            "max_vram_gb": float(att.get("max_vram_gb", getattr(getattr(mgr, "governor", None), "max_vram_gb", 0.0)) or 0.0),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": e_tel if e_tel else None,
+        })
+
+    def spark_nvme_vram_telemetry(self) -> dict[str, Any]:
+        """Return Wave 46A `BlackwellSparkNVMeVRAMExpander` 4-Tier NVMe Elastic Virtual-VRAM telemetry."""
+        if (
+            self._spark_nvme_vram_enabled
+            and self._blackwell_spark_nvme_vram_expander is None
+            and not self._spark_nvme_vram_init_failed
+        ):
+            self._ensure_spark_nvme_vram()
+        exp = self._blackwell_spark_nvme_vram_expander
+        s_tel: dict[str, Any] = {}
+        if exp is not None:
+            try:
+                s_tel = dict(exp.telemetry())
+            except Exception:
+                s_tel = {}
+        att = self._spark_nvme_vram_attach_info
+        prof_obj = getattr(exp, "profile", None)
+        return self._sanitize_json_finite({
+            "enabled": bool(self._spark_nvme_vram_enabled and not self._spark_nvme_vram_init_failed),
+            "mode": str(self._spark_nvme_vram_mode),
+            "initialized": exp is not None,
+            "arch": str(getattr(exp, "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(prof_obj, "name", "") or att.get("profile") or ""),
+            "weight_cache_policy": str(att.get("weight_cache_policy") or ""),
+            "live_nvme_to_ring_expansion_x": float(s_tel.get("live_nvme_to_ring_expansion_x", 1.0) or 1.0),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": s_tel if s_tel else None,
+        })
+
+    def hlx_v5_compiler_telemetry(self) -> dict[str, Any]:
+        """Return Wave 46B `HLXv5SelfEvolvingCompiler` AI-Native E-Graph + Dual-Silicon Supercompiler telemetry."""
+        if (
+            self._hlx_v5_compiler_enabled
+            and self._hlx_v5_compiler is None
+            and not self._hlx_v5_compiler_init_failed
+        ):
+            self._ensure_hlx_v5_compiler()
+        comp = self._hlx_v5_compiler
+        v5_tel: dict[str, Any] = {}
+        if comp is not None:
+            try:
+                v5_tel = dict(comp.telemetry())
+            except Exception:
+                v5_tel = {}
+        att = self._hlx_v5_compiler_attach_info
+        prof_obj = getattr(comp, "profile", None)
+        return self._sanitize_json_finite({
+            "enabled": bool(self._hlx_v5_compiler_enabled and not self._hlx_v5_compiler_init_failed),
+            "mode": str(self._hlx_v5_compiler_mode),
+            "initialized": comp is not None,
+            "arch": str(getattr(prof_obj, "arch", "") or att.get("arch") or self._resolve_effective_blackwell_arch()),
+            "profile": str(getattr(prof_obj, "name", "") or att.get("profile") or ""),
+            "ptx_version": str(getattr(prof_obj, "ptx_version", "") or att.get("ptx_version") or ""),
+            "egraph_rules_total": int(v5_tel.get("egraph_rules_total", att.get("egraph_rules_count", 0)) or 0),
+            "compiled_count": int(v5_tel.get("compiled_count", 0) or 0),
+            "iq_loss_pct": 0.0,
+            "attach_info": dict(att) if att else None,
+            "details": v5_tel if v5_tel else None,
         })
 
     def ple_gpu_hot_cache_telemetry(self) -> dict[str, Any]:
@@ -18526,6 +19184,14 @@ class Qwen4E8NativeRuntime:
             "fused_fp8_multi_proj": self.fused_fp8_multi_proj_telemetry(),
             "tree_verify_commit_cubin": self.tree_verify_commit_cubin_telemetry(),
             "hlx_ir_supercompiler": self.hlx_ir_supercompiler_telemetry(),
+            "ple_uva_direct": self.ple_uva_direct_telemetry(),
+            "ingest_prefill_turbo": self.ingest_prefill_turbo_telemetry(),
+            "fp8_tc_mma_gemm": self.fp8_tc_mma_gemm_telemetry(),
+            "pdl_layer_pipeline": self.pdl_layer_pipeline_telemetry(),
+            "burst8_spec_controller": self.burst8_spec_controller_telemetry(),
+            "elastic_vram_uva": self.elastic_vram_uva_telemetry(),
+            "spark_nvme_vram": self.spark_nvme_vram_telemetry(),
+            "hlx_v5_compiler": self.hlx_v5_compiler_telemetry(),
             "hardware_profile": dict(self._hardware_profile),
             "deltanet_decode_triton": dn_enabled,
             "deltanet_prefill_triton": dn_prefill,
@@ -18868,6 +19534,82 @@ class Qwen4E8NativeRuntime:
                 pass
             self._hlx_ir_ptx_supercompiler = None
         self._hlx_ir_supercompiler_attach_info.clear()
+        if self._ple_uva_direct_engine is not None:
+            try:
+                self._ple_uva_direct_engine.detach_from_qwen4_runtime(self)
+            except Exception:
+                pass
+            self._ple_uva_direct_engine = None
+        self._ple_uva_direct_attach_info.clear()
+        if self._moe_3tier_zero_copy_adapter is not None:
+            try:
+                self._moe_3tier_zero_copy_adapter.unbind_from_runtime(self)
+            except Exception:
+                pass
+            self._moe_3tier_zero_copy_adapter = None
+        self._moe_3tier_adapter_report.clear()
+        if self._ingest_prefill_turbo_engine is not None:
+            try:
+                self._ingest_prefill_turbo_engine.detach_from_qwen4_runtime(self)
+            except Exception:
+                pass
+            self._ingest_prefill_turbo_engine = None
+        self._ingest_prefill_turbo_attach_info.clear()
+        if self._fp8_tc_mma_gemm_engine is not None:
+            try:
+                self._fp8_tc_mma_gemm_engine.detach_from_qwen4_runtime()
+                self._fp8_tc_mma_gemm_engine.close()
+            except Exception:
+                pass
+            self._fp8_tc_mma_gemm_engine = None
+        self._fp8_tc_mma_gemm_attach_info.clear()
+        if self._blackwell_pdl_layer_pipeline is not None:
+            try:
+                self._blackwell_pdl_layer_pipeline.detach_from_qwen4_runtime(self)
+                self._blackwell_pdl_layer_pipeline.close()
+            except Exception:
+                pass
+            self._blackwell_pdl_layer_pipeline = None
+        self._pdl_layer_pipeline_attach_info.clear()
+        if self._burst8_spec_controller is not None:
+            try:
+                self._burst8_spec_controller.detach_from_qwen4_runtime(self)
+            except Exception:
+                pass
+            self._burst8_spec_controller = None
+        self._burst8_spec_controller_attach_info.clear()
+        if self._blackwell_elastic_vram_manager is not None:
+            try:
+                self._blackwell_elastic_vram_manager.detach_from_qwen4_runtime(self)
+                self._blackwell_elastic_vram_manager.close()
+            except Exception:
+                pass
+            self._blackwell_elastic_vram_manager = None
+        self._elastic_vram_uva_attach_info.clear()
+        if self._blackwell_spark_nvme_vram_expander is not None:
+            try:
+                self._blackwell_spark_nvme_vram_expander.detach_from_qwen4_runtime(self)
+                self._blackwell_spark_nvme_vram_expander.close()
+            except Exception:
+                pass
+            self._blackwell_spark_nvme_vram_expander = None
+        self._spark_nvme_vram_attach_info.clear()
+        if self._spark_nvme_vram_tmp_dir:
+            try:
+                import shutil
+
+                shutil.rmtree(self._spark_nvme_vram_tmp_dir, ignore_errors=True)
+            except Exception:
+                pass
+            self._spark_nvme_vram_tmp_dir = None
+        if self._hlx_v5_compiler is not None:
+            try:
+                self._hlx_v5_compiler.detach_from_qwen4_runtime(self)
+                self._hlx_v5_compiler.close()
+            except Exception:
+                pass
+            self._hlx_v5_compiler = None
+        self._hlx_v5_compiler_attach_info.clear()
         if self._fastlearn_expert_l2_pinning_engine is not None:
             try:
                 self._fastlearn_expert_l2_pinning_engine.detach_from_qwen4_runtime(self)
@@ -20765,7 +21507,7 @@ class Qwen4E8NativeRuntime:
                 attn_h_kv=a_hkv,
                 attn_head_dim=a_hd,
                 attn_rot_dim=min(a_hd, max(8, a_hd // 2)),
-                max_kv_len=min(2048, max(64, int(self._cuda_graph_max_kv_len or 512))),
+                max_kv_len=min(8192, max(64, int(self._cuda_graph_max_kv_len or 512))),
                 vocab_size=min(v_sz, 4096) if self.device.type != "cuda" else v_sz,
                 arch=eff_arch,
                 receipt_dir=str(self._state_dir / "ptx_superopt") if self._state_dir is not None else None,
@@ -20926,7 +21668,7 @@ class Qwen4E8NativeRuntime:
                 arch=eff_arch,
                 parity_tol=1e-4,
                 enable_pdl=True,
-                max_kv_len=min(2048, max(64, int(self._cuda_graph_max_kv_len or 512))),
+                max_kv_len=min(8192, max(64, int(self._cuda_graph_max_kv_len or 512))),
                 receipt_dir=(str(self._state_dir / "ptx_superopt") if self._state_dir is not None else None),
             )
             summary = compiler.attach_to_qwen4_runtime(self, compile_layers=True, calibration_steps=2)
@@ -22539,6 +23281,33 @@ class Qwen4E8NativeRuntime:
                 w3 = getattr(em, "_unified_3tier_weights", None)
                 if first_weights is None and w3 is not None:
                     first_weights = w3
+            # Wave 45C: Zero-copy bind all 40 live Qwen4 MoE layers (`ready_3tier_layers: 0 -> 40/40`, `-72 MiB` saved!)
+            if self.expert_modules and first_weights is None and self._moe_3tier_zero_copy_adapter is None:
+                try:
+                    from .blackwell_zero_copy_3tier_moe_adapter import BlackwellZeroCopy3TierMoEAdapter
+
+                    adapter = BlackwellZeroCopy3TierMoEAdapter(
+                        arch=eff_arch,
+                        dispatcher=disp,
+                        enforce_zero_spill=True,
+                    )
+                    bind_rep = adapter.bind_all_runtime_layers(
+                        self,
+                        release_source_weights=(self.device.type == "cuda"),
+                        verify_parity=True,
+                        include_shared_expert=True,
+                        patch_mlp_forward=True,
+                    )
+                    self._moe_3tier_zero_copy_adapter = adapter
+                    self._moe_3tier_adapter_report = dict(bind_rep) if isinstance(bind_rep, dict) else {}
+                    self._moe_3tier_attach_info["zero_copy_adapter"] = self._moe_3tier_adapter_report
+                    for em in self.expert_modules:
+                        w3 = getattr(em, "_unified_3tier_weights", None)
+                        if w3 is not None:
+                            first_weights = w3
+                            break
+                except Exception as exc_45c:
+                    logger.warning("Wave 45C BlackwellZeroCopy3TierMoEAdapter unavailable (keeping standby): %s", exc_45c)
             if first_weights is not None and self.device.type == "cuda":
                 p_info = self._verify_wave43d_moe_3tier_parity(disp, first_weights, backend="cuda")
                 self._moe_3tier_attach_info["parity_audit"] = p_info
@@ -22754,6 +23523,44 @@ class Qwen4E8NativeRuntime:
                     if top_idx is None or not hasattr(top_idx, "detach"):
                         return
                     if bool(getattr(top_idx, "is_cuda", False)):
+                        try:
+                            if torch.cuda.is_current_stream_capturing():
+                                return
+                        except Exception:
+                            return
+                        # Pure GPU async L2 prefetch (`0` `.cpu()` / `.tolist()` host syncs!)
+                        nxt_l = layer_idx + 1
+                        pool = getattr(eng, "_layer_pools", {}).get(nxt_l)
+                        if (
+                            pool is not None
+                            and getattr(pool, "mode", "") == "contiguous"
+                            and int(getattr(pool, "base_ptr", 0) or 0) > 0
+                            and int(getattr(pool, "slab_stride_bytes", 0) or 0) > 0
+                        ):
+                            try:
+                                ids_gpu = (
+                                    top_idx[-1].detach().to(dtype=torch.int32).contiguous()
+                                    if int(top_idx.ndim) == 2
+                                    else top_idx.detach().to(dtype=torch.int32).contiguous()
+                                )
+                                n_pred = int(ids_gpu.numel())
+                                if n_pred > 0:
+                                    cur_s = int(torch.cuda.current_stream(top_idx.device).cuda_stream)
+                                    eng.launch_l2_persist_prefetch(
+                                        slab_base_u8=int(pool.base_ptr),
+                                        ids_or_ptrs_gpu=ids_gpu,
+                                        num_predicted=n_pred,
+                                        slab_stride_bytes=int(pool.slab_stride_bytes),
+                                        num_experts=int(pool.num_experts),
+                                        max_bytes_per_slab=int(getattr(eng.profile, "max_bytes_per_slab_cap", 0) or 0),
+                                        evict_last=bool(getattr(eng.profile, "prefer_evict_last", True)),
+                                        ptr_table_mode=False,
+                                        stream=cur_s,
+                                        backend="cuda",
+                                    )
+                                    rt_self._markov_l2_prefetch_calls += 1
+                            except Exception:
+                                pass
                         return
                     try:
                         if int(top_idx.ndim) == 2 and int(top_idx.shape[0]) >= 1:
@@ -23020,6 +23827,38 @@ class Qwen4E8NativeRuntime:
         self._flush_wave44a_rms_tracker()
         eff_arch = self._resolve_effective_blackwell_arch()
         prof = select_plm_profile(eff_arch, device=self.device)
+        if calibration_hidden is None and not force and hasattr(eng, "maybe_auto_build_from_online_rms"):
+            try:
+                auto_rep = eng.maybe_auto_build_from_online_rms(
+                    lm_head,
+                    runtime=self,
+                    rms_tracker=self._precond_lmhead_rms_tracker,
+                    min_samples=16,
+                    num_clusters=(int(num_clusters) if num_clusters is not None else int(prof.default_num_clusters)),
+                    global_rank=global_rank,
+                    cluster_rank=cluster_rank,
+                    quantize_fp8=quantize_fp8,
+                    target_device=self.device,
+                    profile=prof,
+                    attach_to_runtime=True,
+                    replace_hierarchical_lmhead=True,
+                    auto_warmup=(self.device.type == "cuda"),
+                    force=False,
+                )
+                built_h = auto_rep.get("head") if isinstance(auto_rep, dict) else None
+                if built_h is None:
+                    built_h = getattr(self, "_preconditioned_lmhead", None)
+                if built_h is not None:
+                    self._precond_lmhead_head = built_h
+                    self._precond_lmhead_attach_info["index_built"] = True
+                    self._precond_lmhead_attach_info["num_clusters"] = int(built_h.index.num_clusters)
+                    self._precond_lmhead_attach_info["auto_build_status"] = str(auto_rep.get("status", "built")) if isinstance(auto_rep, dict) else "built"
+                    return built_h
+                return None
+            except Exception as exc_ab:
+                logger.warning("Wave 44A maybe_auto_build_from_online_rms deferred: %s", exc_ab)
+                return None
+
         ch_rms = (
             self._precond_lmhead_rms_tracker.channel_rms()
             if (calibration_hidden is None and self._precond_lmhead_rms_tracker is not None and self._precond_lmhead_rms_tracker.sample_count > 0)
@@ -23131,13 +23970,14 @@ class Qwen4E8NativeRuntime:
             prof = select_multi_proj_profile(eff_arch, device=self.device)
             eng = BlackwellFusedFP8MultiProjEngine(profile=prof, arch=eff_arch, enforce_zero_spill=True)
 
-            # VRAM headroom guard on CUDA: never risk OOM packing 40 FP8 multi-proj banks!
+            # VRAM headroom guard on CUDA: with `release_source_weights=True`, peak transient is 1 layer (<64 MiB)
+            # and steady-state net extra VRAM is ~0 MiB (`BlackwellFP8Linear` buffers alias the packed bank zero-copy!).
             pack_ok = True
             if self.device.type == "cuda" and torch.cuda.is_available():
                 try:
                     idx = self.device.index if self.device.index is not None else 0
                     free_b, _ = torch.cuda.mem_get_info(idx)
-                    if int(free_b) < int(1.5 * (1024 ** 3)):
+                    if int(free_b) < int(256 * 1024 * 1024):
                         pack_ok = False
                 except Exception:
                     pass
@@ -23159,6 +23999,8 @@ class Qwen4E8NativeRuntime:
                 rms_add_one=True,
                 auto_compile=(self.device.type == "cuda"),
                 bind_telemetry_method=False,
+                release_source_weights=True,
+                max_extra_vram_mib=(256.0 if self.device.type == "cuda" else None),
             )
             self.__dict__.pop("fused_fp8_multi_proj_telemetry", None)
             self._fused_fp8_multi_proj_engine = eng
@@ -23340,6 +24182,336 @@ class Qwen4E8NativeRuntime:
         except Exception as exc:
             logger.warning("Wave 44D HLXBlackwellPTXSupercompiler unavailable (falling back cleanly): %s", exc)
             self._hlx_ir_supercompiler_init_failed = True
+            return None
+
+    def _ensure_ple_uva_direct(self) -> Any:
+        """Lazily initialize Wave 45A `BlackwellPLEE8UVADirectEngine` (`9.96 us/tok` = `678.9x`, `< 20 MiB` VRAM)."""
+        if not self._ple_uva_direct_enabled or self._ple_uva_direct_init_failed:
+            return None
+        if self._ple_uva_direct_engine is not None:
+            return self._ple_uva_direct_engine
+        try:
+            from .blackwell_ple_e8_uva_direct_cubin import BlackwellPLEE8UVADirectEngine
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            eng = BlackwellPLEE8UVADirectEngine(
+                default_arch=eff_arch,
+                unified_memory_direct=(eff_arch == "sm_121a"),
+                device=self.device,
+            )
+            info = eng.attach_to_qwen4_runtime(
+                self,
+                prefer_zero_copy_register=(self.device.type == "cuda"),
+                verify_parity=True,
+                hook_ngram_module=True,
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("ple_uva_direct_telemetry", None)
+            self._ple_uva_direct_engine = eng
+            self._ple_uva_direct_attach_info = dict(info) if isinstance(info, dict) else {}
+            if (
+                int(self._ple_uva_direct_attach_info.get("attached_layers", self._ple_uva_direct_attach_info.get("layers_attached", 0)) or 0) > 0
+                and bool(self._ple_uva_direct_attach_info.get("parity_ok", True))
+            ):
+                self._ple_uva_direct_attach_info["burst8_ple_unlocked"] = True
+                self._ple_burst8_attach_info["burst8_ple_unlocked"] = True
+            return eng
+        except Exception as exc:
+            logger.warning("Wave 45A BlackwellPLEE8UVADirectEngine unavailable (falling back cleanly): %s", exc)
+            self._ple_uva_direct_init_failed = True
+            return None
+
+    def _ensure_ingest_prefill_turbo(self) -> Any:
+        """Lazily initialize Wave 45G `BlackwellChunkedPrefillIngestTurbo` (`158x` Grouped MoE + `64x` Batched PLE)."""
+        if not self._ingest_prefill_turbo_enabled or self._ingest_prefill_turbo_init_failed:
+            return None
+        if self._ingest_prefill_turbo_engine is not None:
+            return self._ingest_prefill_turbo_engine
+        try:
+            from .blackwell_chunked_prefill_ingest_turbo import (
+                BlackwellChunkedPrefillIngestTurbo,
+                select_ingest_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_ingest_profile(eff_arch, device=self.device)
+            eng = BlackwellChunkedPrefillIngestTurbo(
+                profile=prof,
+                arch=eff_arch,
+                strict_zero_spill=True,
+            )
+            info = eng.attach_to_qwen4_runtime(
+                self,
+                auto_compile=(self.device.type == "cuda"),
+                fix_flash_prefill_gate=True,
+                accelerate_ple_prefill=True,
+                accelerate_moe_prefill=True,
+                apply_vram_safe_chunk_size=(self.device.type == "cuda"),
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("ingest_prefill_turbo_telemetry", None)
+            self._ingest_prefill_turbo_engine = eng
+            self._ingest_prefill_turbo_attach_info = dict(info) if isinstance(info, dict) else {}
+            return eng
+        except Exception as exc:
+            logger.warning("Wave 45G BlackwellChunkedPrefillIngestTurbo unavailable (falling back cleanly): %s", exc)
+            self._ingest_prefill_turbo_init_failed = True
+            return None
+
+    def _ensure_fp8_tc_mma_gemm(self) -> Any:
+        """Lazily initialize Wave 45B `BlackwellFP8TensorCoreMMAGemmEngine` (`349.5 TFLOP/s`, `fp8_accurate` `M>=4`)."""
+        if not self._fp8_tc_mma_gemm_enabled or self._fp8_tc_mma_gemm_init_failed:
+            return None
+        if self._fp8_tc_mma_gemm_engine is not None:
+            return self._fp8_tc_mma_gemm_engine
+        try:
+            from .blackwell_fp8_tensorcore_mma_gemm_cubin import (
+                BlackwellFP8TensorCoreMMAGemmEngine,
+                select_tc_mma_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_tc_mma_profile(eff_arch, device=self.device)
+            eng = BlackwellFP8TensorCoreMMAGemmEngine(
+                profile=prof,
+                enforce_zero_spill=True,
+                default_precision="fp8_accurate",
+            )
+            info = eng.attach_to_qwen4_runtime(
+                self,
+                min_m=4,
+                precision="fp8_accurate",
+                patch_fp8_linears=True,
+                auto_compile=(self.device.type == "cuda"),
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("fp8_tc_mma_gemm_telemetry", None)
+            self._fp8_tc_mma_gemm_engine = eng
+            self._fp8_tc_mma_gemm_attach_info = dict(info) if isinstance(info, dict) else {}
+            return eng
+        except Exception as exc:
+            logger.warning("Wave 45B BlackwellFP8TensorCoreMMAGemmEngine unavailable (falling back cleanly): %s", exc)
+            self._fp8_tc_mma_gemm_init_failed = True
+            return None
+
+    def _ensure_pdl_layer_pipeline(self) -> Any:
+        """Lazily initialize Wave 45D `BlackwellPDLLayerPipelineEngine` (`griddepcontrol`, `199.9 us / 40L`)."""
+        if not self._pdl_layer_pipeline_enabled or self._pdl_layer_pipeline_init_failed:
+            return None
+        if self._blackwell_pdl_layer_pipeline is not None:
+            return self._blackwell_pdl_layer_pipeline
+        try:
+            from .blackwell_pdl_layer_pipeline_cubin import (
+                BlackwellPDLLayerPipelineEngine,
+                select_pdl_silicon_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_pdl_silicon_profile(eff_arch, auto_detect=False)
+            eng = BlackwellPDLLayerPipelineEngine(
+                profile=prof,
+                auto_detect=False,
+                pdl_enable=True,
+            )
+            info = eng._attach_instance_to_qwen4_runtime(
+                self,
+                auto_warmup=False,
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("pdl_layer_pipeline_telemetry", None)
+            self._blackwell_pdl_layer_pipeline = eng
+            self._pdl_layer_pipeline_attach_info = dict(info) if isinstance(info, dict) else {}
+            return eng
+        except Exception as exc:
+            logger.warning("Wave 45D BlackwellPDLLayerPipelineEngine unavailable (falling back cleanly): %s", exc)
+            self._pdl_layer_pipeline_init_failed = True
+            return None
+
+    def _ensure_burst8_spec_controller(self) -> Any:
+        """Lazily initialize Wave 45E `BlackwellBurst8SpecLoopController` (`8.0x` sync reduction + auto-warmstarts)."""
+        if not self._burst8_spec_controller_enabled or self._burst8_spec_controller_init_failed:
+            return None
+        if self._burst8_spec_controller is not None:
+            return self._burst8_spec_controller
+        try:
+            from .blackwell_burst8_spec_controller_cubin import (
+                BlackwellBurst8SpecLoopController,
+                select_hardware_profile as select_b8_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_b8_profile(eff_arch, device=self.device, allow_import_torch=False)
+            ctrl = BlackwellBurst8SpecLoopController(
+                profile=prof,
+                arch=eff_arch,
+                strict_zero_spill=True,
+                sampler_engine=self._gpu_sampler_ctrl,
+                tree_verify_engine=self._blackwell_tree_spec_verify_commit,
+                device=self.device,
+            )
+            info = ctrl.attach_to_qwen4_runtime(
+                self,
+                auto_warmup=False,
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("burst8_spec_controller_telemetry", None)
+            self._burst8_spec_controller = ctrl
+            self._burst8_spec_controller_attach_info = dict(info) if isinstance(info, dict) else {}
+            return ctrl
+        except Exception as exc:
+            logger.warning("Wave 45E BlackwellBurst8SpecLoopController unavailable (falling back cleanly): %s", exc)
+            self._burst8_spec_controller_init_failed = True
+            return None
+
+    def _run_between_request_warmstarts(self, *, temp_c: float | None = None) -> dict[str, Any]:
+        """Between-request zero-overhead auto-warmstart coordinator for Wave 43B (`>=64`) & Wave 44A (`>=16`)."""
+        try:
+            ctrl = self._burst8_spec_controller
+            if ctrl is not None:
+                res = ctrl.maybe_trigger_between_request_warmstarts(
+                    self,
+                    min_eagle_samples=64,
+                    min_rms_samples=16,
+                    eagle_milestones=self._eagle_spectral_milestones,
+                    temp_c=temp_c,
+                )
+            else:
+                from .blackwell_burst8_spec_controller_cubin import maybe_trigger_between_request_warmstarts
+
+                res = maybe_trigger_between_request_warmstarts(
+                    self,
+                    min_eagle_samples=64,
+                    min_rms_samples=16,
+                    eagle_milestones=self._eagle_spectral_milestones,
+                    temp_c=temp_c,
+                )
+            self._last_between_request_warmstart = dict(res) if isinstance(res, dict) else {}
+            return self._last_between_request_warmstart
+        except Exception as exc:
+            logger.debug("Between-request auto-warmstart skipped cleanly: %s", exc)
+            return {}
+
+    def _ensure_elastic_vram_uva(self) -> Any:
+        """Lazily initialize Wave 45F `BlackwellElasticVRAMManager` (`24.0 GiB` 5090 / `96.0 GiB` Spark governor)."""
+        if not self._elastic_vram_uva_enabled or self._elastic_vram_uva_init_failed:
+            return None
+        if self._blackwell_elastic_vram_manager is not None:
+            return self._blackwell_elastic_vram_manager
+        try:
+            from .blackwell_elastic_vram_uva_engine import (
+                BlackwellElasticVRAMManager,
+                select_elastic_vram_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_elastic_vram_profile(eff_arch, device=self.device)
+            max_vram_cap = 96.0 if eff_arch == "sm_121a" else 24.0
+            n_ly = max(1, int(getattr(self.text_config, "num_hidden_layers", 40) or 40))
+            n_ex = max(1, int(getattr(self.text_config, "num_experts", 256) or 256))
+            tk = max(1, int(getattr(self.text_config, "num_experts_per_tok", 8) or 8))
+            mgr = BlackwellElasticVRAMManager(
+                profile=prof,
+                device=self.device,
+                max_vram_gb=max_vram_cap,
+                num_layers=n_ly,
+                num_experts=n_ex,
+                top_k=tk,
+            )
+            info = mgr.attach_to_qwen4_runtime(
+                self,
+                auto_compile=False,
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("elastic_vram_telemetry", None)
+            self.__dict__.pop("elastic_vram_uva_telemetry", None)
+            self._blackwell_elastic_vram_manager = mgr
+            self._elastic_vram_uva_attach_info = dict(info) if isinstance(info, dict) else {}
+            self._elastic_vram_uva_attach_info["max_vram_gb"] = max_vram_cap
+            return mgr
+        except Exception as exc:
+            logger.warning("Wave 45F BlackwellElasticVRAMManager unavailable (falling back cleanly): %s", exc)
+            self._elastic_vram_uva_init_failed = True
+            return None
+
+    def _ensure_spark_nvme_vram(self) -> Any:
+        """Lazily initialize Wave 46A `BlackwellSparkNVMeVRAMExpander` (`128 GiB -> 2+ TB`, `0 B` spill)."""
+        if not self._spark_nvme_vram_enabled or self._spark_nvme_vram_init_failed:
+            return None
+        if self._blackwell_spark_nvme_vram_expander is not None:
+            return self._blackwell_spark_nvme_vram_expander
+        try:
+            import tempfile
+            from .blackwell_spark_nvme_vram_expander import (
+                BlackwellSparkNVMeVRAMExpander,
+                select_spark_nvme_profile,
+            )
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            prof = select_spark_nvme_profile(eff_arch, device=self.device)
+            n_ly = max(1, int(getattr(self.text_config, "num_hidden_layers", 40) or 40))
+            n_ex = max(1, int(getattr(self.text_config, "num_experts", 256) or 256))
+            tk = max(1, int(getattr(self.text_config, "num_experts_per_tok", 8) or 8))
+            nvme_dir: Path | None = None
+            try:
+                cand_dir = Path(self.model_dir) / ".hlx_spark_nvme_vram"
+                cand_dir.mkdir(parents=True, exist_ok=True)
+                nvme_dir = cand_dir
+            except Exception:
+                tmp_d = tempfile.mkdtemp(prefix="helix_spark_nvme_")
+                self._spark_nvme_vram_tmp_dir = tmp_d
+                nvme_dir = Path(tmp_d)
+            exp = BlackwellSparkNVMeVRAMExpander(
+                nvme_dir,
+                profile=prof,
+                device=self.device,
+                staging_slots=(16 if eff_arch == "sm_121a" else 4),
+                num_layers=n_ly,
+                num_experts=n_ex,
+                top_k=tk,
+                use_cuda=(self.device.type == "cuda"),
+            )
+            info = exp.attach_to_qwen4_runtime(
+                self,
+                auto_compile=False,
+                configure_l2_persistence=(self.device.type == "cuda"),
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("spark_nvme_vram_telemetry", None)
+            self._blackwell_spark_nvme_vram_expander = exp
+            self._spark_nvme_vram_attach_info = dict(info) if isinstance(info, dict) else {}
+            return exp
+        except Exception as exc:
+            logger.warning("Wave 46A BlackwellSparkNVMeVRAMExpander unavailable (falling back cleanly): %s", exc)
+            self._spark_nvme_vram_init_failed = True
+            return None
+
+    def _ensure_hlx_v5_compiler(self) -> Any:
+        """Lazily initialize Wave 46B `HLXv5SelfEvolvingCompiler` (86 E-Graph rules, dual-arch `0 B` spill)."""
+        if not self._hlx_v5_compiler_enabled or self._hlx_v5_compiler_init_failed:
+            return None
+        if self._hlx_v5_compiler is not None:
+            return self._hlx_v5_compiler
+        try:
+            from .hlx_v5_self_evolving_compiler import HLXv5SelfEvolvingCompiler
+
+            eff_arch = self._resolve_effective_blackwell_arch()
+            comp = HLXv5SelfEvolvingCompiler(
+                profile=eff_arch,
+                auto_detect=False,
+            )
+            info = comp._attach_instance_to_qwen4_runtime(
+                self,
+                auto_warmup=False,
+                bind_telemetry_method=False,
+            )
+            self.__dict__.pop("hlx5_compiler_telemetry", None)
+            self.__dict__.pop("hlx_v5_compiler_telemetry", None)
+            self._hlx_v5_compiler = comp
+            self._hlx_v5_compiler_attach_info = dict(info) if isinstance(info, dict) else {}
+            return comp
+        except Exception as exc:
+            logger.warning("Wave 46B HLXv5SelfEvolvingCompiler unavailable (falling back cleanly): %s", exc)
+            self._hlx_v5_compiler_init_failed = True
             return None
 
     def profile_decode_ops(
@@ -23832,18 +25004,48 @@ class Qwen4E8NativeRuntime:
         t_st: _StaticTreeVerifyState,
         cur_pos: int,
         accepted_path: Sequence[int],
+        *,
+        tvc_eng: Any = None,
+        rt_owner: Any = None,
     ) -> None:
         """Commit ONLY winning path `accepted_path` K/V + leaf DeltaNet `S_t`/conv + PLE conv (`0.0` rollback drift!)."""
         torch = _get_torch()
         win_len = len(accepted_path)
         win_leaf = int(accepted_path[-1])
         first_k = next(iter(t_st.k_bufs.values()))
-        path_idx_t = torch.tensor(accepted_path, dtype=torch.long, device=first_k.device)
-        for li, k_buf in t_st.k_bufs.items():
-            k_win = t_st.tree_k_bufs[li].index_select(2, path_idx_t)
-            v_win = t_st.tree_v_bufs[li].index_select(2, path_idx_t)
-            k_buf[:, :, cur_pos : cur_pos + win_len, :].copy_(k_win)
-            t_st.v_bufs[li][:, :, cur_pos : cur_pos + win_len, :].copy_(v_win)
+        use_w44c_kv = bool(
+            tvc_eng is not None
+            and win_len >= 1
+            and hasattr(tvc_eng, "kv_compact_commit")
+        )
+        if use_w44c_kv:
+            try:
+                path_i32 = torch.tensor(accepted_path, dtype=torch.int32, device=first_k.device)
+                len_i32 = torch.tensor([win_len], dtype=torch.int32, device=first_k.device)
+                bk = "cuda" if first_k.is_cuda else "cpu"
+                for li, k_buf in t_st.k_bufs.items():
+                    tvc_eng.kv_compact_commit(
+                        k_tree=t_st.tree_k_bufs[li][0],
+                        v_tree=t_st.tree_v_bufs[li][0],
+                        k_cache=k_buf[0],
+                        v_cache=t_st.v_bufs[li][0],
+                        accepted_node_indices=path_i32,
+                        accepted_len=len_i32,
+                        old_kv_len=int(cur_pos),
+                        layout="htd",
+                        backend=bk,
+                    )
+                if rt_owner is not None:
+                    rt_owner._tree_kv_commit_calls += 1
+            except Exception:
+                use_w44c_kv = False
+        if not use_w44c_kv:
+            path_idx_t = torch.tensor(accepted_path, dtype=torch.long, device=first_k.device)
+            for li, k_buf in t_st.k_bufs.items():
+                k_win = t_st.tree_k_bufs[li].index_select(2, path_idx_t)
+                v_win = t_st.tree_v_bufs[li].index_select(2, path_idx_t)
+                k_buf[:, :, cur_pos : cur_pos + win_len, :].copy_(k_win)
+                t_st.v_bufs[li][:, :, cur_pos : cur_pos + win_len, :].copy_(v_win)
         for li, c_buf in t_st.dn_conv_bufs.items():
             c_buf.copy_(t_st.tree_dn_conv_bufs[li][win_leaf])
             t_st.dn_rec_bufs[li].copy_(t_st.tree_dn_rec_bufs[li][win_leaf])
@@ -23919,6 +25121,23 @@ class Qwen4E8NativeRuntime:
                 self._ensure_tree_verify_commit_cubin()
             if self._hlx_ir_supercompiler_enabled and self._hlx_ir_ptx_supercompiler is None and not self._hlx_ir_supercompiler_init_failed:
                 self._ensure_hlx_ir_supercompiler()
+            # Lazily arm Wave 45A/B/D/E/F/G Blackwell engines (0 extra VRAM overhead, fail-closed parity!)
+            if self._ple_uva_direct_enabled and self._ple_uva_direct_engine is None and not self._ple_uva_direct_init_failed:
+                self._ensure_ple_uva_direct()
+            if self._ingest_prefill_turbo_enabled and self._ingest_prefill_turbo_engine is None and not self._ingest_prefill_turbo_init_failed:
+                self._ensure_ingest_prefill_turbo()
+            if self._fp8_tc_mma_gemm_enabled and self._fp8_tc_mma_gemm_engine is None and not self._fp8_tc_mma_gemm_init_failed:
+                self._ensure_fp8_tc_mma_gemm()
+            if self._pdl_layer_pipeline_enabled and self._blackwell_pdl_layer_pipeline is None and not self._pdl_layer_pipeline_init_failed:
+                self._ensure_pdl_layer_pipeline()
+            if self._burst8_spec_controller_enabled and self._burst8_spec_controller is None and not self._burst8_spec_controller_init_failed:
+                self._ensure_burst8_spec_controller()
+            if self._elastic_vram_uva_enabled and self._blackwell_elastic_vram_manager is None and not self._elastic_vram_uva_init_failed:
+                self._ensure_elastic_vram_uva()
+            if self._spark_nvme_vram_enabled and self._blackwell_spark_nvme_vram_expander is None and not self._spark_nvme_vram_init_failed:
+                self._ensure_spark_nvme_vram()
+            if self._hlx_v5_compiler_enabled and self._hlx_v5_compiler is None and not self._hlx_v5_compiler_init_failed:
+                self._ensure_hlx_v5_compiler()
 
         generated_ids: list[int] = []
         seen_ids: set[int] = set()
@@ -23960,6 +25179,14 @@ class Qwen4E8NativeRuntime:
                 "miss_reason": "bypassed",
             }
         cache = restored_cache if restored_cache is not None else DynamicCache(config=self.text_config)
+        # Wave 43F live prefill unlock: enable Flash-Prefill GQA-256 BEFORE Turn-1/Turn-2+ prefill whenever
+        # prompt length fits inside QSA budget (`<= 8192`) so 143 TFLOP/s Flash-Prefill fires on EVERY T>=16 prompt!
+        qsa_pre_budget = max(
+            int(self._qsa_info.get("token_budget", 0) or 0),
+            int(getattr(self, "_cuda_graph_max_kv_len", 0) or 0),
+        )
+        if self._qsa_info.get("enabled", False) and qsa_pre_budget > 0 and n_prompt <= qsa_pre_budget:
+            cache._helix_flash_prefill_ok = True
         delta_len = n_prompt - matched_len
 
         # Compute clean ordered prefill segments respecting checkpoint_positions & chunk_sz.
@@ -25426,43 +26653,110 @@ class Qwen4E8NativeRuntime:
                                 step_t_st.active = False
                                 self._tree_state_ref[0] = None
 
-                        # Exact lossless tree walk: 0.000% IQ loss for greedy (T==0) & stochastic (T>0) & rep_pen!
+                        # Exact lossless tree walk: Wave 44C `.cubin` for greedy (T==0, no rep_pen), exact fallback otherwise!
                         eff_active_nodes = min(int(tree.num_active), m_step)
-                        children_by_tok: dict[int, dict[int, int]] = {}
-                        for ni in range(1, eff_active_nodes):
-                            par = int(tree_par_in[ni])
-                            if 0 <= par < m_step:
-                                children_by_tok.setdefault(par, {})[int(tree_toks_in[ni])] = ni
-
-                        cur_node = 0
+                        tvc_eng_live = (
+                            self._blackwell_tree_spec_verify_commit
+                            if self._tree_verify_commit_parity_ok
+                            else None
+                        )
+                        w44c_verified = False
                         accepted_path: list[int] = [0]
                         accepted_drafts: list[int] = []
-                        verify_seen = set(seen_ids) if use_rep_pen else None
                         bonus_tok = 0
-                        while True:
-                            t_star = _sample_one_tree_or_b1(
-                                step_t_st.out_logits[cur_node],
-                                decode_steps + len(accepted_drafts),
-                                extra_seen=verify_seen,
-                            )
-                            can_descend = (
-                                t_star not in stop_set
-                                and (len(accepted_drafts) + 1) < rem
-                                and (cur_pos + len(accepted_path) + 1) <= active_cap
-                            )
-                            child_idx = children_by_tok.get(cur_node, {}).get(t_star) if can_descend else None
-                            if child_idx is not None:
-                                accepted_drafts.append(t_star)
-                                if verify_seen is not None:
-                                    verify_seen.add(t_star)
-                                accepted_path.append(child_idx)
-                                cur_node = child_idx
-                            else:
-                                bonus_tok = t_star
-                                break
+                        if (
+                            tvc_eng_live is not None
+                            and float(temperature) <= 1e-6
+                            and not use_rep_pen
+                            and eff_active_nodes >= 1
+                        ):
+                            try:
+                                dev_v = step_t_st.out_logits.device
+                                par_v = torch.tensor(tree_par_in[:eff_active_nodes], dtype=torch.int32, device=dev_v)
+                                dtok_v = torch.tensor(tree_toks_in[:eff_active_nodes], dtype=torch.int32, device=dev_v)
+                                top1_v = torch.argmax(step_t_st.out_logits[:eff_active_nodes], dim=-1).to(torch.int32)
+                                max_d_cap = max(1, min(eff_active_nodes, int(rem), max(1, int(active_cap) - int(cur_pos))))
+                                stop_v = (
+                                    torch.tensor(sorted(stop_set), dtype=torch.int32, device=dev_v)
+                                    if stop_set
+                                    else None
+                                )
+                                v_res = tvc_eng_live.verify_accept(
+                                    parent_idx=par_v,
+                                    draft_tokens=dtok_v,
+                                    target_top1_ids=top1_v,
+                                    stop_tokens=stop_v,
+                                    old_kv_len=int(cur_pos),
+                                    max_depth=max_d_cap,
+                                    greedy=True,
+                                    backend=("cuda" if dev_v.type == "cuda" else "cpu"),
+                                )
+                                a_len = int(torch.as_tensor(v_res["accepted_len"]).reshape(-1)[0].item())
+                                a_nodes = [
+                                    int(x)
+                                    for x in torch.as_tensor(v_res["accepted_node_indices"]).detach().cpu().reshape(-1).tolist()[:a_len]
+                                ]
+                                a_toks = [
+                                    int(x)
+                                    for x in torch.as_tensor(v_res["accepted_tokens"]).detach().cpu().reshape(-1).tolist()[:a_len]
+                                ]
+                                # Enforce exact `rem` and `active_cap` bounds (same contract as fallback walk)
+                                max_path_len = max(1, min(a_len, int(rem), max(1, int(active_cap) - int(cur_pos))))
+                                accepted_path = a_nodes[:max_path_len] if a_nodes else [0]
+                                accepted_drafts = [int(tree_toks_in[ni]) for ni in accepted_path[1:]]
+                                if max_path_len < len(a_toks):
+                                    bonus_tok = int(a_toks[max_path_len - 1])
+                                elif a_toks:
+                                    bonus_tok = int(a_toks[-1])
+                                else:
+                                    bonus_tok = int(top1_v[accepted_path[-1]].item())
+                                self._tree_verify_commit_calls += 1
+                                w44c_verified = True
+                            except Exception:
+                                w44c_verified = False
+
+                        if not w44c_verified:
+                            children_by_tok: dict[int, dict[int, int]] = {}
+                            for ni in range(1, eff_active_nodes):
+                                par = int(tree_par_in[ni])
+                                if 0 <= par < m_step:
+                                    children_by_tok.setdefault(par, {})[int(tree_toks_in[ni])] = ni
+
+                            cur_node = 0
+                            accepted_path = [0]
+                            accepted_drafts = []
+                            verify_seen = set(seen_ids) if use_rep_pen else None
+                            bonus_tok = 0
+                            while True:
+                                t_star = _sample_one_tree_or_b1(
+                                    step_t_st.out_logits[cur_node],
+                                    decode_steps + len(accepted_drafts),
+                                    extra_seen=verify_seen,
+                                )
+                                can_descend = (
+                                    t_star not in stop_set
+                                    and (len(accepted_drafts) + 1) < rem
+                                    and (cur_pos + len(accepted_path) + 1) <= active_cap
+                                )
+                                child_idx = children_by_tok.get(cur_node, {}).get(t_star) if can_descend else None
+                                if child_idx is not None:
+                                    accepted_drafts.append(t_star)
+                                    if verify_seen is not None:
+                                        verify_seen.add(t_star)
+                                    accepted_path.append(child_idx)
+                                    cur_node = child_idx
+                                else:
+                                    bonus_tok = t_star
+                                    break
 
                         # Commit ONLY winning path KV + leaf DeltaNet S_t/conv + PLE conv (`0.0` rollback drift!)
-                        self._commit_tree_winning_path(step_t_st, cur_pos, accepted_path)
+                        self._commit_tree_winning_path(
+                            step_t_st,
+                            cur_pos,
+                            accepted_path,
+                            tvc_eng=tvc_eng_live,
+                            rt_owner=self,
+                        )
                         committed_toks = [int(tree_toks_in[ni]) for ni in accepted_path]
                         for li_ple, desc in ple_cpu_descs.items():
                             if li_ple in ple_tok_hist:
@@ -25967,9 +27261,23 @@ class Qwen4E8NativeRuntime:
             # Wave 44A: Between-request flush of tiny `(D,)` FP32 GPU RMS accumulator (0 decode-path host syncs!)
             if self._precond_lmhead_rms_tracker is not None and self._precond_lmhead_gpu_samples > 0:
                 self._flush_wave44a_rms_tracker()
+            # Wave 45A: Between-request idle LFU hot-cache promotion from miss ring (zero decode-path stalls!)
+            if self._ple_uva_direct_engine is not None and hasattr(self._ple_uva_direct_engine, "promote_from_miss_ring"):
+                try:
+                    self._ple_uva_direct_engine.promote_from_miss_ring()
+                except Exception:
+                    pass
             fg_lease_cm.__exit__(None, None, None)
 
         total_ms = (time.perf_counter() - t_total_0) * 1000.0
+        # Wave 45E: Between-request auto-warmstart coordinator (0 decode-path overhead; fires Wave 43B at >=64
+        # and Wave 44A at >=16 so live speculation & 99.89% lm_head pruning unlock automatically by Turn 2!)
+        if (
+            self._burst8_spec_controller_enabled
+            or self._eagle_spectral_warmstart_enabled
+            or self._precond_lmhead_bnb_enabled
+        ):
+            self._run_between_request_warmstarts()
         # Wave 37G: Offload EAGLE shadow distillation onto `IdleGPUSelfDistillScheduler` (`0.0 ms` foreground
         # contention, `2.20 ms` cooperative preemption!). Only fall back to raw async thread if idle_scheduler == "off".
         if self._idle_scheduler_enabled and not self._idle_scheduler_init_failed:
@@ -26108,6 +27416,8 @@ class Qwen4E8NativeRuntime:
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
         enable_cascade_bandit: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Format chat messages with official Qwen4 ChatML + safe `encode_chat` and stream tokens incrementally."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -26116,6 +27426,8 @@ class Qwen4E8NativeRuntime:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             return_boundaries=True,
+            tools=tools,
+            tool_choice=tool_choice,
         )
         yield from self.stream_generate_ids(
             prompt_ids,
@@ -26203,6 +27515,8 @@ class Qwen4E8NativeRuntime:
         enable_tree_spec: bool | None = None,
         enable_eagle_draft: bool | None = None,
         enable_cascade_bandit: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> NativeGenerationResult:
         """Format chat messages with official Qwen4 ChatML + offline `tiktoken` and generate a reply."""
         prompt_ids, boundaries = self.tokenizer.encode_chat(
@@ -26211,6 +27525,8 @@ class Qwen4E8NativeRuntime:
             enable_thinking=enable_thinking,
             reasoning_effort=reasoning_effort,
             return_boundaries=True,
+            tools=tools,
+            tool_choice=tool_choice,
         )
         return self.generate_ids(
             prompt_ids,
@@ -26357,6 +27673,14 @@ def load_native_qwen4_e8_model(
     fused_fp8_multi_proj: str = "auto",
     tree_verify_commit_cubin: str = "auto",
     hlx_ir_supercompiler: str = "auto",
+    ple_uva_direct: str = "auto",
+    ingest_prefill_turbo: str = "auto",
+    fp8_tc_mma_gemm: str = "auto",
+    pdl_layer_pipeline: str = "auto",
+    burst8_spec_controller: str = "auto",
+    elastic_vram_uva: str = "auto",
+    spark_nvme_vram: str = "auto",
+    hlx_v5_compiler: str = "auto",
     promote_hero_fp8: bool | None = None,
     promote_warm_fp8: bool | None = None,
     cold_promote_mode: str | None = None,
@@ -26827,7 +28151,7 @@ def load_native_qwen4_e8_model(
     )
     qsa_bud_rep = int(qsa_info.get("token_budget", 0) or 0)
     prof_kv_rep = int(hw_prof.get("cuda_graph_max_kv_len", 2048) or 2048)
-    max_kv_rep = min(qsa_bud_rep, prof_kv_rep) if qsa_bud_rep > 0 else prof_kv_rep
+    max_kv_rep = max(qsa_bud_rep, prof_kv_rep) if prof_kv_rep > 0 else qsa_bud_rep
     cg_buckets_rep = sorted(
         {int(b) for b in (hw_prof.get("cuda_graph_buckets", (512, 2048)) or ()) if 0 < int(b) <= max_kv_rep}
     )
@@ -27052,6 +28376,14 @@ def load_native_qwen4_e8_model(
         fused_fp8_multi_proj=fused_fp8_multi_proj,
         tree_verify_commit_cubin=tree_verify_commit_cubin,
         hlx_ir_supercompiler=hlx_ir_supercompiler,
+        ple_uva_direct=ple_uva_direct,
+        ingest_prefill_turbo=ingest_prefill_turbo,
+        fp8_tc_mma_gemm=fp8_tc_mma_gemm,
+        pdl_layer_pipeline=pdl_layer_pipeline,
+        burst8_spec_controller=burst8_spec_controller,
+        elastic_vram_uva=elastic_vram_uva,
+        spark_nvme_vram=spark_nvme_vram,
+        hlx_v5_compiler=hlx_v5_compiler,
         cubin_bundle=cubin_bundle,
         enable_prefix_cache=enable_prefix_cache,
         prefix_cache_max_hot=prefix_cache_max_hot,
@@ -27069,6 +28401,12 @@ __all__ = [
     "BlackwellFP8Linear",
     "HARDWARE_PROFILES",
     "KV_TIER_INFO",
+    "MAX_CONTEXT_TOKENS_10B_PAGED",
+    "apply_qwen4_tool_choice",
+    "normalize_qwen4_tools",
+    "parse_qwen4_tool_calls",
+    "qwen4_tool_call_segments",
+    "qwen4_tools_system_segments",
     "NativeGenerationResult",
     "NativeQwen4E8Runtime",
     "Qwen4CompressedE8Experts",

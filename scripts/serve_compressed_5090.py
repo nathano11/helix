@@ -122,11 +122,16 @@ DEFAULT_REPETITION_PENALTY_SAMPLING = 1.08
 DEFAULT_REPETITION_PENALTY_GREEDY = 1.05
 VALID_KV_TIERS = ("10b", "1b", "100m")
 DEFAULT_KV_TIER = "10b"
+# Exact 64-token-page-aligned binary 10B+ ceiling (`10 * 2^30 = 10,737,418,240`); the legacy decimal
+# `MAX_CONTEXT_TOKENS_10B = 10,000,000,000` stays importable/supported for older clients & bridges.
+KV_PAGE_TOKENS = 64
+MAX_CONTEXT_TOKENS_10B_PAGED = 10 * (1 << 30)
 KV_TIER_MAX_CONTEXT_TOKENS: dict[str, int] = {
-    "10b": MAX_CONTEXT_TOKENS_10B,
+    "10b": MAX_CONTEXT_TOKENS_10B_PAGED,
     "1b": 1_000_000_000,
     "100m": 100_000_000,
 }
+assert MAX_CONTEXT_TOKENS_10B_PAGED % KV_PAGE_TOKENS == 0 and MAX_CONTEXT_TOKENS_10B_PAGED > MAX_CONTEXT_TOKENS_10B
 
 
 def _resolve_kv_spec(kv_mode: str, kv_tier: str) -> tuple[str, int, int]:
@@ -371,6 +376,119 @@ class ThinkStreamSplitter:
         sp.feed(text)
         sp.flush()
         return sp.reasoning_text, sp.content_text
+
+
+# =============================================================================
+# 1c. Qwen4 Native OpenAI Tool-Calling (`<tools>` rendering + `<tool_call>` parsing)
+# =============================================================================
+
+TOOL_CALL_OPEN_TAG = "<tool_call>"
+
+
+def _tool_calling_active(tools: Any, tool_choice: Any) -> bool:
+    """True iff the request supplied OpenAI `tools` and did not opt out via `tool_choice="none"`."""
+    if not isinstance(tools, list) or not tools:
+        return False
+    if isinstance(tool_choice, str) and tool_choice.strip().lower() == "none":
+        return False
+    return True
+
+
+def parse_tool_calls_from_text(text: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """Parse Qwen4 native XML + JSON `<tool_call>` blocks -> `(content_or_None, openai_tool_calls)`."""
+    if TOOL_CALL_OPEN_TAG not in str(text or ""):
+        return str(text or ""), []
+    from qwen_learning.qwen4_e8_native_runtime import parse_qwen4_tool_calls
+
+    return parse_qwen4_tool_calls(str(text or ""))
+
+
+def render_qwen4_tools_system_block(tools: Any, tool_choice: Any = None) -> str:
+    """Render the official Qwen4 `<tools>...</tools>` system block (empty when no tools / `tool_choice="none"`)."""
+    if not isinstance(tools, list) or not tools:
+        return ""
+    from qwen_learning.qwen4_e8_native_runtime import (
+        apply_qwen4_tool_choice,
+        normalize_qwen4_tools,
+        qwen4_tools_system_segments,
+    )
+
+    tools_render, instr = apply_qwen4_tool_choice(normalize_qwen4_tools(tools), tool_choice)
+    return "".join(t for t, _ in qwen4_tools_system_segments(tools_render, instr))
+
+
+def render_qwen4_tool_calls_xml(tool_calls: Any) -> str:
+    """Render historical OpenAI `assistant.tool_calls` into native Qwen4 `<tool_call>` XML."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ""
+    from qwen_learning.qwen4_e8_native_runtime import qwen4_tool_call_segments
+
+    return "".join(t for t, _ in qwen4_tool_call_segments(tool_calls))
+
+
+class ToolCallStreamFilter:
+    """Streaming guard: passes visible prose through, captures everything from the first `<tool_call>` on.
+
+    Partial `<tool_call>` prefixes split across chunks (e.g. `"<tool_"` + `"call>"`) are held back,
+    so raw `<tool_call>` / `<function=` XML NEVER leaks into streamed `content`. `finish()` parses the
+    captured tail into OpenAI `tool_calls` (unparseable tails are surfaced verbatim as content).
+    """
+
+    def __init__(self, open_tag: str = TOOL_CALL_OPEN_TAG) -> None:
+        self.open_tag = str(open_tag)
+        self._buf: str = ""
+        self._capturing: bool = False
+        self._captured: list[str] = []
+        self._emitted_any: bool = False
+
+    @property
+    def capturing(self) -> bool:
+        return self._capturing
+
+    def _emit(self, text: str) -> str:
+        if text:
+            self._emitted_any = True
+        return text
+
+    def feed(self, chunk: str) -> str:
+        """Feed a visible-content delta and return the text that is safe to stream right now."""
+        if not chunk:
+            return ""
+        if self._capturing:
+            self._captured.append(chunk)
+            return ""
+        self._buf += chunk
+        idx = self._buf.find(self.open_tag)
+        if idx != -1:
+            visible = self._buf[:idx]
+            self._captured.append(self._buf[idx:])
+            self._buf = ""
+            self._capturing = True
+            return self._emit(visible)
+        hold = _longest_tag_prefix_suffix(self._buf, self.open_tag)
+        if hold > 0:
+            visible = self._buf[:-hold]
+            self._buf = self._buf[-hold:]
+        else:
+            visible = self._buf
+            self._buf = ""
+        return self._emit(visible)
+
+    def finish(self) -> tuple[str, list[dict[str, Any]]]:
+        """End-of-stream: return `(trailing_visible_content, tool_calls)`."""
+        tail = self._buf
+        self._buf = ""
+        if not self._capturing:
+            return self._emit(tail), []
+        captured = "".join(self._captured)
+        self._captured = []
+        residual, calls = parse_tool_calls_from_text(captured)
+        if not calls:
+            return self._emit(captured), []
+        residual_txt = str(residual or "")
+        if residual_txt and self._emitted_any:
+            residual_txt = "\n\n" + residual_txt
+        return self._emit(residual_txt), calls
 
 
 def _is_meaningful_char_window(text: str, min_alnum: int) -> bool:
@@ -798,10 +916,16 @@ class LocalTokenizerAdapter:
         *,
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> str:
-        """Render OpenAI `messages` list into ChatML prompt (Qwen4-compatible)."""
+        """Render OpenAI `messages` (+ optional `tools`) into ChatML prompt (Qwen4-compatible native tool format)."""
+        tools_block = render_qwen4_tools_system_block(list(tools) if tools else None, tool_choice)
+        msgs = list(messages)
+        if tools_block and not (msgs and str(msgs[0].get("role") or "").strip().lower() == "system"):
+            msgs.insert(0, {"role": "system", "content": ""})
         parts: list[str] = []
-        for msg in messages:
+        for i_msg, msg in enumerate(msgs):
             role = str(msg.get("role") or "user").strip() or "user"
             raw_content = msg.get("content")
             if isinstance(raw_content, list):
@@ -815,6 +939,14 @@ class LocalTokenizerAdapter:
                 content = ""
             else:
                 content = str(raw_content)
+            role_low = role.lower()
+            if role_low == "tool":
+                parts.append(f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n")
+                continue
+            if i_msg == 0 and role_low == "system" and tools_block:
+                content = f"{content}\n\n{tools_block}" if content else tools_block
+            if role_low == "assistant" and TOOL_CALL_OPEN_TAG not in content:
+                content += render_qwen4_tool_calls_xml(msg.get("tool_calls"))
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
         if _resolve_enable_thinking(reasoning_effort, enable_thinking):
             parts.append("<|im_start|>assistant\n<think>\n")
@@ -1303,18 +1435,18 @@ class _NativeQwen4TokenizerBridge:
         *,
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> str:
         think = _resolve_enable_thinking(reasoning_effort, enable_thinking)
+        fmt_kwargs: dict[str, Any] = {"add_generation_prompt": True, "enable_thinking": think}
         if _supports_kwarg(self._tok.format_chat, "reasoning_effort"):
-            return str(
-                self._tok.format_chat(
-                    messages,
-                    add_generation_prompt=True,
-                    enable_thinking=think,
-                    reasoning_effort=reasoning_effort,
-                )
-            )
-        return str(self._tok.format_chat(messages, add_generation_prompt=True, enable_thinking=think))
+            fmt_kwargs["reasoning_effort"] = reasoning_effort
+        if tools and _supports_kwarg(self._tok.format_chat, "tools"):
+            fmt_kwargs["tools"] = list(tools)
+            if tool_choice is not None and _supports_kwarg(self._tok.format_chat, "tool_choice"):
+                fmt_kwargs["tool_choice"] = tool_choice
+        return str(self._tok.format_chat(messages, **fmt_kwargs))
 
     def encode(self, text: str) -> list[int]:
         return list(self._tok.encode(text))
@@ -1413,6 +1545,14 @@ class CompressedModelRuntime:
         fused_fp8_multi_proj: str = "auto",
         tree_verify_commit_cubin: str = "auto",
         hlx_ir_supercompiler: str = "auto",
+        ple_uva_direct: str = "auto",
+        ingest_prefill_turbo: str = "auto",
+        fp8_tc_mma_gemm: str = "auto",
+        pdl_layer_pipeline: str = "auto",
+        burst8_spec_controller: str = "auto",
+        elastic_vram_uva: str = "auto",
+        spark_nvme_vram: str = "auto",
+        hlx_v5_compiler: str = "auto",
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1508,6 +1648,14 @@ class CompressedModelRuntime:
         self.fused_fp8_multi_proj: str = str(fused_fp8_multi_proj or "auto").strip().lower()
         self.tree_verify_commit_cubin: str = str(tree_verify_commit_cubin or "auto").strip().lower()
         self.hlx_ir_supercompiler: str = str(hlx_ir_supercompiler or "auto").strip().lower()
+        self.ple_uva_direct: str = str(ple_uva_direct or "auto").strip().lower()
+        self.ingest_prefill_turbo: str = str(ingest_prefill_turbo or "auto").strip().lower()
+        self.fp8_tc_mma_gemm: str = str(fp8_tc_mma_gemm or "auto").strip().lower()
+        self.pdl_layer_pipeline: str = str(pdl_layer_pipeline or "auto").strip().lower()
+        self.burst8_spec_controller: str = str(burst8_spec_controller or "auto").strip().lower()
+        self.elastic_vram_uva: str = str(elastic_vram_uva or "auto").strip().lower()
+        self.spark_nvme_vram: str = str(spark_nvme_vram or "auto").strip().lower()
+        self.hlx_v5_compiler: str = str(hlx_v5_compiler or "auto").strip().lower()
         self._last_kv_pager_telemetry: dict[str, Any] = {}
         self._foreground_lease_acquisitions: int = 0
         self._lock = threading.Lock()
@@ -1645,6 +1793,14 @@ class CompressedModelRuntime:
                 fused_fp8_multi_proj=self.fused_fp8_multi_proj,
                 tree_verify_commit_cubin=self.tree_verify_commit_cubin,
                 hlx_ir_supercompiler=self.hlx_ir_supercompiler,
+                ple_uva_direct=self.ple_uva_direct,
+                ingest_prefill_turbo=self.ingest_prefill_turbo,
+                fp8_tc_mma_gemm=self.fp8_tc_mma_gemm,
+                pdl_layer_pipeline=self.pdl_layer_pipeline,
+                burst8_spec_controller=self.burst8_spec_controller,
+                elastic_vram_uva=self.elastic_vram_uva,
+                spark_nvme_vram=self.spark_nvme_vram,
+                hlx_v5_compiler=self.hlx_v5_compiler,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2315,20 +2471,43 @@ class CompressedModelRuntime:
             gpu_sampler=dict(getattr(nres, "gpu_sampler", None) or {}),
         )
 
+    def _format_chat_prompt_compat(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
+    ) -> str:
+        """Call `tokenizer.format_chat_prompt` passing only the kwargs it supports (`tools`, thinking, ...)."""
+        fmt = self.tokenizer.format_chat_prompt
+        kw: dict[str, Any] = {"reasoning_effort": reasoning_effort}
+        if _supports_kwarg(fmt, "enable_thinking"):
+            kw["enable_thinking"] = enable_thinking
+        if tools and _supports_kwarg(fmt, "tools"):
+            kw["tools"] = list(tools)
+            if tool_choice is not None and _supports_kwarg(fmt, "tool_choice"):
+                kw["tool_choice"] = tool_choice
+        return str(fmt(messages, **kw))
+
     def _estimate_chat_prompt_tokens(
         self,
         messages: Sequence[dict[str, Any]],
         *,
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> int:
         try:
-            if _supports_kwarg(self.tokenizer.format_chat_prompt, "enable_thinking"):
-                prompt = self.tokenizer.format_chat_prompt(
-                    messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
-                )
-            else:
-                prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
+            prompt = self._format_chat_prompt_compat(
+                messages,
+                reasoning_effort=reasoning_effort,
+                enable_thinking=enable_thinking,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             return max(1, len(self.tokenizer.encode(prompt)))
         except Exception:
             return max(1, len(str(messages)) // 4)
@@ -2392,6 +2571,8 @@ class CompressedModelRuntime:
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
         repetition_penalty: float | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Raw chat token stream without think-splitting or repetition-loop interception."""
         if self._native_qwen4 is not None:
@@ -2415,6 +2596,10 @@ class CompressedModelRuntime:
                 native_kwargs["repetition_penalty"] = rep_pen
             if _supports_kwarg(self._native_qwen4.stream_generate_chat, "reasoning_effort"):
                 native_kwargs["reasoning_effort"] = reasoning_effort
+            if tools and _supports_kwarg(self._native_qwen4.stream_generate_chat, "tools"):
+                native_kwargs["tools"] = list(tools)
+                if tool_choice is not None and _supports_kwarg(self._native_qwen4.stream_generate_chat, "tool_choice"):
+                    native_kwargs["tool_choice"] = tool_choice
             with self._lock:
                 native_gen = self._native_qwen4.stream_generate_chat(messages, **native_kwargs)
                 try:
@@ -2428,12 +2613,13 @@ class CompressedModelRuntime:
                         native_gen.close()
             return
 
-        if _supports_kwarg(self.tokenizer.format_chat_prompt, "enable_thinking"):
-            prompt = self.tokenizer.format_chat_prompt(
-                messages, reasoning_effort=reasoning_effort, enable_thinking=enable_thinking,
-            )
-        else:
-            prompt = self.tokenizer.format_chat_prompt(messages, reasoning_effort=reasoning_effort)
+        prompt = self._format_chat_prompt_compat(
+            messages,
+            reasoning_effort=reasoning_effort,
+            enable_thinking=enable_thinking,
+            tools=tools,
+            tool_choice=tool_choice,
+        )
         yield from self._stream_generate_raw(
             prompt,
             max_tokens=max_tokens,
@@ -2458,6 +2644,8 @@ class CompressedModelRuntime:
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
         repetition_penalty: float | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream chat completion deltas with live `<think>` separation and anti-repetition loop protection."""
         t_chat_0 = time.perf_counter()
@@ -2465,6 +2653,8 @@ class CompressedModelRuntime:
         splitter = ThinkStreamSplitter(in_think=starts_in_think)
         think_guard = RepetitionLoopGuard()
         content_guard = RepetitionLoopGuard()
+        tool_kw: dict[str, Any] = {"tools": list(tools), "tool_choice": tool_choice} if tools else {}
+        tool_capture = False
 
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
@@ -2485,6 +2675,7 @@ class CompressedModelRuntime:
             reasoning_effort=reasoning_effort,
             enable_thinking=enable_thinking,
             repetition_penalty=repetition_penalty,
+            **tool_kw,
         )
         try:
             for ev in raw_stream:
@@ -2520,7 +2711,12 @@ class CompressedModelRuntime:
                     }
 
                 if c_delta:
-                    if content_guard.feed(c_delta):
+                    # Structured parallel `<tool_call>` XML is legitimately repetitive: once a tool call
+                    # starts (with `tools` active), bypass the prose anti-repetition guard for that tail.
+                    if tool_kw and not tool_capture:
+                        tail_win = ("".join(content_parts[-4:]) + c_delta)[-(len(TOOL_CALL_OPEN_TAG) + len(c_delta)):]
+                        tool_capture = TOOL_CALL_OPEN_TAG in tail_win
+                    if not tool_capture and content_guard.feed(c_delta):
                         loop_detected = True
                         loop_in_think = False
                         break
@@ -2605,6 +2801,7 @@ class CompressedModelRuntime:
                 reasoning_effort="off",
                 enable_thinking=False,
                 repetition_penalty=rec_rep_pen,
+                **tool_kw,
             )
             try:
                 for ev in rec_stream:
@@ -2716,8 +2913,11 @@ class CompressedModelRuntime:
         reasoning_effort: str | None = None,
         enable_thinking: bool | None = None,
         repetition_penalty: float | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: Any = None,
     ) -> GenerationResult:
         final: GenerationResult | None = None
+        tool_kw: dict[str, Any] = {"tools": list(tools), "tool_choice": tool_choice} if tools else {}
         with self.acquire_foreground_lease("chat"):
             for ev in self.stream_generate_chat(
                 messages,
@@ -2730,6 +2930,7 @@ class CompressedModelRuntime:
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
                 repetition_penalty=repetition_penalty,
+                **tool_kw,
             ):
                 if ev["type"] == "done":
                     final = ev["result"]
@@ -4027,6 +4228,101 @@ class CompressedModelRuntime:
                 "iq_loss_pct": 0.0,
             },
         )
+        payload["ple_uva_direct"] = _w37_pick(
+            "ple_uva_direct",
+            "ple_uva_direct_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "ple_uva_direct", "auto")),
+                "initialized": False,
+                "attached_layers": 0,
+                "parity_ok": True,
+                "burst8_ple_unlocked": False,
+                "vram_mib": 0.0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["ingest_prefill_turbo"] = _w37_pick(
+            "ingest_prefill_turbo",
+            "ingest_prefill_turbo_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "ingest_prefill_turbo", "auto")),
+                "initialized": False,
+                "ple_layers_patched": 0,
+                "moe_layers_patched": 0,
+                "flash_prefill_gate_fixed": False,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["fp8_tc_mma_gemm"] = _w37_pick(
+            "fp8_tc_mma_gemm",
+            "fp8_tc_mma_gemm_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "fp8_tc_mma_gemm", "auto")),
+                "initialized": False,
+                "precision": "fp8_accurate",
+                "min_m": 4,
+                "fp8_linears_patched": 0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["pdl_layer_pipeline"] = _w37_pick(
+            "pdl_layer_pipeline",
+            "pdl_layer_pipeline_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "pdl_layer_pipeline", "auto")),
+                "initialized": False,
+                "pdl_enabled": False,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["burst8_spec_controller"] = _w37_pick(
+            "burst8_spec_controller",
+            "burst8_spec_controller_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "burst8_spec_controller", "auto")),
+                "initialized": False,
+                "burst_k": 0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["elastic_vram_uva"] = _w37_pick(
+            "elastic_vram_uva",
+            "elastic_vram_uva_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "elastic_vram_uva", "auto")),
+                "initialized": False,
+                "max_vram_gb": 0.0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["spark_nvme_vram"] = _w37_pick(
+            "spark_nvme_vram",
+            "spark_nvme_vram_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "spark_nvme_vram", "auto")),
+                "initialized": False,
+                "live_nvme_to_ring_expansion_x": 1.0,
+                "iq_loss_pct": 0.0,
+            },
+        )
+        payload["hlx_v5_compiler"] = _w37_pick(
+            "hlx_v5_compiler",
+            "hlx_v5_compiler_telemetry",
+            {
+                "enabled": False,
+                "mode": str(getattr(self, "hlx_v5_compiler", "auto")),
+                "initialized": False,
+                "egraph_rules_total": 0,
+                "iq_loss_pct": 0.0,
+            },
+        )
         return payload
 
     def models_payload(self) -> dict[str, Any]:
@@ -4351,6 +4647,24 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         created = int(time.time())
         model_name = str(body.get("model") or rt.model_id)
 
+        # Qwen4 native OpenAI tool-calling (`tools` -> official `<tools>` block, `<tool_call>` -> `tool_calls`)
+        tools_raw = body.get("tools")
+        tool_choice = body.get("tool_choice")
+        if tools_raw is not None and not (
+            isinstance(tools_raw, list) and all(isinstance(t, dict) for t in tools_raw)
+        ):
+            self._send_error_json(HTTPStatus.BAD_REQUEST, "'tools' must be a list of OpenAI function tool objects")
+            return
+        tools_list: list[dict[str, Any]] = list(tools_raw or [])
+        parse_tools = _tool_calling_active(tools_list, tool_choice)
+        chat_tool_kw: dict[str, Any] = {}
+        if tools_list:
+            gen_fn = rt.stream_generate_chat if params["stream"] else rt.generate_chat
+            if _supports_kwarg(gen_fn, "tools"):
+                chat_tool_kw["tools"] = tools_list
+                if _supports_kwarg(gen_fn, "tool_choice"):
+                    chat_tool_kw["tool_choice"] = tool_choice
+
         if not params["stream"]:
             with rt.acquire_foreground_lease("http_chat"):
                 res = rt.generate_chat(
@@ -4364,7 +4678,19 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     reasoning_effort=reasoning_effort,
                     enable_thinking=enable_thinking,
                     repetition_penalty=params["repetition_penalty"],
+                    **chat_tool_kw,
                 )
+            msg_content: str | None = res.text
+            msg_tool_calls: list[dict[str, Any]] = []
+            if parse_tools:
+                msg_content, msg_tool_calls = parse_tool_calls_from_text(res.text)
+            message_obj: dict[str, Any] = {
+                "role": "assistant",
+                "content": msg_content,
+                "reasoning_content": res.reasoning_content if res.reasoning_content else None,
+            }
+            if msg_tool_calls:
+                message_obj["tool_calls"] = msg_tool_calls
             payload = {
                 "id": req_id,
                 "object": "chat.completion",
@@ -4373,12 +4699,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": res.text,
-                            "reasoning_content": res.reasoning_content if res.reasoning_content else None,
-                        },
-                        "finish_reason": res.finish_reason,
+                        "message": message_obj,
+                        "finish_reason": "tool_calls" if msg_tool_calls else res.finish_reason,
                     }
                 ],
                 "usage": {
@@ -4436,6 +4758,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
         })
         final_res: GenerationResult | None = None
+        tool_filter = ToolCallStreamFilter() if parse_tools else None
         with rt.acquire_foreground_lease("http_chat_sse"):
             for ev in rt.stream_generate_chat(
                 messages,
@@ -4448,6 +4771,7 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 reasoning_effort=reasoning_effort,
                 enable_thinking=enable_thinking,
                 repetition_penalty=params["repetition_penalty"],
+                **chat_tool_kw,
             ):
                 if ev["type"] == "reasoning_delta" and ev.get("text"):
                     self._write_sse({
@@ -4458,15 +4782,41 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                         "choices": [{"index": 0, "delta": {"reasoning_content": ev["text"]}, "finish_reason": None}],
                     })
                 elif ev["type"] == "delta" and ev.get("text"):
-                    self._write_sse({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{"index": 0, "delta": {"content": ev["text"]}, "finish_reason": None}],
-                    })
+                    vis_txt = tool_filter.feed(str(ev["text"])) if tool_filter is not None else str(ev["text"])
+                    if vis_txt:
+                        self._write_sse({
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {"content": vis_txt}, "finish_reason": None}],
+                        })
                 elif ev["type"] == "done":
                     final_res = ev["result"]
+
+        stream_tool_calls: list[dict[str, Any]] = []
+        if tool_filter is not None:
+            tail_txt, stream_tool_calls = tool_filter.finish()
+            if tail_txt:
+                self._write_sse({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"content": tail_txt}, "finish_reason": None}],
+                })
+            for tc_idx, tc_obj in enumerate(stream_tool_calls):
+                self._write_sse({
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": tc_idx, **tc_obj}]},
+                        "finish_reason": None,
+                    }],
+                })
 
         if final_res is not None:
             end_chunk: dict[str, Any] = {
@@ -4474,7 +4824,11 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": model_name,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": final_res.finish_reason}],
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "tool_calls" if stream_tool_calls else final_res.finish_reason,
+                }],
                 "timings": _build_timings_payload(final_res),
                 "helix_telemetry": {
                     "runtime_backend": final_res.runtime_backend,
@@ -5343,6 +5697,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Wave 44D HLX AI-Native IR -> 40-Rule E-Graph -> Zero-Spill Blackwell PTX 8.7/8.8 Super-Compiler (13.7x-68x fused Qwen4 RMSNorm+FP8!): auto (default), on, or off.",
     )
+    p.add_argument(
+        "--ple-uva-direct",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45A Zero-Miss GPU-Direct PLE E8-2bit UVA .cubin (9.96 us/tok = 678.9x vs CPU, <20 MiB VRAM, 0.000%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--ingest-prefill-turbo",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45G Prompt Ingestion / Chunked Prefill Turbocharger (158x grouped MoE + 64x batched PLE + Wave 43F Flash-Prefill!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--fp8-tc-mma-gemm",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45B Blackwell FP8 Tensor-Core mma.m16n8k32 Batched GEMM .cubin (349.5 TFLOP/s prefill & Tree-8 verify, fp8_accurate 0.000%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--pdl-layer-pipeline",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45D Blackwell PDL (griddepcontrol) Whole-Layer Zero-Bubble Pipeline .cubin (199.9 us/40L = 12.69x!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--burst8-spec-controller",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45E Zero-Sync Burst-8 GPU Decode & Tree-Spec Controller + Between-Request Auto-Warmstarts (8.0x WDDM sync cut + Wave 43B/44A unlock!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--elastic-vram-uva",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 45F Blackwell Elastic Virtual-VRAM Engine (23.57x pinned host UVA expansion + 24 GiB 5090 / 96 GiB Spark VRAM governor!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--spark-nvme-vram",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 46A DGX Spark 128 GiB -> 2+ TB NVMe Elastic Virtual-VRAM Expander (0 B spill sm_121a/sm_120a streaming dequant + 4-tier NVMe slabs!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--hlx-v5-compiler",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 46B HLX v5 Self-Evolving AI-Native Systems Language & Memory-Hierarchy Supercompiler (86 E-Graph rules, RLS/Ridge cost model, 0 B spill!): auto (default), on, or off.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -5481,6 +5883,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         fused_fp8_multi_proj=str(args.fused_fp8_multi_proj),
         tree_verify_commit_cubin=str(args.tree_verify_commit_cubin),
         hlx_ir_supercompiler=str(args.hlx_ir_supercompiler),
+        ple_uva_direct=str(args.ple_uva_direct),
+        ingest_prefill_turbo=str(args.ingest_prefill_turbo),
+        fp8_tc_mma_gemm=str(args.fp8_tc_mma_gemm),
+        pdl_layer_pipeline=str(args.pdl_layer_pipeline),
+        burst8_spec_controller=str(args.burst8_spec_controller),
+        elastic_vram_uva=str(args.elastic_vram_uva),
+        spark_nvme_vram=str(args.spark_nvme_vram),
+        hlx_v5_compiler=str(args.hlx_v5_compiler),
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

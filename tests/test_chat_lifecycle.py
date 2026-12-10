@@ -326,13 +326,20 @@ class StopAuthTests(ChatLifecycleBase):
             app._live_turns.clear()
             app._live_turns["s" * 16] = (cancel, "bob", False)
 
-        # a different member cannot stop bob's turn
+        # Zero Operator Walls: unauthenticated callers are blocked (401),
+        # while any signed-in account can stop an active turn.
         cancel = StreamCancel()
         register(cancel)
-        code, data = self.post(app, "/api/chat-stop", {"stream": "s" * 16}, headers=carol)
-        self.assertEqual((code, data), (200, {"stopped": False}))
+        code, _data = self.post(app, "/api/chat-stop", {"stream": "s" * 16}, headers={})
+        self.assertEqual(code, 401)
         self.assertFalse(cancel.cancelled)
+        # another signed-in account (carol) can stop the turn
+        code, data = self.post(app, "/api/chat-stop", {"stream": "s" * 16}, headers=carol)
+        self.assertEqual((code, data), (200, {"stopped": True}))
+        self.assertTrue(cancel.cancelled)
         # the owner can
+        cancel = StreamCancel()
+        register(cancel)
         code, data = self.post(app, "/api/chat-stop", {"stream": "s" * 16}, headers=bob)
         self.assertEqual((code, data), (200, {"stopped": True}))
         self.assertTrue(cancel.cancelled)

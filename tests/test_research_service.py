@@ -54,7 +54,8 @@ class ResearchServiceTests(unittest.TestCase):
             self.assertEqual(self.post(op="start")[0], 401)
         with patch.object(self.app, "_identity", return_value={"role": "member"}):
             self.assertEqual(self.get()[0], 200)
-            self.assertEqual(self.post(op="once")[0], 403)
+            # Zero Operator Walls: signed-in accounts are not blocked by 403 operator walls
+            self.assertEqual(self.post(op="stop")[0], 200)
         self.assertIsNone(self.worker.thread)
 
     def test_research_controls_bypass_busy_chat_and_cancel_pending_inference(self):

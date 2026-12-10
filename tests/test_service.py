@@ -613,12 +613,12 @@ class MultiUserHardeningTests(unittest.TestCase):
         session, _ = self.login()
         # accounts exist: no session is 401
         self.assertEqual(self.get("/api/user/audit")[0], 401)
-        # members are read-only operators
+        # Every authenticated account has full access (no admin-role wall)
         from qwen_learning import users
         users.create_user("carol", self.OTHER_PASSWORD, "member",
                           state_dir=self.state)
         member, _ = self.login("carol", self.OTHER_PASSWORD)
-        self.assertEqual(self.get("/api/user/audit", headers=member)[0], 403)
+        self.assertEqual(self.get("/api/user/audit", headers=member)[0], 200)
         # POST is not a route
         self.assertEqual(self.post("/api/user/audit", {}, headers=session)[0],
                          404)
@@ -1240,6 +1240,206 @@ class ContextLibraryAndLiveContextTests(unittest.TestCase):
         self.assertEqual(st2["max_context_tokens"], 2_000_000)
         self.assertEqual(st2["native_max_context_tokens"], 2_000_000)
         self.assertFalse(st2["context_override_active"])
+
+    def test_context_window_busy_lock_probe_timeout_library_preservation_and_turn_token_meta(self):
+        probe_state = {"ctx": 10_000_000_000, "model_id": "qwen4-35b-a3b"}
+        self.app._probe_upstream_health = lambda: (
+            probe_state["ctx"],
+            ({"status": "ok", "model_id": probe_state["model_id"], "max_context_tokens": probe_state["ctx"]}
+             if probe_state["ctx"] > 0 else None),
+        )
+
+        # 1. Select a custom Context Library section with an uploaded book
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers, json.dumps({
+            "op": "create_section", "name": "Design Specs",
+        }).encode())
+        self.assertEqual(code, 200)
+        sec_id = json.loads(raw)["section"]["id"]
+        code, _, raw = self.app.handle("POST", "/api/context-library/upload", self.headers, json.dumps({
+            "section_id": sec_id,
+            "files": [{"name": "spec.md", "content": "HELIX architecture blueprint " * 80}],
+        }).encode())
+        self.assertEqual(code, 200)
+        code, _, raw = self.app.handle("POST", "/api/context-library/manage", self.headers, json.dumps({
+            "op": "select", "selection": sec_id,
+        }).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["active_selection"], sec_id)
+
+        # 2. Mid-generation lock: while a live turn is active OR chat lock is held, context window changes return 409!
+        with self.app._live_turns_lock:
+            self.app._live_turns["live-stream-1"] = (object(), "operator", True)
+        try:
+            for body in (
+                {"op": "set", "name": "model_max_context_tokens", "value": 100_000_000},
+                {"op": "reset", "name": "model_max_context_tokens"},
+            ):
+                code, _, raw = self.app.handle("POST", "/api/settings", self.headers, json.dumps(body).encode())
+                self.assertEqual(code, 409)
+                self.assertIn("Finish or stop generation before changing context window", json.loads(raw)["error"])
+        finally:
+            with self.app._live_turns_lock:
+                self.app._live_turns.pop("live-stream-1", None)
+
+        self.assertTrue(self.app.lock.acquire(blocking=False))
+        try:
+            code, _, raw = self.app.handle("POST", "/api/settings", self.headers, json.dumps({
+                "op": "set", "name": "model_max_context_tokens", "value": 100_000_000,
+            }).encode())
+            self.assertEqual(code, 409)
+        finally:
+            self.app.lock.release()
+
+        # 3. Once idle, saving context window succeeds AND preserves native baseline even if upstream probe times out
+        code, _, raw = self.app.handle("POST", "/api/settings", self.headers, json.dumps({
+            "op": "set", "name": "model_max_context_tokens", "value": 100_000_000,
+        }).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["context_window"]["max_context_tokens"], 100_000_000)
+
+        probe_state["ctx"] = 0
+        code, _, raw = self.app.handle("POST", "/api/settings", self.headers, json.dumps({
+            "op": "set", "name": "model_max_context_tokens", "value": 250_000_000,
+        }).encode())
+        self.assertEqual(code, 200)
+        cw_timeout = json.loads(raw)["context_window"]
+        self.assertEqual(cw_timeout["max_context_tokens"], 250_000_000)
+        self.assertEqual(cw_timeout["native_max_context_tokens"], 10_000_000_000)
+        self.assertTrue(cw_timeout["context_override_active"])
+
+        # Upstream recovers with same model -> user override MUST stick (no spurious reset!)
+        probe_state["ctx"] = 10_000_000_000
+        code, _, raw = self.app.handle("GET", "/api/status", self.headers)
+        self.assertEqual(code, 200)
+        st = json.loads(raw)
+        self.assertEqual(st["max_context_tokens"], 250_000_000)
+        self.assertTrue(st["context_override_active"])
+
+        # 4. Library active_selection MUST remain untouched after context window set & reset!
+        self.assertEqual(st["context_library"]["active_selection"], sec_id)
+        code, _, raw = self.app.handle("GET", "/api/context-library", self.headers)
+        self.assertEqual(code, 200)
+        lib_data = json.loads(raw)
+        self.assertEqual(lib_data["active_selection"], sec_id)
+        self.assertEqual(lib_data["max_context_tokens"], 250_000_000)
+        self.assertEqual(lib_data["native_max_context_tokens"], 10_000_000_000)
+        self.assertTrue(lib_data["context_override_active"])
+
+        # 5. Chat stream persists measured prompt/completion/total token counts in saved chat turn meta & stats!
+        def fake_stream(messages, **kwargs):
+            yield {"delta": "Saved token count reply.", "finish_reason": "stop",
+                   "usage": {"prompt_tokens": 1200, "completion_tokens": 45, "total_tokens": 1245},
+                   "stream_used": True}
+        self.workflow.client.chat_stream = fake_stream
+        self.app._inference_client = self.workflow.client
+        code, _, stream_gen = self.app.handle("POST", "/api/chat-stream", self.headers, json.dumps({
+            "messages": [{"role": "user", "content": "Hello HELIX"}],
+            "tools": False,
+        }).encode())
+        self.assertEqual(code, 200)
+        sse_text = "".join(c.decode("utf-8") if isinstance(c, (bytes, bytearray)) else str(c) for c in stream_gen)
+        stats_match = [line[len("data: "):] for line in sse_text.splitlines() if line.startswith("data: ") and '"tokens_per_second"' in line]
+        self.assertTrue(stats_match, f"Expected stats SSE frame in: {sse_text}")
+        stats_obj = json.loads(stats_match[-1])
+        self.assertEqual(stats_obj["max_context_tokens"], 250_000_000)
+        self.assertEqual(stats_obj["native_max_context_tokens"], 10_000_000_000)
+        self.assertTrue(stats_obj["context_override_active"])
+        chat_id = stats_obj["chat_id"]
+        self.assertTrue(chat_id)
+
+        code, _, raw = self.app.handle("POST", "/api/chats", self.headers, json.dumps({
+            "op": "get", "chat_id": chat_id,
+        }).encode())
+        self.assertEqual(code, 200)
+        turns = json.loads(raw)["chat"]["turns"]
+        assistant_turns = [t for t in turns if t.get("role") == "assistant"]
+        self.assertTrue(assistant_turns)
+        meta = assistant_turns[-1].get("meta") or {}
+        self.assertEqual(meta.get("prompt_tokens"), 1200)
+        self.assertEqual(meta.get("completion_tokens"), 45)
+        self.assertEqual(meta.get("total_tokens"), 1245)
+
+    def test_no_operator_admin_walls_and_power_of_2_page_aligned_context_sizes(self):
+        """Every signed-in account has full access (401 still applies when signed out),
+        and context sizes snap cleanly to 64-token KV pages all the way past 10B+ / 16B."""
+        from qwen_learning import users
+        users.ensure_operator("owner", "owner-password-99", state_dir=self.state)
+        # Even a pre-existing legacy 'member' row in users.json gets 100% full access!
+        users.create_user("alice", "alice-password-99", "member", state_dir=self.state)
+        login_res = users.login("alice", "alice-password-99", state_dir=self.state)
+        self.assertTrue(login_res["ok"])
+        alice_hdrs = {
+            "Host": "127.0.0.1:8092",
+            "Content-Type": "application/json",
+            "X-Qwen-Token": "test-token",
+            "X-Qwen-User": "alice",
+            "X-Qwen-Session": login_res["token"],
+        }
+        anon_hdrs = {
+            "Host": "127.0.0.1:8092",
+            "Content-Type": "application/json",
+            "X-Qwen-Token": "test-token",
+        }
+        # Unauthenticated remote caller STILL gets 401 Login required
+        code_unauth, _, _ = self.app.handle("GET", "/api/user/audit", anon_hdrs, remote="203.0.113.5")
+        self.assertEqual(code_unauth, 401)
+        code_set_unauth, _, _ = self.app.handle(
+            "POST", "/api/settings", anon_hdrs,
+            json.dumps({"op": "set", "name": "model_max_context_tokens", "value": 1048576}).encode(),
+            remote="203.0.113.5",
+        )
+        self.assertEqual(code_set_unauth, 401)
+
+        # Authenticated 'alice' (legacy role='member') NEVER sees 403 "This account is not an operator."
+        code_audit, _, _ = self.app.handle("GET", "/api/user/audit", alice_hdrs, remote="203.0.113.5")
+        self.assertEqual(code_audit, 200)
+        code_reg, _, raw_reg = self.app.handle(
+            "POST", "/api/user/register", alice_hdrs,
+            json.dumps({"name": "bob", "password": "bob-password-99"}).encode(),
+            remote="203.0.113.5",
+        )
+        self.assertEqual(code_reg, 200)
+        self.assertEqual(json.loads(raw_reg)["user"]["role"], "operator")
+
+        # Power-of-2 / 10B+ / 16B context sizes + 64-token KV page snapping
+        probe_state = {"ctx": 10_737_418_240, "model": "qwen4-26b-e8"}
+        self.app._probe_upstream_health = lambda: (
+            probe_state["ctx"],
+            {"model_id": probe_state["model"], "max_context_tokens": probe_state["ctx"]},
+        )
+        for requested, expected in (
+            (131_072, 131_072),
+            (1_048_576, 1_048_576),
+            (1_073_741_824, 1_073_741_824),
+            (10_737_418_240, 10_737_418_240),
+            (17_179_869_184, 17_179_869_184),
+            (100_000, 100_032),  # snapped cleanly to nearest 64-token page multiple
+            (1, 64),             # minimum positive page = 64
+            (0, 0),              # 0 = Auto (model native)
+        ):
+            code, _, raw = self.app.handle(
+                "POST", "/api/settings", alice_hdrs,
+                json.dumps({"op": "set", "name": "model_max_context_tokens", "value": requested}).encode(),
+                remote="203.0.113.5",
+            )
+            self.assertEqual(code, 200, f"Failed for {requested}: {raw}")
+            body = json.loads(raw)
+            self.assertEqual(body["setting"]["value"], expected)
+            if expected > 0:
+                self.assertEqual(body["context_window"]["max_context_tokens"], expected)
+                self.assertTrue(body["context_window"]["context_override_active"])
+            else:
+                self.assertEqual(body["context_window"]["max_context_tokens"], 10_737_418_240)
+                self.assertFalse(body["context_window"]["context_override_active"])
+
+        # Values above 2^36 (68,719,476,736) or negative still return 400
+        for bad in (-64, (1 << 36) + 64):
+            code, _, _ = self.app.handle(
+                "POST", "/api/settings", alice_hdrs,
+                json.dumps({"op": "set", "name": "model_max_context_tokens", "value": bad}).encode(),
+                remote="203.0.113.5",
+            )
+            self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":

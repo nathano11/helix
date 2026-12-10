@@ -76,7 +76,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert health["kv_mode"] == "fractal100m"
         assert health["kv_tier"] == "10b"
         assert health["kv_engine"] == "HelixTenBillionMemoryEngine"
-        assert health["max_context_tokens"] == 10_000_000_000
+        assert health["max_context_tokens"] == 10_737_418_240
         assert health["consolidated_blocks"] == 0
         assert health["evicted_bytes"] == 0
         assert health["kv_pyramid"]["levels"] == 4
@@ -92,7 +92,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         banner = s5.format_startup_banner("127.0.0.1", port, health)
         assert "kv_tier=10b" in banner
         assert "kv_engine=HelixTenBillionMemoryEngine" in banner
-        assert "max_ctx=10,000,000,000" in banner
+        assert "max_ctx=10,737,418,240" in banner
         assert "consolidated_blocks=0" in banner
         assert "evicted_bytes=0" in banner
 
@@ -100,14 +100,14 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert st_m == 200
         assert models["object"] == "list"
         assert models["data"][0]["id"] == "qwen4-35b-a3b-e8-test"
-        assert models["data"][0]["max_context_tokens"] == 10_000_000_000
+        assert models["data"][0]["max_context_tokens"] == 10_737_418_240
         assert models["data"][0]["kv_tier"] == "10b"
         assert models["data"][0]["kv_engine"] == "HelixTenBillionMemoryEngine"
         assert models["data"][0]["consolidated_blocks"] == 0
         assert models["data"][0]["evicted_bytes"] == 0
         assert models["data"][0]["helix"]["kv_tier"] == "10b"
         assert models["data"][0]["helix"]["kv_engine"] == "HelixTenBillionMemoryEngine"
-        assert models["data"][0]["helix"]["max_context_tokens"] == 10_000_000_000
+        assert models["data"][0]["helix"]["max_context_tokens"] == 10_737_418_240
         assert models["data"][0]["helix"]["consolidated_blocks"] == 0
         assert models["data"][0]["helix"]["evicted_bytes"] == 0
         assert models["data"][0]["helix"]["kv_pyramid"]["levels"] == 4
@@ -156,7 +156,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert kd["kv_e8_flash_decode"] == 0
         assert tel["kv_tier"] == "10b"
         assert tel["kv_engine"] == "HelixTenBillionMemoryEngine"
-        assert tel["max_context_tokens"] == 10_000_000_000
+        assert tel["max_context_tokens"] == 10_737_418_240
         assert tel["consolidated_blocks"] >= 0
         assert tel["evicted_bytes"] >= 0
         assert tel["kv_pyramid"]["levels"] == 4
@@ -228,7 +228,7 @@ def test_1_end_to_end_openai_http_chat_and_sse_streaming_with_blackwell_kernels(
         assert sse_tel is not None
         assert sse_tel["kv_tier"] == "10b"
         assert sse_tel["kv_engine"] == "HelixTenBillionMemoryEngine"
-        assert sse_tel["max_context_tokens"] == 10_000_000_000
+        assert sse_tel["max_context_tokens"] == 10_737_418_240
         assert sse_tel["consolidated_blocks"] >= 0
         assert sse_tel["evicted_bytes"] >= 0
         assert sse_tel["kv_pyramid"]["levels"] == 4
@@ -428,7 +428,7 @@ def test_4_cli_self_test_and_bench_synthetic_json_contract(capsys: pytest.Captur
     assert rep_def["kv_mode"] == "fractal100m"
     assert rep_def["kv_tier"] == "10b"
     assert rep_def["kv_engine"] == "HelixTenBillionMemoryEngine"
-    assert rep_def["max_context_tokens"] == 10_000_000_000
+    assert rep_def["max_context_tokens"] == 10_737_418_240
     assert rep_def["consolidated_blocks"] >= 0
     assert rep_def["evicted_bytes"] >= 0
     assert rep_def["kv_pyramid"]["levels"] == 4
@@ -478,7 +478,7 @@ def test_4_cli_self_test_and_bench_synthetic_json_contract(capsys: pytest.Captur
     assert brep["ok"] is True
     assert brep["kv_tier"] == "10b"
     assert brep["kv_engine"] == "HelixTenBillionMemoryEngine"
-    assert brep["max_context_tokens"] == 10_000_000_000
+    assert brep["max_context_tokens"] == 10_737_418_240
     assert brep["consolidated_blocks"] >= 0
     assert brep["evicted_bytes"] >= 0
     assert brep["kv_pyramid"]["levels"] == 4
@@ -514,18 +514,18 @@ def test_5_kv_tier_10b_default_vs_1b_and_100m_explicit_endpoints_and_engine_sele
     rt_10b = s5.CompressedModelRuntime(ckpt_dir, device="cpu", nvme_dir=tmp_path / "nvme_10b", verify_checkpoint=True)
     assert rt_10b.kv_tier == "10b"
     assert rt_10b.kv_engine == "HelixTenBillionMemoryEngine"
-    assert rt_10b.max_context_tokens == 10_000_000_000
+    assert rt_10b.max_context_tokens == 10_737_418_240
     h10b = rt_10b.health_payload()
     m10b = rt_10b.models_payload()["data"][0]
     assert h10b["kv_tier"] == "10b"
     assert h10b["kv_engine"] == "HelixTenBillionMemoryEngine"
-    assert h10b["max_context_tokens"] == 10_000_000_000
+    assert h10b["max_context_tokens"] == 10_737_418_240
     assert h10b["consolidated_blocks"] == 0
     assert h10b["evicted_bytes"] == 0
     assert h10b["kv_pyramid"]["levels"] == 4
     assert m10b["kv_tier"] == "10b"
     assert m10b["kv_engine"] == "HelixTenBillionMemoryEngine"
-    assert m10b["max_context_tokens"] == 10_000_000_000
+    assert m10b["max_context_tokens"] == 10_737_418_240
     assert m10b["consolidated_blocks"] == 0
     assert m10b["evicted_bytes"] == 0
     assert m10b["helix"]["kv_pyramid"]["levels"] == 4
@@ -533,7 +533,7 @@ def test_5_kv_tier_10b_default_vs_1b_and_100m_explicit_endpoints_and_engine_sele
     res_10b = rt_10b.generate("Ten-billion-token memory engine check.", max_tokens=4, temperature=0.0, seed=7)
     assert res_10b.kv_tier == "10b"
     assert res_10b.kv_engine == "HelixTenBillionMemoryEngine"
-    assert res_10b.max_context_tokens == 10_000_000_000
+    assert res_10b.max_context_tokens == 10_737_418_240
     assert res_10b.consolidated_blocks >= 0
     assert res_10b.evicted_bytes >= 0
     assert res_10b.kv_pyramid["levels"] == 4
@@ -617,7 +617,7 @@ def test_6_ten_billion_session_live_cold_wavelet_and_spin8_consolidation_telemet
         nvme_dir=tmp_path / "nvme_10b_live",
     ) as sess:
         assert sess.kv_engine == "HelixTenBillionMemoryEngine"
-        assert sess.max_context_tokens == 10_000_000_000
+        assert sess.max_context_tokens == 10_737_418_240
         assert sess.levels == 4
         assert len(sess.caches) == 2
         assert all(isinstance(c, HelixTenBillionMemoryEngine) for c in sess.caches)
@@ -631,7 +631,7 @@ def test_6_ten_billion_session_live_cold_wavelet_and_spin8_consolidation_telemet
             assert tuple(out.shape) == (4, 32)
             assert tel["kv_tier"] == "10b"
             assert tel["kv_engine"] == "HelixTenBillionMemoryEngine"
-            assert tel["max_context_tokens"] == 10_000_000_000
+            assert tel["max_context_tokens"] == 10_737_418_240
             assert sess.caches[li].num_l2_blocks == 4
 
         # Trigger live Spin(8) sleep consolidation on cold page 0 of layer 0 and verify session telemetry reflects it
@@ -3182,3 +3182,414 @@ def test_wave44_cli_flags_and_health_telemetry() -> None:
         srv.server_close()
         th.join(timeout=5)
 
+
+def test_wave45_cli_flags_and_health_telemetry() -> None:
+    """Wave 45+46A/B WIRE (#301/#305): All 8 Wave 45+46 CLI flags (`auto|on|off`), `--help` formatting, and `/health` blocks."""
+    parser = s5.build_arg_parser()
+    help_txt = parser.format_help()
+    for fl in (
+        "--ple-uva-direct",
+        "--ingest-prefill-turbo",
+        "--fp8-tc-mma-gemm",
+        "--pdl-layer-pipeline",
+        "--burst8-spec-controller",
+        "--elastic-vram-uva",
+        "--spark-nvme-vram",
+        "--hlx-v5-compiler",
+    ):
+        assert fl in help_txt, f"Missing CLI flag {fl} in --help"
+
+    args_def = parser.parse_args([])
+    for attr in (
+        "ple_uva_direct",
+        "ingest_prefill_turbo",
+        "fp8_tc_mma_gemm",
+        "pdl_layer_pipeline",
+        "burst8_spec_controller",
+        "elastic_vram_uva",
+        "spark_nvme_vram",
+        "hlx_v5_compiler",
+    ):
+        assert getattr(args_def, attr) == "auto"
+
+    args_set = parser.parse_args(
+        [
+            "--ple-uva-direct", "on",
+            "--ingest-prefill-turbo", "off",
+            "--fp8-tc-mma-gemm", "on",
+            "--pdl-layer-pipeline", "off",
+            "--burst8-spec-controller", "on",
+            "--elastic-vram-uva", "off",
+            "--spark-nvme-vram", "on",
+            "--hlx-v5-compiler", "off",
+        ]
+    )
+    assert args_set.ple_uva_direct == "on"
+    assert args_set.ingest_prefill_turbo == "off"
+    assert args_set.fp8_tc_mma_gemm == "on"
+    assert args_set.pdl_layer_pipeline == "off"
+    assert args_set.burst8_spec_controller == "on"
+    assert args_set.elastic_vram_uva == "off"
+    assert args_set.spark_nvme_vram == "on"
+    assert args_set.hlx_v5_compiler == "off"
+
+    class _MockWave45Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {"deltanet_fused_layers_patched": 30, "ple_gpu_triton_enabled": True}
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "cuda_graph_buckets": [512, 2048, 4096],
+                "ple_uva_direct": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "attached_layers": 1, "parity_ok": True, "burst8_ple_unlocked": True, "vram_mib": 18.96, "iq_loss_pct": 0.0,
+                },
+                "ingest_prefill_turbo": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "ple_layers_patched": 1, "moe_layers_patched": 40, "flash_prefill_gate_fixed": True, "iq_loss_pct": 0.0,
+                },
+                "fp8_tc_mma_gemm": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "precision": "fp8_accurate", "min_m": 4, "fp8_linears_patched": 120, "iq_loss_pct": 0.0,
+                },
+                "pdl_layer_pipeline": {
+                    "enabled": True, "mode": "on", "initialized": True, "pdl_enabled": True, "iq_loss_pct": 0.0,
+                },
+                "burst8_spec_controller": {
+                    "enabled": True, "mode": "on", "initialized": True, "burst_k": 8, "iq_loss_pct": 0.0,
+                },
+                "elastic_vram_uva": {
+                    "enabled": True, "mode": "on", "initialized": True, "max_vram_gb": 24.0, "iq_loss_pct": 0.0,
+                },
+                "spark_nvme_vram": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "arch": "sm_121a", "weight_cache_policy": "cs_evict_first", "live_nvme_to_ring_expansion_x": 16.09, "iq_loss_pct": 0.0,
+                },
+                "hlx_v5_compiler": {
+                    "enabled": True, "mode": "on", "initialized": True,
+                    "arch": "sm_120a", "ptx_version": "8.7", "egraph_rules_total": 86, "iq_loss_pct": 0.0,
+                },
+            }
+
+    rt = _make_stub_runtime(_MockWave45Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["cuda_graph_buckets"] == [512, 2048, 4096]
+        assert health["ple_uva_direct"]["burst8_ple_unlocked"] is True
+        assert health["ingest_prefill_turbo"]["flash_prefill_gate_fixed"] is True
+        assert health["fp8_tc_mma_gemm"]["fp8_linears_patched"] == 120
+        assert health["pdl_layer_pipeline"]["pdl_enabled"] is True
+        assert health["burst8_spec_controller"]["burst_k"] == 8
+        assert health["elastic_vram_uva"]["max_vram_gb"] == pytest.approx(24.0)
+        assert health["spark_nvme_vram"]["weight_cache_policy"] == "cs_evict_first"
+        assert health["hlx_v5_compiler"]["egraph_rules_total"] == 86
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+
+# =============================================================================
+# Qwen4 Native OpenAI Tool-Calling (#312): `<tools>` rendering + `<tool_call>` parsing (JSON & SSE)
+# =============================================================================
+
+_QWEN4_TEST_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "harness_search",
+            "description": "Search the HELIX harness knowledge base.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+        },
+    },
+]
+
+_QWEN4_PARALLEL_XML = (
+    "Let me check both.\n"
+    "<tool_call>\n<function=harness_search>\n<parameter=query>\nqwen4 release notes\n</parameter>\n"
+    "<parameter=top_k>\n5\n</parameter>\n</function>\n</tool_call>"
+    "<tool_call>\n<function=read_file>\n<parameter=path>\ndocs/CHAT_PERFORMANCE.md\n</parameter>\n</function>\n</tool_call>"
+)
+
+
+def test_qwen4_tool_call_parser_xml_json_parallel_and_stream_filter_zero_leak() -> None:
+    """Qwen4 native XML + JSON `<tool_call>` -> OpenAI `tool_calls`; streaming filter never leaks raw XML."""
+    # 1. Parallel native XML (with JSON-decoded integer parameter) + leading prose kept as content
+    content, calls = s5.parse_tool_calls_from_text(_QWEN4_PARALLEL_XML)
+    assert content == "Let me check both."
+    assert [c["id"] for c in calls] == ["call_0", "call_1"]
+    assert all(c["type"] == "function" for c in calls)
+    assert calls[0]["function"]["name"] == "harness_search"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"query": "qwen4 release notes", "top_k": 5}
+    assert calls[1]["function"]["name"] == "read_file"
+    assert json.loads(calls[1]["function"]["arguments"]) == {"path": "docs/CHAT_PERFORMANCE.md"}
+
+    # 2. Pure single tool call -> `content=None`
+    c_single, k_single = s5.parse_tool_calls_from_text(
+        "<tool_call>\n<function=harness_search>\n<parameter=query>\nblackwell sm_120a\n</parameter>\n</function>\n</tool_call>"
+    )
+    assert c_single is None and len(k_single) == 1
+    assert json.loads(k_single[0]["function"]["arguments"]) == {"query": "blackwell sm_120a"}
+
+    # 3. JSON `<tool_call>{"name", "arguments"}</tool_call>` (dict and string arguments)
+    c_json, k_json = s5.parse_tool_calls_from_text(
+        '<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>\n'
+        '<tool_call>{"name": "harness_search", "arguments": "{\\"query\\": \\"ünïcode\\"}"}</tool_call>'
+    )
+    assert c_json is None
+    assert [k["function"]["name"] for k in k_json] == ["read_file", "harness_search"]
+    assert json.loads(k_json[0]["function"]["arguments"]) == {"path": "a.py"}
+    assert "ünïcode" in k_json[1]["function"]["arguments"]  # ensure_ascii=False
+
+    # 4. Non-tool text is untouched; unparseable block is preserved verbatim (zero silent data loss)
+    assert s5.parse_tool_calls_from_text("The answer is 4.") == ("The answer is 4.", [])
+    bad = "<tool_call>\nnot a call\n</tool_call>"
+    assert s5.parse_tool_calls_from_text(bad) == (bad, [])
+
+    # 5. Streaming filter: 1-char chunks (split `<tool_` + `call>` boundaries) -> zero XML leak into content
+    for chunking in (1, 3, 7, len(_QWEN4_PARALLEL_XML)):
+        flt = s5.ToolCallStreamFilter()
+        vis_parts = [
+            flt.feed(_QWEN4_PARALLEL_XML[i : i + chunking]) for i in range(0, len(_QWEN4_PARALLEL_XML), chunking)
+        ]
+        tail, s_calls = flt.finish()
+        streamed = "".join(vis_parts) + tail
+        assert "<tool_call>" not in streamed and "<function=" not in streamed and "<tool_" not in streamed
+        assert streamed.strip() == "Let me check both."
+        assert [c["function"]["name"] for c in s_calls] == ["harness_search", "read_file"]
+
+    # 6. Text that merely looks like a tag prefix (`<tool` / `a < b`) is flushed back as plain content
+    flt_plain = s5.ToolCallStreamFilter()
+    out_plain = "".join(flt_plain.feed(ch) for ch in "if a < b use <tool")
+    tail_plain, calls_plain = flt_plain.finish()
+    assert out_plain + tail_plain == "if a < b use <tool" and calls_plain == []
+    assert s5._tool_calling_active(_QWEN4_TEST_TOOLS, "auto") is True
+    assert s5._tool_calling_active(_QWEN4_TEST_TOOLS, "none") is False
+    assert s5._tool_calling_active([], "auto") is False
+
+
+def test_qwen4_tools_prompt_rendering_tool_role_history_and_tool_choice() -> None:
+    """Official Qwen4 `<tools>` block, historical `tool_calls` XML, `role="tool"` `<tool_response>`, `tool_choice`."""
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4TiktokenTokenizer
+
+    history = [
+        {"role": "system", "content": "You are HELIX."},
+        {"role": "user", "content": "Find the release notes."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "harness_search", "arguments": '{"query": "release notes", "top_k": 3}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "Qwen4 shipped native tool calling."},
+    ]
+    native_tok = Qwen4TiktokenTokenizer(None, vocab_size=512)
+    generic_tok = s5.LocalTokenizerAdapter(None, 512)
+    for prompt in (native_tok.format_chat(history, tools=_QWEN4_TEST_TOOLS), generic_tok.format_chat_prompt(history, tools=_QWEN4_TEST_TOOLS)):
+        assert prompt.startswith("<|im_start|>system\nYou are HELIX.")
+        assert (
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        ) in prompt
+        assert json.dumps(_QWEN4_TEST_TOOLS[0], ensure_ascii=False) + "\n" in prompt
+        assert json.dumps(_QWEN4_TEST_TOOLS[1], ensure_ascii=False) + "\n</tools>" in prompt
+        assert (
+            "If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n"
+            "<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        ) in prompt
+        assert prompt.count("</tools>\n\nIf you choose to call a function") == 1
+        assert (
+            "<|im_start|>assistant\n<tool_call>\n<function=harness_search>\n<parameter=query>\nrelease notes\n"
+            "</parameter>\n<parameter=top_k>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        ) in prompt
+        assert "<|im_start|>user\n<tool_response>\nQwen4 shipped native tool calling.\n</tool_response><|im_end|>\n" in prompt
+
+    # Native encode_chat keeps tool schemas as data (anti-injection) yet produces boundaries cleanly
+    ids, bounds = native_tok.encode_chat(history, tools=_QWEN4_TEST_TOOLS, return_boundaries=True)
+    assert len(ids) > 0 and len(bounds) >= 1
+
+    # No leading system message -> a system turn is synthesized carrying the `<tools>` block
+    p_nosys = native_tok.format_chat(history[1:2], tools=_QWEN4_TEST_TOOLS)
+    assert p_nosys.startswith("<|im_start|>system\nReasoning effort is set to") and "<tools>" in p_nosys
+    g_nosys = generic_tok.format_chat_prompt(history[1:2], tools=_QWEN4_TEST_TOOLS)
+    assert g_nosys.startswith("<|im_start|>system\n# Tools") and "<tools>" in g_nosys
+
+    # tool_choice: none hides tools; required forces a call; specific narrows + forces that function
+    assert "<tools>" not in native_tok.format_chat(history[1:2], tools=_QWEN4_TEST_TOOLS, tool_choice="none")
+    assert "You must call at least one of the functions above." in native_tok.format_chat(
+        history[1:2], tools=_QWEN4_TEST_TOOLS, tool_choice="required"
+    )
+    p_pick = native_tok.format_chat(
+        history[1:2], tools=_QWEN4_TEST_TOOLS, tool_choice={"type": "function", "function": {"name": "read_file"}}
+    )
+    assert '"name": "read_file"' in p_pick and '"name": "harness_search"' not in p_pick
+    assert "You must call the function `read_file`." in p_pick
+
+    # Without tools the prompt is byte-identical to the legacy rendering (prefix-cache stable!)
+    plain = [{"role": "user", "content": "hi"}]
+    assert native_tok.format_chat(plain) == native_tok.format_chat(plain, tools=None)
+    assert "# Tools" not in native_tok.format_chat(plain)
+    assert generic_tok.format_chat_prompt(plain) == "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+
+
+def _http_sse_raw_chunks(url: str, payload: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    chunks: list[dict[str, Any]] = []
+    saw_done = False
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8").strip()
+            if not line.startswith("data: "):
+                continue
+            if line[6:] == "[DONE]":
+                saw_done = True
+                break
+            chunks.append(json.loads(line[6:]))
+    return chunks, saw_done
+
+
+def test_qwen4_native_tool_calling_openai_http_json_and_sse_streaming() -> None:
+    """End-to-end `/v1/chat/completions` with `tools`: OpenAI `tool_calls`, `finish_reason="tool_calls"`, zero XML leak."""
+    recorded: list[dict[str, Any]] = []
+    split_chunks = [
+        "Let me check both.\n<tool_",
+        "call>\n<function=harness_search>\n<parameter=query>\nqwen4 release notes\n</parameter>\n",
+        "<parameter=top_k>\n5\n</parameter>\n</function>\n</tool_call><tool",
+        "_call>\n<function=read_file>\n<parameter=path>\ndocs/CHAT_PERFORMANCE.md\n</parameter>\n</function>\n</tool_call>",
+    ]
+    assert "".join(split_chunks) == _QWEN4_PARALLEL_XML
+
+    class _MockQwen4ToolNative:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            recorded.append({"messages": messages, **kwargs})
+            tok_ids = list(range(40, 40 + len(split_chunks)))
+            for tid, ch in zip(tok_ids, split_chunks):
+                yield {"type": "delta", "text": ch, "token_id": tid}
+            yield {"type": "done", "result": _MockNativeResult("".join(split_chunks), tok_ids)}
+
+    rt = _make_stub_runtime(_MockQwen4ToolNative())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    msgs = [{"role": "user", "content": "Find the release notes and read the perf doc."}]
+    try:
+        # 1. Non-streaming JSON
+        st, _, resp = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            payload={"messages": msgs, "tools": _QWEN4_TEST_TOOLS, "tool_choice": "auto", "max_tokens": 64},
+        )
+        assert st == 200
+        choice = resp["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["content"] == "Let me check both."
+        tcs = choice["message"]["tool_calls"]
+        assert [t["id"] for t in tcs] == ["call_0", "call_1"]
+        assert [t["function"]["name"] for t in tcs] == ["harness_search", "read_file"]
+        assert json.loads(tcs[0]["function"]["arguments"]) == {"query": "qwen4 release notes", "top_k": 5}
+        assert recorded[-1]["tools"] == _QWEN4_TEST_TOOLS and recorded[-1]["tool_choice"] == "auto"
+
+        # 2. Streaming SSE: zero `<tool_call>` leak into `delta.content`, proper `delta.tool_calls` + finish
+        chunks, saw_done = _http_sse_raw_chunks(
+            f"{base}/v1/chat/completions",
+            {"messages": msgs, "tools": _QWEN4_TEST_TOOLS, "stream": True, "max_tokens": 64},
+        )
+        assert saw_done is True
+        streamed_content = "".join(
+            str((c["choices"][0].get("delta") or {}).get("content") or "") for c in chunks
+        )
+        assert "<tool_call>" not in streamed_content and "<function=" not in streamed_content
+        assert "<tool" not in streamed_content and "</tool_call>" not in streamed_content
+        assert streamed_content.strip() == "Let me check both."
+        delta_calls = [
+            tc for c in chunks for tc in ((c["choices"][0].get("delta") or {}).get("tool_calls") or [])
+        ]
+        assert [d["index"] for d in delta_calls] == [0, 1]
+        assert [d["id"] for d in delta_calls] == ["call_0", "call_1"]
+        assert all(d["type"] == "function" for d in delta_calls)
+        assert [d["function"]["name"] for d in delta_calls] == ["harness_search", "read_file"]
+        assert json.loads(delta_calls[1]["function"]["arguments"]) == {"path": "docs/CHAT_PERFORMANCE.md"}
+        finishes = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"][0].get("finish_reason")]
+        assert finishes == ["tool_calls"]
+
+        # 3. Without `tools` the legacy text path is untouched (raw text, finish_reason=stop, no tool_calls)
+        st_p, _, resp_p = _http_json(
+            f"{base}/v1/chat/completions", method="POST", payload={"messages": msgs, "max_tokens": 64}
+        )
+        assert st_p == 200
+        assert resp_p["choices"][0]["finish_reason"] == "stop"
+        assert "tool_calls" not in resp_p["choices"][0]["message"]
+        assert "tools" not in recorded[-1]
+
+        # 4. `tool_choice="none"` -> tools forwarded (hidden in prompt) but no parsing
+        st_n, _, resp_n = _http_json(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            payload={"messages": msgs, "tools": _QWEN4_TEST_TOOLS, "tool_choice": "none", "max_tokens": 64},
+        )
+        assert st_n == 200 and "tool_calls" not in resp_n["choices"][0]["message"]
+
+        # 5. Malformed `tools` -> clean 400
+        st_bad, _, resp_bad = _http_json(
+            f"{base}/v1/chat/completions", method="POST", payload={"messages": msgs, "tools": "harness_search"}
+        )
+        assert st_bad == 400 and "tools" in json.dumps(resp_bad)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_rtx5090_8192_cuda_graph_bucket_and_64_aligned_10b_context() -> None:
+    """RTX 5090 defaults to `(512, 2048, 4096, 8192)` CUDAGraph buckets; `10b` tier = exact `10 * 2^30` (64-aligned)."""
+    from qwen_learning.qwen4_e8_native_runtime import HARDWARE_PROFILES, KV_TIER_INFO, MAX_CONTEXT_TOKENS_10B_PAGED
+
+    p5090 = HARDWARE_PROFILES["rtx5090-max-speed"]
+    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
+    assert int(p5090["cuda_graph_max_kv_len"]) == 8192
+    assert tuple(HARDWARE_PROFILES["spark-gb10-max-speed"]["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
+    # The user's real 2,211-token tool prompt now fits a CUDAGraph bucket on RTX 5090
+    assert min(b for b in p5090["cuda_graph_buckets"] if b >= 2211 + 1024) == 4096
+    assert min(b for b in p5090["cuda_graph_buckets"] if b >= 2211 + 4096) == 8192
+
+    assert MAX_CONTEXT_TOKENS_10B_PAGED == s5.MAX_CONTEXT_TOKENS_10B_PAGED == 10_737_418_240 == 10 * 1024 ** 3
+    assert s5.MAX_CONTEXT_TOKENS_10B_PAGED % s5.KV_PAGE_TOKENS == 0
+    assert KV_TIER_INFO["10b"][1] == 10_737_418_240
+    assert s5.KV_TIER_MAX_CONTEXT_TOKENS["10b"] == 10_737_418_240
+    assert s5._resolve_kv_spec("fractal100m", "10b")[1] == 10_737_418_240
+    assert s5.MAX_CONTEXT_TOKENS_10B == 10_000_000_000  # legacy decimal constant still importable/supported

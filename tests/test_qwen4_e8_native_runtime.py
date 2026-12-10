@@ -669,7 +669,7 @@ def test_tiny_2layer_native_qwen4_roundtrip_compress_load_and_generate(tmp_path:
         assert health["status"] == "ok"
         assert health["runtime_backend"] == "native_qwen4_e8"
         assert health["kv_tier"] == "10b"
-        assert health["max_context_tokens"] == 10_000_000_000
+        assert health["max_context_tokens"] == 10_737_418_240
         assert health["num_layers"] == 2
         assert health["ple_shards_loaded"] == 4
         assert health["omni_attached"] is False
@@ -678,7 +678,7 @@ def test_tiny_2layer_native_qwen4_roundtrip_compress_load_and_generate(tmp_path:
             models = json.loads(r.read().decode("utf-8"))
         assert models["data"][0]["id"] == "qwen4-native-2layer-test"
         assert models["data"][0]["helix"]["runtime_backend"] == "native_qwen4_e8"
-        assert models["data"][0]["max_context_tokens"] == 10_000_000_000
+        assert models["data"][0]["max_context_tokens"] == 10_737_418_240
 
         chat_body = {
             "model": "qwen4-native-2layer-test",
@@ -698,7 +698,7 @@ def test_tiny_2layer_native_qwen4_roundtrip_compress_load_and_generate(tmp_path:
         assert chat_resp["object"] == "chat.completion"
         assert chat_resp["helix_telemetry"]["runtime_backend"] == "native_qwen4_e8"
         assert chat_resp["helix_telemetry"]["kv_tier"] == "10b"
-        assert chat_resp["helix_telemetry"]["max_context_tokens"] == 10_000_000_000
+        assert chat_resp["helix_telemetry"]["max_context_tokens"] == 10_737_418_240
         text_non_sse = chat_resp["choices"][0]["message"]["content"]
 
         sse_req = urllib.request.Request(
@@ -2553,8 +2553,8 @@ def test_wave34a_zero_svd_nvfp4_pack_cold_reconstruct_and_dual_silicon_parity() 
     assert p5090["promote_hero_fp8"] is True
     assert p5090["promote_warm_fp8"] is True
     assert p5090["cold_promote_mode"] == "nvfp4"
-    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048, 4096)
-    assert p5090["cuda_graph_max_kv_len"] == 4096
+    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
+    assert p5090["cuda_graph_max_kv_len"] == 8192
     assert p5090["ple_gpu_hot_cache_slots"] == 65536
     assert p5090["use_hlx_cubin_kernels"] is True
 
@@ -2713,14 +2713,17 @@ def test_wave34a_fp8_m_ge_2_async_prefix_snapshot_buckets_and_telemetry(tmp_path
         enable_prefix_cache=True,
     )
     try:
-        assert rt._cuda_graph_buckets == (512, 2048, 4096)
+        assert rt._cuda_graph_buckets == (512, 2048, 4096, 8192)
         assert rt._select_cuda_graph_bucket(1) == 512
         assert rt._select_cuda_graph_bucket(512) == 512
         assert rt._select_cuda_graph_bucket(513) == 2048
         assert rt._select_cuda_graph_bucket(2048) == 2048
         assert rt._select_cuda_graph_bucket(2049) == 4096
         assert rt._select_cuda_graph_bucket(4096) == 4096
-        assert rt._select_cuda_graph_bucket(4097) is None
+        # Real tool-enabled chat (2,211-token prompt + 4,096 max tokens) stays in CUDAGraph on RTX 5090!
+        assert rt._select_cuda_graph_bucket(2211 + 4096) == 8192
+        assert rt._select_cuda_graph_bucket(8192) == 8192
+        assert rt._select_cuda_graph_bucket(8193) is None
 
         def _make_gstate(cap: int, conv_dt: Any) -> _StaticCUDAGraphState:
             return _StaticCUDAGraphState(
@@ -2816,8 +2819,8 @@ def test_wave34a_fp8_m_ge_2_async_prefix_snapshot_buckets_and_telemetry(tmp_path
             "cubin_kernels_active",
         ):
             assert k_req in ktel, f"Missing Wave 34A key {k_req!r} in kernel_telemetry()"
-        assert ktel["cuda_graph_buckets"] == [512, 2048, 4096]
-        assert ktel["cuda_graph"]["buckets"] == [512, 2048, 4096]
+        assert ktel["cuda_graph_buckets"] == [512, 2048, 4096, 8192]
+        assert ktel["cuda_graph"]["buckets"] == [512, 2048, 4096, 8192]
         assert ktel["cubin_kernels_active"]["any_active"] is False
         assert ktel["ple_gpu_hot_cache"]["enabled"] is False
 
@@ -5860,7 +5863,7 @@ def test_wave43_wire_all7_engines_dual_arch_parity_gates_and_4096_buckets_real_q
 
     prof_5090 = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
     prof_spark = resolve_hardware_profile("spark-gb10-max-speed", torch.device("cpu"))
-    assert tuple(prof_5090["cuda_graph_buckets"]) == (512, 2048, 4096)
+    assert tuple(prof_5090["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
     assert tuple(prof_spark["cuda_graph_buckets"]) == (512, 2048, 4096, 8192)
 
     rt = Qwen4E8NativeRuntime(
@@ -5885,10 +5888,12 @@ def test_wave43_wire_all7_engines_dual_arch_parity_gates_and_4096_buckets_real_q
         enable_prefix_cache=False,
     )
     try:
-        # 0. Bucket selection & failed-4096 isolation (never breaks 512/2048!)
-        assert rt._cuda_graph_buckets == (512, 2048, 4096)
+        # 0. Bucket selection & failed-4096/8192 isolation (never breaks 512/2048!)
+        assert rt._cuda_graph_buckets == (512, 2048, 4096, 8192)
         assert rt._select_cuda_graph_bucket(3000) == 4096
         rt._cuda_graph_failed_buckets.add(4096)
+        assert rt._select_cuda_graph_bucket(3000) == 8192
+        rt._cuda_graph_failed_buckets.add(8192)
         assert rt._select_cuda_graph_bucket(3000) is None
         assert rt._select_cuda_graph_bucket(1500) == 2048
         assert rt._select_cuda_graph_bucket(200) == 512
@@ -6290,6 +6295,12 @@ def test_wave43_hotpatch_and_wave44_wire_all4_engines_dual_arch_real_qwen4(tmp_p
             assert rt._flash_prefill_calls == calls_sa_before + 1
             assert float((sa_4d_out - sa_ref_out).abs().max().item()) <= 1e-3
 
+        # Verify `rt.generate_ids(...)` AUTOMATICALLY fires Wave 43F during real Turn-1 prefill (no manual flag hack!)
+        calls_gen_before = rt._flash_prefill_calls
+        gen_res_43f = rt.generate_ids(inp_20[0].tolist(), max_new_tokens=2, temperature=0.0, use_prefix_cache=False)
+        assert int(gen_res_43f.completion_tokens) >= 1
+        assert rt._flash_prefill_calls >= calls_gen_before + 1
+
         # Part A.2: Wave 43G hook skips cleanly while profiling (`_is_profiling=True`) with zero host sync!
         eng_43g = rt._ensure_markov_l2_pin()
         assert eng_43g is not None
@@ -6326,12 +6337,13 @@ def test_wave43_hotpatch_and_wave44_wire_all4_engines_dual_arch_real_qwen4(tmp_p
         head_44a = rt.build_precond_lmhead_index(num_clusters=4, global_rank=4, cluster_rank=2, force=True)
         assert head_44a is not None and rt.precond_lmhead_bnb_telemetry()["index_built"] is True
 
-        # Part B.2 (Wave 44B): Fused FP8 Multi-Proj packs DeltaNet+FullAttn banks, passes parity & rejects corrupt!
+        # Part B.2 (Wave 44B): Fused FP8 Multi-Proj packs DeltaNet+FullAttn banks (`release_source_weights=True`), passes parity & rejects corrupt!
         eng_44b = rt._ensure_fused_fp8_multi_proj()
         assert eng_44b is not None
         tel_44b = rt.fused_fp8_multi_proj_telemetry()
         assert tel_44b["banks_packed"] == 2
         assert tel_44b["deltanet_banks"] == 1 and tel_44b["fullattn_banks"] == 1
+        assert tel_44b["release_source_weights"] is True
         assert tel_44b["parity_checked"] is True and tel_44b["parity_ok"] is True
         assert float(tel_44b["parity_max_abs_err"]) <= 1e-3
 
@@ -6372,7 +6384,13 @@ def test_wave43_hotpatch_and_wave44_wire_all4_engines_dual_arch_real_qwen4(tmp_p
     finally:
         rt.unload()
 
-    # Dual-Arch DGX Spark GB10 (`sm_121a`) verification across all 4 Wave 44 engines!
+    # Dual-Arch DGX Spark GB10 (`sm_121a`) + Wave 44B zero-copy `BlackwellFP8Linear` source release verification!
+    from qwen_learning.qwen4_e8_native_runtime import BlackwellFP8Linear
+
+    sa_sp = model.model.layers[1].self_attn
+    has_fp8_dtype = hasattr(torch, "float8_e4m3fn")
+    if has_fp8_dtype:
+        sa_sp.q_proj = BlackwellFP8Linear.from_linear(sa_sp.q_proj)
     rt_sp = Qwen4E8NativeRuntime(
         model=model,
         text_config=q4_cfg,
@@ -6394,14 +6412,262 @@ def test_wave43_hotpatch_and_wave44_wire_all4_engines_dual_arch_real_qwen4(tmp_p
     try:
         assert rt_sp._resolve_effective_blackwell_arch() == "sm_121a"
         assert rt_sp.precond_lmhead_bnb_telemetry()["arch"] == "sm_121a"
-        assert rt_sp.fused_fp8_multi_proj_telemetry()["arch"] == "sm_121a"
+        tel_44b_sp = rt_sp.fused_fp8_multi_proj_telemetry()
+        assert tel_44b_sp["arch"] == "sm_121a"
+        assert tel_44b_sp["release_source_weights"] is True
+        if has_fp8_dtype:
+            bank_fa = rt_sp._wave44b_layer_banks[1]
+            assert bank_fa.source_weights_released is True
+            assert sa_sp.q_proj.weight_fp8.data_ptr() == bank_fa.weight_fp8.data_ptr()
+            assert float(tel_44b_sp["released_source_mb"]) > 0.0
         assert rt_sp.tree_verify_commit_cubin_telemetry()["arch"] == "sm_121a"
         assert rt_sp.hlx_ir_supercompiler_telemetry()["arch"] == "sm_121a"
     finally:
         rt_sp.unload()
 
 
+def test_wave45_wire_all7_engines_auto_warmstarts_buckets_and_dual_arch_real_qwen4(tmp_path: Path) -> None:
+    """Wave 45-WIRE (#301): All 7 Wave 45 engines, between-request 43B+44A auto-warmstarts, live 44C verify+commit, 4096/8192 buckets & dual-arch!"""
+    import json
+    from types import SimpleNamespace
+    import torch
+    from qwen_learning.qwen4_e8_native_runtime import (
+        BlackwellFP8Linear,
+        Qwen4E8NativeRuntime,
+        Qwen4TiktokenTokenizer,
+        is_native_qwen4_available,
+        resolve_hardware_profile,
+    )
 
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe not installed in this Python env")
 
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
+    torch.manual_seed(20264545)
+    q4_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=4,
+        hc_lowrank=32,
+        ple_layer_ids=[],
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=8192,
+        indexer_compress_ratio=4,
+        output_gate_type="sigmoid",
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000.0,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    q4_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(q4_cfg).to(dtype=torch.float32).eval()
+    has_fp8 = hasattr(torch, "float8_e4m3fn")
+    if has_fp8:
+        model.model.layers[1].self_attn.q_proj = BlackwellFP8Linear.from_linear(model.model.layers[1].self_attn.q_proj)
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    prof_5090 = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    prof_spark = resolve_hardware_profile("spark-gb10-max-speed", torch.device("cpu"))
+
+    rt = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_5090,
+        tree_spec="on",
+        eagle_spectral_warmstart="on",
+        moe_3tier_dispatcher="on",
+        precond_lmhead_bnb="on",
+        tree_verify_commit_cubin="on",
+        ple_uva_direct="on",
+        ingest_prefill_turbo="on",
+        fp8_tc_mma_gemm="on",
+        pdl_layer_pipeline="on",
+        burst8_spec_controller="on",
+        elastic_vram_uva="on",
+        spark_nvme_vram="on",
+        hlx_v5_compiler="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        # 1. Verify `8192` bucket NOT clipped on RTX 5090 (2.2K-token tool chats stay in CUDAGraph!)
+        assert rt._cuda_graph_buckets == (512, 2048, 4096, 8192)
+        assert rt._cuda_graph_max_kv_len == 8192
+
+        # 2. Verify ALL Wave 45 & Wave 46A/46B engines initialize cleanly & expose finite JSON telemetry
+        assert rt._ensure_ple_uva_direct() is not None
+        assert rt._ensure_ingest_prefill_turbo() is not None
+        assert rt._ensure_fp8_tc_mma_gemm() is not None
+        assert rt._ensure_pdl_layer_pipeline() is not None
+        assert rt._ensure_burst8_spec_controller() is not None
+        assert rt._ensure_elastic_vram_uva() is not None
+        assert rt._ensure_spark_nvme_vram() is not None
+        assert rt._ensure_hlx_v5_compiler() is not None
+        assert rt._ensure_moe_3tier_dispatcher() is not None
+        assert rt._ensure_tree_verify_commit_cubin() is not None
+
+        if has_fp8:
+            assert rt.fp8_tc_mma_gemm_telemetry()["fp8_linears_patched"] >= 1
+            assert rt.fp8_tc_mma_gemm_telemetry()["min_m"] == 4
+            assert rt.fp8_tc_mma_gemm_telemetry()["precision"] == "fp8_accurate"
+
+        assert rt.pdl_layer_pipeline_telemetry()["pdl_enabled"] is True
+        assert rt.burst8_spec_controller_telemetry()["burst_k"] == 8
+        assert rt.elastic_vram_uva_telemetry()["max_vram_gb"] == pytest.approx(24.0)
+        snv_5090 = rt.spark_nvme_vram_telemetry()
+        assert snv_5090["initialized"] is True
+        assert snv_5090["arch"] == "sm_120a"
+        assert snv_5090["weight_cache_policy"] == "ca_l2_cached"
+        hv5_5090 = rt.hlx_v5_compiler_telemetry()
+        assert hv5_5090["initialized"] is True
+        assert hv5_5090["arch"] == "sm_120a"
+        assert hv5_5090["egraph_rules_total"] >= 80
+
+        # 3. Verify Wave 44C live `verify_calls > 0` & `kv_commit_calls > 0` + 0.0 exact greedy parity during `tree_spec`!
+        prompt_ids = [5, 11, 17, 23, 5, 11, 17, 23, 5, 11]
+        res_eager = rt.generate_ids(prompt_ids, max_new_tokens=4, temperature=0.0, enable_tree_spec=False)
+        res_tree = rt.generate_ids(prompt_ids, max_new_tokens=4, temperature=0.0, enable_tree_spec=True)
+        assert res_tree.token_ids == res_eager.token_ids
+        tvc_tel = rt.tree_verify_commit_cubin_telemetry()
+        assert tvc_tel["verify_calls"] >= 1
+        assert tvc_tel["kv_commit_calls"] >= 1
+
+        # 4. Verify Wave 45E between-request auto-warmstarts trigger Wave 43B (>=64) & Wave 44A (>=16)!
+        ws_calls: list[int] = []
+        build_calls: list[int] = []
+
+        class _MockDist43B:
+            train_buffer = list(range(72))
+
+        rt._eagle_v2_distiller = _MockDist43B()
+        rt._eagle_spectral_warmstarter = SimpleNamespace(solves_count=0, promotions_count=0)
+        rt._eagle_spectral_last_solve_n = 0
+        orig_trigger_43b = rt.trigger_eagle_spectral_warmstart
+        orig_build_44a = rt.build_precond_lmhead_index
+
+        def _fake_trigger_43b(*, temp_c=None):
+            ws_calls.append(len(rt._eagle_v2_distiller.train_buffer))
+            rt._eagle_spectral_warmstarter.solves_count += 1
+            rt._eagle_spectral_warmstarter.promotions_count += 1
+            rt._eagle_spectral_last_solve_n = len(rt._eagle_v2_distiller.train_buffer)
+            return {"promoted": True, "reason": "mock_spectral_warmstart_promoted"}
+
+        def _fake_build_44a(**kwargs):
+            build_calls.append(1)
+            fake_h = SimpleNamespace(index=SimpleNamespace(num_clusters=4), detach_from_qwen4_runtime=lambda _r: None)
+            rt._precond_lmhead_head = fake_h
+            rt._precond_lmhead_attach_info["index_built"] = True
+            return fake_h
+
+        rt.trigger_eagle_spectral_warmstart = _fake_trigger_43b  # type: ignore[method-assign]
+        rt.build_precond_lmhead_index = _fake_build_44a  # type: ignore[method-assign]
+        try:
+            # Feed >= 16 RMS samples via tracker
+            rt._ensure_precond_lmhead_bnb()
+            rt._precond_lmhead_rms_tracker.update(torch.randn((24, 128), dtype=torch.float32))
+            w_res = rt._run_between_request_warmstarts()
+            assert w_res.get("any_triggered") is True
+            assert len(ws_calls) == 1 and ws_calls[0] == 72
+            assert len(build_calls) == 1
+            assert rt.precond_lmhead_bnb_telemetry()["index_built"] is True
+        finally:
+            rt.trigger_eagle_spectral_warmstart = orig_trigger_43b  # type: ignore[method-assign]
+            rt.build_precond_lmhead_index = orig_build_44a  # type: ignore[method-assign]
+
+        ktel = rt.kernel_telemetry()
+        for k45 in (
+            "ple_uva_direct",
+            "ingest_prefill_turbo",
+            "fp8_tc_mma_gemm",
+            "pdl_layer_pipeline",
+            "burst8_spec_controller",
+            "elastic_vram_uva",
+            "spark_nvme_vram",
+            "hlx_v5_compiler",
+        ):
+            assert k45 in ktel
+        json.dumps(ktel, allow_nan=False)
+    finally:
+        rt.unload()
+        assert rt._ple_uva_direct_engine is None
+        assert rt._ingest_prefill_turbo_engine is None
+        assert rt._fp8_tc_mma_gemm_engine is None
+        assert rt._blackwell_pdl_layer_pipeline is None
+        assert rt._burst8_spec_controller is None
+        assert rt._blackwell_elastic_vram_manager is None
+        assert rt._blackwell_spark_nvme_vram_expander is None
+        assert rt._hlx_v5_compiler is None
+
+    # 5. Dual-Arch DGX Spark GB10 (`sm_121a`): `8192` bucket, `96.0 GiB` VRAM governor, `cs_evict_first` NVMe & HLX v5!
+    rt_sp = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=q4_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=prof_spark,
+        ple_uva_direct="on",
+        ingest_prefill_turbo="on",
+        fp8_tc_mma_gemm="on",
+        pdl_layer_pipeline="on",
+        burst8_spec_controller="on",
+        elastic_vram_uva="on",
+        spark_nvme_vram="on",
+        hlx_v5_compiler="on",
+        enable_prefix_cache=False,
+    )
+    try:
+        assert rt_sp._resolve_effective_blackwell_arch() == "sm_121a"
+        assert rt_sp._cuda_graph_buckets == (512, 2048, 4096, 8192)
+        assert rt_sp._cuda_graph_max_kv_len == 8192
+        assert rt_sp.ple_uva_direct_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.ingest_prefill_turbo_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.fp8_tc_mma_gemm_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.pdl_layer_pipeline_telemetry()["arch"] == "sm_121a"
+        assert rt_sp.burst8_spec_controller_telemetry()["arch"] == "sm_121a"
+        e_sp = rt_sp.elastic_vram_uva_telemetry()
+        assert e_sp["arch"] == "sm_121a"
+        assert e_sp["max_vram_gb"] == pytest.approx(96.0)
+        snv_sp = rt_sp.spark_nvme_vram_telemetry()
+        assert snv_sp["arch"] == "sm_121a"
+        assert snv_sp["weight_cache_policy"] == "cs_evict_first"
+        hv5_sp = rt_sp.hlx_v5_compiler_telemetry()
+        assert hv5_sp["arch"] == "sm_121a"
+        assert hv5_sp["egraph_rules_total"] >= 80
+    finally:
+        rt_sp.unload()
 

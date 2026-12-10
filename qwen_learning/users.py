@@ -444,7 +444,7 @@ def get_user(name, *, state_dir=None):
     return None
 
 
-def create_user(name, password, role="member", *, state_dir=None, actor="operator"):
+def create_user(name, password, role="operator", *, state_dir=None, actor="operator"):
     """Create one account. Strict: invalid input or a duplicate name raises."""
     row, public = _create_account(name, password, role, state_dir)
     _audit(_state(state_dir), "user_created",
@@ -841,7 +841,7 @@ def sign_in_with_email(email, *, state_dir=None, allow_new=False, attach_to=None
             if len(users) >= MAX_USERS:
                 raise ValueError("the account store is full (" + str(MAX_USERS) + " accounts)")
             target = {"name": _name_for_email(wanted, {row["name"] for row in users}),
-                      "role": "operator" if not users else "member",
+                      "role": "operator",
                       "password": _hash_password(secrets.token_urlsafe(32)),
                       "created_at": round(now), "last_login": None, "email": wanted}
             users.append(target)

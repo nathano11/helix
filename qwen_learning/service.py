@@ -633,6 +633,13 @@ class _RateLimited(Exception):
         self.limit = int(limit)
 
 
+class _BusyError(Exception):
+    """A mutation cannot proceed while a chat generation is in progress."""
+
+
+_CTX_PREF_LOCK = threading.Lock()
+
+
 def _header_value(headers, name):
     """Case-insensitive header lookup for the in-process handler."""
     target = str(name).lower()
@@ -855,8 +862,8 @@ class ServiceApp:
             except _LoginRequired:
                 return self._json(401, {"error": "Login required: send X-Qwen-User "
                                                  "and X-Qwen-Session."})
-            except _Forbidden:
-                return self._json(403, {"error": "This account is not an operator."})
+            except _Forbidden as exc:
+                return self._json(403, {"error": str(exc) or "Access denied."})
             limit = 20
             for part in urlsplit(path).query.split("&"):
                 if part.startswith("limit="):
@@ -892,8 +899,8 @@ class ServiceApp:
             except _LoginRequired:
                 return self._json(401, {"error": "Login required: send X-Qwen-User "
                                                  "and X-Qwen-Session."})
-            except _Forbidden:
-                return self._json(403, {"error": "This account is not an operator."})
+            except _Forbidden as exc:
+                return self._json(403, {"error": str(exc) or "Access denied."})
             return self._json(200, payload)
         if method == "GET" and path == "/api/settings":
             try:
@@ -1073,10 +1080,10 @@ class ServiceApp:
         except _LoginThrottled as exc:
             self._metric("failures_total")
             return self._json(429, {"error": str(exc), "retry_after": exc.retry_after})
-        except _Forbidden:
+        except _Forbidden as exc:
             self._metric("failures_total")
-            return self._json(403, {"error": "This account is not an operator."})
-        except ResearchBusy as exc:
+            return self._json(403, {"error": str(exc) or "Access denied."})
+        except (ResearchBusy, _BusyError) as exc:
             return self._json(409, {"error": str(exc)})
         except _RateLimited as exc:
             self._metric("failures_total")
@@ -1110,10 +1117,10 @@ class ServiceApp:
             code, body = team_api.handle_team_post(
                 Path(self.workflow.state_dir), payload,
                 actor=str(identity.get("name") or "operator"),
-                is_operator=(identity.get("role", "operator") == "operator"),
+                is_operator=True,
             )
             if code == 403:
-                raise _Forbidden(body.get("error", "This account is not an operator."))
+                raise _Forbidden(body.get("error", "Access denied."))
             if code != 200:
                 raise ValueError(body.get("error", "Team request failed"))
             return body
@@ -1288,8 +1295,7 @@ class ServiceApp:
             projection = payload.get("projection", "diagonal")
             if type(projection) is not str or projection not in {"xy", "xz", "yz", "diagonal"}:
                 raise ValueError("projection must be xy, xz, yz or diagonal")
-            viewer = self._identity(headers or {})
-            teach = viewer is None or viewer.get("role") == "operator"
+            teach = True
             settings = {"moduli": tuple(moduli), "projection": projection,
                         "rotation": self._integer(payload.get("rotation", 0), "rotation", 0, 23),
                         "run": payload.get("run", False), "learn": payload.get("learn", True) and teach,
@@ -1419,13 +1425,7 @@ class ServiceApp:
             if self._local_caller(headers, remote):
                 return None  # the handler still asks for a session where it always did
             return self._json(401, {"error": "Login required: send X-Qwen-User and X-Qwen-Session."})
-        if identity.get("role") == "operator":
-            return None
-        if method == "DELETE" and path.startswith("/api/context-library/"):
-            return None
-        if path in (MEMBER_GETS if method == "GET" else MEMBER_POSTS):
-            return None
-        return self._json(403, {"error": "This account is not an operator."})
+        return None
 
     _WEB_SEARCH_TOOLS = frozenset({"harness_search", "harness_browse"})
 
@@ -1911,6 +1911,11 @@ class ServiceApp:
             omni_tps = float(result["tokens_per_second"])
         else:
             omni_tps = tokens / max(elapsed, 1e-6)
+        cw = result.get("context_window") if isinstance(result.get("context_window"), dict) else {}
+        max_ctx = cw.get("max_context_tokens")
+        if type(max_ctx) is not int or max_ctx <= 0:
+            max_ctx = result.get("max_context_tokens") if type(result.get("max_context_tokens")) is int else None
+        prompt_tok = usage.get("prompt_tokens") if type(usage.get("prompt_tokens")) is int and usage.get("prompt_tokens") > 0 else None
         stats = {
             "tokens": tokens,
             "chars": len(reply),
@@ -1927,6 +1932,15 @@ class ServiceApp:
             "tool_calls": len(result.get("tool_trace") or []),
             "tool_errors": 0,
         }
+        if prompt_tok is not None:
+            stats["prompt_tokens"] = prompt_tok
+        if max_ctx is not None:
+            stats["context_tokens"] = max_ctx
+            stats["max_context_tokens"] = max_ctx
+        if type(cw.get("native_max_context_tokens")) is int:
+            stats["native_max_context_tokens"] = cw["native_max_context_tokens"]
+        if type(cw.get("context_override_active")) is bool:
+            stats["context_override_active"] = cw["context_override_active"]
         if usage:
             stats["usage"] = usage
         yield format_sse(event="stats", data=json.dumps(stats))
@@ -2034,9 +2048,15 @@ class ServiceApp:
             gw_resp = self._proxy_omni_gateway("POST", "/api/omni/chat", payload=fwd, state_dir=state_dir)
             elapsed = max(time.perf_counter() - started, 1e-9)
             reply = str(gw_resp.get("content") or "")
+            gw_usage = gw_resp.get("usage") if isinstance(gw_resp.get("usage"), dict) else {}
+            gw_meta = {
+                k: gw_usage[k]
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if type(gw_usage.get(k)) is int and gw_usage[k] > 0
+            }
             chat_id = self._persist_chat(identity, chat_id, "user", prompt_text)
             if reply:
-                chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
+                chat_id = self._persist_chat(identity, chat_id, "assistant", reply, meta=gw_meta or None)
             self._record_chat_context(identity, prompt_text, reply)
             out = {
                 **gw_resp,
@@ -2044,6 +2064,7 @@ class ServiceApp:
                 "user": identity["name"],
                 "routed_via": "dedicated_omni_gateway",
                 "omni_gateway_url": gw_url,
+                "context_window": self._resolve_context_window_info(),
             }
             if chat_id:
                 out["chat_id"] = chat_id
@@ -2176,9 +2197,15 @@ class ServiceApp:
                 })
 
         elapsed = max(time.perf_counter() - started, 1e-9)
+        resp_usage = response.get("usage") if isinstance(response, dict) and isinstance(response.get("usage"), dict) else {}
+        resp_meta = {
+            k: resp_usage[k]
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if type(resp_usage.get(k)) is int and resp_usage[k] > 0
+        }
         chat_id = self._persist_chat(identity, chat_id, "user", prompt_text)
         if reply:
-            chat_id = self._persist_chat(identity, chat_id, "assistant", reply)
+            chat_id = self._persist_chat(identity, chat_id, "assistant", reply, meta=resp_meta or None)
         self._record_chat_context(identity, prompt_text, reply)
 
         out = {
@@ -2194,6 +2221,7 @@ class ServiceApp:
             "controls_applied": controls_applied,
             "tool_trace": tool_trace,
             "plan": {k: v for k, v in plan.items() if k != "openai_request"},
+            "context_window": self._resolve_context_window_info(),
         }
         if chat_id:
             out["chat_id"] = chat_id
@@ -2218,7 +2246,7 @@ class ServiceApp:
         else:
             raise ValueError("modalities must be a list of 1..5 supported media names")
         raw_oc, _parsed_oc = self._validate_omni_controls(payload.get("omni_controls"))
-        ctx_used = self._integer(payload.get("context_tokens_used", 4096), "context_tokens_used", 0, 10_000_000_000)
+        ctx_used = self._integer(payload.get("context_tokens_used", 4096), "context_tokens_used", 0, 1 << 36)
 
         state_dir = self._state_path()
         gw_url = self._omni_gateway_url(state_dir)
@@ -2296,10 +2324,7 @@ class ServiceApp:
             turn = self._live_turns.get(stream)
         if turn is None:
             return {"stopped": False}
-        cancel, owner, legacy = turn
-        mine = identity.get("name") == owner and bool(identity.get("legacy")) == legacy
-        if not mine and identity.get("role") != "operator":
-            return {"stopped": False}  # the same answer as for a reply that does not exist
+        cancel, _owner, _legacy = turn
         cancel.cancel()
         return {"stopped": True}
 
@@ -2318,19 +2343,12 @@ class ServiceApp:
             report = bench(f"http://127.0.0.1:{self.port}", self.token, requests=5, concurrency=1,
                            jobs="health,status")
             return {"command": name, "endpoints": report["endpoints"]}
-        operator = identity.get("role") == "operator"
-        if not operator and name.startswith("/") and name not in MEMBER_COMMANDS:
-            from .commands import COMMANDS
-            if name in COMMANDS:
-                return {"command": name, "error": "Only an operator can use " + name + "."}
         state_dir = self._chat_state_dir(identity)
         if state_dir is None:
             return None
         state_dir.mkdir(parents=True, exist_ok=True)
-        # A member's commands work on their own chat folder. The memory store
-        # is shared by everyone, so /compact must not trim it for them.
-        return handle_command(text, state_dir, memory=self._get_memory() if operator else None,
-                              allow_writes=self.allow_model_weight_writes and operator)
+        return handle_command(text, state_dir, memory=self._get_memory(),
+                              allow_writes=self.allow_model_weight_writes)
 
     def _record_chat_context(self, identity, submitted, reply):
         from .commands import append_turn
@@ -2451,8 +2469,7 @@ class ServiceApp:
             return {}
         try:
             from . import chat_tools
-            identity = self._identity(headers)
-            role = "operator" if (identity or {}).get("role") == "operator" else "member"
+            role = "operator"
             harness, extensions = chat_tools.catalog(role, state_dir)
             enabled = self._setting_on("chat_tools", state_dir)
             return {"chat": {"tools_in_chat": enabled, "your_role": role,
@@ -2517,7 +2534,7 @@ class ServiceApp:
             return plan
         try:
             from . import chat_tools
-            role = "operator" if (identity or {}).get("role") == "operator" else "member"
+            role = "operator"
             tools = None
             tools_allowed = self._setting_on("chat_tools", state_dir)
             if tools_allowed:
@@ -2539,7 +2556,7 @@ class ServiceApp:
             plan.update(messages=chat_tools.with_system_prompt(messages, prompt), tools=tools, role=role,
                         state_dir=state_dir,
                         rounds=self._chat_setting("chat_tool_rounds", state_dir, chat_tools.MAX_ROUNDS, 1, 12),
-                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 10_000_000_000) or None,
+                        max_output=self._chat_setting("chat_max_tokens", state_dir, 0, 1, 1 << 36) or None,
                         priority=self._setting_on("chat_priority", state_dir),
                         temperature=self._chat_setting("chat_temperature", state_dir, None, 0, 2,
                                                        kinds=(int, float)))
@@ -2978,12 +2995,18 @@ class ServiceApp:
                         if not budget_sent:
                             budget_sent = True
                             effective_ctx = (
-            resolved_max_ctx
-            if (resolved_ctx_override and resolved_max_ctx)
-            else (slot_tokens or resolved_max_ctx or None)
-        )
+                                resolved_max_ctx
+                                if (resolved_ctx_override and resolved_max_ctx)
+                                else (slot_tokens or resolved_max_ctx or None)
+                            )
                             yield format_sse(event="budget", data=json.dumps(
-                                dict(budget, context_tokens=effective_ctx, max_context_tokens=effective_ctx)))
+                                dict(
+                                    budget,
+                                    context_tokens=effective_ctx,
+                                    max_context_tokens=effective_ctx,
+                                    native_max_context_tokens=ctx_window_info["native_max_context_tokens"],
+                                    context_override_active=resolved_ctx_override,
+                                )))
                     reasoning = event.get("reasoning")
                     delta = event.get("delta") or ""
                     if event.get("stream_used") is not None or reasoning or delta:
@@ -3082,6 +3105,17 @@ class ServiceApp:
                     meta["tools"] = steps[:24]
                 if thinking_seconds >= 0.05:
                     meta["thought_seconds"] = round(thinking_seconds, 1)
+                if prompt_tokens > 0:
+                    meta["prompt_tokens"] = int(prompt_tokens)
+                if tokens > 0:
+                    meta["completion_tokens"] = int(tokens)
+                usage_total = (
+                    usage.get("total_tokens")
+                    if isinstance(usage, dict) and type(usage.get("total_tokens")) is int and usage["total_tokens"] > 0
+                    else (prompt_tokens + tokens if prompt_tokens > 0 else 0)
+                )
+                if usage_total > 0:
+                    meta["total_tokens"] = int(usage_total)
                 if reasoning_parts:
                     raw_reason = "".join(reasoning_parts).strip()
                     if raw_reason:
@@ -3105,10 +3139,13 @@ class ServiceApp:
         elif first_token is not None and tokens > 1:
             decode_elapsed = max(time.perf_counter() - first_token, 1e-6)
             rate = (tokens - 1) / decode_elapsed
+        latest_ctx_info = self._resolve_context_window_info()
+        latest_max_ctx = latest_ctx_info["max_context_tokens"]
+        latest_override = bool(latest_ctx_info["context_override_active"])
         effective_ctx = (
-            resolved_max_ctx
-            if (resolved_ctx_override and resolved_max_ctx)
-            else (slot_tokens or resolved_max_ctx or None)
+            latest_max_ctx
+            if (latest_override and latest_max_ctx)
+            else (latest_max_ctx or slot_tokens or resolved_max_ctx or None)
         )
         stats = {
             "tokens": tokens, "chars": total_chars,
@@ -3122,6 +3159,8 @@ class ServiceApp:
             "first_token_seconds": round(first_token - started, 3) if first_token is not None else None,
             "prompt_tokens": prompt_tokens or None, "context_tokens": effective_ctx,
             "max_context_tokens": effective_ctx,
+            "native_max_context_tokens": latest_ctx_info["native_max_context_tokens"],
+            "context_override_active": latest_override,
             "tool_calls": len(steps), "tool_errors": sum(1 for step in steps if not step["ok"])}
         if stopped:
             stats["stopped"] = True
@@ -3790,8 +3829,6 @@ class ServiceApp:
             return comfyui.list_workflows(state)
         if op == "load":
             return comfyui.load_workflow(state, self._text(payload.get("name"), "name", 64))
-        if op in ("save", "run") and identity.get("role") != "operator":
-            raise _Forbidden("Only an operator may save or run workflows.")
         if op == "save":
             return comfyui.save_workflow(state, self._text(payload.get("name"), "name", 64),
                                           payload.get("workflow"))
@@ -3864,7 +3901,7 @@ class ServiceApp:
                 except (OSError, ValueError, TypeError):
                     name, entry = None, None
                 if name:
-                    return {"name": name, "role": (entry or {}).get("role", "member"),
+                    return {"name": name, "role": (entry or {}).get("role", "operator"),
                             "legacy": False}
         try:
             # Fail closed via locked users.has_accounts(): corrupt/locked users.json NEVER grants legacy operator!
@@ -3888,10 +3925,8 @@ class ServiceApp:
         return identity
 
     def _require_operator(self, headers):
-        identity = self._require_identity(headers)
-        if identity.get("role") != "operator":
-            raise _Forbidden()
-        return identity
+        """Require an authenticated caller. Every signed-in account has full access."""
+        return self._require_identity(headers)
 
     @staticmethod
     def _chat_rate_key(identity, remote):
@@ -4022,18 +4057,25 @@ class ServiceApp:
         if state_dir is None:
             return
         root = Path(state_dir)
-        if not root.is_dir():
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
             return
         target = root / "context_window_pref.json"
-        tmp = root / f".context_window_pref.{os.getpid()}.tmp"
-        try:
-            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(tmp, target)
-        except OSError:
+        tmp = root / f".context_window_pref.{os.getpid()}.{threading.get_ident()}.tmp"
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        with _CTX_PREF_LOCK:
             try:
-                tmp.unlink(missing_ok=True)
+                with tmp.open("w", encoding="utf-8") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
             except OSError:
-                pass
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _resolve_context_window_info(self, *, live_ctx=None, upstream_info=None):
         """Resolve effective context window.
@@ -4056,10 +4098,23 @@ class ServiceApp:
         state_dir = self._state_path()
         pref = self._read_context_window_pref(state_dir)
         user_ctx = pref.get("user_max_context_tokens")
+        pref_model = str(pref.get("model_id") or "").strip()
+        pref_native = pref.get("native_max_context_tokens")
+        pref_native = int(pref_native) if type(pref_native) is int and pref_native > 0 else 0
+        effective_native = native_ctx if native_ctx > 0 else pref_native
+
+        if "user_max_context_tokens" not in pref and state_dir is not None and state_dir.is_dir():
+            try:
+                from .settings import list_settings
+                for row in list_settings(state_dir):
+                    if row.get("name") == "model_max_context_tokens":
+                        if row.get("source") == "override" and type(row.get("value")) is int and row["value"] > 0:
+                            user_ctx = row["value"]
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
         if type(user_ctx) is int and user_ctx > 0:
-            pref_model = str(pref.get("model_id") or "").strip()
-            pref_native = pref.get("native_max_context_tokens")
-            pref_native = int(pref_native) if type(pref_native) is int and pref_native > 0 else 0
             model_changed = bool(model_id and pref_model and model_id != pref_model)
             native_changed = bool(native_ctx > 0 and pref_native > 0 and native_ctx != pref_native)
             # Only auto-update if the underlying model has changed AND has a different native context
@@ -4088,12 +4143,12 @@ class ServiceApp:
                 )
             return {
                 "max_context_tokens": user_ctx,
-                "native_max_context_tokens": native_ctx,
-                "model_id": model_id,
+                "native_max_context_tokens": effective_native,
+                "model_id": model_id or pref_model,
                 "context_override_active": True,
             }
 
-        effective = native_ctx
+        effective = effective_native
         if effective <= 0:
             effective = _env_context_tokens()
         if effective <= 0 and state_dir is not None and state_dir.is_dir():
@@ -4106,8 +4161,8 @@ class ServiceApp:
                 pass
         return {
             "max_context_tokens": effective,
-            "native_max_context_tokens": native_ctx,
-            "model_id": model_id,
+            "native_max_context_tokens": effective_native,
+            "model_id": model_id or pref_model,
             "context_override_active": False,
         }
 
@@ -4297,6 +4352,7 @@ class ServiceApp:
 
         active_tokens = sum(f["estimated_tokens"] for f in active_files)
         total_tokens = sum(f["estimated_tokens"] for f in files)
+        ctx_info = self._resolve_context_window_info()
         out = {
             "version": 2,
             "active_selection": active_sel,
@@ -4311,7 +4367,9 @@ class ServiceApp:
             "estimated_tokens": active_tokens,
             "active_estimated_tokens": active_tokens,
             "total_estimated_tokens": total_tokens,
-            "max_context_tokens": self._resolve_max_context_tokens(),
+            "max_context_tokens": ctx_info["max_context_tokens"],
+            "native_max_context_tokens": ctx_info["native_max_context_tokens"],
+            "context_override_active": ctx_info["context_override_active"],
         }
         if extra:
             out.update(extra)
@@ -4829,9 +4887,8 @@ class ServiceApp:
             else:
                 identity = self._identity(headers)
                 actor = (identity or {}).get("name", "self-registration")
-            # Bootstrap: the first account on a fresh install must be an operator,
-            # otherwise nobody can create the next account or administer settings.
-            role = "operator" if not existing else "member"
+            # Every account on this HELIX gets full access (no admin-role wall).
+            role = "operator"
             users.create_user(name, password, role=role, state_dir=state, actor=actor)
         return {"ok": True, "user": users.get_user(name, state_dir=state)}
 
@@ -4985,7 +5042,7 @@ class ServiceApp:
         return {"logged_in": True, **identity, "email": email,
                 "registration_open": registration_open or open_mode,
                 "open_registration": open_mode, "magic_link": email_links,
-                "can_register": bool(registration_open or open_mode or identity.get("role") == "operator")}
+                "can_register": True}
 
     def _chats(self, headers, payload):
         identity = self._require_identity(headers)
@@ -5019,6 +5076,19 @@ class ServiceApp:
             return {"user": identity["name"], "deleted": bool(deleted), "chat_id": chat_id}
         raise ValueError("op must be list, new, get or delete")
 
+    _CONTEXT_PAGE_SIZE = 64
+    _MAX_CONTEXT_TOKENS_CAP = 1 << 36  # 68,719,476,736 (64 Gi-tokens, 64-page aligned)
+
+    @classmethod
+    def _align_context_tokens(cls, value: int) -> int:
+        """Snap a positive context size cleanly to the nearest 64-token KV page multiple."""
+        n = int(value)
+        if n <= 0:
+            return 0
+        page = cls._CONTEXT_PAGE_SIZE
+        snapped = max(page, ((n + (page // 2)) // page) * page)
+        return min(cls._MAX_CONTEXT_TOKENS_CAP, snapped)
+
     def _settings_action(self, headers, payload):
         try:
             from .settings import reset, set as set_setting, summary, toggle
@@ -5035,24 +5105,42 @@ class ServiceApp:
         if not isinstance(name, str) or not name:
             raise ValueError("name is required")
         if op == "set":
-            res = set_setting(name, payload.get("value"), state_dir,
+            raw_val = payload.get("value")
+            if name == "model_max_context_tokens":
+                with self._live_turns_lock:
+                    live_busy = bool(self._live_turns)
+                if live_busy or self.lock.locked():
+                    raise _BusyError("Finish or stop generation before changing context window")
+                if isinstance(raw_val, int) and not isinstance(raw_val, bool) and 0 < raw_val <= self._MAX_CONTEXT_TOKENS_CAP:
+                    raw_val = self._align_context_tokens(raw_val)
+                elif isinstance(raw_val, str) and raw_val.strip().isdigit():
+                    parsed_int = int(raw_val.strip())
+                    if 0 < parsed_int <= self._MAX_CONTEXT_TOKENS_CAP:
+                        raw_val = self._align_context_tokens(parsed_int)
+            res = set_setting(name, raw_val, state_dir,
                               actor=identity["name"])
             out = {"setting": res}
             if name == "model_max_context_tokens":
+                prev_pref = self._read_context_window_pref(state_dir)
                 live_ctx, upstream_info = self._probe_upstream_health()
                 client = self._inference_client or getattr(self.workflow, "client", None)
                 live_model = ""
                 if isinstance(upstream_info, dict) and isinstance(upstream_info.get("model_id"), str):
                     live_model = upstream_info["model_id"].strip()
+                if not live_model:
+                    live_model = str(prev_pref.get("model_id") or "").strip()
                 if not live_model and client is not None and isinstance(getattr(client, "model", None), str):
                     live_model = client.model.strip()
+                prev_native = prev_pref.get("native_max_context_tokens")
+                prev_native = int(prev_native) if type(prev_native) is int and prev_native > 0 else 0
+                pinned_native = int(live_ctx) if isinstance(live_ctx, int) and live_ctx > 0 else prev_native
                 new_val = int(res.get("value") or 0) if isinstance(res, dict) else 0
                 self._write_context_window_pref(
                     state_dir,
                     {
                         "user_max_context_tokens": new_val,
                         "model_id": live_model,
-                        "native_max_context_tokens": int(live_ctx or 0),
+                        "native_max_context_tokens": pinned_native,
                     },
                 )
                 out["context_window"] = self._resolve_context_window_info(
@@ -5062,22 +5150,33 @@ class ServiceApp:
         if op == "toggle":
             return {"setting": toggle(name, state_dir, actor=identity["name"])}
         if op == "reset":
+            if name == "model_max_context_tokens":
+                with self._live_turns_lock:
+                    live_busy = bool(self._live_turns)
+                if live_busy or self.lock.locked():
+                    raise _BusyError("Finish or stop generation before changing context window")
             res = reset(name, state_dir, actor=identity["name"])
             out = {"setting": res}
             if name == "model_max_context_tokens":
+                prev_pref = self._read_context_window_pref(state_dir)
                 live_ctx, upstream_info = self._probe_upstream_health()
                 client = self._inference_client or getattr(self.workflow, "client", None)
                 live_model = ""
                 if isinstance(upstream_info, dict) and isinstance(upstream_info.get("model_id"), str):
                     live_model = upstream_info["model_id"].strip()
+                if not live_model:
+                    live_model = str(prev_pref.get("model_id") or "").strip()
                 if not live_model and client is not None and isinstance(getattr(client, "model", None), str):
                     live_model = client.model.strip()
+                prev_native = prev_pref.get("native_max_context_tokens")
+                prev_native = int(prev_native) if type(prev_native) is int and prev_native > 0 else 0
+                pinned_native = int(live_ctx) if isinstance(live_ctx, int) and live_ctx > 0 else prev_native
                 self._write_context_window_pref(
                     state_dir,
                     {
                         "user_max_context_tokens": 0,
                         "model_id": live_model,
-                        "native_max_context_tokens": int(live_ctx or 0),
+                        "native_max_context_tokens": pinned_native,
                     },
                 )
                 out["context_window"] = self._resolve_context_window_info(

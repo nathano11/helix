@@ -106,7 +106,7 @@ def test_wave2_uncapped_max_tokens_minimal_home_and_web_search_toggle() -> None:
 
     # 1. Regression A fixed: text_max_tokens is unset/auto by default (never silently 2048)
     assert "text_max_tokens:''" in js_part
-    assert 'id="omniTextMaxTokens"' in html_part and 'placeholder="Auto (uncapped)"' in html_part
+    assert 'id="omniTextMaxTokens"' in html_part and 'id="omniTextMaxTokens" type="number" min="64" max="32768" step="64" placeholder="Auto"' in html_part
     assert "['omniTextMaxTokens','text_max_tokens','optint']" in js_part
     assert "omni_planner:{" in js_part
 
@@ -128,6 +128,8 @@ assert.equal(buildOmniPayload().text_max_tokens, 4096, 'explicit cap must pass t
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
         assert res.returncode == 0, res.stderr
 
+
+
     # 2. Home-page flavor text and composer shortcut hint removed
     for forbidden in (
         'id="heroKicker"', 'id="heroSub"', 'id="suggest"', 'id="keyHint"',
@@ -135,11 +137,11 @@ assert.equal(buildOmniPayload().text_max_tokens, 4096, 'explicit cap must pass t
     ):
         assert forbidden not in txt, f"Unexpected home flavor text still present: {forbidden}"
 
-    # 3. Composer Web Search toggle wired cleanly and synced with Settings
-    assert 'id="webBtn"' in html_part and '#i-globe' in html_part
+    # 3. Composer Web Search toggle wired cleanly inside '+' menu and synced with Settings
+    assert 'id="webMenuBtn"' in html_part and '#i-globe' in html_part
     assert 'id="prefWeb"' in html_part
     assert "if (features.web_search) payload.web_search = wantsWeb();" in js_part
-    assert "syncPair('webBtn','webMenuBtn',features.web_search,webOn);" in js_part
+    assert "syncMenu('webMenuBtn',features.web_search,webOn);" in js_part
 
 
 def test_music_video_ingest_and_kv_cache_telemetry_contract() -> None:
@@ -183,14 +185,31 @@ def test_user_ui_polish_permanent_top_bar_model_pill_composer_toggles_and_slash_
     assert 'id="commandBtn"' not in html_part
     assert "commandBtn" not in js_part
 
-    # 2. Think, Tools, and Web are permanent 1-click toggles directly in .actions with visible text labels
+    # 2. Clean minimalist split composer: Config -> Mic -> Attach in .actions (ZERO count badges!);
+    #    all mode toggles + Library selector inside #configMenu; pure Attachments inside #composeMenu
     m_act = re.search(r'<div class="actions">(.*?)</div>', html_part, re.S)
     assert m_act is not None
     actions_html = m_act.group(1)
-    assert '#thinkBtn .lbl,#toolsBtn .lbl,#webBtn .lbl,#send .lbl,#stop .lbl{display:inline}' in html_part
-    for btn_id, label in (("thinkBtn", "Think"), ("toolsBtn", "Tools"), ("webBtn", "Web")):
-        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', actions_html, re.S)
-        assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0), f"#{btn_id} must live directly in .actions"
+    assert '#send .lbl,#stop .lbl{display:inline}' in html_part
+    assert 'id="plusModesBadge"' not in html_part
+    assert re.search(
+        r'<button[^>]*id="configMenuBtn"[^>]*>.*?#i-gear.*?</button>\s*'
+        r'<button[^>]*id="mic"[^>]*>.*?#i-mic.*?</button>\s*'
+        r'<button[^>]*id="plusBtn"[^>]*>.*?#i-clip.*?</button>',
+        actions_html,
+        re.S,
+    ), ".actions must order #configMenuBtn -> #mic -> #plusBtn with crisp icons and zero count badges"
+    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="lib-books-popup"', html_part, re.S)
+    assert m_cfg is not None
+    cfg_html = m_cfg.group(1)
+    for btn_id, label in (("thinkMenuBtn", "Think"), ("toolsMenuBtn", "Tools"), ("webMenuBtn", "Web"), ("researchQuickBtn", "Research notebook")):
+        m = re.search(rf'<button[^>]*id="{btn_id}"[^>]*>.*?</button>', cfg_html, re.S)
+        assert m is not None and f'<span class="lbl">{label}</span>' in m.group(0), f"#{btn_id} must live inside #configMenu"
+    m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
+    assert m_cm is not None
+    cm_html = m_cm.group(1)
+    for forbidden_toggle in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "mic"):
+        assert f'id="{forbidden_toggle}"' not in cm_html, f"#{forbidden_toggle} must NOT live inside attachments #composeMenu"
 
     # 3. Expanded slash-command catalog (>= 40 wired commands) with first-class generation commands & zero purged clutter commands
     ui_cmds = set(re.findall(r"\['(/[a-z0-9_-]+)'", js_part))
@@ -232,14 +251,24 @@ def test_desktop_window_manager_color_wheel_typography_sidebar_tab_and_plus_menu
     assert 'id="sideTab"' in html_part
     assert "if ($('sideTab'))" in js_part
 
-    # 2. ChatGPT-style '+' composer menu houses Attach, Mic, synced mode toggles, Research, Windows & Joint project
+    # 2. Split composer menus: #configMenuBtn -> #configMenu (toggles + Library + Workspace),
+    #    #mic in the middle, #plusBtn -> #composeMenu (pure Attachments only)
+    m_cfg = re.search(r'<div class="config-popover" id="configMenu"[^>]*>(.*?)</div>\s*<div class="lib-books-popup"', html_part, re.S)
+    assert m_cfg is not None
+    cfg_html = m_cfg.group(1)
+    for item_id in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "libDropdownList", "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn", "newWinQuickBtn", "projectQuickBtn"):
+        assert f'id="{item_id}"' in cfg_html, f"Missing #{item_id} inside #configMenu"
     m_cm = re.search(r'<nav class="menu" id="composeMenu"[^>]*>(.*?)</nav>', html_part, re.S)
     assert m_cm is not None
     cm_html = m_cm.group(1)
-    assert 'id="plusBtn"' in html_part and 'id="modePills"' in html_part
-    for item_id in ("attach", "mic", "thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
+    assert 'id="configMenuBtn"' in html_part and 'id="plusBtn"' in html_part and 'id="plusModesBadge"' not in html_part
+    assert 'id="mic"' not in cm_html and 'id="mic"' not in cfg_html, "#mic must live in .actions between #configMenuBtn and #plusBtn"
+    for item_id in ("attach", "libMenuBtn"):
         assert f'id="{item_id}"' in cm_html, f"Missing #{item_id} inside #composeMenu"
+    for non_attach in ("thinkMenuBtn", "toolsMenuBtn", "webMenuBtn", "researchQuickBtn", "newWinQuickBtn", "projectQuickBtn"):
+        assert f'id="{non_attach}"' not in cm_html, f"#{non_attach} belongs in #configMenu, not #composeMenu"
     assert "wirePopup('composeMenu','plusBtn')" in js_part
+    assert "function toggleConfigMenu(" in js_part
 
     # 3. Curated Aesthetic Themes (matching HELIX colors) + Primary/Secondary Accent Wheel + Background Dots toggle + Typography
     for dom_id in ("colorStudio", "colorWheel", "colorCursor", "ctPrimary", "ctSecondary", "colorVal", "colorHex", "colorNative", "colorResetBtn", "fonts", "prefDots"):
@@ -388,11 +417,13 @@ assert.equal(els.ctxText.textContent, '~1,420 / 10,000,000,000');
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
         assert res.returncode == 0, res.stderr
 
+
+
     # 2. Unlimited multi-file & folder Context Library panel + reasoning drawer
     for dom_id in (
         "contextLibraryPanel", "libSummary", "libFilesBtn", "libFolderBtn", "libClearBtn",
         "libCloseBtn", "libFilesInput", "libFolderInput", "libDropzone", "libProgress",
-        "libFilter", "libList", "libBtn", "libCountBadge", "libMenuBtn", "libMenuTag",
+        "libFilter", "libList", "configMenuBtn", "configMenu", "libMenuBtn", "libMenuTag",
     ):
         assert f'id="{dom_id}"' in html_part, f"Missing Context Library element #{dom_id}"
     assert "webkitdirectory" in html_part and 'id="libFilesInput" hidden multiple' in html_part
@@ -467,9 +498,9 @@ def test_sections_books_included_popup_unlimited_all_format_uploads_and_zero_sta
     assert "innerHTML" not in txt
     html_part, js_part = txt.split("<script>", 1)
 
-    # 1. Library Sections selector dropdown + hover ⋮ Included Books popup
+    # 1. Library Sections selector inside #configMenu + hover ⋮ Included Books popup
     for dom_id in (
-        "libBtn", "libBtnLabel", "libDropdown", "libDropdownList", "libDdSummary",
+        "configMenuBtn", "configMenu", "libDropdownList", "libDdSummary",
         "libDdNewSecBtn", "libDdManageBtn", "libDdUploadBtn",
         "libBooksPopup", "libPopTitle", "libPopStats", "libPopRenameBtn", "libPopDeleteSecBtn",
         "libPopCloseBtn", "libPopAllBtn", "libPopNoneBtn", "libPopAddFilesBtn",
@@ -480,7 +511,7 @@ def test_sections_books_included_popup_unlimited_all_format_uploads_and_zero_sta
     assert '<symbol id="i-more"' in html_part and "icon('more')" in js_part
     assert ".lib-sec-more" in html_part and ".lib-books-popup" in html_part
     for tok in (
-        "/api/context-library/manage", "function toggleLibraryDropdown(", "function openLibraryBooksPopup(",
+        "/api/context-library/manage", "function toggleConfigMenu(", "function openLibraryBooksPopup(",
         "function closeLibraryBooksPopup(", "function renderLibraryDropdown(", "function renderLibraryBooksPopup(",
         "function selectLibrarySelection(", "function createLibrarySection(", "function renameLibrarySection(",
         "function deleteLibrarySection(", "function toggleLibraryBook(", "function setLibrarySectionBooks(",
@@ -529,6 +560,8 @@ assert.equal(decodeTextBuffer(Buffer.from([0x00,0x01,0x02,0x03])), null);
 """
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
         assert res.returncode == 0, res.stderr
+
+
 
     # 3. Zero stale "4M" context user-facing copy + live Settings context banner + clean 2-col color targets
     for stale in ("4M Context", "4,000,000", "cortical/4M", "Text/4M"):
@@ -609,18 +642,14 @@ def test_mobile_native_login_modal_and_mobile_ui_overhaul() -> None:
     assert "#projectSelect{height:32px;min-height:32px;line-height:30px;font-size:16px;max-width:126px}" in html_part
     assert "#send,#stop{position:sticky;" not in html_part, "#send/#stop must not use position:sticky and occlude .actions buttons on 390px"
     assert "#paletteBtn,#status,#topWinStrip{display:none!important}" in html_part
-    assert "#thinkBtn,#toolsBtn,#webBtn{display:none!important}" in html_part
-    assert 'id="mobileModesBtn"' in html_part and 'id="mobileModesBadge"' in html_part
-    assert 'id="mobileModesMenu"' in html_part
-    for mob_id in ("thinkMobBtn", "toolsMobBtn", "webMobBtn"):
-        assert f'id="{mob_id}"' in html_part
-    assert "#mobileModesMenu{right:6px;left:auto;bottom:calc(100% + 6px);" in html_part
-    assert "wirePopup('mobileModesMenu','mobileModesBtn');" in js_part
-    assert "#modePills:empty{display:none}" in html_part
-    for aria in ('id="thinkBtn" class="bar-toggle" aria-pressed="true" aria-label="Think"',
-                 'id="toolsBtn" class="bar-toggle" aria-pressed="true" aria-label="Tools"',
-                 'id="webBtn" class="bar-toggle" aria-pressed="true" aria-label="Web search"'):
-        assert aria in html_part
+    for obsolete_id in ("thinkBtn", "toolsBtn", "webBtn", "modePills", "recStopBtn", "mobileModesBtn", "mobileModesBadge", "mobileModesMenu", "thinkMobBtn", "toolsMobBtn", "webMobBtn", "plusModesBadge", "libBtn", "libBtnLabel", "libCountBadge", "libDropdown"):
+        assert f'id="{obsolete_id}"' not in html_part, f"Obsolete composer clutter #{obsolete_id} must be removed"
+    assert "#configMenuBtn,#mic,#plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}" in html_part
+    for menu_toggle in ('id="thinkMenuBtn" class="toggle" aria-pressed="true"',
+                        'id="toolsMenuBtn" class="toggle" aria-pressed="true"',
+                        'id="webMenuBtn" class="toggle" aria-pressed="true"',
+                        'id="researchQuickBtn" class="toggle" aria-pressed="false"'):
+        assert menu_toggle in html_part
 
     # 4. #scrim sits cleanly beside #sidebar (never occluded!) & drawer/inert sync on openPanel/resize
     assert "#scrim{position:absolute;top:0;right:0;bottom:0;left:min(86vw,320px);z-index:444;" in html_part
@@ -730,6 +759,8 @@ assert.ok(Number.isNaN(evalMathExpr('window.alert(1)', 0)));
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
         assert res.returncode == 0, res.stderr
 
+
+
     # 4. All forensic audit #75 P0/P1/P2 fixes verified in source
     for tok in (
         "function authHeaders()",
@@ -773,7 +804,7 @@ def test_swiss_grid_mobile_touch_and_user_editable_context_window() -> None:
     assert "#status{display:flex;align-items:center;gap:7px;min-width:0;max-width:340px;height:34px;" in html_part
     assert "#topWinStrip button{min-height:34px;height:34px;" in html_part
     assert ".actions{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;padding:6px 8px;min-width:0}" in html_part
-    assert ".actions .bar-toggle{display:inline-flex;align-items:center;gap:5px;min-height:32px;height:32px;" in html_part
+    assert "#configMenuBtn,#mic,#plusBtn{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;border:1px solid var(--line-2);" in html_part
     assert ".turn-foot .acts{display:flex;flex-wrap:nowrap;align-items:center;gap:4px;margin-left:auto;max-width:100%;overflow-x:auto;scrollbar-width:none;opacity:1}" in html_part
     assert ".code-head{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-height:36px;" in html_part
     assert "#telemetry{display:flex;flex-wrap:nowrap;align-items:center;gap:16px;min-height:22px;margin-top:6px;padding:0 2px;white-space:nowrap;overflow:hidden;" in html_part
@@ -790,7 +821,7 @@ def test_swiss_grid_mobile_touch_and_user_editable_context_window() -> None:
 
     # 3. Mobile <= 760px single-row attachments, composer, OS toolbars, and desktop/mobile polish (#110)
     assert "#attachments{flex-wrap:nowrap;align-items:center;gap:6px;padding:8px 8px 2px;max-height:none;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}" in html_part
-    assert "#libBtn{flex:1 1 0;min-width:0;max-width:none;height:36px;min-height:36px;" in html_part
+    assert "#configMenuBtn,#mic,#plusBtn{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;flex:none}" in html_part
     assert "#paletteFoot{display:none}" in html_part
     assert ".os-files-item{display:flex;align-items:center;justify-content:flex-start;" in html_part
     assert ".os-files-body.empty-tree{grid-template-rows:auto minmax(0,1fr)}" in html_part
@@ -800,80 +831,276 @@ def test_swiss_grid_mobile_touch_and_user_editable_context_window() -> None:
     assert "window.innerWidth <= 480 ? '/command or prompt…'" in js_part
     assert "let wasNarrow = narrow.matches;" in js_part
 
-    # 4. User-Editable Context Window in Settings -> Model & Omni + Clickable #ctxCell + Real Compact Mobile Telemetry
+    # 4. User-Editable Power-of-2 / 64-Aligned Context Window in Settings -> Model & Omni + Clickable #ctxCell + Real Compact Mobile Telemetry
     for dom_id in (
         "omniTextCtxGroup", "ctxWindowCard", "ctxWindowModeBadge", "ctxWindowPresets",
         "ctxWindowInput", "ctxWindowApplyBtn", "ctxWindowMeta",
     ):
         assert f'id="{dom_id}"' in html_part, f"Missing Context Window control #{dom_id}"
-    for preset in ("0", "1000000", "100000000", "1000000000", "10000000000"):
+    for preset in (
+        "0", "32768", "65536", "131072", "262144", "524288", "1048576",
+        "16777216", "67108864", "268435456", "1073741824", "4294967296",
+        "10737418240", "17179869184",
+    ):
         assert f'data-ctx-preset="{preset}"' in html_part, f"Missing Context Window preset {preset}"
     assert 'id="ctxCell" role="button" tabindex="0"' in html_part
     assert "name:'model_max_context_tokens'" in js_part
+    assert "function alignContextTokens(" in js_part
     assert "function compactCtx(" in js_part
     assert "function applyContextWindowInfo(" in js_part
     assert "compactCtxMq.addEventListener('change'" in js_part
+    assert "Operator only" not in html_part and "Operator only" not in js_part
+    assert "Only an operator can" not in txt
+    assert "This account is not an operator." not in txt
 
-    # 5. Node runtime proof: desktop exact vs mobile real-number compact formatting + model-change-only override rule
+    # 5. Node runtime proof: desktop exact vs mobile real-number compact formatting, 64-token snap, & model-change-only override rule
     node = shutil.which("node")
     if node:
         exact_fn = re.search(r"function exactInt\(value\) \{.*?\n\}", js_part, re.S)
+        align_fn = re.search(r"function alignContextTokens\(value\) \{.*?\n\}", js_part, re.S)
         compact_fn = re.search(r"function compactCtx\(value\) \{.*?\n\}", js_part, re.S)
         ctx_fn = re.search(r"function setContext\(used, max, estimate\) \{.*?\n\}", js_part, re.S)
         apply_fn = re.search(r"function applyContextWindowInfo\(info, force\) \{.*?\n\}", js_part, re.S)
-        assert all((exact_fn, compact_fn, ctx_fn, apply_fn))
+        assert all((exact_fn, align_fn, compact_fn, ctx_fn, apply_fn))
         harness = "\n".join([
             "const assert = require('node:assert/strict');",
             "let isMobile = false;",
             "global.window = { matchMedia: () => ({ matches: isMobile }), _syncContextWindowUI: null };",
-            "const els = { ctxText: { textContent: '' }, ctxFill: { style: { width: '' } }, ctxCell: { dataset: {}, title: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } } };",
+            "const els = { ctxText: { textContent: '' }, ctxFill: { style: { width: '' } }, ctxCell: { dataset: {}, title: '', attrs: {}, classList: { s: new Set(), toggle(k, on) { if (on) this.s.add(k); else this.s.delete(k); } }, setAttribute(k, v) { this.attrs[k] = v; } } };",
             "const $ = id => els[id];",
-            "const state = { context: { used: 0, max: 10000000000, nativeMax: 10000000000, modelId: 'model-a', overrideActive: false, estimate: false } };",
+            "const CTX_BUSY_TIP = 'Finish or stop generation before changing context window';",
+            "const CTX_PAGE_SIZE = 64, CTX_MAX_CAP = 68719476736;",
+            "const state = { busy: false, context: { used: 0, max: 10737418240, nativeMax: 10737418240, modelId: 'model-a', overrideActive: false, estimate: false } };",
             exact_fn.group(0),
+            align_fn.group(0),
             compact_fn.group(0),
             ctx_fn.group(0),
             apply_fn.group(0),
             """
-// Desktop exact full integers
+// 64-token KV-page snap alignment
+assert.equal(alignContextTokens(0), 0);
+assert.equal(alignContextTokens(1), 64);
+assert.equal(alignContextTokens(96), 128);
+assert.equal(alignContextTokens(100000), 100032);
+assert.equal(alignContextTokens(1048576), 1048576);
+assert.equal(alignContextTokens(10737418240), 10737418240);
+assert.equal(alignContextTokens(17179869184), 17179869184);
+assert.equal(alignContextTokens(999999999999), 68719476736);
+
+// Desktop exact full binary integers
 isMobile = false;
-setContext(12450, 10000000000, false);
-assert.equal(els.ctxText.textContent, '12,450 / 10,000,000,000');
-assert.equal(els.ctxCell.title, 'Context: 12,450 / 10,000,000,000 tokens');
+setContext(12450, 10737418240, false);
+assert.equal(els.ctxText.textContent, '12,450 / 10,737,418,240');
+assert.equal(els.ctxCell.title, 'Context: 12,450 / 10,737,418,240 tokens');
 
-// Mobile compact derived strictly from REAL selected numbers (never hardcoded 1M!)
+// Mobile compact derived strictly from REAL selected binary & decimal numbers (never hardcoded 1M!)
 isMobile = true;
-setContext(0, 10000000000, false);
-assert.equal(els.ctxText.textContent, '0 / 10B');
-assert.equal(els.ctxCell.title, 'Context: 0 / 10,000,000,000 tokens');
+setContext(0, 10737418240, false);
+assert.equal(els.ctxText.textContent, '0 / 10.7B');
+assert.equal(els.ctxCell.title, 'Context: 0 / 10,737,418,240 tokens');
 
-setContext(12450, 1000000000, false);
+setContext(12450, 1073741824, false);
 assert.equal(els.ctxText.textContent, '12.5K / 1B');
-assert.equal(els.ctxCell.title, 'Context: 12,450 / 1,000,000,000 tokens');
+assert.equal(els.ctxCell.title, 'Context: 12,450 / 1,073,741,824 tokens');
 
-setContext(4200, 1000000, true);
+setContext(4200, 1048576, true);
 assert.equal(els.ctxText.textContent, '~4.2K / 1M');
-assert.equal(els.ctxCell.title, 'Context: 4,200 / 1,000,000 tokens');
+assert.equal(els.ctxCell.title, 'Context: 4,200 / 1,048,576 tokens');
 
-setContext(512, 128000, false);
+setContext(512, 131072, false);
 assert.equal(els.ctxText.textContent, '512 / 128K');
-assert.equal(els.ctxCell.title, 'Context: 512 / 128,000 tokens');
+assert.equal(els.ctxCell.title, 'Context: 512 / 131,072 tokens');
 
-// User sets manual override (250M): partial payload without override flag must NOT clobber it for same model!
-applyContextWindowInfo({ max_context_tokens: 250000000, native_max_context_tokens: 10000000000, model_id: 'model-a', context_override_active: true }, true);
-assert.equal(state.context.max, 250000000);
+setContext(512, 17179869184, false);
+assert.equal(els.ctxText.textContent, '512 / 16B');
+
+// User sets manual override (256M = 2^28): partial payload without override flag must NOT clobber it for same model!
+applyContextWindowInfo({ max_context_tokens: 268435456, native_max_context_tokens: 10737418240, model_id: 'model-a', context_override_active: true }, true);
+assert.equal(state.context.max, 268435456);
 assert.equal(state.context.overrideActive, true);
-assert.equal(els.ctxText.textContent, '512 / 250M');
+assert.equal(els.ctxText.textContent, '512 / 256M');
 
-applyContextWindowInfo({ max_context_tokens: 10000000000, model_id: 'model-a' }, false);
-assert.equal(state.context.max, 250000000, 'Partial same-model update must not clobber user override');
+applyContextWindowInfo({ max_context_tokens: 10737418240, model_id: 'model-a' }, false);
+assert.equal(state.context.max, 268435456, 'Partial same-model update must not clobber user override');
 
 // Model changes with different native context (authoritative backend reset): updates cleanly!
 applyContextWindowInfo({ max_context_tokens: 262144, native_max_context_tokens: 262144, model_id: 'model-b', context_override_active: false }, false);
 assert.equal(state.context.max, 262144);
 assert.equal(state.context.overrideActive, false);
-assert.equal(els.ctxText.textContent, '512 / 262K');
+assert.equal(els.ctxText.textContent, '512 / 256K');
 """,
         ])
         res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
         assert res.returncode == 0, res.stderr
+
+
+def test_context_window_busy_lock_token_persistence_library_preservation_and_composer_cleanup() -> None:
+    raw = UI_PATH.read_bytes()
+    assert b"\r\n" not in raw, "ui.html must stay strict LF"
+    txt = raw.decode("utf-8")
+    assert "innerHTML" not in txt
+    assert "new Function" not in txt and "eval(" not in txt
+    html_part, js_part = txt.split("<script>", 1)
+
+    # 1. Mid-generation context window lock hooks & exact tooltip
+    busy_tip = "Finish or stop generation before changing context window"
+    assert busy_tip in js_part
+    assert "function syncContextWindowLock(" in js_part
+    assert "syncContextWindowLock();" in js_part
+    assert "if (state.busy) {feedback(CTX_BUSY_TIP); return;}" in js_part
+    assert "#ctxCell.locked{opacity:.58;cursor:not-allowed}" in html_part
+    assert ".ctx-card.locked{opacity:.72;border-style:dashed}" in html_part
+    assert "window._syncSystemCtxRow" in js_part
+
+    # 2. Monotonic sequencing & cross-window sync so saves persist and never clobber or drop token counts
+    assert "let ctxReqSeq = 0;" in js_part
+    assert "statusCtxSeq === ctxReqSeq" in js_part
+    assert "statusLibSeq === libReqSeq" in js_part
+    assert "initStatusSeq !== ctxReqSeq" in js_part
+    assert "type:'context-window-sync'" in js_part
+    assert "let persistedTotal = 0;" in js_part
+
+    # 3. Split composer cleanup (#306): Config -> Mic -> Attach in .actions; ZERO count badges;
+    #    all toggles + Library inside #configMenu; pure Attachments inside #composeMenu
+    m_act = re.search(r'<div class="actions">(.*?)</div>', html_part, re.S)
+    assert m_act is not None
+    actions_html = m_act.group(1)
+    assert 'id="plusModesBadge"' not in html_part and "plusModesBadge" not in js_part
+    assert re.search(
+        r'<button[^>]*id="configMenuBtn"[^>]*>.*?</button>\s*'
+        r'<button[^>]*id="mic"[^>]*>.*?</button>\s*'
+        r'<button[^>]*id="plusBtn"[^>]*>.*?</button>\s*'
+        r'<button[^>]*id="send"',
+        actions_html,
+        re.S,
+    ), ".actions must order #configMenuBtn -> #mic -> #plusBtn -> #send cleanly"
+    assert "() => $('thinkMenuBtn').click()" in js_part
+    assert "() => $('toolsMenuBtn').click()" in js_part
+    assert "() => $('webMenuBtn').click()" in js_part
+
+    # 3b. Zero redundant token-count parenthetical in Settings header & zero Settings/modal filler subtitles
+    assert "'Text & Context ('" not in js_part, "Settings Text & Context header must not append redundant token parenthetical"
+    for fluff in (
+        "Fine-tune every lobe of the unified Omni model",
+        "Each theme applies a curated surface palette",
+        "Customize the primary and secondary HELIX colors",
+        "Appearance changes apply straight away",
+        "One Linked Omni Brain",
+        "0 (Auto model native)",
+    ):
+        assert fluff not in txt, f"Redundant Settings fluff copy still present: {fluff}"
+
+    # 4. Node runtime proof: busy lock, token preservation across context save, library persistence, & + badge counts
+    node = shutil.which("node")
+    if node:
+        def grab(sig: str) -> str:
+            m = re.search(rf"function {sig}\([^)]*\) \{{.*?\n\}}", js_part, re.S)
+            assert m is not None, f"Could not extract {sig}"
+            return m.group(0)
+
+        harness = "\n".join([
+            "const assert = require('node:assert/strict');",
+            "let isMobile = false;",
+            "let syncUICount = 0, syncSysCount = 0;",
+            "global.window = { matchMedia: () => ({ matches: isMobile }), _syncContextWindowUI: () => { syncUICount++; }, _syncSystemCtxRow: () => { syncSysCount++; } };",
+            "function makeEl() {",
+            "  const attrs = {}, cls = new Set(), tag = { textContent: '' };",
+            "  return {",
+            "    hidden: false, textContent: '', title: '', dataset: {}, style: {},",
+            "    classList: { toggle(k, on) { if (on) cls.add(k); else cls.delete(k); }, has(k) { return cls.has(k); } },",
+            "    setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return attrs[k]; },",
+            "    querySelector(sel) { return sel === '.state-tag' ? tag : null; }, _tag: tag,",
+            "  };",
+            "}",
+            "const els = {",
+            "  ctxText: makeEl(), ctxFill: makeEl(), ctxCell: makeEl(),",
+            "  configMenuBtn: makeEl(), plusBtn: makeEl(), projectMenuTag: makeEl(),",
+            "  thinkMenuBtn: makeEl(), toolsMenuBtn: makeEl(), webMenuBtn: makeEl(), researchQuickBtn: makeEl(),",
+            "  libMenuTag: makeEl(),",
+            "};",
+            "const $ = id => els[id] || null;",
+            "const CTX_BUSY_TIP = 'Finish or stop generation before changing context window';",
+            "const features = { thinking: true, tools: true, web_search: true };",
+            "const prefs = { thinking: '', tools: '', webSearch: '', research: '' };",
+            "const wantsThinking = () => prefs.thinking !== 'false';",
+            "const wantsTools = () => prefs.tools !== 'false';",
+            "const wantsWeb = () => prefs.webSearch !== 'false';",
+            "const state = {",
+            "  busy: false, chatTokens: 4500, project: { room: '' },",
+            "  context: { used: 18500, max: 1000000, nativeMax: 10000000000, modelId: 'qwen4', overrideActive: false, estimate: false, measured: true, measuredUsed: 18500 },",
+            "  library: { sections: [{ id: 'sec_a', name: 'Specs', book_count: 2, included_count: 2, estimated_tokens: 14000, active_tokens: 14000, books: [] }], active_selection: 'sec_a', files: [], file_count: 2, active_file_count: 2, total_bytes: 56000, estimated_tokens: 14000, uploading: false },",
+            "};",
+            "function renderLibraryDropdown() {}",
+            "function renderLibraryBooksPopup() {}",
+            grab("exactInt"),
+            grab("compactCtx"),
+            grab("setContext"),
+            grab("syncContextWindowLock"),
+            grab("applyContextWindowInfo"),
+            grab("librarySectionsList"),
+            grab("activeLibraryLabel"),
+            grab("syncConfigMenuButton"),
+            grab("renderContextLibrary"),
+            grab("syncToggles"),
+            r"""
+// 1. Saving a new context window preserves measured token count AND active Library selection
+renderContextLibrary();
+assert.equal(activeLibraryLabel(), 'Specs');
+assert.equal(els.libMenuTag.textContent, '2');
+assert.equal(els.configMenuBtn.dataset.active, 'true');
+assert.match(els.configMenuBtn.title, /Library: Specs/);
+
+applyContextWindowInfo({ max_context_tokens: 100000000, native_max_context_tokens: 10000000000, model_id: 'qwen4', context_override_active: true }, true);
+assert.equal(state.context.used, 18500, 'Token count must persist across context window save');
+assert.equal(state.context.max, 100000000);
+assert.equal(els.ctxText.textContent, '18,500 / 100,000,000');
+assert.equal(state.library.active_selection, 'sec_a', 'Library selection must not turn off on context save');
+renderContextLibrary();
+assert.equal(activeLibraryLabel(), 'Specs');
+assert.match(els.configMenuBtn.title, /Library: Specs/);
+
+// Even with 0 active files (e.g. empty section or All before books upload), active selection stays ON (not 'None')
+state.library.active_selection = 'all';
+state.library.active_file_count = 0;
+renderContextLibrary();
+assert.equal(activeLibraryLabel(), 'All Sections');
+assert.equal(els.libMenuTag.textContent, 'On');
+assert.match(els.configMenuBtn.title, /Library: All Sections/);
+
+// 2. Mid-generation busy lock disables #ctxCell with exact tooltip and notifies Settings UI
+state.busy = true;
+syncContextWindowLock();
+assert.equal(els.ctxCell.classList.has('locked'), true);
+assert.equal(els.ctxCell.getAttribute('aria-disabled'), 'true');
+assert.equal(els.ctxCell.title, CTX_BUSY_TIP);
+assert.ok(syncUICount >= 1 && syncSysCount >= 1);
+
+state.busy = false;
+syncContextWindowLock();
+assert.equal(els.ctxCell.classList.has('locked'), false);
+assert.equal(els.ctxCell.getAttribute('aria-disabled'), 'false');
+assert.match(els.ctxCell.title, /18,500 \/ 100,000,000/);
+
+// 3. Config button reflects active toggles + active Library cleanly with ZERO count badge
+state.library.active_selection = 'none';
+syncToggles();
+assert.equal(els.configMenuBtn.dataset.active, 'true');
+assert.match(els.configMenuBtn.title, /Think, Tools, Web/);
+prefs.research = 'true';
+syncToggles();
+assert.match(els.configMenuBtn.title, /Think, Tools, Web, Research/);
+prefs.thinking = 'false'; prefs.tools = 'false'; prefs.webSearch = 'false'; prefs.research = '';
+syncToggles();
+assert.equal(els.configMenuBtn.dataset.active, 'false');
+assert.equal(els.configMenuBtn.title, 'Chat modes & Context Library');
+state.library.active_selection = 'sec_a';
+renderContextLibrary();
+assert.equal(els.configMenuBtn.dataset.active, 'true');
+assert.match(els.configMenuBtn.title, /Library: Specs/);
+""",
+        ])
+        res = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, res.stderr
+
+
 

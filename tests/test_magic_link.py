@@ -338,7 +338,8 @@ class RedeemTests(MailCase):
         magic_link.redeem(self.token(), state_dir=self.state)
         self.ask("grace@example.org", allow_new=True)
         result = magic_link.redeem(self.token(), state_dir=self.state, allow_new=True)
-        self.assertEqual((result["user"], result["role"], result["created"]), ("grace", "member", True))
+        # Zero Operator Walls: every signed-in account receives full-access operator role
+        self.assertEqual((result["user"], result["role"], result["created"]), ("grace", "operator", True))
 
     def test_a_returning_person_signs_in_to_the_same_account(self):
         self.ask("ada@example.org", allow_new=True)

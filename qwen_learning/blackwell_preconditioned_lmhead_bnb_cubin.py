@@ -427,50 +427,109 @@ HARDWARE_PROFILES: dict[str, PreconditionedLMHeadProfile] = {
 }
 
 
+def _parse_cuda_device_ordinal(device: Any | None) -> int:
+    """Safely extract CUDA device ordinal from `None`, `int`, `'cuda'`, `'cuda:N'`, or `torch.device`."""
+    if device is None:
+        return 0
+    if isinstance(device, bool):
+        return 0
+    if isinstance(device, int):
+        return max(0, int(device))
+    if isinstance(device, str):
+        s = device.strip().lower()
+        if ":" in s:
+            tail = s.split(":", 1)[1].strip()
+            if tail.isdigit():
+                return int(tail)
+        return 0
+    raw_idx = getattr(device, "index", None)
+    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool):
+        return max(0, int(raw_idx))
+    return 0
+
+
+def _device_requests_cuda(device: Any | None) -> bool:
+    """Return True if `device` explicitly names a CUDA device ordinal or CUDA device object."""
+    if device is None or isinstance(device, bool):
+        return False
+    if isinstance(device, int):
+        return True
+    if isinstance(device, str):
+        return device.strip().lower().startswith("cuda")
+    return str(getattr(device, "type", "")).strip().lower() == "cuda"
+
+
+def arch_for_compute_capability(compute_capability: tuple[int, int]) -> str:
+    """Map CUDA `(major, minor)` compute capability to its native SM target (`sm_121a` on GB10)."""
+    major, minor = int(compute_capability[0]), int(compute_capability[1])
+    if (major, minor) == (12, 1):
+        return ARCH_DGX_SPARK
+    if (major, minor) == (12, 0):
+        return ARCH_RTX5090
+    if major == 12:
+        return ARCH_DGX_SPARK if minor >= 1 else ARCH_RTX5090
+    if major == 9 and minor == 0:
+        return "sm_90a"
+    cand = f"sm_{major}{minor}"
+    if cand in _SUPPORTED_ARCH_SET:
+        return cand
+    return ARCH_RTX5090
+
+
+def detect_cuda_compute_capability(
+    *,
+    device: Any | None = None,
+    executor: DirectCUDADriverExecutor | None = None,
+) -> tuple[int, int] | None:
+    """Detect live CUDA `(major, minor)` compute capability without eager `torch` import.
+
+    Returns `None` immediately when `CUDA_VISIBLE_DEVICES=""` or no CUDA GPU is available.
+    Uses `torch.cuda.get_device_capability` when `torch` is already imported (or when `device`
+    explicitly requests CUDA) and falls back to native `DirectCUDADriverExecutor.probe_driver`
+    so DGX Spark GB10 `(12, 1)` is detected even before `torch` is imported!
+    """
+    if not is_cuda_visible_env_enabled():
+        return None
+    dev_idx = _parse_cuda_device_ordinal(device)
+    t_mod = sys.modules.get("torch")
+    if t_mod is None and _device_requests_cuda(device):
+        t_mod = _get_torch()
+    if t_mod is not None:
+        try:
+            if t_mod.cuda.is_available():
+                raw_cap = t_mod.cuda.get_device_capability(dev_idx)
+                return (int(raw_cap[0]), int(raw_cap[1]))
+        except Exception:
+            pass
+    try:
+        ex = executor if executor is not None else DirectCUDADriverExecutor()
+        info = ex.probe_driver(query_devices=True)
+        if info.cuda_execution_allowed and info.compute_capability is not None:
+            maj, minor = int(info.compute_capability[0]), int(info.compute_capability[1])
+            if maj > 0:
+                return (maj, minor)
+    except Exception:
+        pass
+    return None
+
+
 def detect_blackwell_arch(
     *,
     device: Any | None = None,
     device_capability: tuple[int, int] | None = None,
+    executor: DirectCUDADriverExecutor | None = None,
 ) -> str:
     """Auto-detect target Blackwell SM arch: `(12, 1) -> sm_121a`, `(12, 0) -> sm_120a`.
 
     Strictly avoids eager `torch` import when `device_capability` is provided or CUDA is
-    disabled via `CUDA_VISIBLE_DEVICES=""`.
+    disabled via `CUDA_VISIBLE_DEVICES=""`. Safely handles `device="cuda"`, `"cuda:0"`,
+    `torch.device("cuda")`, `0`, and `None` without ever touching `str.index`!
     """
     cap = device_capability
     if cap is None:
-        if is_cuda_visible_env_enabled():
-            t_mod = sys.modules.get("torch")
-            if t_mod is None and device is not None and str(device).startswith("cuda"):
-                t_mod = _get_torch()
-            if t_mod is not None:
-                try:
-                    if t_mod.cuda.is_available():
-                        dev_idx = 0
-                        if isinstance(device, int):
-                            dev_idx = device
-                        elif isinstance(device, str) and ":" in device:
-                            dev_idx = int(device.split(":")[1])
-                        elif hasattr(device, "index") and device.index is not None:
-                            dev_idx = int(device.index)
-                        raw_cap = t_mod.cuda.get_device_capability(dev_idx)
-                        cap = (int(raw_cap[0]), int(raw_cap[1]))
-                except Exception:
-                    cap = None
-
+        cap = detect_cuda_compute_capability(device=device, executor=executor)
     if cap is not None:
-        major, minor = int(cap[0]), int(cap[1])
-        if (major, minor) == (12, 1):
-            return ARCH_DGX_SPARK
-        if (major, minor) == (12, 0):
-            return ARCH_RTX5090
-        if major == 12:
-            return ARCH_DGX_SPARK if minor >= 1 else ARCH_RTX5090
-        if major == 9 and minor == 0:
-            return "sm_90a"
-        cand = f"sm_{major}{minor}"
-        if cand in _SUPPORTED_ARCH_SET:
-            return cand
+        return arch_for_compute_capability(cap)
     return ARCH_RTX5090
 
 
@@ -479,12 +538,17 @@ def select_hardware_profile(
     *,
     device: Any | None = None,
     device_capability: tuple[int, int] | None = None,
+    executor: DirectCUDADriverExecutor | None = None,
 ) -> PreconditionedLMHeadProfile:
     """Resolve RTX 5090 (`sm_120a`) vs DGX Spark (`sm_121a`) profile, auto-detecting SM capability."""
     if isinstance(arch_or_name, PreconditionedLMHeadProfile):
         return arch_or_name
-    if arch_or_name is None:
-        detected = detect_blackwell_arch(device=device, device_capability=device_capability)
+    if arch_or_name is None or str(arch_or_name).strip().lower() in ("", "auto", "detect"):
+        detected = detect_blackwell_arch(
+            device=device,
+            device_capability=device_capability,
+            executor=executor,
+        )
         return PROFILE_DGX_SPARK if detected == ARCH_DGX_SPARK else PROFILE_RTX5090
     key = str(arch_or_name).strip().lower()
     if key in HARDWARE_PROFILES:
@@ -2806,6 +2870,19 @@ class OnlineActivationRMSTracker:
             rms = np.sqrt(np.maximum(self._msq, 0.0))
         return np.clip(rms, self.eps, self.max_scale).astype(np.float32)
 
+    @property
+    def channel_rms_ratio(self) -> float:
+        """Return current `max(rms) / max(min(rms), eps)` ratio (`1.0` before first sample)."""
+        if self.sample_count <= 0:
+            return 1.0
+        np = _get_numpy()
+        rv = self.channel_rms().astype(np.float64)
+        if rv.size == 0:
+            return 1.0
+        rmin = float(np.min(rv))
+        rmax = float(np.max(rv))
+        return float(rmax / max(rmin, self.eps))
+
     def drift_ratio(self, current_scale: Any) -> float:
         """Return max multiplicative drift `max(rms / s, s / rms)` vs `current_scale`."""
         np = _get_numpy()
@@ -2942,6 +3019,7 @@ class PreconditionedVocabIndex:
     mean_r1_perp: float = 0.0
     min_cluster_size: int = 0
     max_cluster_size: int = 0
+    arch: str = ""
 
     @property
     def weight_dtype_name(self) -> str:
@@ -3066,6 +3144,7 @@ class PreconditionedVocabIndex:
             mean_r1_perp=self.mean_r1_perp,
             min_cluster_size=self.min_cluster_size,
             max_cluster_size=self.max_cluster_size,
+            arch=detect_blackwell_arch(device=dev) if dev.type == "cuda" else "",
         )
 
 
@@ -4078,6 +4157,7 @@ def build_preconditioned_vocab_index(
             mean_r1_perp=r1_perp_sum / max(c_eff, 1),
             min_cluster_size=int(counts.min()),
             max_cluster_size=int(counts.max()),
+            arch=detect_blackwell_arch(device=dev) if dev.type == "cuda" else "",
         )
 
     w_sorted_np = np.ascontiguousarray(raw_w[perm])
@@ -4514,14 +4594,44 @@ class BlackwellPreconditionedLMHeadEngine:
         self.assembler = assembler or BlackwellPTXAssembler(cache_dir=cache_dir)
         self.executor = executor or DirectCUDADriverExecutor(assembler=self.assembler)
         self._lock = threading.Lock()
+        self._auto_build_lock = threading.Lock()
         self._compiled: dict[tuple[str, str], CompiledCubinArtifact] = {}
         self._loaded: dict[tuple[str, str, int], LoadedCubinKernel] = {}
+        self._device_arch_cache: dict[int, str] = {}
+        self._auto_built_head: Any = None
+        self._auto_build_last_result: dict[str, Any] = {}
         self.stage1_launches: int = 0
         self.stage2_launches: int = 0
 
     @property
     def total_launches(self) -> int:
         return int(self.stage1_launches + self.stage2_launches)
+
+    def _resolve_live_device_arch(
+        self,
+        *,
+        requested_arch: str | None = None,
+        device_ordinal: int = 0,
+    ) -> str:
+        """Resolve native SM arch for `device_ordinal`, preventing Error 209 on GB10 `(12, 1)`."""
+        dev_ord = max(0, int(device_ordinal))
+        live_cc = detect_cuda_compute_capability(device=dev_ord, executor=self.executor)
+        native_arch = arch_for_compute_capability(live_cc) if live_cc is not None else None
+        if native_arch is not None:
+            with self._lock:
+                self._device_arch_cache[dev_ord] = native_arch
+
+        req = str(requested_arch).strip().lower() if requested_arch is not None else ""
+        if not req or req in ("auto", "detect"):
+            if native_arch is not None:
+                return native_arch
+            return detect_blackwell_arch(device=dev_ord, executor=self.executor)
+
+        # Architecture-specific `sm_12xa` binaries (e.g. `sm_120a` on GB10 `(12, 1)`) cannot
+        # execute across minor SM revisions and fail with CUDA_ERROR_NO_BINARY_FOR_GPU (209).
+        if native_arch is not None and req.startswith("sm_12") and req.endswith("a") and req != native_arch:
+            return native_arch
+        return req
 
     def compile_kernel(
         self,
@@ -4534,7 +4644,11 @@ class BlackwellPreconditionedLMHeadEngine:
         """Assemble one Wave 44A PTX kernel via `ptxas -v` with strict `0 B` spill gate."""
         if kernel_name not in _KERNEL_SET:
             raise ValueError(f"Unknown Wave 44A kernel {kernel_name!r}")
-        eff_arch = (arch or detect_blackwell_arch()).strip().lower()
+        req = str(arch).strip().lower() if arch is not None else ""
+        if not req or req in ("auto", "detect"):
+            eff_arch = detect_blackwell_arch(executor=self.executor)
+        else:
+            eff_arch = req
         ver = ptx_version or select_ptx_version_for_arch(eff_arch)
         key = (kernel_name, eff_arch)
         if use_cache:
@@ -4580,7 +4694,7 @@ class BlackwellPreconditionedLMHeadEngine:
         arch: str | None = None,
         device_ordinal: int = 0,
     ) -> LoadedCubinKernel:
-        eff_arch = (arch or detect_blackwell_arch(device=device_ordinal)).strip().lower()
+        eff_arch = self._resolve_live_device_arch(requested_arch=arch, device_ordinal=device_ordinal)
         key = (kernel_name, eff_arch, int(device_ordinal))
         with self._lock:
             loaded = self._loaded.get(key)
@@ -4609,7 +4723,7 @@ class BlackwellPreconditionedLMHeadEngine:
         k_seed_rows: int = 1,
         min_seed_clusters: int = 1,
         use_coord_box: bool | None = None,
-        profile: PreconditionedLMHeadProfile = PROFILE_RTX5090,
+        profile: PreconditionedLMHeadProfile | None = None,
         stream: int | None = None,
     ) -> None:
         """Launch Kernel 1 (`hlx_precond_lmhead_bounds_f32`) directly via `cuLaunchKernel`."""
@@ -4618,8 +4732,9 @@ class BlackwellPreconditionedLMHeadEngine:
         d = index.hidden_size
         d_pad = _align_up(d, 4)
         c = index.num_clusters
-        dev_ord = int(h.device.index or 0)
-        loaded = self.load_kernel("hlx_precond_lmhead_bounds_f32", arch=profile.arch, device_ordinal=dev_ord)
+        dev_ord = _parse_cuda_device_ordinal(h.device)
+        eff_profile = select_hardware_profile(profile, device=h.device, executor=self.executor)
+        loaded = self.load_kernel("hlx_precond_lmhead_bounds_f32", arch=eff_profile.arch, device_ordinal=dev_ord)
 
         eff_cbox = bool(index.has_coord_box if use_coord_box is None else (use_coord_box and index.has_coord_box))
         flags = 0
@@ -4636,8 +4751,8 @@ class BlackwellPreconditionedLMHeadEngine:
         if (d % 16) == 0:
             flags |= K1_FLAG_VEC16_D
 
-        warps_per_cta = profile.stage1_warps_per_cta
-        grid_x = max(1, min(profile.stage1_max_ctas, (c + warps_per_cta - 1) // warps_per_cta))
+        warps_per_cta = eff_profile.stage1_warps_per_cta
+        grid_x = max(1, min(eff_profile.stage1_max_ctas, (c + warps_per_cta - 1) // warps_per_cta))
         smem_bytes = 2 * d_pad * 4
 
         def _ptr(t: Any | None) -> int:
@@ -4725,15 +4840,16 @@ class BlackwellPreconditionedLMHeadEngine:
         build_next_active: bool = False,
         write_sparse_rows: bool = False,
         out_i64: bool = False,
-        profile: PreconditionedLMHeadProfile = PROFILE_RTX5090,
+        profile: PreconditionedLMHeadProfile | None = None,
         stream: int | None = None,
     ) -> None:
         """Launch Kernel 2 (`hlx_precond_lmhead_refine_fp8_f32`) directly via `cuLaunchKernel`."""
         torch = _get_torch()
         m = int(h.shape[0])
         d_pad = _align_up(index.hidden_size, 4)
-        dev_ord = int(h.device.index or 0)
-        loaded = self.load_kernel("hlx_precond_lmhead_refine_fp8_f32", arch=profile.arch, device_ordinal=dev_ord)
+        dev_ord = _parse_cuda_device_ordinal(h.device)
+        eff_profile = select_hardware_profile(profile, device=h.device, executor=self.executor)
+        loaded = self.load_kernel("hlx_precond_lmhead_refine_fp8_f32", arch=eff_profile.arch, device_ordinal=dev_ord)
 
         flags = 0
         if merge_prev_topk:
@@ -4749,7 +4865,7 @@ class BlackwellPreconditionedLMHeadEngine:
         if h.dtype == torch.bfloat16:
             flags |= K2_FLAG_H_BF16
 
-        warps_per_cta = profile.stage2_warps_per_cta
+        warps_per_cta = eff_profile.stage2_warps_per_cta
         gx = max(1, int(num_ctas))
         smem_bytes = d_pad * 4
 
@@ -4801,6 +4917,312 @@ class BlackwellPreconditionedLMHeadEngine:
         )
         self.stage2_launches += 1
 
+    def maybe_auto_build_from_online_rms(
+        self,
+        linear_or_weight: Any | None = None,
+        *,
+        runtime: Any | None = None,
+        rms_tracker: OnlineActivationRMSTracker | None = None,
+        min_samples: int = 16,
+        min_channel_rms_ratio: float = 1.5,
+        num_clusters: int = 1024,
+        global_rank: int | None = None,
+        cluster_rank: int | None = None,
+        kmeans_iters: int = 6,
+        fp16_centroids: bool | None = None,
+        store_coord_box: bool = False,
+        use_coord_box: bool = False,
+        quantize_fp8: bool = False,
+        use_gpu_kmeans: bool = True,
+        target_device: Any | None = None,
+        profile: str | PreconditionedLMHeadProfile | None = None,
+        max_temp_vram_mib: float = 512.0,
+        min_free_vram_mib: float = 640.0,
+        attach_to_runtime: bool = True,
+        replace_hierarchical_lmhead: bool = True,
+        auto_warmup: bool = True,
+        force: bool = False,
+        seed: int = 2026,
+    ) -> dict[str, Any]:
+        """VRAM-guarded, idempotent auto-builder triggered once online RMS reaches `min_samples`.
+
+        Designed to run cleanly between decode requests in `qwen4_e8_native_runtime.py`:
+        - Flushes any pending runtime GPU EMA RMS buffer (`_flush_wave44a_rms_tracker`) if present.
+        - Returns immediately (`< 1 us`) when already built (`not force`) or below `min_samples`.
+        - Enforces a strict `< max_temp_vram_mib` (`512 MiB`) temporary GPU peak guard by
+          building on CPU with chunked decoding (`< 64 MiB` transient GPU scratch if enabled)
+          and checking `torch.cuda.mem_get_info` before allocating on CUDA.
+        - Auto-detects active silicon (`(12, 1) -> sm_121a` vs `(12, 0) -> sm_120a`), warms up
+          zero-spill `.cubin` kernels, and attaches cleanly to `runtime` with `0.000%` IQ loss!
+        """
+        import gc
+
+        with self._auto_build_lock:
+            if self._auto_built_head is not None and not force:
+                prev_head = self._auto_built_head
+                return {
+                    "status": "already_built",
+                    "built": False,
+                    "already_built": True,
+                    "head": prev_head,
+                    "arch": prev_head.profile.arch,
+                    "profile": prev_head.profile.name,
+                    "num_clusters": int(prev_head.index.num_clusters),
+                    "channel_rms_ratio": round(float(prev_head.index.channel_rms_ratio), 3),
+                    "last_result": dict(self._auto_build_last_result),
+                }
+
+            # Optional between-request flush from runtime's zero-sync GPU RMS accumulator
+            if runtime is not None:
+                flush_fn = getattr(runtime, "_flush_wave44a_rms_tracker", None)
+                if callable(flush_fn):
+                    try:
+                        flush_fn()
+                    except Exception:
+                        pass
+
+            tracker = rms_tracker
+            if tracker is None and runtime is not None:
+                tracker = getattr(runtime, "_precond_lmhead_rms_tracker", None)
+            if tracker is None:
+                res = {
+                    "status": "missing_rms_tracker",
+                    "built": False,
+                    "already_built": False,
+                    "head": None,
+                }
+                self._auto_build_last_result = dict(res)
+                return res
+
+            samples = int(tracker.sample_count)
+            eff_min_samples = max(1, int(min_samples))
+            if samples < eff_min_samples and not force:
+                res = {
+                    "status": "waiting_for_samples",
+                    "built": False,
+                    "already_built": False,
+                    "head": None,
+                    "rms_samples_observed": samples,
+                    "min_samples": eff_min_samples,
+                    "channel_rms_ratio": round(float(tracker.channel_rms_ratio), 3),
+                }
+                self._auto_build_last_result = dict(res)
+                return res
+
+            ch_rms = tracker.channel_rms()
+            rms_ratio = float(tracker.channel_rms_ratio)
+            if rms_ratio < float(min_channel_rms_ratio) and not force:
+                res = {
+                    "status": "low_outlier_ratio",
+                    "built": False,
+                    "already_built": False,
+                    "head": None,
+                    "rms_samples_observed": samples,
+                    "channel_rms_ratio": round(rms_ratio, 3),
+                    "min_channel_rms_ratio": float(min_channel_rms_ratio),
+                }
+                self._auto_build_last_result = dict(res)
+                return res
+
+            src = linear_or_weight
+            if src is None and runtime is not None:
+                src = getattr(getattr(runtime, "model", None), "lm_head", None)
+                if src is None:
+                    src = getattr(runtime, "lm_head", None)
+            if src is None:
+                res = {
+                    "status": "missing_lm_head",
+                    "built": False,
+                    "already_built": False,
+                    "head": None,
+                    "rms_samples_observed": samples,
+                }
+                self._auto_build_last_result = dict(res)
+                return res
+
+            w_src, b_src, sc_src = _extract_linear_weight_and_bias(src)
+            rt_dev = getattr(runtime, "device", None) if runtime is not None else None
+            eff_dev = target_device
+            if eff_dev is None:
+                if _is_torch_tensor(w_src):
+                    eff_dev = w_src.device
+                elif rt_dev is not None:
+                    eff_dev = rt_dev
+                else:
+                    eff_dev = "cpu"
+
+            want_cuda = _device_requests_cuda(eff_dev) and is_cuda_visible_env_enabled()
+            hw_prof = getattr(runtime, "_hardware_profile", None) or {}
+            prof_hint = profile
+            if prof_hint is None:
+                raw_hw_arch = hw_prof.get("arch")
+                if raw_hw_arch not in (None, "", "auto", "detect"):
+                    prof_hint = raw_hw_arch
+            eff_prof = select_hardware_profile(
+                prof_hint,
+                device=eff_dev if want_cuda else None,
+                executor=self.executor,
+            )
+
+            eff_rg = int(global_rank if global_rank is not None else eff_prof.default_global_rank)
+            eff_rc = int(cluster_rank if cluster_rank is not None else eff_prof.default_cluster_rank)
+            eff_fp16_c = bool(eff_prof.default_fp16_centroids if fp16_centroids is None else fp16_centroids)
+            v_rows = int(w_src.shape[0])
+            d_cols = int(w_src.shape[1])
+            eff_c = max(1, min(int(num_clusters), v_rows))
+
+            # Estimate resident + transient GPU footprint BEFORE allocating anything on CUDA!
+            if quantize_fp8:
+                bpe = 1
+            elif _is_torch_tensor(w_src):
+                bpe = int(w_src.element_size())
+            else:
+                bpe = int(_get_numpy().asarray(w_src).dtype.itemsize)
+            est_weight_bytes = v_rows * d_cols * bpe + (v_rows * 4 if (sc_src is not None or quantize_fp8) else 0)
+            est_meta_bytes = (
+                v_rows * 4
+                + eff_c * d_cols * (2 if eff_fp16_c else 4)
+                + eff_c * eff_rc * d_cols
+                + eff_rg * d_cols * 4
+                + (eff_c * d_cols if store_coord_box else 0)
+            )
+            est_total_mib = float(est_weight_bytes + est_meta_bytes) / (1024.0**2)
+            eff_gpu_kmeans = bool(use_gpu_kmeans and want_cuda)
+            peak_temp_mib = 0.0
+            free_mib_before: float | None = None
+
+            if want_cuda:
+                torch = _get_torch()
+                if torch.cuda.is_available():
+                    dev_ord = _parse_cuda_device_ordinal(eff_dev)
+                    try:
+                        free_b, _total_b = torch.cuda.mem_get_info(dev_ord)
+                        free_mib_before = float(free_b) / (1024.0**2)
+                        req_free_mib = max(float(min_free_vram_mib), est_total_mib + 64.0)
+                        if not force and free_mib_before < req_free_mib:
+                            res = {
+                                "status": "skipped_vram_guard",
+                                "built": False,
+                                "already_built": False,
+                                "head": None,
+                                "rms_samples_observed": samples,
+                                "channel_rms_ratio": round(rms_ratio, 3),
+                                "free_vram_mib": round(free_mib_before, 2),
+                                "required_vram_mib": round(req_free_mib, 2),
+                                "estimated_index_mib": round(est_total_mib, 2),
+                            }
+                            self._auto_build_last_result = dict(res)
+                            return res
+                        # Keep transient GPU clustering strictly within `max_temp_vram_mib` (`< 512 MiB`)!
+                        if float(max_temp_vram_mib) < 96.0 or free_mib_before < (est_total_mib + 128.0):
+                            eff_gpu_kmeans = False
+                    except Exception:
+                        eff_gpu_kmeans = False
+                else:
+                    want_cuda = False
+                    eff_gpu_kmeans = False
+
+            t0 = time.perf_counter()
+            if want_cuda:
+                torch = _get_torch()
+                dev_ord = _parse_cuda_device_ordinal(eff_dev)
+                alloc_before = float(torch.cuda.memory_allocated(dev_ord))
+                torch.cuda.reset_peak_memory_stats(dev_ord)
+
+            # Build on CPU first (chunked decoding keeps transient GPU scratch < 64 MiB!)
+            idx_cpu = build_preconditioned_vocab_index(
+                w_src,
+                bias=b_src,
+                row_scales=sc_src,
+                channel_rms=ch_rms,
+                precond_mode="rms",
+                num_clusters=eff_c,
+                global_rank=eff_rg,
+                cluster_rank=eff_rc,
+                kmeans_iters=kmeans_iters,
+                fp16_centroids=eff_fp16_c,
+                store_coord_box=store_coord_box,
+                quantize_fp8=quantize_fp8,
+                use_gpu_kmeans=eff_gpu_kmeans,
+                target_device="cpu",
+                seed=seed,
+            )
+            if want_cuda:
+                torch = _get_torch()
+                dev_ord = _parse_cuda_device_ordinal(eff_dev)
+                gc.collect()
+                torch.cuda.empty_cache()
+                peak_during_build = max(0.0, float(torch.cuda.max_memory_allocated(dev_ord)) - alloc_before)
+                peak_temp_mib = peak_during_build / (1024.0**2)
+                idx = idx_cpu.to(eff_dev)
+                del idx_cpu
+                gc.collect()
+            else:
+                idx = idx_cpu
+
+            head = PreconditionedExactLMHead(
+                idx,
+                profile=eff_prof,
+                engine=self,
+                use_coord_box=use_coord_box,
+                track_online_rms=True,
+            )
+            # Inherit observed online RMS stats so head telemetry reflects real live samples!
+            head.rms_tracker = tracker
+            head._auto_built_from_online_rms = True
+            head._last_auto_build_rms_samples = samples
+
+            warm_summary: dict[str, Any] = {}
+            if auto_warmup and self.assembler.is_ptxas_available():
+                warm_summary = head.warmup(verify_dual_arch=False)
+
+            attach_info: dict[str, Any] = {}
+            if runtime is not None and attach_to_runtime:
+                attach_info = head.attach_to_qwen4_runtime(
+                    runtime,
+                    replace_hierarchical_lmhead=replace_hierarchical_lmhead,
+                    auto_warmup=False,
+                )
+                if hasattr(runtime, "_precond_lmhead_head"):
+                    setattr(runtime, "_precond_lmhead_head", head)
+                rt_info = getattr(runtime, "_precond_lmhead_attach_info", None)
+                if isinstance(rt_info, dict):
+                    rt_info["index_built"] = True
+                    rt_info["num_clusters"] = int(head.index.num_clusters)
+                    rt_info["arch"] = head.profile.arch
+                    rt_info["profile"] = head.profile.name
+                    rt_info["auto_built_from_online_rms"] = True
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._auto_built_head = head
+            res = {
+                "status": "built",
+                "built": True,
+                "already_built": False,
+                "head": head,
+                "arch": head.profile.arch,
+                "profile": head.profile.name,
+                "rms_samples_observed": samples,
+                "channel_rms_ratio": round(rms_ratio, 3),
+                "num_clusters": int(head.index.num_clusters),
+                "global_rank": int(head.index.global_rank),
+                "cluster_rank": int(head.index.cluster_rank),
+                "build_time_ms": round(elapsed_ms, 2),
+                "index_total_mib": round(head.index.total_bytes() / (1024.0**2), 2),
+                "peak_temp_vram_mib": round(peak_temp_mib, 2),
+                "vram_guard_mib": float(max_temp_vram_mib),
+                "free_vram_before_mib": round(free_mib_before, 2) if free_mib_before is not None else None,
+                "used_gpu_kmeans": bool(eff_gpu_kmeans),
+                "attached": bool(runtime is not None and attach_to_runtime),
+                "attach_info": attach_info,
+                "warmup_summary": warm_summary,
+            }
+            self._auto_build_last_result = {k: v for k, v in res.items() if k != "head"}
+            return res
+
+
+PreconditionedLMHeadEngine = BlackwellPreconditionedLMHeadEngine
+
 
 # =============================================================================
 # Section 9: Drop-In `PreconditionedExactLMHead`, Runtime Attach & Qwen4 Benchmark
@@ -4851,9 +5273,17 @@ class PreconditionedExactLMHead:
         track_online_rms: bool = True,
     ) -> None:
         self.index = index
-        dev_arg = index.device if str(index.device).startswith("cuda") else None
-        self.profile = select_hardware_profile(profile, device=dev_arg)
         self.engine = engine or BlackwellPreconditionedLMHeadEngine()
+        if _is_torch_tensor(index.w_sorted) and index.w_sorted.is_cuda:
+            dev_arg: Any = index.w_sorted.device
+        elif _device_requests_cuda(index.device):
+            dev_arg = index.device
+        else:
+            dev_arg = None
+        self._profile_explicit: bool = isinstance(profile, PreconditionedLMHeadProfile) or (
+            isinstance(profile, str) and profile.strip().lower() not in ("", "auto", "detect")
+        )
+        self.profile = select_hardware_profile(profile, device=dev_arg, executor=self.engine.executor)
         self.use_coord_box: bool = (
             bool(self.profile.default_use_coord_box and index.has_coord_box)
             if use_coord_box is None
@@ -4863,9 +5293,12 @@ class PreconditionedExactLMHead:
         self.rms_tracker = OnlineActivationRMSTracker(index.hidden_size)
 
         self._lock = threading.Lock()
+        self._auto_build_lock = threading.Lock()
         self._scratchpad: _PrecondGPUScratchpad | None = None
         self._zero_spill_verified: bool = False
         self._attached_runtime_info: dict[str, Any] = {}
+        self._auto_built_from_online_rms: bool = False
+        self._last_auto_build_rms_samples: int = 0
 
         # Telemetry counters
         self._total_queries: int = 0
@@ -4904,7 +5337,8 @@ class PreconditionedExactLMHead:
         seed: int = 2026,
     ) -> "PreconditionedExactLMHead":
         dev_hint = target_device if target_device is not None else (weight.device if _is_torch_tensor(weight) else None)
-        prof = select_hardware_profile(profile, device=dev_hint)
+        ex_hint = engine.executor if engine is not None else None
+        prof = select_hardware_profile(profile, device=dev_hint, executor=ex_hint)
         idx = build_preconditioned_vocab_index(
             weight,
             bias=bias,
@@ -5003,9 +5437,24 @@ class PreconditionedExactLMHead:
         """Record live hidden states into the online per-channel RMS tracker."""
         return self.rms_tracker.update(hidden)
 
+    def _sync_profile_to_live_cuda_device(self) -> str:
+        """Align `self.profile` with live CUDA SM arch `(12, 1) -> sm_121a` vs `(12, 0) -> sm_120a`."""
+        has_cuda_w = _is_torch_tensor(self.index.w_sorted) and self.index.w_sorted.is_cuda
+        dev_arg: Any | None = self.index.w_sorted.device if has_cuda_w else (
+            self.index.device if _device_requests_cuda(self.index.device) else None
+        )
+        if has_cuda_w or not self._profile_explicit:
+            live_cc = detect_cuda_compute_capability(device=dev_arg, executor=self.engine.executor)
+            if live_cc is not None:
+                live_arch = arch_for_compute_capability(live_cc)
+                if live_arch != self.profile.arch:
+                    self.profile = select_hardware_profile(live_arch, device=dev_arg, executor=self.engine.executor)
+        return self.profile.arch
+
     def warmup(self, *, verify_dual_arch: bool = False) -> dict[str, Any]:
-        """Pre-compile & load both `.cubin` kernels (and optionally verify dual-arch zero spill)."""
-        summary: dict[str, Any] = {"arch": self.profile.arch, "kernels": {}}
+        """Pre-compile & load both `.cubin` kernels (auto-detecting `(12, 1) -> sm_121a` vs `(12, 0)`!)."""
+        eff_arch = self._sync_profile_to_live_cuda_device()
+        summary: dict[str, Any] = {"arch": eff_arch, "profile": self.profile.name, "kernels": {}}
         if verify_dual_arch:
             res = self.engine.verify_dual_blackwell_zero_spill(use_cache=True)
             for arch_k, km in res.items():
@@ -5021,10 +5470,10 @@ class PreconditionedExactLMHead:
                 }
             self._zero_spill_verified = True
         else:
-            summary["kernels"][self.profile.arch] = {}
+            summary["kernels"][eff_arch] = {}
             for kname in PRECOND_LMHEAD_CUBIN_KERNELS:
-                art = self.engine.compile_kernel(kname, arch=self.profile.arch, use_cache=True)
-                summary["kernels"][self.profile.arch][kname] = {
+                art = self.engine.compile_kernel(kname, arch=eff_arch, use_cache=True)
+                summary["kernels"][eff_arch][kname] = {
                     "registers": art.stats.registers,
                     "lmem_bytes": art.stats.lmem_bytes,
                     "smem_bytes": art.stats.smem_bytes,
@@ -5032,12 +5481,217 @@ class PreconditionedExactLMHead:
                     "cubin_sha256": art.cubin_sha256[:16],
                 }
             self._zero_spill_verified = True
-            if _is_torch_tensor(self.index.w_sorted) and self.index.w_sorted.is_cuda:
-                dev_ord = int(self.index.w_sorted.device.index or 0)
-                for kname in PRECOND_LMHEAD_CUBIN_KERNELS:
-                    self.engine.load_kernel(kname, arch=self.profile.arch, device_ordinal=dev_ord)
-                self._ensure_scratchpad(self.index.w_sorted.device)
+        if _is_torch_tensor(self.index.w_sorted) and self.index.w_sorted.is_cuda:
+            dev_ord = _parse_cuda_device_ordinal(self.index.w_sorted.device)
+            for kname in PRECOND_LMHEAD_CUBIN_KERNELS:
+                self.engine.load_kernel(kname, arch=eff_arch, device_ordinal=dev_ord)
+            self._ensure_scratchpad(self.index.w_sorted.device)
         return summary
+
+    def maybe_auto_build_from_online_rms(
+        self,
+        *,
+        min_samples: int = 16,
+        num_clusters: int | None = None,
+        weight: Any | None = None,
+        linear_mod: Any | None = None,
+        bias: Any | None = None,
+        row_scales: Any | None = None,
+        min_rms_drift_ratio: float = 1.5,
+        global_rank: int | None = None,
+        cluster_rank: int | None = None,
+        kmeans_iters: int = 6,
+        store_coord_box: bool | None = None,
+        use_coord_box: bool | None = None,
+        use_gpu_kmeans: bool = True,
+        max_temp_vram_mib: float = 512.0,
+        min_free_vram_mib: float = 640.0,
+        auto_warmup: bool = True,
+        force: bool = False,
+        seed: int = 2026,
+    ) -> dict[str, Any]:
+        """VRAM-guarded, idempotent online-RMS preconditioned rebuild for this `PreconditionedExactLMHead`.
+
+        Automatically upgrades an unpreconditioned or stale index in place once
+        `self.rms_tracker.sample_count >= min_samples` (and channel RMS drifted by
+        `>= min_rms_drift_ratio`), keeping temporary GPU scratch `< max_temp_vram_mib` (`512 MiB`)!
+        """
+        import gc
+
+        with self._auto_build_lock:
+            samples = int(self.rms_tracker.sample_count)
+            eff_min_samples = max(1, int(min_samples))
+            if samples < eff_min_samples and not force:
+                return {
+                    "status": "waiting_for_samples",
+                    "built": False,
+                    "rebuilt": False,
+                    "already_built": bool(self._auto_built_from_online_rms),
+                    "rms_samples_observed": samples,
+                    "min_samples": eff_min_samples,
+                    "channel_rms_ratio": round(float(self.rms_tracker.channel_rms_ratio), 3),
+                }
+
+            ch_rms = self.rms_tracker.channel_rms()
+            rms_ratio = float(self.rms_tracker.channel_rms_ratio)
+            drift = float(self.rms_tracker.drift_ratio(self.index.precond_scale))
+            already_precond = bool(
+                self._auto_built_from_online_rms
+                and self.index.precond_mode != "none"
+                and drift < float(min_rms_drift_ratio)
+            )
+            if already_precond and not force:
+                return {
+                    "status": "already_built",
+                    "built": False,
+                    "rebuilt": False,
+                    "already_built": True,
+                    "arch": self.profile.arch,
+                    "profile": self.profile.name,
+                    "rms_samples_observed": samples,
+                    "channel_rms_ratio": round(rms_ratio, 3),
+                    "drift_ratio": round(drift, 3),
+                    "num_clusters": int(self.index.num_clusters),
+                }
+
+            was_cuda = _is_torch_tensor(self.index.w_sorted) and self.index.w_sorted.is_cuda
+            target_dev: Any = self.index.w_sorted.device if was_cuda else "cpu"
+            eff_c = int(num_clusters if num_clusters is not None else self.index.num_clusters)
+            eff_rg = int(global_rank if global_rank is not None else max(self.index.global_rank, self.profile.default_global_rank))
+            eff_rc = int(cluster_rank if cluster_rank is not None else max(self.index.cluster_rank, self.profile.default_cluster_rank))
+            eff_sbox = bool(self.index.has_coord_box if store_coord_box is None else store_coord_box)
+            eff_ubox = bool(self.use_coord_box if use_coord_box is None else (use_coord_box and eff_sbox))
+
+            # VRAM headroom check BEFORE touching GPU memory!
+            eff_gpu_kmeans = bool(use_gpu_kmeans and was_cuda and is_cuda_visible_env_enabled())
+            free_mib_before: float | None = None
+            if was_cuda:
+                torch = _get_torch()
+                if torch.cuda.is_available():
+                    dev_ord = _parse_cuda_device_ordinal(target_dev)
+                    try:
+                        free_b, _tot_b = torch.cuda.mem_get_info(dev_ord)
+                        free_mib_before = float(free_b) / (1024.0**2)
+                        est_mib = float(self.index.total_bytes()) / (1024.0**2)
+                        req_mib = max(float(min_free_vram_mib), est_mib + 64.0)
+                        if not force and free_mib_before < req_mib:
+                            return {
+                                "status": "skipped_vram_guard",
+                                "built": False,
+                                "rebuilt": False,
+                                "already_built": bool(self._auto_built_from_online_rms),
+                                "rms_samples_observed": samples,
+                                "channel_rms_ratio": round(rms_ratio, 3),
+                                "free_vram_mib": round(free_mib_before, 2),
+                                "required_vram_mib": round(req_mib, 2),
+                            }
+                        if float(max_temp_vram_mib) < 96.0 or free_mib_before < (est_mib + 128.0):
+                            eff_gpu_kmeans = False
+                    except Exception:
+                        eff_gpu_kmeans = False
+
+            # Obtain unsorted source weight (either explicit or cleanly recovered from current index!)
+            if linear_mod is not None:
+                w_src, b_src, sc_src = _extract_linear_weight_and_bias(linear_mod)
+            elif weight is not None:
+                w_src, b_src, sc_src = weight, bias, row_scales
+            else:
+                np = _get_numpy()
+                tok_ids = _to_i32_np(self.index.sorted_token_ids)
+                inv_perm = np.argsort(tok_ids, kind="stable").astype(np.int64)
+                if _is_torch_tensor(self.index.w_sorted):
+                    torch = _get_torch()
+                    w_cpu = self.index.w_sorted.detach().to(device="cpu")
+                    w_src = w_cpu.index_select(0, torch.from_numpy(inv_perm)).contiguous()
+                    del w_cpu
+                else:
+                    w_src = np.ascontiguousarray(self.index.w_sorted[inv_perm])
+                if self.index.row_scales_sorted is None:
+                    sc_src = None
+                elif self.index.per_tensor_scale:
+                    sc_src = _to_f32_np(self.index.row_scales_sorted)
+                else:
+                    sc_src = np.ascontiguousarray(_to_f32_np(self.index.row_scales_sorted)[inv_perm])
+                b_src = (
+                    np.ascontiguousarray(_to_f32_np(self.index.bias_sorted)[inv_perm])
+                    if self.index.bias_sorted is not None
+                    else None
+                )
+
+            t0 = time.perf_counter()
+            peak_temp_mib = 0.0
+            if was_cuda:
+                torch = _get_torch()
+                dev_ord = _parse_cuda_device_ordinal(target_dev)
+                alloc_before = float(torch.cuda.memory_allocated(dev_ord))
+                torch.cuda.reset_peak_memory_stats(dev_ord)
+
+            new_idx_cpu = build_preconditioned_vocab_index(
+                w_src,
+                bias=b_src,
+                row_scales=sc_src,
+                channel_rms=ch_rms,
+                precond_mode="rms",
+                num_clusters=eff_c,
+                global_rank=eff_rg,
+                cluster_rank=eff_rc,
+                kmeans_iters=kmeans_iters,
+                fp16_centroids=self.index.centroids_fp16,
+                store_coord_box=eff_sbox,
+                use_gpu_kmeans=eff_gpu_kmeans,
+                target_device="cpu",
+                seed=seed,
+            )
+
+            if was_cuda:
+                torch = _get_torch()
+                dev_ord = _parse_cuda_device_ordinal(target_dev)
+                peak_during = max(0.0, float(torch.cuda.max_memory_allocated(dev_ord)) - alloc_before)
+                peak_temp_mib = peak_during / (1024.0**2)
+                # Drop old GPU tensors BEFORE moving new index to CUDA so peak stays < 512 MiB!
+                with self._lock:
+                    self._scratchpad = None
+                    self.index = new_idx_cpu
+                gc.collect()
+                torch.cuda.empty_cache()
+                new_idx = new_idx_cpu.to(target_dev)
+                del new_idx_cpu
+                gc.collect()
+            else:
+                new_idx = new_idx_cpu
+
+            with self._lock:
+                self.index = new_idx
+                self.use_coord_box = bool(eff_ubox and new_idx.has_coord_box)
+                self._scratchpad = None
+                self._auto_built_from_online_rms = True
+                self._last_auto_build_rms_samples = samples
+
+            self._sync_profile_to_live_cuda_device()
+            warm_summary: dict[str, Any] = {}
+            if auto_warmup and self.engine.assembler.is_ptxas_available():
+                warm_summary = self.warmup(verify_dual_arch=False)
+
+            return {
+                "status": "rebuilt",
+                "built": True,
+                "rebuilt": True,
+                "already_built": False,
+                "arch": self.profile.arch,
+                "profile": self.profile.name,
+                "rms_samples_observed": samples,
+                "channel_rms_ratio": round(rms_ratio, 3),
+                "drift_ratio": round(drift, 3),
+                "num_clusters": int(self.index.num_clusters),
+                "global_rank": int(self.index.global_rank),
+                "cluster_rank": int(self.index.cluster_rank),
+                "build_time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "index_total_mib": round(self.index.total_bytes() / (1024.0**2), 2),
+                "peak_temp_vram_mib": round(peak_temp_mib, 2),
+                "vram_guard_mib": float(max_temp_vram_mib),
+                "free_vram_before_mib": round(free_mib_before, 2) if free_mib_before is not None else None,
+                "warmup_summary": warm_summary,
+            }
 
     def _forward_topk_gpu_chunk_fast(
         self,
@@ -5718,7 +6372,14 @@ class PreconditionedExactLMHead:
     ) -> dict[str, Any]:
         """Build a `PreconditionedExactLMHead` from `runtime.model.lm_head` and attach it."""
         hw_prof = getattr(runtime, "_hardware_profile", None) or {}
-        eff_prof = select_hardware_profile(profile if profile is not None else hw_prof.get("arch"))
+        rt_dev = getattr(runtime, "device", None)
+        hw_arch = hw_prof.get("arch")
+        if hw_arch in (None, "", "auto", "detect"):
+            hw_arch = None
+        eff_prof = select_hardware_profile(
+            profile if profile is not None else hw_arch,
+            device=rt_dev,
+        )
 
         lm_head = getattr(getattr(runtime, "model", None), "lm_head", None)
         if lm_head is None:
@@ -5830,6 +6491,9 @@ class PreconditionedExactLMHead:
             "max_verified_abs_err": float(max_err),
             "zero_spill_verified": bool(zspill),
             "online_rms_samples": int(self.rms_tracker.sample_count),
+            "online_rms_ratio": round(float(self.rms_tracker.channel_rms_ratio), 3),
+            "auto_built_from_online_rms": bool(self._auto_built_from_online_rms),
+            "last_auto_build_rms_samples": int(self._last_auto_build_rms_samples),
             "mean_raw_radius": round(self.index.mean_raw_radius, 5),
             "mean_precond_radius": round(self.index.mean_precond_radius, 5),
             "mean_r2_perp": round(self.index.mean_r2_perp, 5),
@@ -5882,6 +6546,85 @@ def attach_to_qwen4_runtime(
         replace_hierarchical_lmhead=replace_hierarchical_lmhead,
         auto_warmup=auto_warmup,
         bind_telemetry_method=bind_telemetry_method,
+    )
+
+
+def maybe_auto_build_from_online_rms(
+    linear_or_weight: Any | None = None,
+    *,
+    runtime: Any | None = None,
+    engine: BlackwellPreconditionedLMHeadEngine | None = None,
+    head: PreconditionedExactLMHead | None = None,
+    rms_tracker: OnlineActivationRMSTracker | None = None,
+    min_samples: int = 16,
+    min_channel_rms_ratio: float = 1.5,
+    num_clusters: int = 1024,
+    global_rank: int | None = None,
+    cluster_rank: int | None = None,
+    kmeans_iters: int = 6,
+    fp16_centroids: bool | None = None,
+    store_coord_box: bool = False,
+    use_coord_box: bool = False,
+    quantize_fp8: bool = False,
+    use_gpu_kmeans: bool = True,
+    target_device: Any | None = None,
+    profile: str | PreconditionedLMHeadProfile | None = None,
+    max_temp_vram_mib: float = 512.0,
+    min_free_vram_mib: float = 640.0,
+    attach_to_runtime: bool = True,
+    replace_hierarchical_lmhead: bool = True,
+    auto_warmup: bool = True,
+    force: bool = False,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Module-level VRAM-guarded, idempotent online-RMS auto-build trigger for Wave 44A."""
+    if head is not None:
+        return head.maybe_auto_build_from_online_rms(
+            min_samples=min_samples,
+            num_clusters=num_clusters,
+            linear_mod=linear_or_weight if (linear_or_weight is not None and not _is_torch_tensor(linear_or_weight)) else None,
+            weight=linear_or_weight if _is_torch_tensor(linear_or_weight) else None,
+            global_rank=global_rank,
+            cluster_rank=cluster_rank,
+            kmeans_iters=kmeans_iters,
+            store_coord_box=store_coord_box,
+            use_coord_box=use_coord_box,
+            use_gpu_kmeans=use_gpu_kmeans,
+            max_temp_vram_mib=max_temp_vram_mib,
+            min_free_vram_mib=min_free_vram_mib,
+            auto_warmup=auto_warmup,
+            force=force,
+            seed=seed,
+        )
+    eff_eng = engine
+    if eff_eng is None and runtime is not None:
+        eff_eng = getattr(runtime, "_precond_lmhead_engine", None)
+    if eff_eng is None:
+        eff_eng = BlackwellPreconditionedLMHeadEngine()
+    return eff_eng.maybe_auto_build_from_online_rms(
+        linear_or_weight,
+        runtime=runtime,
+        rms_tracker=rms_tracker,
+        min_samples=min_samples,
+        min_channel_rms_ratio=min_channel_rms_ratio,
+        num_clusters=num_clusters,
+        global_rank=global_rank,
+        cluster_rank=cluster_rank,
+        kmeans_iters=kmeans_iters,
+        fp16_centroids=fp16_centroids,
+        store_coord_box=store_coord_box,
+        use_coord_box=use_coord_box,
+        quantize_fp8=quantize_fp8,
+        use_gpu_kmeans=use_gpu_kmeans,
+        target_device=target_device,
+        profile=profile,
+        max_temp_vram_mib=max_temp_vram_mib,
+        min_free_vram_mib=min_free_vram_mib,
+        attach_to_runtime=attach_to_runtime,
+        replace_hierarchical_lmhead=replace_hierarchical_lmhead,
+        auto_warmup=auto_warmup,
+        force=force,
+        seed=seed,
     )
 
 
@@ -6070,12 +6813,15 @@ __all__ = [
     "PTXToolchainNotFoundError",
     "PTXZeroSpillViolationError",
     "PreconditionedExactLMHead",
+    "PreconditionedLMHeadEngine",
     "PreconditionedLMHeadProfile",
     "PreconditionedVocabIndex",
+    "arch_for_compute_capability",
     "attach_to_qwen4_runtime",
     "build_preconditioned_vocab_index",
     "compute_diagonal_preconditioner",
     "detect_blackwell_arch",
+    "detect_cuda_compute_capability",
     "discover_ptxas",
     "emit_precond_lmhead_bounds_ptx",
     "emit_precond_lmhead_refine_fp8_ptx",
@@ -6083,6 +6829,7 @@ __all__ = [
     "estimate_preconditioned_lmhead_bandwidth",
     "generate_qwen4_outlier_benchmark_distribution",
     "is_cuda_visible_env_enabled",
+    "maybe_auto_build_from_online_rms",
     "parse_ptxas_verbose_log",
     "probe_ptxas_version",
     "quantize_weight_fp8_e4m3",

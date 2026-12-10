@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import gc
 import math
 from pathlib import Path
 import struct
@@ -1706,6 +1707,47 @@ def emit_multi_proj_kernel_ptx(
 # =============================================================================
 # Section 5: Packed Multi-Segment FP8 Weight Bank Descriptor
 # =============================================================================
+def _detect_fp8_module_attrs(mod: Any) -> tuple[str | None, str | None]:
+    """Detect FP8 weight & per-row scale buffer names on `BlackwellFP8Linear` or compatible modules."""
+    w_attr: str | None = None
+    for cand in ("weight_fp8", "w_fp8"):
+        if getattr(mod, cand, None) is not None:
+            w_attr = cand
+            break
+    s_attr: str | None = None
+    for cand in ("weight_scale", "row_scales", "row_scale"):
+        if getattr(mod, cand, None) is not None:
+            s_attr = cand
+            break
+    return w_attr, s_attr
+
+
+def _same_torch_device(d1: Any, d2: Any) -> bool:
+    """Compare two `torch.device` objects normalizing implicit default CUDA index `None -> 0`."""
+    if d1 == d2:
+        return True
+    if d1 is None or d2 is None:
+        return False
+    t1 = getattr(d1, "type", None)
+    t2 = getattr(d2, "type", None)
+    if t1 != t2:
+        return False
+    if t1 == "cpu":
+        return True
+    i1 = 0 if getattr(d1, "index", None) is None else int(d1.index)
+    i2 = 0 if getattr(d2, "index", None) is None else int(d2.index)
+    return i1 == i2
+
+
+def _replace_module_tensor_buffer(mod: Any, attr_name: str, new_tensor: Any) -> None:
+    """Replace an `nn.Module` registered buffer (or plain attribute) in place to drop old storage."""
+    buffers = getattr(mod, "_buffers", None)
+    if isinstance(buffers, dict) and attr_name in buffers:
+        buffers[attr_name] = new_tensor
+        return
+    setattr(mod, attr_name, new_tensor)
+
+
 @dataclass
 class PackedFP8MultiProjBank:
     """Contiguous multi-segment OCP FP8-E4M3fn weight bank for 1-launch layer projection."""
@@ -1722,6 +1764,19 @@ class PackedFP8MultiProjBank:
     rms_gamma: Any = None # [K] float32/bfloat16 contiguous or None
     rms_eps: float = DEFAULT_RMS_EPS
     rms_add_one: bool = True
+    source_weights_released: bool = False
+    released_source_bytes: int = 0
+    net_extra_bytes: int = 0
+
+    @property
+    def w_fp8(self) -> Any:
+        """Canonical alias for `weight_fp8` (`[N_total, K]` contiguous OCP FP8-E4M3fn)."""
+        return self.weight_fp8
+
+    @property
+    def row_scales(self) -> Any:
+        """Canonical alias for `weight_scale` (`[N_total]` contiguous FP32 per-row scales)."""
+        return self.weight_scale
 
     @property
     def segment_ends(self) -> tuple[int, int, int, int]:
@@ -1754,14 +1809,20 @@ class PackedFP8MultiProjBank:
         rms_eps: float | None = None,
         rms_add_one: bool = True,
         device: Any = None,
+        release_source_weights: bool = False,
+        max_extra_vram_mib: float | None = None,
     ) -> "PackedFP8MultiProjBank":
         """Pack 1..4 `BlackwellFP8Linear` or `nn.Linear` modules into ONE FP8 weight bank.
 
-        - If a module already holds `(weight_fp8, weight_scale)`, copies them directly with
-          ZERO re-quantization error!
-        - If a module is a dense `nn.Linear`, quantizes per-row to OCP FP8-E4M3fn.
-        - If any segment has a bias while another does not, zero-pads the bias-less
-          segments into one contiguous `[N_total]` bias vector.
+        - Supports both `(weight_fp8, weight_scale)` and `(w_fp8, row_scales)` FP8 linear
+          modules with ZERO re-quantization error, plus dense `nn.Linear` modules.
+        - When `release_source_weights=True`, replaces each source FP8 linear module's
+          weight, per-row scale, and matching-dtype bias buffers with zero-copy contiguous
+          row-slices (`bank.weight_fp8[off:off+n]`, `bank.weight_scale[off:off+n]`) of the
+          packed bank so BOTH the 1-launch `.cubin` AND any individual `linear(x)` fallback
+          share ONE physical GPU allocation (`net_extra_bytes == 0`, `0.0 MiB` extra VRAM!).
+        - When `max_extra_vram_mib` is set, verifies BEFORE allocating that projected net
+          extra bytes do not exceed `max_extra_vram_mib`, raising `MemoryError` otherwise.
         """
         if not (1 <= len(named_linears) <= MAX_OUTPUT_SEGMENTS):
             raise ValueError(
@@ -1770,21 +1831,119 @@ class PackedFP8MultiProjBank:
         torch = _get_torch()
         seg_names: list[str] = []
         seg_sizes: list[int] = []
-        w_parts: list[Any] = []
-        s_parts: list[Any] = []
-        b_parts: list[Any | None] = []
+        seg_specs: list[dict[str, Any]] = []
         in_features: int | None = None
         target_dev = device
 
+        # Pass 1: Inspect shapes, dtypes & devices BEFORE allocating (exact VRAM budget check!)
+        first_bias_dtype: Any = None
+        has_any_bias = False
         for name, mod in named_linears:
             seg_names.append(str(name))
-            if hasattr(mod, "weight_fp8") and hasattr(mod, "weight_scale"):
-                w_fp8 = mod.weight_fp8.detach().contiguous()
-                w_sc = mod.weight_scale.detach().to(torch.float32).contiguous()
+            w_attr, s_attr = _detect_fp8_module_attrs(mod)
+            if w_attr is not None and s_attr is not None:
+                orig_w = getattr(mod, w_attr)
+                orig_s = getattr(mod, s_attr)
+                orig_b = getattr(mod, "bias", None)
+                is_fp8_src = True
+            elif getattr(mod, "weight", None) is not None:
+                orig_w = getattr(mod, "weight")
+                orig_s = None
+                orig_b = getattr(mod, "bias", None)
+                is_fp8_src = False
+            else:
+                raise TypeError(
+                    f"Segment {name!r} ({type(mod).__name__}) lacks weight_fp8/w_fp8/weight"
+                )
+
+            if target_dev is None:
+                target_dev = orig_w.device
+            else:
+                target_dev = torch.device(target_dev)
+            n_seg, k_seg = int(orig_w.shape[0]), int(orig_w.shape[1])
+            if in_features is None:
+                in_features = k_seg
+            elif in_features != k_seg:
+                raise ValueError(
+                    f"Mismatched in_features across segments: {in_features} vs {k_seg} ({name!r})"
+                )
+            seg_sizes.append(n_seg)
+            if orig_b is not None:
+                has_any_bias = True
+                if first_bias_dtype is None:
+                    first_bias_dtype = (
+                        torch.bfloat16 if orig_b.dtype == torch.bfloat16 else torch.float32
+                    )
+            seg_specs.append(
+                {
+                    "mod": mod,
+                    "is_fp8_src": is_fp8_src,
+                    "w_attr": w_attr,
+                    "s_attr": s_attr,
+                    "n_seg": n_seg,
+                    "orig_w_dtype": orig_w.dtype,
+                    "orig_w_dev": orig_w.device,
+                    "orig_w_bytes": int(orig_w.numel() * orig_w.element_size()),
+                    "orig_s_dev": None if orig_s is None else orig_s.device,
+                    "orig_s_bytes": 0 if orig_s is None else int(orig_s.numel() * orig_s.element_size()),
+                    "has_bias": orig_b is not None,
+                    "orig_b_dtype": None if orig_b is None else orig_b.dtype,
+                    "orig_b_dev": None if orig_b is None else orig_b.device,
+                    "orig_b_bytes": 0 if orig_b is None else int(orig_b.numel() * orig_b.element_size()),
+                }
+            )
+
+        assert in_features is not None and target_dev is not None
+        n_total = sum(seg_sizes)
+        b_dtype = first_bias_dtype if has_any_bias else None
+        b_bpe = (2 if b_dtype == torch.bfloat16 else 4) if has_any_bias else 0
+
+        # Exact projected VRAM check before allocating
+        rms_copied_bytes = 0
+        if rms_norm is not None:
+            g_probe = getattr(rms_norm, "weight", rms_norm)
+            if _is_torch_tensor(g_probe):
+                if not _same_torch_device(g_probe.device, target_dev) or not g_probe.is_contiguous():
+                    rms_copied_bytes = int(g_probe.numel() * g_probe.element_size())
+
+        projected_alloc_bytes = n_total * in_features + n_total * 4 + n_total * b_bpe + rms_copied_bytes
+        projected_released_bytes = 0
+        if release_source_weights:
+            for sp in seg_specs:
+                if sp["is_fp8_src"] and _same_torch_device(sp["orig_w_dev"], target_dev):
+                    projected_released_bytes += sp["orig_w_bytes"]
+                    if _same_torch_device(sp["orig_s_dev"], target_dev):
+                        projected_released_bytes += sp["orig_s_bytes"]
+                    if (
+                        sp["has_bias"]
+                        and _same_torch_device(sp["orig_b_dev"], target_dev)
+                        and sp["orig_b_dtype"] == b_dtype
+                    ):
+                        projected_released_bytes += sp["orig_b_bytes"]
+
+        projected_net_extra_bytes = max(0, projected_alloc_bytes - projected_released_bytes)
+        if max_extra_vram_mib is not None:
+            max_bytes = int(max(0.0, float(max_extra_vram_mib)) * 1024.0 * 1024.0)
+            if projected_net_extra_bytes > max_bytes:
+                raise MemoryError(
+                    f"PackedFP8MultiProjBank(layer={layer_idx}, kind={layer_kind}) requires "
+                    f"{projected_net_extra_bytes / (1024.0 * 1024.0):.3f} MiB net extra VRAM "
+                    f"> max_extra_vram_mib={float(max_extra_vram_mib):.3f} MiB"
+                )
+
+        # Pass 2: Materialize contiguous packed bank tensors
+        w_parts: list[Any] = []
+        s_parts: list[Any] = []
+        b_parts: list[Any | None] = []
+        for sp in seg_specs:
+            mod = sp["mod"]
+            if sp["is_fp8_src"]:
+                w_fp8 = getattr(mod, sp["w_attr"]).detach().contiguous()
+                w_sc = getattr(mod, sp["s_attr"]).detach().to(torch.float32).contiguous()
                 b = getattr(mod, "bias", None)
                 if b is not None:
                     b = b.detach().contiguous()
-            elif hasattr(mod, "weight"):
+            else:
                 w_raw = mod.weight.detach()
                 w_f32 = w_raw.to(torch.float32)
                 w_sc = (
@@ -1799,49 +1958,72 @@ class PackedFP8MultiProjBank:
                     .to(torch.float8_e4m3fn)
                     .contiguous()
                 )
+                del w_f32
                 b = getattr(mod, "bias", None)
                 if b is not None:
                     b = b.detach().contiguous()
-            else:
-                raise TypeError(
-                    f"Segment {name!r} ({type(mod).__name__}) lacks weight_fp8/weight"
-                )
 
-            if target_dev is None:
-                target_dev = w_fp8.device
-            n_seg, k_seg = int(w_fp8.shape[0]), int(w_fp8.shape[1])
-            if in_features is None:
-                in_features = k_seg
-            elif in_features != k_seg:
-                raise ValueError(
-                    f"Mismatched in_features across segments: {in_features} vs {k_seg} ({name!r})"
-                )
-            seg_sizes.append(n_seg)
             w_parts.append(w_fp8.view(torch.uint8).to(target_dev))
             s_parts.append(w_sc.to(device=target_dev, dtype=torch.float32))
             b_parts.append(None if b is None else b.to(target_dev))
 
-        assert in_features is not None
         packed_w = torch.cat(w_parts, dim=0).contiguous().view(torch.float8_e4m3fn)
         packed_s = torch.cat(s_parts, dim=0).contiguous()
+        del w_parts, s_parts
 
-        has_any_bias = any(bp is not None for bp in b_parts)
         packed_b: Any = None
         if has_any_bias:
-            first_b = next(bp for bp in b_parts if bp is not None)
-            b_dtype = torch.bfloat16 if first_b.dtype == torch.bfloat16 else torch.float32
+            assert b_dtype is not None
             filled = [
                 bp.to(dtype=b_dtype) if bp is not None else torch.zeros((sz,), dtype=b_dtype, device=target_dev)
                 for bp, sz in zip(b_parts, seg_sizes)
             ]
             packed_b = torch.cat(filled, dim=0).contiguous()
+            del filled
+        del b_parts
+
+        # Pass 3: Zero-copy source weight aliasing / release (net extra VRAM = 0.0 MiB!)
+        actual_released_bytes = 0
+        any_released = False
+        if release_source_weights:
+            off = 0
+            for sp in seg_specs:
+                n_seg = sp["n_seg"]
+                mod = sp["mod"]
+                if sp["is_fp8_src"] and _same_torch_device(sp["orig_w_dev"], target_dev):
+                    if sp["orig_w_dtype"] == torch.float8_e4m3fn:
+                        w_slice = packed_w[off : off + n_seg]
+                    else:
+                        w_slice = packed_w.view(torch.uint8)[off : off + n_seg]
+                    _replace_module_tensor_buffer(mod, sp["w_attr"], w_slice)
+                    actual_released_bytes += sp["orig_w_bytes"]
+                    any_released = True
+
+                    if _same_torch_device(sp["orig_s_dev"], target_dev):
+                        s_slice = packed_s[off : off + n_seg]
+                        _replace_module_tensor_buffer(mod, sp["s_attr"], s_slice)
+                        actual_released_bytes += sp["orig_s_bytes"]
+
+                    if (
+                        sp["has_bias"]
+                        and packed_b is not None
+                        and _same_torch_device(sp["orig_b_dev"], target_dev)
+                        and sp["orig_b_dtype"] == packed_b.dtype
+                    ):
+                        b_slice = packed_b[off : off + n_seg]
+                        _replace_module_tensor_buffer(mod, "bias", b_slice)
+                        actual_released_bytes += sp["orig_b_bytes"]
+                off += n_seg
 
         rms_gamma: Any = None
         eff_eps = DEFAULT_RMS_EPS if rms_eps is None else float(rms_eps)
         if rms_norm is not None:
             g = getattr(rms_norm, "weight", rms_norm)
             if _is_torch_tensor(g):
-                rms_gamma = g.detach().to(target_dev).contiguous()
+                if _same_torch_device(g.device, target_dev) and g.is_contiguous():
+                    rms_gamma = g.detach()  # Zero-copy alias onto existing RMSNorm weight!
+                else:
+                    rms_gamma = g.detach().to(target_dev).contiguous()
             if rms_eps is None:
                 for attr in ("variance_epsilon", "eps"):
                     val = getattr(rms_norm, attr, None)
@@ -1849,19 +2031,30 @@ class PackedFP8MultiProjBank:
                         eff_eps = float(val)
                         break
 
+        actual_alloc_bytes = (
+            int(packed_w.numel() * packed_w.element_size())
+            + int(packed_s.numel() * packed_s.element_size())
+            + (0 if packed_b is None else int(packed_b.numel() * packed_b.element_size()))
+            + rms_copied_bytes
+        )
+        net_extra_bytes = max(0, actual_alloc_bytes - actual_released_bytes)
+
         return cls(
             layer_idx=int(layer_idx),
             layer_kind=str(layer_kind),
             segment_names=tuple(seg_names),
             segment_sizes=tuple(seg_sizes),
             in_features=int(in_features),
-            out_features=int(sum(seg_sizes)),
+            out_features=int(n_total),
             weight_fp8=packed_w,
             weight_scale=packed_s,
             bias=packed_b,
             rms_gamma=rms_gamma,
             rms_eps=eff_eps,
             rms_add_one=bool(rms_add_one),
+            source_weights_released=bool(any_released),
+            released_source_bytes=int(actual_released_bytes),
+            net_extra_bytes=int(net_extra_bytes),
         )
 
 
@@ -1922,6 +2115,10 @@ class BlackwellFusedFP8MultiProjEngine:
         self._x_hbm_bytes_saved: int = 0
         self._attached_deltanet_layers: int = 0
         self._attached_fullattn_layers: int = 0
+        self._released_source_bytes: int = 0
+        self._net_extra_vram_bytes: int = 0
+        self._skipped_vram_budget_layers: int = 0
+        self._release_source_weights_enabled: bool = False
 
     @staticmethod
     def _extract_device_index(device: Any) -> int:
@@ -2638,6 +2835,8 @@ class BlackwellFusedFP8MultiProjEngine:
         rms_add_one: bool = True,
         auto_compile: bool = False,
         bind_telemetry_method: bool = True,
+        release_source_weights: bool = False,
+        max_extra_vram_mib: float | None = None,
     ) -> dict[str, Any]:
         """Pack Qwen4 DeltaNet (`in_proj_*`) & Full-Attn (`q/k/v_proj`) banks onto `runtime`.
 
@@ -2646,16 +2845,71 @@ class BlackwellFusedFP8MultiProjEngine:
           - DeltaNet 4-proj layout `(in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)`
           - Full-Attn 3-proj layout `(q_proj, k_proj, v_proj)`
 
-        Non-destructive: leaves original submodules intact while exposing zero-copy packed
-        layer banks (`runtime._wave44b_layer_banks`), `runtime.project_layer_inputs_fp8`,
-        and `runtime.fused_fp8_multi_proj_telemetry()`.
+        When `release_source_weights=True`, replaces each source `BlackwellFP8Linear`'s
+        FP8 weight / scale / matching-dtype bias buffers with zero-copy contiguous
+        row-slices (`bank.weight_fp8[off:off+n]`, `bank.weight_scale[off:off+n]`) of the
+        packed bank so BOTH the fused 1-launch `.cubin` AND any individual `linear(x)`
+        fallback share ONE physical GPU allocation (`net_extra_vram_mb == 0.0`!).
+        When `max_extra_vram_mib` is set, enforces a strict cumulative net-extra-VRAM cap
+        and skips any layer that would exceed the budget cleanly (zero OOM risk).
         """
         layers = _discover_qwen4_layers(runtime)
         banks: dict[int, PackedFP8MultiProjBank] = {}
         dn_count = 0
         fa_count = 0
         total_bank_bytes = 0
+        total_released_bytes = 0
+        cumulative_net_extra_bytes = 0
+        skipped_vram_layers = 0
         total_projs_fused = 0
+        any_cuda_released = False
+        max_extra_bytes = (
+            None
+            if max_extra_vram_mib is None
+            else int(max(0.0, float(max_extra_vram_mib)) * 1024.0 * 1024.0)
+        )
+
+        def _try_pack_layer(
+            target_mod: Any,
+            segs: Sequence[tuple[str, Any]],
+            *,
+            layer_idx: int,
+            layer_kind: str,
+            ln: Any,
+        ) -> PackedFP8MultiProjBank | None:
+            nonlocal total_bank_bytes, total_released_bytes, cumulative_net_extra_bytes
+            nonlocal skipped_vram_layers, total_projs_fused, any_cuda_released
+            rem_mib: float | None = None
+            if max_extra_bytes is not None:
+                rem_bytes = max(0, max_extra_bytes - cumulative_net_extra_bytes)
+                rem_mib = rem_bytes / (1024.0 * 1024.0)
+            try:
+                bank = PackedFP8MultiProjBank.from_linears(
+                    segs,
+                    layer_idx=layer_idx,
+                    layer_kind=layer_kind,
+                    rms_norm=ln,
+                    rms_add_one=rms_add_one,
+                    release_source_weights=release_source_weights,
+                    max_extra_vram_mib=rem_mib,
+                )
+            except MemoryError:
+                skipped_vram_layers += 1
+                return None
+            banks[layer_idx] = bank
+            setattr(target_mod, "_wave44b_fp8_multi_proj_bank", bank)
+            setattr(target_mod, "_wave44b_fp8_multi_proj_engine", self)
+            total_bank_bytes += bank.resident_bytes
+            total_released_bytes += bank.released_source_bytes
+            cumulative_net_extra_bytes += bank.net_extra_bytes
+            total_projs_fused += len(segs)
+            if (
+                bank.source_weights_released
+                and _is_torch_tensor(bank.weight_fp8)
+                and bool(bank.weight_fp8.is_cuda)
+            ):
+                any_cuda_released = True
+            return bank
 
         for idx, layer in enumerate(layers):
             ln = getattr(layer, "input_layernorm", None) if fuse_rmsnorm else None
@@ -2682,19 +2936,11 @@ class BlackwellFusedFP8MultiProjEngine:
                         ("in_proj_a", lin_attn.in_proj_a),
                     ]
                 if segs:
-                    bank = PackedFP8MultiProjBank.from_linears(
-                        segs,
-                        layer_idx=idx,
-                        layer_kind="deltanet",
-                        rms_norm=ln,
-                        rms_add_one=rms_add_one,
+                    packed = _try_pack_layer(
+                        lin_attn, segs, layer_idx=idx, layer_kind="deltanet", ln=ln
                     )
-                    banks[idx] = bank
-                    setattr(lin_attn, "_wave44b_fp8_multi_proj_bank", bank)
-                    setattr(lin_attn, "_wave44b_fp8_multi_proj_engine", self)
-                    dn_count += 1
-                    total_bank_bytes += bank.resident_bytes
-                    total_projs_fused += len(segs)
+                    if packed is not None:
+                        dn_count += 1
                     continue
 
             if self_attn is not None:
@@ -2708,22 +2954,27 @@ class BlackwellFusedFP8MultiProjEngine:
                         ("k_proj", self_attn.k_proj),
                         ("v_proj", self_attn.v_proj),
                     ]
-                    bank = PackedFP8MultiProjBank.from_linears(
-                        segs,
-                        layer_idx=idx,
-                        layer_kind="full_attn",
-                        rms_norm=ln,
-                        rms_add_one=rms_add_one,
+                    packed = _try_pack_layer(
+                        self_attn, segs, layer_idx=idx, layer_kind="full_attn", ln=ln
                     )
-                    banks[idx] = bank
-                    setattr(self_attn, "_wave44b_fp8_multi_proj_bank", bank)
-                    setattr(self_attn, "_wave44b_fp8_multi_proj_engine", self)
-                    fa_count += 1
-                    total_bank_bytes += bank.resident_bytes
-                    total_projs_fused += len(segs)
+                    if packed is not None:
+                        fa_count += 1
+
+        if any_cuda_released:
+            gc.collect()
+            try:
+                torch = _get_torch()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
         self._attached_deltanet_layers = dn_count
         self._attached_fullattn_layers = fa_count
+        self._released_source_bytes = total_released_bytes
+        self._net_extra_vram_bytes = cumulative_net_extra_bytes
+        self._skipped_vram_budget_layers = skipped_vram_layers
+        self._release_source_weights_enabled = bool(release_source_weights)
 
         setattr(runtime, "_wave44b_fused_fp8_multi_proj_engine", self)
         setattr(runtime, "_wave44b_layer_banks", banks)
@@ -2774,7 +3025,12 @@ class BlackwellFusedFP8MultiProjEngine:
             "total_layers_packed": dn_count + fa_count,
             "total_projections_fused": total_projs_fused,
             "fuse_rmsnorm": bool(fuse_rmsnorm),
+            "release_source_weights": bool(release_source_weights),
+            "max_extra_vram_mib": None if max_extra_vram_mib is None else float(max_extra_vram_mib),
             "packed_bank_mb": round(total_bank_bytes / (1024.0 * 1024.0), 3),
+            "released_source_mb": round(total_released_bytes / (1024.0 * 1024.0), 3),
+            "net_extra_vram_mb": round(cumulative_net_extra_bytes / (1024.0 * 1024.0), 3),
+            "skipped_vram_budget_layers": skipped_vram_layers,
             "compiled": compiled_info,
         }
 
@@ -2821,6 +3077,10 @@ class BlackwellFusedFP8MultiProjEngine:
             "x_hbm_bytes_saved": self._x_hbm_bytes_saved,
             "attached_deltanet_layers": self._attached_deltanet_layers,
             "attached_fullattn_layers": self._attached_fullattn_layers,
+            "release_source_weights": self._release_source_weights_enabled,
+            "released_source_bytes": self._released_source_bytes,
+            "net_extra_vram_bytes": self._net_extra_vram_bytes,
+            "skipped_vram_budget_layers": self._skipped_vram_budget_layers,
         }
 
     def close(self) -> None:
@@ -2857,6 +3117,8 @@ def attach_to_qwen4_runtime(
     rms_add_one: bool = True,
     auto_compile: bool = False,
     bind_telemetry_method: bool = True,
+    release_source_weights: bool = False,
+    max_extra_vram_mib: float | None = None,
 ) -> dict[str, Any]:
     """Module-level convenience wrapper attaching `BlackwellFusedFP8MultiProjEngine` to `runtime`."""
     eng = engine if engine is not None else BlackwellFusedFP8MultiProjEngine(profile=profile)
@@ -2866,6 +3128,8 @@ def attach_to_qwen4_runtime(
         rms_add_one=rms_add_one,
         auto_compile=auto_compile,
         bind_telemetry_method=bind_telemetry_method,
+        release_source_weights=release_source_weights,
+        max_extra_vram_mib=max_extra_vram_mib,
     )
 
 

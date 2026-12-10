@@ -179,6 +179,8 @@ class DeltaNetMegaSiliconProfile:
     state_warps_per_cta: int
     l2_resident_deltanet_layers: int
     target_30l_decode_ms: float
+    streaming_l2_state: bool = False
+    target_min_cudagraph_speedup_x: float = 15.0
     prefer_cuda_graph: bool = True
 
     @property
@@ -199,9 +201,11 @@ PROFILE_RTX5090 = DeltaNetMegaSiliconProfile(
     l2_cache_mb=96.0,
     hbm_bandwidth_gb_s=1792.0,
     conv_block_threads=128,
-    state_warps_per_cta=16,  # 512 threads/CTA: max MLP + 32 state regs/thread (0 B spill)
+    state_warps_per_cta=16,  # 512 threads/CTA: 64 regs, max MLP (0 B spill)
     l2_resident_deltanet_layers=30,  # 30 * 2.0 MiB = 60 MiB fits inside 96 MiB L2!
     target_30l_decode_ms=0.60,
+    streaming_l2_state=False,  # L2-cached LDG/STG: 60 MiB state stays hot in 96 MiB L2!
+    target_min_cudagraph_speedup_x=15.0,
     prefer_cuda_graph=True,
 )
 
@@ -213,9 +217,11 @@ PROFILE_DGX_SPARK = DeltaNetMegaSiliconProfile(
     l2_cache_mb=24.0,
     hbm_bandwidth_gb_s=273.0,
     conv_block_threads=128,
-    state_warps_per_cta=8,  # 256 threads/CTA: 7 KiB SMEM, 2 CTAs/SM across 48 SMs (0 B spill)
-    l2_resident_deltanet_layers=10,  # 10 * 2.0 MiB = 20 MiB inside 24 MiB L2
-    target_30l_decode_ms=2.50,
+    state_warps_per_cta=16,  # 512 threads/CTA (64 regs vs 114 regs): 2x warp MLP on 32 active SMs (0 B spill)
+    l2_resident_deltanet_layers=10,  # 60 MiB > 24 MiB L2 -> stream S with .cs evict-first!
+    target_30l_decode_ms=1.10,
+    streaming_l2_state=True,  # Evict-first ld/st.global.cs keeps conv weights & activations hot in 24 MiB L2!
+    target_min_cudagraph_speedup_x=7.0,
     prefer_cuda_graph=True,
 )
 
@@ -1496,20 +1502,24 @@ def emit_deltanet_state_gatednorm_ptx(
     arch: str = ARCH_RTX5090,
     ptx_version: str | None = None,
     warps_per_cta: int = 16,
+    streaming_l2: bool = False,
 ) -> str:
     """Emit Kernel 2: `hlx_deltanet_state_gatednorm_f32` (Blackwell PTX 8.7/8.8, `0 B` spill).
 
     Fuses exact rank-1 Delta-Rule recurrent update (`S_new = decay * S + beta * outer(k, v - (decay*S)^T @ k)`),
     output readout (`y = S_new^T @ q`), AND `GatedRMSNorm(y, z, norm_weight, eps)` (standard `w`
-    OR Qwen4 zero-centered `(1 + w)`, exact `< 1 ULP` `SiLU(z)` gate) in ONE zero-spill launch!
+    OR Qwen4 zero-centered `(1 + w)`, exact `< 1 ULP` `SiLU(z)` or `sigmoid(z)` gate) in ONE
+    zero-spill launch!
 
     Architecture:
       - `grid = (H_v, B, 1)`, `block = (warps_per_cta * 32, 1, 1)` (`warps_per_cta in {8, 16}`).
       - Each CTA owns 1 `(b, h_v)` state matrix `S[D_k, D_v]` (`D_k <= 128, D_v <= 128`).
-      - Warp `w` owns `ROWS_PER_WARP = 128 // warps_per_cta` contiguous `k`-rows; lane `0..31`
-        owns 4 contiguous `v`-columns (`ld.global.v4.f32` / `st.global.v4.f32` 100% 128B-coalesced!).
-      - Holds `S` strictly in registers (`32` regs when `warps=16`, `64` regs when `warps=8`) ->
-        `0 B` spill, `1` HBM read + `1` HBM write across `M=1` OR ALL `M=2..8` sequential steps!
+      - Fast path (`D_k == 128 && D_v == 128`): ZERO-BRANCH back-to-back 128-bit `v4.f32` bursts
+        with compile-time `+ 512*r` offsets + `ld.shared.v4.f32` straight-line FMA pipelines!
+      - When `streaming_l2=True` (DGX Spark `sm_121a`, where `60 MiB` 30L state exceeds `24 MiB` L2),
+        emits `ld.global.cs.v4.f32` / `st.global.cs.v4.f32` (Blackwell evict-first cache-streaming)
+        on `S` so hot conv weights, norm weights, and activations remain pinned in L2 without dirty
+        writeback thrashing.
       - Supports arbitrary `tree_parent_idx` non-mutating snapshot capture (`S_init` untouched)
         with automatic register-hit reuse when `tree_parent_idx[m] == m - 1`!
     """
@@ -1521,6 +1531,8 @@ def emit_deltanet_state_gatednorm_ptx(
         raise ValueError(f"warps_per_cta must be in {SUPPORTED_STATE_WARPS}, got {w_cta}")
     rows_per_warp = 128 // w_cta  # 8 for 16 warps, 16 for 8 warps
     ver = ptx_version or select_ptx_version_for_arch(eff_arch)
+    ld_v4_op = "ld.global.cs.v4.f32" if streaming_l2 else "ld.global.v4.f32"
+    st_v4_op = "st.global.cs.v4.f32" if streaming_l2 else "st.global.v4.f32"
     c_zero = _f32_hex(0.0)
     c_one = _f32_hex(1.0)
 
@@ -1535,8 +1547,20 @@ def emit_deltanet_state_gatednorm_ptx(
             f"    add.u64 %rd20, %rd20, %rd21;",
             f"    shl.b64 %rd20, %rd20, 2;",
             f"    add.u64 %rd20, {base_ptr_reg}, %rd20;",
-            f"    @!%p10 bra {lbl_prefix}_TAIL;",       # fast path: 4*lane + 3 < D_v
+            f"    @!%p15 bra {lbl_prefix}_GEN;",        # zero-branch 128x128 burst LDG.E.128!
         ]
+        for r in range(rows_per_warp):
+            fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
+            off = r * 512
+            addr = "[%rd20]" if off == 0 else f"[%rd20 + {off}]"
+            out.append(f"    {ld_v4_op} {{{fs0}, {fs1}, {fs2}, {fs3}}}, {addr};")
+        out.extend(
+            [
+                f"    bra {lbl_prefix}_DONE;",
+                f"{lbl_prefix}_GEN:",
+                f"    @!%p10 bra {lbl_prefix}_TAIL;",       # general fast path: 4*lane + 3 < D_v
+            ]
+        )
         for r in range(rows_per_warp):
             fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
             out.extend(
@@ -1544,7 +1568,7 @@ def emit_deltanet_state_gatednorm_ptx(
                     f"    add.u32 %r28, %r24, {r};",
                     f"    setp.lt.u32 %p12, %r28, %r5;",
                     f"    @!%p12 bra {lbl_prefix}_ZERO_{r};",
-                    f"    ld.global.v4.f32 {{{fs0}, {fs1}, {fs2}, {fs3}}}, [%rd20];",
+                    f"    {ld_v4_op} {{{fs0}, {fs1}, {fs2}, {fs3}}}, [%rd20];",
                     f"    bra {lbl_prefix}_NEXT_{r};",
                     f"{lbl_prefix}_ZERO_{r}:",
                     f"    mov.f32 {fs0}, {c_zero};",
@@ -1598,15 +1622,27 @@ def emit_deltanet_state_gatednorm_ptx(
             f"    add.u64 %rd20, %rd20, %rd21;",
             f"    shl.b64 %rd20, %rd20, 2;",
             f"    add.u64 %rd20, {base_ptr_reg}, %rd20;",
-            f"    @!%p10 bra {lbl_prefix}_TAIL;",
+            f"    @!%p15 bra {lbl_prefix}_GEN;",        # zero-branch 128x128 burst STG.E.128!
         ]
+        for r in range(rows_per_warp):
+            fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
+            off = r * 512
+            addr = "[%rd20]" if off == 0 else f"[%rd20 + {off}]"
+            out.append(f"    {st_v4_op} {addr}, {{{fs0}, {fs1}, {fs2}, {fs3}}};")
+        out.extend(
+            [
+                f"    bra {lbl_prefix}_DONE;",
+                f"{lbl_prefix}_GEN:",
+                f"    @!%p10 bra {lbl_prefix}_TAIL;",
+            ]
+        )
         for r in range(rows_per_warp):
             fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
             out.extend(
                 [
                     f"    add.u32 %r28, %r24, {r};",
                     f"    setp.lt.u32 %p12, %r28, %r5;",
-                    f"    @%p12 st.global.v4.f32 [%rd20], {{{fs0}, {fs1}, {fs2}, {fs3}}};",
+                    f"    @%p12 {st_v4_op} [%rd20], {{{fs0}, {fs1}, {fs2}, {fs3}}};",
                     f"    add.u64 %rd20, %rd20, %rd19;",
                 ]
             )
@@ -1758,6 +1794,9 @@ def emit_deltanet_state_gatednorm_ptx(
         "    setp.lt.u32 %p10, %r28, %r6;",   # 4*lane + 3 < D_v
         "    and.pred %p10, %p10, %p12;",     # p_v4: safe 128-bit v4.f32 fast path
         "    setp.lt.u32 %p11, %r25, %r6;",   # p_vany: 4*lane < D_v
+        "    setp.eq.u32 %p15, %r5, 128;",
+        "    setp.eq.u32 %p12, %r6, 128;",
+        "    and.pred %p15, %p15, %p12;",     # p_fast128: exact Qwen4 128x128 zero-branch burst!
         "",
         "    // State base pointers for head (b, h_v): offset = (b * H_v + h_v) * D_k * D_v * 4",
         "    mad.lo.u32 %r18, %r9, %r4, %r8;",          # bh_v = b * H_v + h_v
@@ -1801,16 +1840,15 @@ def emit_deltanet_state_gatednorm_ptx(
             "    st.shared.f32 [%rd20], %f4;",
             "L_SKIP_NW_LOAD:",
             "",
-            "    // Preload S_init into registers ONCE if sequential (tree_parent == NULL)",
+            "    // Preload S_init into registers ONCE if sequential (overlaps with L_LOAD_VECS before bar.sync!)",
             "    mov.s32 %r31, -2;",          # cur_state_node (for tree register reuse)
-            "    @%p6 bra L_INIT_SYNC;",
+            "    @%p6 bra L_INIT_DONE;",
         ]
     )
     lines.extend(_emit_load_state_tile("%rd15", "L_LD_SINIT"))
     lines.extend(
         [
-            "L_INIT_SYNC:",
-            "    bar.sync 0;",
+            "L_INIT_DONE:",
             "    mov.u32 %r32, 0;",           # m = 0
             "",
             "L_M_LOOP:",
@@ -1947,6 +1985,32 @@ def emit_deltanet_state_gatednorm_ptx(
             "    mul.lo.u32 %r28, %r24, 4;",
             "    cvt.u64.u32 %rd21, %r28;",
             "    add.u64 %rd20, %rd20, %rd21;",         # &s_k[k_base]
+            "    @!%p15 bra L_KV_GEN;",
+        ]
+    )
+    for g4 in range(0, rows_per_warp, 4):
+        off_k = g4 * 4
+        addr_k = "[%rd20]" if off_k == 0 else f"[%rd20 + {off_k}]"
+        lines.append(f"    ld.shared.v4.f32 {{%f6, %f7, %f8, %f9}}, {addr_k};")
+        for sub, fk in enumerate(("%f6", "%f7", "%f8", "%f9")):
+            r = g4 + sub
+            fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
+            lines.extend(
+                [
+                    f"    mul.rn.f32 {fs0}, {fs0}, %f5;",
+                    f"    mul.rn.f32 {fs1}, {fs1}, %f5;",
+                    f"    mul.rn.f32 {fs2}, {fs2}, %f5;",
+                    f"    mul.rn.f32 {fs3}, {fs3}, %f5;",
+                    f"    fma.rn.f32 %f10, {fs0}, {fk}, %f10;",
+                    f"    fma.rn.f32 %f11, {fs1}, {fk}, %f11;",
+                    f"    fma.rn.f32 %f12, {fs2}, {fk}, %f12;",
+                    f"    fma.rn.f32 %f13, {fs3}, {fk}, %f13;",
+                ]
+            )
+    lines.extend(
+        [
+            "    bra L_KV_DONE;",
+            "L_KV_GEN:",
         ]
     )
     for r in range(rows_per_warp):
@@ -1968,6 +2032,7 @@ def emit_deltanet_state_gatednorm_ptx(
                 f"L_SKIP_KV_{r}:",
             ]
         )
+    lines.append("L_KV_DONE:")
     lines.extend(
         [
             "    // Store partial kv_mem to s_red[warp, 4*lane + 0..3] (128-bit bank-conflict-free!)",
@@ -2026,6 +2091,34 @@ def emit_deltanet_state_gatednorm_ptx(
             "    add.u64 %rd20, %rd20, %rd21;",         # &s_k[k_base]
             "    mov.u64 %rd22, s_q;",
             "    add.u64 %rd22, %rd22, %rd21;",         # &s_q[k_base]
+            "    @!%p15 bra L_UPD_GEN;",
+        ]
+    )
+    for g4 in range(0, rows_per_warp, 4):
+        off_kq = g4 * 4
+        addr_k = "[%rd20]" if off_kq == 0 else f"[%rd20 + {off_kq}]"
+        addr_q = "[%rd22]" if off_kq == 0 else f"[%rd22 + {off_kq}]"
+        lines.append(f"    ld.shared.v4.f32 {{%f6, %f7, %f8, %f9}}, {addr_k};")
+        lines.append(f"    ld.shared.v4.f32 {{%f18, %f19, %f20, %f21}}, {addr_q};")
+        for sub, (fk, fq) in enumerate(zip(("%f6", "%f7", "%f8", "%f9"), ("%f18", "%f19", "%f20", "%f21"))):
+            r = g4 + sub
+            fs0, fs1, fs2, fs3 = f"%fs{r}_0", f"%fs{r}_1", f"%fs{r}_2", f"%fs{r}_3"
+            lines.extend(
+                [
+                    f"    fma.rn.f32 {fs0}, {fk}, %f14, {fs0};",
+                    f"    fma.rn.f32 {fs1}, {fk}, %f15, {fs1};",
+                    f"    fma.rn.f32 {fs2}, {fk}, %f16, {fs2};",
+                    f"    fma.rn.f32 {fs3}, {fk}, %f17, {fs3};",
+                    f"    fma.rn.f32 %f10, {fs0}, {fq}, %f10;",
+                    f"    fma.rn.f32 %f11, {fs1}, {fq}, %f11;",
+                    f"    fma.rn.f32 %f12, {fs2}, {fq}, %f12;",
+                    f"    fma.rn.f32 %f13, {fs3}, {fq}, %f13;",
+                ]
+            )
+    lines.extend(
+        [
+            "    bra L_UPD_DONE;",
+            "L_UPD_GEN:",
         ]
     )
     for r in range(rows_per_warp):
@@ -2048,6 +2141,7 @@ def emit_deltanet_state_gatednorm_ptx(
                 f"L_SKIP_UPD_{r}:",
             ]
         )
+    lines.append("L_UPD_DONE:")
     lines.extend(
         [
             "    mov.s32 %r31, %r32;",                  # cur_state_node = m
@@ -2711,8 +2805,8 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         )
 
         self._lock = threading.RLock()
-        self._artifacts: dict[tuple[str, str, int], CompiledCubinArtifact] = {}
-        self._loaded: dict[tuple[str, str, int], LoadedCubinKernel] = {}
+        self._artifacts: dict[tuple[str, str, int, int], CompiledCubinArtifact] = {}
+        self._loaded: dict[tuple[str, str, int, int], LoadedCubinKernel] = {}
         self._device_arch_cache: dict[int, str] = {}
         self._workspaces: dict[tuple[int, int, int, int, int, int, int, int], DeltaNetMegaWorkspace] = {}
         self._snap_workspaces: dict[tuple[int, int, int, int, int], Any] = {}
@@ -2738,12 +2832,20 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
     # -------------------------------------------------------------------------
     # Compilation, Zero-Spill Gate & Fast-Path Driver Loading
     # -------------------------------------------------------------------------
+    def _resolve_streaming_l2(self, eff_arch: str, streaming_l2: bool | None) -> bool:
+        if streaming_l2 is not None:
+            return bool(streaming_l2)
+        if eff_arch == self.profile.arch:
+            return bool(self.profile.streaming_l2_state)
+        return bool(select_deltanet_mega_profile(eff_arch).streaming_l2_state)
+
     def emit_ptx(
         self,
         kernel_name: str,
         *,
         arch: str | None = None,
         warps_per_cta: int | None = None,
+        streaming_l2: bool | None = None,
     ) -> str:
         eff_arch = (
             self.profile.arch
@@ -2754,7 +2856,10 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             return emit_deltanet_conv_norm_gate_ptx(arch=eff_arch)
         if kernel_name == "hlx_deltanet_state_gatednorm_f32":
             eff_w = int(warps_per_cta if warps_per_cta is not None else self.profile.state_warps_per_cta)
-            return emit_deltanet_state_gatednorm_ptx(arch=eff_arch, warps_per_cta=eff_w)
+            eff_sl2 = self._resolve_streaming_l2(eff_arch, streaming_l2)
+            return emit_deltanet_state_gatednorm_ptx(
+                arch=eff_arch, warps_per_cta=eff_w, streaming_l2=eff_sl2
+            )
         raise ValueError(
             f"Unknown kernel {kernel_name!r}; expected one of {DELTANET_MEGA_CUBIN_KERNELS}"
         )
@@ -2765,6 +2870,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         *,
         arch: str | None = None,
         warps_per_cta: int | None = None,
+        streaming_l2: bool | None = None,
         force_recompile: bool = False,
     ) -> CompiledCubinArtifact:
         eff_arch = (
@@ -2777,14 +2883,24 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             if kernel_name == "hlx_deltanet_state_gatednorm_f32"
             else 0
         )
-        key = (kernel_name, eff_arch, eff_w)
+        eff_sl2 = (
+            int(self._resolve_streaming_l2(eff_arch, streaming_l2))
+            if kernel_name == "hlx_deltanet_state_gatednorm_f32"
+            else 0
+        )
+        key = (kernel_name, eff_arch, eff_w, eff_sl2)
         if not force_recompile:
             with self._lock:
                 existing = self._artifacts.get(key)
                 if existing is not None:
                     return existing
 
-        ptx_src = self.emit_ptx(kernel_name, arch=eff_arch, warps_per_cta=eff_w or None)
+        ptx_src = self.emit_ptx(
+            kernel_name,
+            arch=eff_arch,
+            warps_per_cta=eff_w or None,
+            streaming_l2=bool(eff_sl2) if kernel_name == "hlx_deltanet_state_gatednorm_f32" else None,
+        )
         art = self.assembler.compile_ptx_to_cubin(
             ptx_src,
             arch=eff_arch,
@@ -2877,6 +2993,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         *,
         arch: str | None = None,
         warps_per_cta: int | None = None,
+        streaming_l2: bool | None = None,
         device: Any = None,
     ) -> LoadedCubinKernel:
         if arch is not None and str(arch).strip().lower() != "auto":
@@ -2890,7 +3007,12 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             if kernel_name == "hlx_deltanet_state_gatednorm_f32"
             else 0
         )
-        key = (kernel_name, eff_arch, eff_w)
+        eff_sl2 = (
+            int(self._resolve_streaming_l2(eff_arch, streaming_l2))
+            if kernel_name == "hlx_deltanet_state_gatednorm_f32"
+            else 0
+        )
+        key = (kernel_name, eff_arch, eff_w, eff_sl2)
         loaded = self._loaded.get(key)
         if loaded is not None:
             return loaded
@@ -2898,7 +3020,12 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
             loaded = self._loaded.get(key)
             if loaded is not None:
                 return loaded
-            art = self.compile_kernel(kernel_name, arch=eff_arch, warps_per_cta=eff_w or None)
+            art = self.compile_kernel(
+                kernel_name,
+                arch=eff_arch,
+                warps_per_cta=eff_w or None,
+                streaming_l2=bool(eff_sl2) if kernel_name == "hlx_deltanet_state_gatednorm_f32" else None,
+            )
             loaded = self.executor.load_cubin(art)
             self._loaded[key] = loaded
             return loaded
@@ -3965,10 +4092,17 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
         """Return `/health`-ready structured telemetry for `BlackwellFusedDeltaNetDecodeMegaEngine`."""
         with self._lock:
             compiled_keys = sorted(
-                f"{k[0]}@{k[1]}" + (f":w{k[2]}" if k[2] else "") for k in self._artifacts
+                f"{k[0]}@{k[1]}"
+                + (f":w{k[2]}" if k[2] else "")
+                + (":cs" if k[3] else "")
+                for k in self._artifacts
             )
             kernel_stats = {
-                (f"{k[0]}@{k[1]}" + (f":w{k[2]}" if k[2] else "")): {
+                (
+                    f"{k[0]}@{k[1]}"
+                    + (f":w{k[2]}" if k[2] else "")
+                    + (":cs" if k[3] else "")
+                ): {
                     "registers": art.stats.registers,
                     "lmem_bytes": art.stats.lmem_bytes,
                     "stack_frame_bytes": art.stats.stack_frame_bytes,
@@ -3993,6 +4127,7 @@ class BlackwellFusedDeltaNetDecodeMegaEngine:
                 "l2_cache_mb": self.profile.l2_cache_mb,
                 "hbm_bandwidth_gb_s": self.profile.hbm_bandwidth_gb_s,
                 "state_warps_per_cta": self.profile.state_warps_per_cta,
+                "streaming_l2_state": self.profile.streaming_l2_state,
                 "l2_resident_deltanet_layers": self.profile.l2_resident_deltanet_layers,
                 "zero_spill_verified": bool(self._zero_spill_verified),
                 "dual_arch_verified": bool(self._dual_arch_verified),

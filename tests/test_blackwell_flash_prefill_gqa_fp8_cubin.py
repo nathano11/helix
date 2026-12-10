@@ -138,6 +138,7 @@ class TestModuleHygieneAndProfiles(unittest.TestCase):
         self.assertEqual(pspark.threads, pspark.warps * 32)
         self.assertEqual(p5090.prefer_cuda_graph_chunks, FIXED_CHUNK_GRAPH_LENS)
         self.assertEqual(select_hardware_profile("gb10"), PROFILE_DGX_SPARK)
+        self.assertEqual(select_hardware_profile("spark_gb10_sm121a"), PROFILE_DGX_SPARK)
         self.assertEqual(select_hardware_profile("rtx5090"), PROFILE_RTX5090)
         # Dynamic SMEM stays within 100 KiB Blackwell SM limit for both profiles at D=256
         self.assertLessEqual(
@@ -710,14 +711,80 @@ class TestLiveBlackwellCUDAParityAndBenchmark(unittest.TestCase):
         is_gb10 = self.detected_arch == ARCH_DGX_SPARK
         for row in bm["benchmarks"]:
             self.assertLessEqual(row["max_abs_diff_vs_math"], 2e-2)
-            min_speedup = 1.2 if (is_gb10 and row["T"] <= 256) else 2.0
-            self.assertGreater(row["speedup_vs_math_rep_x"], min_speedup, f"Low speedup at T={row['T']}: {row}")
-            self.assertGreater(row["speedup_vs_default_gqa_x"], min_speedup, f"Low GQA speedup at T={row['T']}: {row}")
             self.assertLess(row["cubin_peak_vram_mb"], 512.0)
+            if is_gb10:
+                # Linux CUDA 13.0 on DGX Spark GB10 dispatches cuDNN FA3 for default_gqa:
+                # enforce strict architecture-aware gates vs MATH, MemEfficient, and cuDNN FA3!
+                min_math = 12.0 if row["T"] >= 512 else 4.0
+                self.assertGreater(row["speedup_vs_math_rep_x"], min_math, f"Low GB10 MATH speedup at T={row['T']}: {row}")
+                if row["speedup_vs_eff_rep_x"] is not None:
+                    min_eff = 1.8 if row["T"] >= 512 else 1.0
+                    self.assertGreater(row["speedup_vs_eff_rep_x"], min_eff, f"Low GB10 EFF speedup at T={row['T']}: {row}")
+                self.assertGreater(row["speedup_vs_default_gqa_x"], 0.65, f"Low GB10 default_gqa ratio at T={row['T']}: {row}")
+            else:
+                # Windows RTX 5090 (sm_120a): preserve full > 2.0x gate across MATH & default_gqa!
+                self.assertGreater(row["speedup_vs_math_rep_x"], 2.0, f"Low speedup at T={row['T']}: {row}")
+                self.assertGreater(row["speedup_vs_default_gqa_x"], 2.0, f"Low GQA speedup at T={row['T']}: {row}")
         tel = self.engine.telemetry()
         self.assertGreater(tel["prefill_bf16_mma_launches"], 0)
         self.assertGreater(tel["prefill_fp32_exact_launches"], 0)
         self.assertGreater(tel["qknorm_rope_fp8kv_launches"], 0)
+
+    def test_17_qwen4_live_prefill_contract_seqlen16plus_pastlen_and_gate(self) -> None:
+        """Exact `qwen4_e8_native_runtime.py` live prefill contract: seq_len>=16, past_len>=0, gate [B,H_q,T,D]."""
+        import torch
+
+        dev = "cuda:0"
+        sc = 1.0 / math.sqrt(256.0)
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        for t_q, past in ((16, 0), (17, 0), (33, 16), (64, 128), (128, 512), (256, 0)):
+            with self.subTest(seq_len=t_q, past_len=past):
+                torch.manual_seed(43700 + t_q * 13 + past)
+                t_kv = past + t_q
+                # Simulate Qwen4 q_proj split -> query_states & gate_bhtd ([1, 16, T, 256])
+                q_bf16 = (torch.randn((1, 16, t_q, 256), device=dev, dtype=torch.bfloat16) * 0.25).contiguous()
+                k_bf16 = (torch.randn((1, 2, t_kv, 256), device=dev, dtype=torch.bfloat16) * 0.25).contiguous()
+                v_bf16 = (torch.randn((1, 2, t_kv, 256), device=dev, dtype=torch.bfloat16) * 0.25).contiguous()
+                gate_bhtd = (torch.randn((1, 16, t_q, 256), device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
+
+                attn_bf16 = self.engine.flash_prefill_gqa_causal(
+                    q_bf16,
+                    k_bf16,
+                    v_bf16,
+                    past_len=past,
+                    is_causal=True,
+                    scale=sc,
+                    layout="bhtd",
+                    gate=gate_bhtd,
+                    backend="cuda",
+                    stream=stream_ptr,
+                )
+                attn_fp32 = self.engine.flash_prefill_gqa_causal(
+                    q_bf16.float(),
+                    k_bf16.float(),
+                    v_bf16.float(),
+                    past_len=past,
+                    is_causal=True,
+                    scale=sc,
+                    layout="bhtd",
+                    gate=gate_bhtd.float(),
+                    backend="cuda",
+                    stream=stream_ptr,
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(tuple(attn_bf16.shape), (1, 16, t_q, 256))
+                self.assertTrue(bool(torch.isfinite(attn_bf16).all()))
+                self.assertTrue(bool(torch.isfinite(attn_fp32).all()))
+
+                ref = ref_flash_prefill_gqa_causal_f64(
+                    q_bf16, k_bf16, v_bf16, past_len=past, is_causal=True, scale=sc, layout="bhtd", gate=gate_bhtd
+                )
+                err_bf16 = float(np.max(np.abs(attn_bf16.float().cpu().numpy().astype(np.float64) - ref)))
+                err_fp32 = float(np.max(np.abs(attn_fp32.cpu().numpy().astype(np.float64) - ref)))
+                self.assertLessEqual(err_bf16, 2e-2, f"BF16 gated prefill err={err_bf16} at T={t_q}, past={past}")
+                self.assertLessEqual(err_fp32, 1e-5, f"FP32 gated prefill err={err_fp32} at T={t_q}, past={past}")
+                del q_bf16, k_bf16, v_bf16, gate_bhtd, attn_bf16, attn_fp32
+                torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

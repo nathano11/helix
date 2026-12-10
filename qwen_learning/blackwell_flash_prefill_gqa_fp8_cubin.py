@@ -220,9 +220,8 @@ PROFILE_RTX5090 = FlashPrefillHardwareProfile(
 )
 
 # DGX Spark GB10 (sm_121a, 48 SMs, 273 GB/s LPDDR5X, 24 MiB L2):
-# Memory-bandwidth constrained (6.6x less BW than 5090): tile_q=16, tile_kv=16, warps=8
-# (128 query rows = 16 tok x 8 GQA heads per CTA -> 2x lower KV LPDDR5X traffic, 218 regs with
-# 37-reg headroom below 255 on ptxas 12.9/13.0, 80 KiB SMEM, 0 B spill!)
+# Tuned for 48 SMs + 24 MiB L2: tile_q=8, tile_kv=32, warps=4 (64 KiB dyn SMEM -> 128 CTAs @ T=512
+# saturating all 48 SMs with zero tail stall vs tile_q=16, 2x fewer barriers/softmax rounds, 0 B spill!)
 PROFILE_DGX_SPARK = FlashPrefillHardwareProfile(
     name="dgx_spark_sm121a",
     arch=ARCH_DGX_SPARK,
@@ -230,9 +229,9 @@ PROFILE_DGX_SPARK = FlashPrefillHardwareProfile(
     sm_count=48,
     hbm_bandwidth_gb_s=273.0,
     l2_cache_mb=24.0,
-    tile_q=16,
-    tile_kv=16,
-    warps=8,
+    tile_q=8,
+    tile_kv=32,
+    warps=4,
     prefer_fp8_kv=True,
     fp8_kv_threshold_tokens=1024,
     reverse_causal_schedule=True,
@@ -245,6 +244,7 @@ HARDWARE_PROFILES: dict[str, FlashPrefillHardwareProfile] = {
     "rtx5090": PROFILE_RTX5090,
     "5090": PROFILE_RTX5090,
     PROFILE_DGX_SPARK.name: PROFILE_DGX_SPARK,
+    "spark_gb10_sm121a": PROFILE_DGX_SPARK,
     PROFILE_DGX_SPARK.arch: PROFILE_DGX_SPARK,
     "sm_121": PROFILE_DGX_SPARK,
     "dgx_spark": PROFILE_DGX_SPARK,
@@ -881,6 +881,17 @@ def _emit_safe_exp_f32(f_dx: str, f_out: str, p_under: str) -> list[str]:
     ]
 
 
+def _emit_safe_exp2_f32(f_dx: str, f_out: str, p_under: str) -> list[str]:
+    """Branchless NaN-safe `2^dx` for `dx <= 0` using Blackwell SFU `ex2.approx.f32` (no log2e mul!)."""
+    c_neg126 = _f32_hex(-126.0)
+    c_zero = _f32_hex(0.0)
+    return [
+        f"    setp.lt.f32 {p_under}, {f_dx}, {c_neg126};",
+        f"    ex2.approx.f32 {f_out}, {f_dx};",
+        f"    selp.f32 {f_out}, {c_zero}, {f_out}, {p_under};",
+    ]
+
+
 def _emit_safe_sigmoid_f32(f_x: str, f_out: str, f_tmp: str, p_lo: str, p_hi: str) -> list[str]:
     """Overflow-free `sigmoid(x) = 1 / (1 + exp(-x))` in FP32."""
     c_neg87 = _f32_hex(-87.0)
@@ -987,7 +998,7 @@ def _emit_kv_tile_load_async_or_fp8_bf16(
     d_head: int,
     n_threads: int,
     rd_kv_base: str,
-    rd_sc_base: str,
+    param_sc: str,
     r_smem_base: str,
     r_tile_start: str,
     lbl: str,
@@ -1035,6 +1046,7 @@ def _emit_kv_tile_load_async_or_fp8_bf16(
         f"    cp.async.commit_group;",
         f"    bra {lbl}_DONE;",
         f"{lbl}_FP8_START:",
+        f"    ld.param.u64 %rd_sc, [{param_sc}];",
         f"    mov.u32 %r_idx, %r_tid;",
         f"{lbl}_FP8_LOOP:",
         f"    setp.ge.u32 %p_tmp, %r_idx, {total_chunks};",
@@ -1058,12 +1070,12 @@ def _emit_kv_tile_load_async_or_fp8_bf16(
         f"{lbl}_FADDR:",
         f"    @%p_sc16 bra {lbl}_SC16;",
         f"    mul.wide.u32 %rd_t0, %r_t1, 4;",
-        f"    add.u64 %rd_t0, {rd_sc_base}, %rd_t0;",
+        f"    add.u64 %rd_t0, %rd_sc, %rd_t0;",
         f"    ld.global.f32 %f_kvsc, [%rd_t0];",
         f"    bra {lbl}_FP8_VEC;",
         f"{lbl}_SC16:",
         f"    mul.wide.u32 %rd_t0, %r_t1, 2;",
-        f"    add.u64 %rd_t0, {rd_sc_base}, %rd_t0;",
+        f"    add.u64 %rd_t0, %rd_sc, %rd_t0;",
         f"    ld.global.u16 %h_0, [%rd_t0];",
         f"    cvt.f32.f16 %f_kvsc, %h_0;",
         f"{lbl}_FP8_VEC:",
@@ -1175,6 +1187,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
     ver = ptx_version or select_ptx_version_for_arch(eff_arch)
     c_zero = _f32_hex(0.0)
     c_one = _f32_hex(1.0)
+    c_log2e = _f32_hex(1.4426950408889634)
     c_neg_inf = "0fFF800000"
     c_neg_huge = _f32_hex(-1e30)
 
@@ -1222,7 +1235,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
         "    .reg .b32 %r_q_row_off, %r_q_c0, %r_k_row_off, %r_k_c0, %r_v_row_off, %r_v_swiz;",
         "    .reg .b32 %r_tbase, %r_tnext, %r_tend, %r_j, %r_hq_id, %r_gloc;",
         "    .reg .b32 %ra0, %ra1, %ra2, %ra3, %rb0, %rb1;",
-        "    .reg .b64 %rd_q, %rd_k, %rd_v, %rd_ks, %rd_vs, %rd_out, %rd_gate;",
+        "    .reg .b64 %rd_q, %rd_k, %rd_v, %rd_sc, %rd_out, %rd_gate;",
         "    .reg .b64 %rd_qpos_base, %rd_kpos_base, %rd_win, %rd_qpos0, %rd_qpos1, %rd_qmax_cta, %rd_qmin_cta;",
         "    .reg .b64 %rd_kpos, %rd_diff, %rd_t0, %rd_t1, %rd_r0, %rd_r1;",
         f"    .reg .f32 {fo_decls};",
@@ -1238,6 +1251,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
         "    ld.param.u32 %r_tkv, [p_tkv];",
         "    ld.param.u32 %r_sinks, [p_num_sinks];",
         "    ld.param.f32 %f_scale, [p_scale];",
+        f"    mul.rn.f32 %f_scale, %f_scale, {c_log2e};",
         "    ld.param.u32 %r_flags, [p_flags];",
         "    ld.param.u64 %rd_qpos_base, [p_q_pos_base];",
         "    ld.param.u64 %rd_kpos_base, [p_k_pos_base];",
@@ -1401,8 +1415,6 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
         "",
         "    ld.param.u64 %rd_k, [p_k];",
         "    ld.param.u64 %rd_v, [p_v];",
-        "    ld.param.u64 %rd_ks, [p_k_scales];",
-        "    ld.param.u64 %rd_vs, [p_v_scales];",
         "",
         "    // Initialize online softmax registers (m = -inf, l = 0, O = 0)",
         f"    mov.f32 %f_m0, {c_neg_inf};",
@@ -1447,7 +1459,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
             d_head=d_head,
             n_threads=n_threads,
             rd_kv_base="%rd_k",
-            rd_sc_base="%rd_ks",
+            param_sc="p_k_scales",
             r_smem_base="%r_sk_base",
             r_tile_start="%r_tbase",
             lbl="L_LDK0",
@@ -1473,7 +1485,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
             d_head=d_head,
             n_threads=n_threads,
             rd_kv_base="%rd_v",
-            rd_sc_base="%rd_vs",
+            param_sc="p_v_scales",
             r_smem_base="%r_sv_base",
             r_tile_start="%r_tbase",
             lbl="L_LDV",
@@ -1603,17 +1615,37 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
             "    sub.rn.f32 %f_dx, %f_m0, %f_mn0;",
         ]
     )
-    lines.extend(_emit_safe_exp_f32("%f_dx", "%f_a0", "%p_u"))
+    lines.extend(_emit_safe_exp2_f32("%f_dx", "%f_a0", "%p_u"))
     lines.append(f"    selp.f32 %f_a0, %f_a0, {c_zero}, %p_m0_ok;")
     lines.append("    sub.rn.f32 %f_dx, %f_m1, %f_mn1;")
-    lines.extend(_emit_safe_exp_f32("%f_dx", "%f_a1", "%p_u"))
+    lines.extend(_emit_safe_exp2_f32("%f_dx", "%f_a1", "%p_u"))
     lines.append(f"    selp.f32 %f_a1, %f_a1, {c_zero}, %p_m1_ok;")
 
+    # Warp-uniform O-rescale bypass: skip 64 FP32 multiplies per row when no head's max increased!
+    lines.extend(
+        [
+            "    setp.gt.f32 %p_ok, %f_mt0, %f_m0;",
+            "    and.pred %p_ok, %p_ok, %p_m0_ok;",
+            "    vote.sync.any.pred %p_tmp, %p_ok, 0xffffffff;",
+            "    @!%p_tmp bra L_SKIP_RESCALE_R0;",
+        ]
+    )
     for d_t in range(d_tiles_o):
         lines.append(f"    mul.rn.f32 %fo_{4 * d_t}, %fo_{4 * d_t}, %f_a0;")
         lines.append(f"    mul.rn.f32 %fo_{4 * d_t + 1}, %fo_{4 * d_t + 1}, %f_a0;")
+    lines.extend(
+        [
+            "L_SKIP_RESCALE_R0:",
+            "    setp.gt.f32 %p_ok, %f_mt1, %f_m1;",
+            "    and.pred %p_ok, %p_ok, %p_m1_ok;",
+            "    vote.sync.any.pred %p_tmp, %p_ok, 0xffffffff;",
+            "    @!%p_tmp bra L_SKIP_RESCALE_R1;",
+        ]
+    )
+    for d_t in range(d_tiles_o):
         lines.append(f"    mul.rn.f32 %fo_{4 * d_t + 2}, %fo_{4 * d_t + 2}, %f_a1;")
         lines.append(f"    mul.rn.f32 %fo_{4 * d_t + 3}, %fo_{4 * d_t + 3}, %f_a1;")
+    lines.append("L_SKIP_RESCALE_R1:")
 
     lines.append(f"    mov.f32 %f_p0, {c_zero};")
     lines.append(f"    mov.f32 %f_p1, {c_zero};")
@@ -1627,7 +1659,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
                     f"    sub.rn.f32 %f_dx, {fs_r0}, %f_mn0;",
                 ]
             )
-            lines.extend(_emit_safe_exp_f32("%f_dx", fs_r0, "%p_u"))
+            lines.extend(_emit_safe_exp2_f32("%f_dx", fs_r0, "%p_u"))
             lines.extend(
                 [
                     f"    selp.f32 {fs_r0}, {fs_r0}, {c_zero}, %p_ok;",
@@ -1636,7 +1668,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
                     f"    sub.rn.f32 %f_dx, {fs_r1}, %f_mn1;",
                 ]
             )
-            lines.extend(_emit_safe_exp_f32("%f_dx", fs_r1, "%p_u"))
+            lines.extend(_emit_safe_exp2_f32("%f_dx", fs_r1, "%p_u"))
             lines.extend(
                 [
                     f"    selp.f32 {fs_r1}, {fs_r1}, {c_zero}, %p_ok;",
@@ -1681,7 +1713,7 @@ def emit_flash_prefill_gqa256_causal_bf16_mma_ptx(
             d_head=d_head,
             n_threads=n_threads,
             rd_kv_base="%rd_k",
-            rd_sc_base="%rd_ks",
+            param_sc="p_k_scales",
             r_smem_base="%r_sk_base",
             r_tile_start="%r_tnext",
             lbl="L_LDKN",
@@ -2104,6 +2136,7 @@ def emit_flash_prefill_gqa256_causal_fp32_exact_ptx(
     ver = ptx_version or select_ptx_version_for_arch(eff_arch)
     c_zero = _f32_hex(0.0)
     c_one = _f32_hex(1.0)
+    c_log2e = _f32_hex(1.4426950408889634)
     c_neg_inf = "0fFF800000"
     c_neg_huge = _f32_hex(-1e30)
 
@@ -2168,6 +2201,7 @@ def emit_flash_prefill_gqa256_causal_fp32_exact_ptx(
         "    ld.param.u32 %r_tkv, [p_tkv];",
         "    ld.param.u32 %r_sinks, [p_num_sinks];",
         "    ld.param.f32 %f_scale, [p_scale];",
+        f"    mul.rn.f32 %f_scale, %f_scale, {c_log2e};",
         "    ld.param.u32 %r_flags, [p_flags];",
         "    ld.param.u64 %rd_qpos_base, [p_q_pos_base];",
         "    ld.param.u64 %rd_kpos_base, [p_k_pos_base];",
@@ -2436,10 +2470,10 @@ def emit_flash_prefill_gqa256_causal_fp32_exact_ptx(
                 f"    sub.rn.f32 %f_dx, {fm}, %f_mnew;",
             ]
         )
-        lines.extend(_emit_safe_exp_f32("%f_dx", "%f_alpha", "%p_u"))
+        lines.extend(_emit_safe_exp2_f32("%f_dx", "%f_alpha", "%p_u"))
         lines.append(f"    selp.f32 %f_alpha, %f_alpha, {c_zero}, %p_m_ok;")
         lines.append("    sub.rn.f32 %f_dx, %f_dot, %f_mnew;")
-        lines.extend(_emit_safe_exp_f32("%f_dx", "%f_p", "%p_u"))
+        lines.extend(_emit_safe_exp2_f32("%f_dx", "%f_p", "%p_u"))
         lines.extend(
             [
                 f"    fma.rn.f32 {fl}, {fl}, %f_alpha, %f_p;",

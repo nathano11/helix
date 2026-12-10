@@ -658,6 +658,276 @@ class TestEndToEndSpeedPackAndRuntimeAttach:
         assert res.verification.min_oos_cos >= 0.990
         assert res.verification.rmsnorm_max_abs_err <= 1e-5
 
+    @staticmethod
+    def _write_mock_iqhq_layer_shard(ckpt_dir: Path, layer_idx: int, *, seed: int = 99) -> Path:
+        import torch
+        from safetensors.torch import save_file
+        from qwen_learning.adaptive_moe_efficiency import ActivationWeightedHessianSVDTower
+        from qwen_learning.e8_lattice_compressor import ActivationWeightedE8Compressor
+        from scripts import stream_compress_hf_model as scm
+
+        torch.manual_seed(int(seed) + int(layer_idx) * 13)
+        h_dim, i_dim = 128, 64
+        x_cal = torch.randn(32, h_dim)
+        tower_c = ActivationWeightedHessianSVDTower()
+        e8_c = ActivationWeightedE8Compressor()
+
+        hero_up = {e: tower_c.compress(torch.randn(i_dim, h_dim) * 0.03, activations=x_cal, svd_rank=4) for e in (0, 1)}
+        hero_dn = {e: tower_c.compress(torch.randn(h_dim, i_dim) * 0.03, activations=torch.randn(32, i_dim), svd_rank=4) for e in (0, 1)}
+        hero_gt = {e: tower_c.compress(torch.randn(i_dim, h_dim) * 0.03, activations=x_cal, svd_rank=4) for e in (0, 1)}
+        warm_up = {e: tower_c.compress(torch.randn(i_dim, h_dim) * 0.03, activations=x_cal, svd_rank=4) for e in (2, 3)}
+        warm_dn = {e: tower_c.compress(torch.randn(h_dim, i_dim) * 0.03, activations=torch.randn(32, i_dim), svd_rank=4) for e in (2, 3)}
+        warm_gt = {e: tower_c.compress(torch.randn(i_dim, h_dim) * 0.03, activations=x_cal, svd_rank=4) for e in (2, 3)}
+        cold_up = {e: e8_c.compress(torch.randn(i_dim, h_dim) * 0.03, mode="e8_2bit", tower_rank=0, activations=x_cal, use_hadamard=True) for e in (4, 5, 6, 7)}
+        cold_dn = {e: e8_c.compress(torch.randn(h_dim, i_dim) * 0.03, mode="e8_2bit", tower_rank=0, activations=torch.randn(32, i_dim), use_hadamard=True) for e in (4, 5, 6, 7)}
+        cold_gt = {e: e8_c.compress(torch.randn(i_dim, h_dim) * 0.03, mode="e8_2bit", tower_rank=0, activations=x_cal, use_hadamard=True) for e in (4, 5, 6, 7)}
+
+        pfx = f"model.layers.{layer_idx}"
+        backbone = {
+            f"{pfx}.self_attn.q_proj.weight": tower_c.compress(torch.randn(h_dim, h_dim) * 0.03, activations=x_cal, svd_rank=4),
+            f"{pfx}.self_attn.k_proj.weight": tower_c.compress(torch.randn(64, h_dim) * 0.03, activations=x_cal, svd_rank=4),
+            f"{pfx}.self_attn.v_proj.weight": tower_c.compress(torch.randn(64, h_dim) * 0.03, activations=x_cal, svd_rank=4),
+        }
+        passthrough = {f"{pfx}.input_layernorm.weight": torch.randn(h_dim) * 0.1}
+        layer_obj = scm.HybridE8CompressedMoELayer(
+            layer_idx=int(layer_idx),
+            num_experts=8,
+            hero_expert_ids=[0, 1],
+            warm_expert_ids=[2, 3],
+            cold_expert_ids=[4, 5, 6, 7],
+            router_gate_bf16=torch.randn(8, h_dim, dtype=torch.bfloat16) * 0.02,
+            backbone_packed=backbone,
+            hero_up=hero_up,
+            hero_down=hero_dn,
+            hero_gate=hero_gt,
+            warm_codec="nvfp4_lorc",
+            cold_codec="e8_2bit",
+            stack_shared_basis=False,
+            warm_up=warm_up,
+            warm_down=warm_dn,
+            warm_gate=warm_gt,
+            cold_e8_up=cold_up,
+            cold_e8_down=cold_dn,
+            cold_e8_gate=cold_gt,
+            cold_up=None,
+            cold_down=None,
+            cold_gate=None,
+            layer_report={},
+        )
+        tensors, spec = scm.serialize_compressed_layer(
+            layer_obj,
+            layer_prefix=pfx,
+            router_key=f"{pfx}.mlp.gate.weight",
+            passthrough_tensors=passthrough,
+        )
+        shard_path = ckpt_dir / f"layer_{layer_idx:02d}.safetensors"
+        save_file(tensors, str(shard_path), metadata={"helix_layer_spec": json.dumps(spec)})
+        return shard_path
+
+    def test_streaming_compile_o1_ram_and_resume_skips_verified_layers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        ckpt_dir = tmp_path / "streaming_ckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(json.dumps({"num_experts": 8}), encoding="utf-8")
+        for li in (0, 1, 2):
+            self._write_mock_iqhq_layer_shard(ckpt_dir, li, seed=314)
+
+        events: list[str] = []
+        orig_extract = sp._extract_iqhq_bundle_from_shard
+        orig_compile_one = sp.BlackwellIQHQSpeedPackCompiler._compile_single_layer_bundle
+
+        def _tracked_extract(shard_path: Path):
+            b = orig_extract(shard_path)
+            events.append(f"extract:{b.layer_idx}")
+            return b
+
+        def _tracked_compile_one(self_c, bundle, *args, **kwargs):
+            events.append(f"compile:{bundle.layer_idx}")
+            return orig_compile_one(self_c, bundle, *args, **kwargs)
+
+        monkeypatch.setattr(sp, "_extract_iqhq_bundle_from_shard", _tracked_extract)
+        monkeypatch.setattr(sp.BlackwellIQHQSpeedPackCompiler, "_compile_single_layer_bundle", _tracked_compile_one)
+
+        out_dir = tmp_path / "streaming_out"
+        # 1. Fresh run MUST stream strictly one layer at a time: extract:0 -> compile:0 -> extract:1 -> compile:1 -> ...
+        res1 = sp.compile_iqhq_checkpoint_to_speedpack(
+            ckpt_dir,
+            output_dir=out_dir,
+            profile="rtx5090_sm120a",
+            device="cpu",
+            min_oos_cos=0.990,
+            batch_size=4,
+            resume=True,
+            progress=True,
+            verify_after_compile=True,
+        )
+        assert events == ["extract:0", "compile:0", "extract:1", "compile:1", "extract:2", "compile:2"]
+        assert res1.verification is not None and res1.verification.ok is True
+        assert res1.verification.layers_verified == 3
+        assert res1.manifest["summary"]["layers_newly_compiled"] == 3
+        assert res1.manifest["summary"]["layers_resumed"] == 0
+        captured = capsys.readouterr()
+        assert "layer 00 (1/3) COMPILED" in captured.err
+        assert "layer 02 (3/3) COMPILED" in captured.err
+
+        # 2. Full resume MUST skip all 3 verified layers with ZERO shard loads!
+        events.clear()
+        res2 = sp.compile_iqhq_checkpoint_to_speedpack(
+            ckpt_dir,
+            output_dir=out_dir,
+            profile="rtx5090_sm120a",
+            device="cpu",
+            min_oos_cos=0.990,
+            batch_size=4,
+            resume=True,
+            progress=True,
+            verify_after_compile=True,
+        )
+        assert events == []
+        assert res2.verification is not None and res2.verification.ok is True
+        assert res2.verification.layers_verified == 3
+        assert res2.manifest["summary"]["layers_resumed"] == 3
+        assert res2.manifest["summary"]["layers_newly_compiled"] == 0
+        assert all(r.resumed for r in res2.layer_receipts)
+        assert res2.manifest["integrity"]["artifacts_merkle_sha256"] == res1.manifest["integrity"]["artifacts_merkle_sha256"]
+
+        # 3. Corrupt 1 byte of layer_01.hlx_slab -> resume MUST detect & recompile ONLY layer 1!
+        slab1 = out_dir / "slabs" / "rtx5090_sm120a" / "layer_01.hlx_slab"
+        raw = bytearray(slab1.read_bytes())
+        raw[-1] ^= 0xFF
+        slab1.write_bytes(bytes(raw))
+
+        events.clear()
+        res3 = sp.compile_iqhq_checkpoint_to_speedpack(
+            ckpt_dir,
+            output_dir=out_dir,
+            profile="rtx5090_sm120a",
+            device="cpu",
+            min_oos_cos=0.990,
+            batch_size=4,
+            resume=True,
+            progress=False,
+            verify_after_compile=True,
+        )
+        assert events == ["extract:1", "compile:1"]
+        assert res3.verification is not None and res3.verification.ok is True
+        assert res3.manifest["summary"]["layers_resumed"] == 2
+        assert res3.manifest["summary"]["layers_newly_compiled"] == 1
+        assert [r.resumed for r in res3.layer_receipts] == [True, False, True]
+
+        # 4. resume=False MUST force recompilation of all 3 layers
+        events.clear()
+        res4 = sp.compile_iqhq_checkpoint_to_speedpack(
+            ckpt_dir,
+            output_dir=out_dir,
+            profile="rtx5090_sm120a",
+            device="cpu",
+            min_oos_cos=0.990,
+            batch_size=4,
+            resume=False,
+            progress=False,
+            verify_after_compile=True,
+        )
+        assert events == ["extract:0", "compile:0", "extract:1", "compile:1", "extract:2", "compile:2"]
+        assert res4.manifest["summary"]["layers_resumed"] == 0
+        assert res4.manifest["summary"]["layers_newly_compiled"] == 3
+
+    def test_zero_recompute_prebaked_lmhead_reuse_and_tamper_rejection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ckpt_dir = tmp_path / "ckpt_with_prebaked_lmhead"
+        ckpt_dir.mkdir()
+        self._write_mock_iqhq_layer_shard(ckpt_dir, 0, seed=99)
+
+        # Pre-bake BOTH RTX 5090 & DGX Spark `.hlx_lmhead` artifacts inside `ckpt_dir` (matches live checkpoints!)
+        rng = np.random.default_rng(707)
+        lm_w = rng.standard_normal((192, 128)).astype(np.float32) * 0.04
+        _, lm5090_path, rec5090 = sp.prebake_compressed_lmhead(
+            lm_w, ckpt_dir, profile="rtx5090_sm120a", num_clusters=12, subspace_rank=4, seed=707
+        )
+        _, lmspark_path, recspark = sp.prebake_compressed_lmhead(
+            lm_w, ckpt_dir, profile="dgx_spark_sm121a", num_clusters=12, subspace_rank=4, seed=707
+        )
+        assert lm5090_path.name == "lm_head_rtx5090_sm120a.hlx_lmhead"
+        assert lmspark_path.name == "lm_head_dgx_spark_sm121a.hlx_lmhead"
+        # Add dummy index file; if compile_checkpoint tries to load raw lm_head or re-cluster, fail loudly!
+        (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}), encoding="utf-8")
+
+        def _forbid_prebake(*_a, **_kw):
+            raise AssertionError("prebake_compressed_lmhead must NOT be called when verified .hlx_lmhead exists!")
+
+        lm_mod = sp._get_lmhead_mod()
+        monkeypatch.setattr(sp, "prebake_compressed_lmhead", _forbid_prebake)
+        monkeypatch.setattr(lm_mod, "_load_weight_from_input_path", _forbid_prebake)
+
+        for prof_name, exp_rec in (("rtx5090_sm120a", rec5090), ("dgx_spark_sm121a", recspark)):
+            out_dir = tmp_path / f"sp_{prof_name}"
+            res = sp.compile_iqhq_checkpoint_to_speedpack(
+                ckpt_dir,
+                output_dir=out_dir,
+                profile=prof_name,
+                device="cpu",
+                min_oos_cos=0.990,
+                batch_size=4,
+                reuse_prebaked_lmhead=True,
+                progress=False,
+                verify_after_compile=True,
+            )
+            assert res.verification is not None and res.verification.ok is True
+            assert res.verification.dual_sha256_verified is True
+            assert res.lmhead_receipt is not None
+            assert res.lmhead_receipt["reused_prebaked"] is True
+            assert res.lmhead_receipt["lmhead_profile"] == prof_name
+            assert res.lmhead_receipt["header_sha256"] == exp_rec["header_sha256"]
+            assert res.lmhead_receipt["payload_sha256"] == exp_rec["payload_sha256"]
+            assert res.manifest["summary"]["lmhead_reused_prebaked"] is True
+
+        # Fail-closed tamper check: flip 1 byte in pre-baked artifact -> reuse MUST reject it!
+        raw = bytearray(lm5090_path.read_bytes())
+        raw[-1] ^= 0x55
+        lm5090_path.write_bytes(bytes(raw))
+        assert sp.reuse_prebaked_compressed_lmhead(
+            tmp_path / "tampered_out", profile="rtx5090_sm120a", search_dirs=[ckpt_dir]
+        ) is None
+
+    def test_cli_resume_and_reuse_flags_and_clean_json_stdout(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        parser = sp.build_arg_parser()
+        args_default = parser.parse_args([])
+        assert args_default.resume is True
+        assert args_default.reuse_prebaked_lmhead is True
+        assert args_default.link_lmhead is False
+        assert args_default.quiet is False
+
+        args_off = parser.parse_args(["--no-resume", "--no-reuse-prebaked-lmhead", "--link-lmhead", "--quiet"])
+        assert args_off.resume is False
+        assert args_off.reuse_prebaked_lmhead is False
+        assert args_off.link_lmhead is True
+        assert args_off.quiet is True
+
+        ckpt_dir = tmp_path / "cli_ckpt"
+        ckpt_dir.mkdir()
+        self._write_mock_iqhq_layer_shard(ckpt_dir, 0, seed=42)
+        out_dir = tmp_path / "cli_out"
+        rc = sp.main(
+            [
+                "--compile", str(ckpt_dir),
+                "--output", str(out_dir),
+                "--profile", "rtx5090_sm120a",
+                "--device", "cpu",
+                "--batch-size", "4",
+                "--resume",
+            ]
+        )
+        assert rc == 0
+        io_cap = capsys.readouterr()
+        # Progress MUST go to stderr so stdout remains strictly clean JSON!
+        parsed = json.loads(io_cap.out)
+        assert parsed["verification"]["ok"] is True
+        assert "layer 00 (1/1) COMPILED" in io_cap.err
+
 
 # =============================================================================
 # 8. Live RTX 5090 (`sm_120a`) CUDA Zero-Spill `.cubin` & Qwen4-Scale Tests

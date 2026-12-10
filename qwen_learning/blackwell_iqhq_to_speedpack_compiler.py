@@ -63,11 +63,12 @@ import mmap
 import os
 from pathlib import Path
 import secrets
+import shutil
 import struct
 import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 if TYPE_CHECKING:
     import numpy as np
@@ -118,6 +119,7 @@ __all__ = [
     "fold_rmsnorm_into_linear_exact",
     "run_pass2_rmsnorm_folding",
     "prebake_compressed_lmhead",
+    "reuse_prebaked_compressed_lmhead",
     "PrebakedHotPLEArtifact",
     "emit_hot65k_ple_artifact",
     "save_hlx_ple_artifact",
@@ -3764,9 +3766,129 @@ def prebake_compressed_lmhead(
         "file_sha256": file_sha,
         "header_sha256": str(ver.get("header_sha256", "")),
         "payload_sha256": str(ver.get("payload_sha256", "")),
+        "reused_prebaked": False,
         "zero_startup_clustering": True,
     }
     return art, saved_path, receipt
+
+
+def reuse_prebaked_compressed_lmhead(
+    output_dir: str | Path,
+    *,
+    profile: str | SpeedPackSiliconProfile = RTX5090_SPEEDPACK_PROFILE,
+    search_dirs: Sequence[str | Path] = (),
+    link_if_same_fs: bool = False,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Pass 3A fast-path: verify and reuse an existing dual-SHA-256 `.hlx_lmhead` (ZERO re-clustering!).
+
+    Searches `output_dir` and `search_dirs` (e.g. `checkpoint_dir`) for
+    `lm_head_{profile.lmhead_profile}.hlx_lmhead`, runs full fail-closed dual-SHA-256
+    header+payload+tensor-table verification (`verify_hlx_lmhead_file`), and copies (or
+    hardlinks when `link_if_same_fs=True`) it atomically into `output_dir`.
+
+    Returns `None` if no verified profile-matching artifact is found (caller falls back to
+    `prebake_compressed_lmhead`). Tampered or wrong-profile artifacts are strictly rejected.
+    """
+    prof = select_speedpack_silicon_profile(profile)
+    lm_mod = _get_lmhead_mod()
+    lm_prof = lm_mod.select_codesign_profile(prof.lmhead_profile)
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    dst_path = out_root / f"lm_head_{lm_prof.name}.hlx_lmhead"
+
+    # Candidate filenames (exact profile match first)
+    cand_names: list[str] = [f"lm_head_{lm_prof.name}.hlx_lmhead"]
+    if prof.profile_name != lm_prof.name:
+        cand_names.append(f"lm_head_{prof.profile_name}.hlx_lmhead")
+
+    # Build deduplicated search directories: output_dir first (resume), then caller search_dirs
+    cand_paths: list[Path] = []
+    seen_paths: set[str] = set()
+    raw_dirs: list[Path] = [out_root] + [Path(d) for d in search_dirs]
+    for base_d in raw_dirs:
+        for sub_d in (base_d, base_d / "lmhead", base_d / "speedpack"):
+            for fname in cand_names:
+                cp = sub_d / fname
+                try:
+                    key = str(cp.resolve())
+                except OSError:
+                    key = str(cp)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    cand_paths.append(cp)
+
+    for cand in cand_paths:
+        if not cand.is_file():
+            continue
+        ver = lm_mod.verify_hlx_lmhead_file(
+            cand,
+            expected_profile=lm_prof.name,
+            verify_payload_sha256=True,
+            raise_on_error=False,
+        )
+        if not ver.get("verified"):
+            continue
+
+        man = ver.get("manifest")
+        if not isinstance(man, Mapping):
+            continue
+
+        reuse_method = "in_place"
+        try:
+            same_file = cand.resolve() == dst_path.resolve()
+        except OSError:
+            same_file = False
+
+        if not same_file:
+            tmp_dst = out_root / f".{dst_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            try:
+                linked = False
+                if link_if_same_fs:
+                    try:
+                        os.link(cand, tmp_dst)
+                        linked = True
+                        reuse_method = "hardlink"
+                    except OSError:
+                        linked = False
+                if not linked:
+                    shutil.copyfile(cand, tmp_dst)
+                    reuse_method = "copy"
+                os.replace(tmp_dst, dst_path)
+            except Exception:
+                if tmp_dst.exists():
+                    try:
+                        tmp_dst.unlink()
+                    except OSError:
+                        pass
+                raise
+
+        file_sha = _sha256_file(dst_path)
+        comp_rec = man.get("compression_receipt") if isinstance(man.get("compression_receipt"), Mapping) else {}
+        receipt = {
+            "artifact_path": str(dst_path),
+            "rel_path": dst_path.name,
+            "profile_name": prof.profile_name,
+            "lmhead_profile": lm_prof.name,
+            "vocab_size": int(man.get("vocab_size", 0)),
+            "hidden_size": int(man.get("hidden_size", 0)),
+            "num_clusters": int(man.get("num_clusters", 0)),
+            "subspace_rank": int(man.get("subspace_rank", 0)),
+            "outlier_rows_fp16": int(man.get("outlier_count", 0)),
+            "oos_cos": float(comp_rec.get("oos_logit_cos", comp_rec.get("global_oos_cos", 1.0))),
+            "config_fingerprint": str(man.get("config_fingerprint", "")),
+            "file_bytes": int(dst_path.stat().st_size),
+            "file_sha256": file_sha,
+            "header_sha256": str(ver.get("header_sha256", "")),
+            "payload_sha256": str(ver.get("payload_sha256", "")),
+            "reused_prebaked": True,
+            "reuse_method": reuse_method,
+            "source_artifact_path": str(cand),
+            "zero_startup_clustering": True,
+        }
+        return dst_path, receipt
+
+    return None
 
 
 @dataclass
@@ -4759,6 +4881,7 @@ class SpeedPackLayerCompileReceipt:
     hero_min_cos: float
     warm_min_cos: float
     layer_compile_time_s: float
+    resumed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -4773,6 +4896,7 @@ class SpeedPackLayerCompileReceipt:
             "hero_min_cos": round(float(self.hero_min_cos), 6),
             "warm_min_cos": round(float(self.warm_min_cos), 6),
             "layer_compile_time_s": round(float(self.layer_compile_time_s), 5),
+            "resumed": bool(self.resumed),
         }
 
 
@@ -4927,6 +5051,12 @@ def _extract_iqhq_bundle_from_shard(shard_path: Path) -> IQHQLayerBundle:
     hero_dn = np.stack([_deq_item(comp_layer.hero_down[e]) for e in hero_ids], axis=0) if hero_ids else np.zeros((0, 0, 0), dtype=np.float32)
     has_gate = bool(comp_layer.hero_gate)
     hero_gt = np.stack([_deq_item(comp_layer.hero_gate[e]) for e in hero_ids], axis=0) if (hero_ids and has_gate) else None
+    if isinstance(comp_layer.hero_up, dict):
+        comp_layer.hero_up.clear()
+    if isinstance(comp_layer.hero_down, dict):
+        comp_layer.hero_down.clear()
+    if isinstance(comp_layer.hero_gate, dict):
+        comp_layer.hero_gate.clear()
 
     warm_up_m = getattr(comp_layer, "warm_up", {}) or {}
     warm_dn_m = getattr(comp_layer, "warm_down", {}) or {}
@@ -4934,6 +5064,12 @@ def _extract_iqhq_bundle_from_shard(shard_path: Path) -> IQHQLayerBundle:
     warm_up = np.stack([_deq_item(warm_up_m[e]) for e in warm_ids], axis=0) if warm_ids else None
     warm_dn = np.stack([_deq_item(warm_dn_m[e]) for e in warm_ids], axis=0) if warm_ids else None
     warm_gt = np.stack([_deq_item(warm_gt_m[e]) for e in warm_ids], axis=0) if (warm_ids and warm_gt_m) else None
+    if isinstance(warm_up_m, dict):
+        warm_up_m.clear()
+    if isinstance(warm_dn_m, dict):
+        warm_dn_m.clear()
+    if isinstance(warm_gt_m, dict):
+        warm_gt_m.clear()
 
     # Extract cold experts: prefer direct `e8_2bit` bank extraction for zero-copy GPU `.cubin` decode!
     cold_e8_up = cold_e8_dn = cold_e8_gt = None
@@ -4960,11 +5096,15 @@ def _extract_iqhq_bundle_from_shard(shard_path: Path) -> IQHQLayerBundle:
                 d["col_scales"] = np.stack([_to_f32_np(bank[e].col_scales_fp16).reshape(-1) for e in cold_ids], axis=0)
             return d
 
+        i_dim, h_dim = int(ce_up[cold_ids[0]].orig_shape[0]), int(ce_up[cold_ids[0]].orig_shape[1])
         cold_e8_up = _bank_to_e8_dict(ce_up)
+        ce_up.clear()
         cold_e8_dn = _bank_to_e8_dict(ce_dn)
+        if isinstance(ce_dn, dict):
+            ce_dn.clear()
         if isinstance(ce_gt, dict) and ce_gt:
             cold_e8_gt = _bank_to_e8_dict(ce_gt)
-        i_dim, h_dim = int(ce_up[cold_ids[0]].orig_shape[0]), int(ce_up[cold_ids[0]].orig_shape[1])
+            ce_gt.clear()
     else:
         hc = _get_lut2_hotconv_mod()
         _, _, _, c_up, c_dn, c_gt = hc.extract_cold_experts_from_layer(comp_layer)
@@ -4974,10 +5114,15 @@ def _extract_iqhq_bundle_from_shard(shard_path: Path) -> IQHQLayerBundle:
     backbone: dict[str, Any] = {}
     for bkey, bpkg in sorted(comp_layer.backbone_packed.items()):
         backbone[bkey] = _deq_item(bpkg)
+    if isinstance(comp_layer.backbone_packed, dict):
+        comp_layer.backbone_packed.clear()
     norms: dict[str, Any] = {}
     for pkey, ptens in sorted(passthrough.items()):
         if "norm" in pkey.lower() and getattr(ptens, "ndim", 0) == 1:
             norms[pkey] = _to_f32_np(ptens)
+    # Release raw shard tensors immediately so peak RSS stays strictly O(1) per layer!
+    del comp_layer, passthrough, spec
+    gc.collect()
 
     # Auto-wire standard Qwen4 input_layernorm -> QKV/DeltaNet-in consumer groups when present
     consumer_groups: dict[str, list[str]] = {}
@@ -5063,235 +5208,390 @@ class BlackwellIQHQSpeedPackCompiler:
             self._cubin_engine = get_blackwell_e8_to_lut2_cubin_engine(default_arch=self.profile.arch)
         return self._cubin_engine
 
-    def compile_layer_bundles(
+    def _try_resume_verified_layer(
         self,
-        bundles: Sequence[IQHQLayerBundle],
-        output_dir: str | Path,
+        out_root: Path,
+        layer_idx: int,
+    ) -> tuple[SpeedPackLayerCompileReceipt, list[dict[str, Any]]] | None:
+        """Pure-stdlib fail-closed resume check for an already-compiled `(hlx_lut2 + hlx_slab)` layer pair."""
+        li = int(layer_idx)
+        slab_path = out_root / "slabs" / self.profile.profile_name / f"layer_{li:02d}.hlx_slab"
+        lut2_path = out_root / "lut2_cache" / self.profile.lut2_hotconv_profile / f"layer_{li:02d}.hlx_lut2"
+        if not slab_path.is_file() or not lut2_path.is_file():
+            return None
+
+        try:
+            slab_ver = _verify_aligned_container_stdlib(
+                slab_path,
+                expected_magic=HLX_SLAB_MAGIC,
+                expected_version=HLX_SLAB_FORMAT_VERSION,
+                min_alignment=TMA_ALIGNMENT_BYTES,
+                verify_payload_sha256=True,
+            )
+            lut2_ver = _verify_aligned_container_stdlib(
+                lut2_path,
+                expected_magic=b"HLXLUT2\x00",
+                expected_version=1,
+                min_alignment=64,
+                verify_payload_sha256=True,
+            )
+        except Exception:
+            return None
+
+        slab_man = slab_ver.get("manifest")
+        lut2_man = lut2_ver.get("manifest")
+        if not isinstance(slab_man, Mapping) or not isinstance(lut2_man, Mapping):
+            return None
+
+        # Strict profile, arch, layer_idx, and cross-artifact routing consistency checks
+        if (
+            int(slab_man.get("layer_idx", -1)) != li
+            or str(slab_man.get("profile_name", "")) != self.profile.profile_name
+            or str(slab_man.get("arch", "")) != self.profile.arch
+        ):
+            return None
+        if (
+            int(lut2_man.get("layer_idx", -1)) != li
+            or str(lut2_man.get("silicon_profile", "")) != self.profile.lut2_hotconv_profile
+        ):
+            return None
+
+        s1_ids = [int(e) for e in lut2_man.get("stage1_only_expert_ids", [])]
+        s2_ids = [int(e) for e in lut2_man.get("stage2_expert_ids", [])]
+        fp8_ids = [int(e) for e in lut2_man.get("warm_fp8_expert_ids", [])]
+        if (
+            [int(e) for e in slab_man.get("cold_stage1_ids", [])] != s1_ids
+            or [int(e) for e in slab_man.get("cold_stage2_ids", [])] != s2_ids
+            or [int(e) for e in slab_man.get("cold_fp8_ids", [])] != fp8_ids
+        ):
+            return None
+
+        # Verify IQ quality gate & RMSNorm parity gate against current compiler thresholds
+        recs_map = lut2_man.get("receipts")
+        if not isinstance(recs_map, Mapping) or not recs_map:
+            return None
+        cos_vals = [float(r.get("final_min_oos_cos", 0.0)) for r in recs_map.values() if isinstance(r, Mapping)]
+        if not cos_vals:
+            return None
+        min_cos = min(cos_vals)
+        mean_cos = sum(cos_vals) / float(len(cos_vals))
+        all_passed_iq = all(bool(r.get("passed_iq_gate", False)) for r in recs_map.values() if isinstance(r, Mapping))
+        if min_cos < max(self.min_oos_cos, self.min_oos_cos_floor) or not all_passed_iq:
+            return None
+
+        rms_d = slab_man.get("rmsnorm_audit")
+        if not isinstance(rms_d, Mapping):
+            return None
+        worst_rms_err = float(rms_d.get("worst_max_abs_err", float("inf")))
+        if worst_rms_err > self.rmsnorm_parity_tol or not bool(rms_d.get("all_passed_parity", False)):
+            return None
+
+        # Losslessly reconstruct Pass-1 receipt, Pass-2 audit, Pass-4 receipt, and artifact entries
+        n_cold = len(lut2_man.get("cold_expert_ids", [])) or len(recs_map)
+        h_dim = int(lut2_man.get("hidden_dim", 0))
+        i_dim = int(lut2_man.get("intermediate_dim", 0))
+        has_gate = bool(lut2_man.get("has_gate", True))
+        weights_tot = n_cold * (3 if has_gate else 2) * h_dim * i_dim
+        tot_storage = sum(int(r.get("storage_bytes", 0)) for r in recs_map.values() if isinstance(r, Mapping))
+        eff_bpw = 8.0 * float(tot_storage) / float(max(1, weights_tot)) if weights_tot > 0 else 0.0
+        conv_s = float(lut2_man.get("conversion_time_s", 0.0))
+
+        lut2_rel = lut2_path.resolve().relative_to(out_root.resolve()).as_posix()
+        lut2_fsha = str(lut2_ver.get("file_sha256") or _sha256_file(lut2_path))
+        lut2_hsha = str(lut2_ver["header_sha256"])
+        lut2_psha = str(lut2_ver["payload_sha256"])
+        lut2_bytes = int(lut2_ver["file_bytes"])
+
+        p1_rec = Pass1LayerTranscodeReceipt(
+            layer_idx=li,
+            num_cold_experts=n_cold,
+            stage1_count=len(s1_ids),
+            stage2_count=len(s2_ids),
+            fp8_escalated_count=len(fp8_ids),
+            min_oos_cos=min_cos,
+            mean_oos_cos=mean_cos,
+            min_oos_cos_threshold=float(lut2_man.get("min_oos_cos_threshold", self.min_oos_cos)),
+            all_passed_iq_gate=True,
+            decode_time_s=0.0,
+            transcode_time_s=conv_s,
+            total_time_s=conv_s,
+            weights_transcoded=weights_tot,
+            mweights_per_sec=(weights_tot / 1e6) / max(1e-6, conv_s) if (weights_tot > 0 and conv_s > 0.0) else 0.0,
+            effective_bpw=eff_bpw,
+            lut2_cache_path=str(lut2_path),
+            lut2_file_bytes=lut2_bytes,
+            lut2_file_sha256=lut2_fsha,
+            lut2_header_sha256=lut2_hsha,
+            lut2_payload_sha256=lut2_psha,
+        )
+
+        analyses = tuple(
+            RMSNormConsumerAnalysis(
+                norm_name=str(a.get("norm_name", "")),
+                zero_centered=bool(a.get("zero_centered", True)),
+                foldable=bool(a.get("foldable", False)),
+                reason=str(a.get("reason", "")),
+                consumers=tuple(str(c) for c in a.get("consumers", ())),
+                gamma_min_scale=float(a.get("gamma_min_scale", 1.0)),
+                gamma_max_scale=float(a.get("gamma_max_scale", 1.0)),
+                gamma_dynamic_ratio=float(a.get("gamma_dynamic_ratio", 1.0)),
+            )
+            for a in rms_d.get("analyses", ())
+            if isinstance(a, Mapping)
+        )
+        rms_receipts = tuple(
+            RMSNormFoldReceipt(
+                norm_name=str(r.get("norm_name", "")),
+                zero_centered=bool(r.get("zero_centered", True)),
+                folded_projections=tuple(str(p) for p in r.get("folded_projections", ())),
+                max_abs_err=float(r.get("max_abs_err", 0.0)),
+                min_cos=float(r.get("min_cos", 1.0)),
+                parity_tol=float(r.get("parity_tol", self.rmsnorm_parity_tol)),
+                passed_parity=bool(r.get("passed_parity", True)),
+                identity_norm_value=float(r.get("identity_norm_value", 0.0)),
+                eliminated_elementwise_passes=int(r.get("eliminated_elementwise_passes", 0)),
+            )
+            for r in rms_d.get("receipts", ())
+            if isinstance(r, Mapping)
+        )
+        p2_audit = Pass2LayerRMSNormAudit(
+            layer_idx=li,
+            analyses=analyses,
+            receipts=rms_receipts,
+            total_eliminated_passes=int(rms_d.get("total_eliminated_passes", 0)),
+            worst_max_abs_err=worst_rms_err,
+            all_passed_parity=True,
+        )
+
+        slabs_meta = slab_man.get("slabs") if isinstance(slab_man.get("slabs"), Mapping) else {}
+        hero_meta = slabs_meta.get("hero") if isinstance(slabs_meta.get("hero"), Mapping) else {}
+        warm_meta = slabs_meta.get("warm") if isinstance(slabs_meta.get("warm"), Mapping) else {}
+        hero_min_cos = min((float(m.get("oos_cos", 1.0)) for m in hero_meta.values() if isinstance(m, Mapping)), default=1.0)
+        warm_min_cos = min((float(m.get("oos_cos", 1.0)) for m in warm_meta.values() if isinstance(m, Mapping)), default=1.0)
+
+        slab_rel = slab_path.resolve().relative_to(out_root.resolve()).as_posix()
+        slab_fsha = str(slab_ver.get("file_sha256") or _sha256_file(slab_path))
+        slab_hsha = str(slab_ver["header_sha256"])
+        slab_psha = str(slab_ver["payload_sha256"])
+        slab_bytes = int(slab_ver["file_bytes"])
+
+        layer_rec = SpeedPackLayerCompileReceipt(
+            layer_idx=li,
+            pass1_lut2=p1_rec,
+            pass2_rmsnorm=p2_audit,
+            pass4_slab_rel_path=slab_rel,
+            pass4_slab_bytes=slab_bytes,
+            pass4_slab_file_sha256=slab_fsha,
+            pass4_slab_header_sha256=slab_hsha,
+            pass4_slab_payload_sha256=slab_psha,
+            hero_min_cos=hero_min_cos,
+            warm_min_cos=warm_min_cos,
+            layer_compile_time_s=conv_s,
+            resumed=True,
+        )
+        art_entries = [
+            {
+                "kind": "hlx_lut2",
+                "layer_idx": li,
+                "rel_path": lut2_rel,
+                "file_bytes": lut2_bytes,
+                "file_sha256": lut2_fsha,
+                "header_sha256": lut2_hsha,
+                "payload_sha256": lut2_psha,
+                "min_oos_cos": round(min_cos, 6),
+                "mean_oos_cos": round(mean_cos, 6),
+            },
+            {
+                "kind": "hlx_slab",
+                "layer_idx": li,
+                "rel_path": slab_rel,
+                "file_bytes": slab_bytes,
+                "file_sha256": slab_fsha,
+                "header_sha256": slab_hsha,
+                "payload_sha256": slab_psha,
+            },
+        ]
+        return layer_rec, art_entries
+
+    def _compile_single_layer_bundle(
+        self,
+        bundle: IQHQLayerBundle,
+        out_root: Path,
         *,
-        lm_head_weight: Any | None = None,
-        lm_head_bias: Any | None = None,
-        lm_head_num_clusters: int | None = None,
-        lm_head_subspace_rank: int | None = None,
-        ple_source: Any | None = None,
-        ple_hot_token_ids: Sequence[int] | None = None,
-        ple_target_hot_entries: int | None = None,
-        total_model_layers: int = QWEN4_NUM_LAYERS,
+        dev_str: str,
+        eng: BlackwellE8ToLUT2CubinEngine,
         model_fingerprint: str = "",
-        verify_after_compile: bool = True,
-    ) -> SpeedPackCompileResult:
-        """Run all 4 SpeedPack passes across `bundles` + optional `lm_head` & `ple` and emit manifest."""
-        t0 = time.perf_counter()
-        out_root = Path(output_dir)
-        out_root.mkdir(parents=True, exist_ok=True)
-        dev_str = _resolve_device(self.device_pref)
-        eng = self._get_engine()
+    ) -> tuple[SpeedPackLayerCompileReceipt, list[dict[str, Any]]]:
+        """Run Pass 2 + Pass 1 + Pass 4 for ONE layer, write atomic containers, and immediately free RAM."""
+        t_l0 = time.perf_counter()
+        li = int(bundle.layer_idx)
 
+        # ---- PASS 2: Exact Mathematical RMSNorm Absorption Analysis & Pre-Scaling ----
+        # Run Pass 2 BEFORE packing backbone/slabs so folded scales bake straight into TMA slabs!
+        folded_backbone, _id_norms, p2_audit = run_pass2_rmsnorm_folding(
+            layer_idx=li,
+            norm_weights=bundle.norm_weights,
+            projections=bundle.backbone_weights,
+            consumer_groups=bundle.norm_consumer_groups,
+            zero_centered=bundle.zero_centered_rmsnorm,
+            calibration_x=bundle.calibration_x,
+            parity_tol=self.rmsnorm_parity_tol,
+            strict=True,
+            seed=self.seed + li * 31,
+        )
+
+        # ---- PASS 1: Batched GPU `e8_2bit -> .hlx_lut2` Transcoder ----
+        converted_lut2, p1_rec = gpu_transcode_cold_e8_to_lut2_layer(
+            layer_idx=li,
+            num_experts=bundle.num_experts,
+            cold_expert_ids=bundle.cold_expert_ids,
+            w_up_source=bundle.cold_up,
+            w_down_source=bundle.cold_down,
+            w_gate_source=bundle.cold_gate,
+            e8_encoded_up=bundle.cold_e8_up,
+            e8_encoded_down=bundle.cold_e8_down,
+            e8_encoded_gate=bundle.cold_e8_gate,
+            activations=bundle.calibration_x,
+            val_activations=bundle.val_x,
+            output_dir=out_root,
+            profile=self.profile,
+            min_oos_cos=self.min_oos_cos,
+            min_oos_cos_floor=self.min_oos_cos_floor,
+            group_size=self.group_size,
+            scale_dtype=self.scale_dtype,
+            batch_size=self.batch_size,
+            max_iters=self.max_iters,
+            subsample=self.subsample,
+            device=dev_str,
+            model_fingerprint=model_fingerprint,
+            seed=self.seed,
+            cubin_engine=eng,
+        )
+        lut2_rel = Path(p1_rec.lut2_cache_path).resolve().relative_to(out_root.resolve()).as_posix()
+        s1_ids = list(converted_lut2.stage1_only_expert_ids)
+        s2_ids = list(converted_lut2.stage2_expert_ids)
+        fp8_ids = list(converted_lut2.warm_fp8_expert_ids)
+        del converted_lut2
+
+        # ---- PASS 4: Blackwell 128B TMA Bank-Conflict-Free Slabs & Slot Tables ----
+        hero_slabs: dict[str, TMA128PackedSlab] = {}
+        if bundle.hero_expert_ids:
+            hero_slabs["up"] = pack_fp8_tma128_slab(bundle.hero_up, name="hero_up", calibration_x=bundle.val_x, device=dev_str)
+            hero_slabs["down"] = pack_fp8_tma128_slab(bundle.hero_down, name="hero_down", device=dev_str)
+            if bundle.hero_gate is not None:
+                hero_slabs["gate"] = pack_fp8_tma128_slab(bundle.hero_gate, name="hero_gate", calibration_x=bundle.val_x, device=dev_str)
+
+        warm_slabs: dict[str, TMA128PackedSlab] = {}
+        if bundle.warm_expert_ids and bundle.warm_up is not None and bundle.warm_down is not None:
+            pack_warm = (
+                pack_nvfp4_tma128_slab
+                if self.profile.warm_layout == "nvfp4_tma128"
+                else pack_fp8_tma128_slab
+            )
+            warm_slabs["up"] = pack_warm(bundle.warm_up, name="warm_up", calibration_x=bundle.val_x, device=dev_str)
+            warm_slabs["down"] = pack_warm(bundle.warm_down, name="warm_down", device=dev_str)
+            if bundle.warm_gate is not None:
+                warm_slabs["gate"] = pack_warm(bundle.warm_gate, name="warm_gate", calibration_x=bundle.val_x, device=dev_str)
+
+        backbone_slabs: dict[str, TMA128PackedSlab] = {}
+        for bname, bw in sorted(folded_backbone.items()):
+            safe_name = bname.replace(".", "_")
+            backbone_slabs[safe_name] = pack_fp8_tma128_slab(bw, name=f"bb_{safe_name}", device=dev_str)
+        del folded_backbone, _id_norms
+
+        routing = build_layer_tier_and_slot_luts(
+            layer_idx=li,
+            num_experts=bundle.num_experts,
+            hero_expert_ids=bundle.hero_expert_ids,
+            warm_expert_ids=bundle.warm_expert_ids,
+            cold_stage1_ids=s1_ids,
+            cold_stage2_ids=s2_ids,
+            cold_fp8_ids=fp8_ids,
+        )
+        slab_art = LayerSpeedPackSlabArtifact(
+            layer_idx=li,
+            profile_name=self.profile.profile_name,
+            arch=self.profile.arch,
+            routing=routing,
+            hero_slabs=hero_slabs,
+            warm_slabs=warm_slabs,
+            backbone_slabs=backbone_slabs,
+            rmsnorm_audit=p2_audit.to_dict(),
+        )
+        slab_path = out_root / "slabs" / self.profile.profile_name / f"layer_{li:02d}.hlx_slab"
+        saved_slab, slab_fsha, slab_hsha, slab_psha, slab_bytes = save_hlx_slab_artifact(slab_art, slab_path)
+        slab_rel = saved_slab.resolve().relative_to(out_root.resolve()).as_posix()
+
+        hero_min_cos = min((s.oos_cos for s in hero_slabs.values()), default=1.0)
+        warm_min_cos = min((s.oos_cos for s in warm_slabs.values()), default=1.0)
+        del hero_slabs, warm_slabs, backbone_slabs, routing, slab_art
+
+        layer_time = time.perf_counter() - t_l0
+        layer_rec = SpeedPackLayerCompileReceipt(
+            layer_idx=li,
+            pass1_lut2=p1_rec,
+            pass2_rmsnorm=p2_audit,
+            pass4_slab_rel_path=slab_rel,
+            pass4_slab_bytes=slab_bytes,
+            pass4_slab_file_sha256=slab_fsha,
+            pass4_slab_header_sha256=slab_hsha,
+            pass4_slab_payload_sha256=slab_psha,
+            hero_min_cos=hero_min_cos,
+            warm_min_cos=warm_min_cos,
+            layer_compile_time_s=layer_time,
+            resumed=False,
+        )
+        art_entries = [
+            {
+                "kind": "hlx_lut2",
+                "layer_idx": li,
+                "rel_path": lut2_rel,
+                "file_bytes": p1_rec.lut2_file_bytes,
+                "file_sha256": p1_rec.lut2_file_sha256,
+                "header_sha256": p1_rec.lut2_header_sha256,
+                "payload_sha256": p1_rec.lut2_payload_sha256,
+                "min_oos_cos": round(p1_rec.min_oos_cos, 6),
+                "mean_oos_cos": round(p1_rec.mean_oos_cos, 6),
+            },
+            {
+                "kind": "hlx_slab",
+                "layer_idx": li,
+                "rel_path": slab_rel,
+                "file_bytes": slab_bytes,
+                "file_sha256": slab_fsha,
+                "header_sha256": slab_hsha,
+                "payload_sha256": slab_psha,
+            },
+        ]
+        gc.collect()
         if dev_str.startswith("cuda"):
-            eng.warmup(device_ordinal=0, arch=self.profile.arch)
-            _t_warm = _get_torch()
-            _ = _t_warm.zeros(1, device=dev_str)
-            _t_warm.cuda.synchronize()
+            _get_torch().cuda.empty_cache()
+        return layer_rec, art_entries
 
-        layer_receipts: list[SpeedPackLayerCompileReceipt] = []
-        artifacts_index: list[dict[str, Any]] = []
-
-        for bundle in bundles:
-            t_l0 = time.perf_counter()
-            li = int(bundle.layer_idx)
-
-            # ---- PASS 2: Exact Mathematical RMSNorm Absorption Analysis & Pre-Scaling ----
-            # Run Pass 2 BEFORE packing backbone/slabs so folded scales bake straight into TMA slabs!
-            folded_backbone, _id_norms, p2_audit = run_pass2_rmsnorm_folding(
-                layer_idx=li,
-                norm_weights=bundle.norm_weights,
-                projections=bundle.backbone_weights,
-                consumer_groups=bundle.norm_consumer_groups,
-                zero_centered=bundle.zero_centered_rmsnorm,
-                calibration_x=bundle.calibration_x,
-                parity_tol=self.rmsnorm_parity_tol,
-                strict=True,
-                seed=self.seed + li * 31,
-            )
-
-            # ---- PASS 1: Batched GPU `e8_2bit -> .hlx_lut2` Transcoder ----
-            converted_lut2, p1_rec = gpu_transcode_cold_e8_to_lut2_layer(
-                layer_idx=li,
-                num_experts=bundle.num_experts,
-                cold_expert_ids=bundle.cold_expert_ids,
-                w_up_source=bundle.cold_up,
-                w_down_source=bundle.cold_down,
-                w_gate_source=bundle.cold_gate,
-                e8_encoded_up=bundle.cold_e8_up,
-                e8_encoded_down=bundle.cold_e8_down,
-                e8_encoded_gate=bundle.cold_e8_gate,
-                activations=bundle.calibration_x,
-                val_activations=bundle.val_x,
-                output_dir=out_root,
-                profile=self.profile,
-                min_oos_cos=self.min_oos_cos,
-                min_oos_cos_floor=self.min_oos_cos_floor,
-                group_size=self.group_size,
-                scale_dtype=self.scale_dtype,
-                batch_size=self.batch_size,
-                max_iters=self.max_iters,
-                subsample=self.subsample,
-                device=dev_str,
-                model_fingerprint=model_fingerprint,
-                seed=self.seed,
-                cubin_engine=eng,
-            )
-            lut2_rel = Path(p1_rec.lut2_cache_path).resolve().relative_to(out_root.resolve()).as_posix()
-            artifacts_index.append(
-                {
-                    "kind": "hlx_lut2",
-                    "layer_idx": li,
-                    "rel_path": lut2_rel,
-                    "file_bytes": p1_rec.lut2_file_bytes,
-                    "file_sha256": p1_rec.lut2_file_sha256,
-                    "header_sha256": p1_rec.lut2_header_sha256,
-                    "payload_sha256": p1_rec.lut2_payload_sha256,
-                    "min_oos_cos": round(p1_rec.min_oos_cos, 6),
-                    "mean_oos_cos": round(p1_rec.mean_oos_cos, 6),
-                }
-            )
-
-            # ---- PASS 4: Blackwell 128B TMA Bank-Conflict-Free Slabs & Slot Tables ----
-            hero_slabs: dict[str, TMA128PackedSlab] = {}
-            if bundle.hero_expert_ids:
-                hero_slabs["up"] = pack_fp8_tma128_slab(bundle.hero_up, name="hero_up", calibration_x=bundle.val_x, device=dev_str)
-                hero_slabs["down"] = pack_fp8_tma128_slab(bundle.hero_down, name="hero_down", device=dev_str)
-                if bundle.hero_gate is not None:
-                    hero_slabs["gate"] = pack_fp8_tma128_slab(bundle.hero_gate, name="hero_gate", calibration_x=bundle.val_x, device=dev_str)
-
-            warm_slabs: dict[str, TMA128PackedSlab] = {}
-            if bundle.warm_expert_ids and bundle.warm_up is not None and bundle.warm_down is not None:
-                pack_warm = (
-                    pack_nvfp4_tma128_slab
-                    if self.profile.warm_layout == "nvfp4_tma128"
-                    else pack_fp8_tma128_slab
-                )
-                warm_slabs["up"] = pack_warm(bundle.warm_up, name="warm_up", calibration_x=bundle.val_x, device=dev_str)
-                warm_slabs["down"] = pack_warm(bundle.warm_down, name="warm_down", device=dev_str)
-                if bundle.warm_gate is not None:
-                    warm_slabs["gate"] = pack_warm(bundle.warm_gate, name="warm_gate", calibration_x=bundle.val_x, device=dev_str)
-
-            backbone_slabs: dict[str, TMA128PackedSlab] = {}
-            for bname, bw in sorted(folded_backbone.items()):
-                safe_name = bname.replace(".", "_")
-                backbone_slabs[safe_name] = pack_fp8_tma128_slab(bw, name=f"bb_{safe_name}", device=dev_str)
-
-            routing = build_layer_tier_and_slot_luts(
-                layer_idx=li,
-                num_experts=bundle.num_experts,
-                hero_expert_ids=bundle.hero_expert_ids,
-                warm_expert_ids=bundle.warm_expert_ids,
-                cold_stage1_ids=converted_lut2.stage1_only_expert_ids,
-                cold_stage2_ids=converted_lut2.stage2_expert_ids,
-                cold_fp8_ids=converted_lut2.warm_fp8_expert_ids,
-            )
-            slab_art = LayerSpeedPackSlabArtifact(
-                layer_idx=li,
-                profile_name=self.profile.profile_name,
-                arch=self.profile.arch,
-                routing=routing,
-                hero_slabs=hero_slabs,
-                warm_slabs=warm_slabs,
-                backbone_slabs=backbone_slabs,
-                rmsnorm_audit=p2_audit.to_dict(),
-            )
-            slab_path = out_root / "slabs" / self.profile.profile_name / f"layer_{li:02d}.hlx_slab"
-            saved_slab, slab_fsha, slab_hsha, slab_psha, slab_bytes = save_hlx_slab_artifact(slab_art, slab_path)
-            slab_rel = saved_slab.resolve().relative_to(out_root.resolve()).as_posix()
-            artifacts_index.append(
-                {
-                    "kind": "hlx_slab",
-                    "layer_idx": li,
-                    "rel_path": slab_rel,
-                    "file_bytes": slab_bytes,
-                    "file_sha256": slab_fsha,
-                    "header_sha256": slab_hsha,
-                    "payload_sha256": slab_psha,
-                }
-            )
-
-            hero_min_cos = min((s.oos_cos for s in hero_slabs.values()), default=1.0)
-            warm_min_cos = min((s.oos_cos for s in warm_slabs.values()), default=1.0)
-            layer_time = time.perf_counter() - t_l0
-            layer_receipts.append(
-                SpeedPackLayerCompileReceipt(
-                    layer_idx=li,
-                    pass1_lut2=p1_rec,
-                    pass2_rmsnorm=p2_audit,
-                    pass4_slab_rel_path=slab_rel,
-                    pass4_slab_bytes=slab_bytes,
-                    pass4_slab_file_sha256=slab_fsha,
-                    pass4_slab_header_sha256=slab_hsha,
-                    pass4_slab_payload_sha256=slab_psha,
-                    hero_min_cos=hero_min_cos,
-                    warm_min_cos=warm_min_cos,
-                    layer_compile_time_s=layer_time,
-                )
-            )
-            gc.collect()
-            if dev_str.startswith("cuda"):
-                _get_torch().cuda.empty_cache()
-
-        # ---- PASS 3: Pre-Baked `.hlx_lmhead` & Hot-65K `.hlx_ple` ----
-        lmhead_rec: dict[str, Any] | None = None
-        if lm_head_weight is not None:
-            _lm_art, _lm_path, lmhead_rec = prebake_compressed_lmhead(
-                lm_head_weight,
-                out_root,
-                profile=self.profile,
-                bias=lm_head_bias,
-                num_clusters=lm_head_num_clusters,
-                subspace_rank=lm_head_subspace_rank,
-                model_fingerprint=model_fingerprint,
-                seed=self.seed,
-            )
-            artifacts_index.append(
-                {
-                    "kind": "hlx_lmhead",
-                    "layer_idx": -1,
-                    "rel_path": lmhead_rec["rel_path"],
-                    "file_bytes": lmhead_rec["file_bytes"],
-                    "file_sha256": lmhead_rec["file_sha256"],
-                    "header_sha256": lmhead_rec["header_sha256"],
-                    "payload_sha256": lmhead_rec["payload_sha256"],
-                    "oos_cos": lmhead_rec["oos_cos"],
-                }
-            )
-
-        ple_rec: dict[str, Any] | None = None
-        if ple_source is not None:
-            _ple_art, _ple_path, ple_rec = emit_hot65k_ple_artifact(
-                ple_source,
-                out_root,
-                profile=self.profile,
-                hot_token_ids=ple_hot_token_ids,
-                target_hot_entries=ple_target_hot_entries,
-                model_fingerprint=model_fingerprint,
-            )
-            artifacts_index.append(
-                {
-                    "kind": "hlx_ple",
-                    "layer_idx": -1,
-                    "rel_path": ple_rec["rel_path"],
-                    "file_bytes": ple_rec["file_bytes"],
-                    "file_sha256": ple_rec["file_sha256"],
-                    "header_sha256": ple_rec["header_sha256"],
-                    "payload_sha256": ple_rec["payload_sha256"],
-                    "oos_cos": ple_rec["oos_cos"],
-                }
-            )
-
-        total_compile_s = time.perf_counter() - t0
-        n_comp = max(1, len(layer_receipts))
-        mean_layer_s = sum(r.layer_compile_time_s for r in layer_receipts) / float(n_comp) if layer_receipts else 0.0
+    def _finalize_speedpack(
+        self,
+        *,
+        out_root: Path,
+        dev_str: str,
+        eng: BlackwellE8ToLUT2CubinEngine,
+        layer_receipts: list[SpeedPackLayerCompileReceipt],
+        artifacts_index: list[dict[str, Any]],
+        lmhead_rec: dict[str, Any] | None,
+        ple_rec: dict[str, Any] | None,
+        total_model_layers: int,
+        model_fingerprint: str,
+        total_compile_s: float,
+        verify_after_compile: bool,
+    ) -> SpeedPackCompileResult:
+        """Emit dual-SHA-256 `speedpack_manifest.json` + optional fail-closed verification."""
+        newly_compiled = [r for r in layer_receipts if not r.resumed]
+        timing_basis = newly_compiled if newly_compiled else layer_receipts
+        n_basis = max(1, len(timing_basis))
+        mean_layer_s = sum(r.layer_compile_time_s for r in timing_basis) / float(n_basis) if timing_basis else 0.0
         proj_40l_s = mean_layer_s * float(total_model_layers)
-        tot_cold_w = sum(r.pass1_lut2.weights_transcoded for r in layer_receipts)
-        tot_p1_s = sum(r.pass1_lut2.total_time_s for r in layer_receipts)
-        mweights_s = (tot_cold_w / 1e6) / max(1e-6, tot_p1_s) if tot_cold_w > 0 else 0.0
+        tot_cold_w = sum(r.pass1_lut2.weights_transcoded for r in timing_basis)
+        tot_p1_s = sum(r.pass1_lut2.total_time_s for r in timing_basis)
+        mweights_s = (tot_cold_w / 1e6) / max(1e-6, tot_p1_s) if (tot_cold_w > 0 and tot_p1_s > 0.0) else 0.0
 
         # Compute aggregate tier ratios for accurate 40L Qwen4 VRAM & speed projection
         tot_cold_e = max(1, sum(r.pass1_lut2.num_cold_experts for r in layer_receipts))
@@ -5314,6 +5614,7 @@ class BlackwellIQHQSpeedPackCompiler:
         )
         worst_rms_err = max((r.pass2_rmsnorm.worst_max_abs_err for r in layer_receipts), default=0.0)
         tot_elim_norm = sum(r.pass2_rmsnorm.total_eliminated_passes for r in layer_receipts)
+        resumed_cnt = sum(1 for r in layer_receipts if r.resumed)
 
         artifacts_merkle = _sha256_canonical(
             [
@@ -5335,6 +5636,9 @@ class BlackwellIQHQSpeedPackCompiler:
             },
             "summary": {
                 "layers_compiled": len(layer_receipts),
+                "layers_newly_compiled": len(newly_compiled),
+                "layers_resumed": int(resumed_cnt),
+                "lmhead_reused_prebaked": bool(lmhead_rec.get("reused_prebaked", False)) if isinstance(lmhead_rec, Mapping) else False,
                 "total_model_layers": int(total_model_layers),
                 "min_oos_cos": round(float(min_cos_all), 6),
                 "mean_oos_cos": round(float(mean_cos_all), 6),
@@ -5403,19 +5707,186 @@ class BlackwellIQHQSpeedPackCompiler:
         self._last_compile_result = res
         return res
 
+    def _warmup_cuda_once(self, dev_str: str, eng: BlackwellE8ToLUT2CubinEngine) -> None:
+        if dev_str.startswith("cuda"):
+            eng.warmup(device_ordinal=0, arch=self.profile.arch)
+            _t_warm = _get_torch()
+            _ = _t_warm.zeros(1, device=dev_str)
+            _t_warm.cuda.synchronize()
+
+    def compile_layer_bundles(
+        self,
+        bundles: Iterable[IQHQLayerBundle],
+        output_dir: str | Path,
+        *,
+        lm_head_weight: Any | None = None,
+        lm_head_bias: Any | None = None,
+        lm_head_num_clusters: int | None = None,
+        lm_head_subspace_rank: int | None = None,
+        prebaked_lmhead_search_dirs: Sequence[str | Path] = (),
+        reuse_prebaked_lmhead: bool = False,
+        link_lmhead: bool = False,
+        ple_source: Any | None = None,
+        ple_hot_token_ids: Sequence[int] | None = None,
+        ple_target_hot_entries: int | None = None,
+        total_model_layers: int = QWEN4_NUM_LAYERS,
+        model_fingerprint: str = "",
+        resume: bool = False,
+        progress: bool = False,
+        verify_after_compile: bool = True,
+    ) -> SpeedPackCompileResult:
+        """Run all 4 SpeedPack passes streaming over `bundles` + optional `lm_head` & `ple` and emit manifest."""
+        t0 = time.perf_counter()
+        out_root = Path(output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        dev_str = _resolve_device(self.device_pref)
+        eng = self._get_engine()
+        gpu_warmed = False
+
+        layer_receipts: list[SpeedPackLayerCompileReceipt] = []
+        artifacts_index: list[dict[str, Any]] = []
+
+        for bundle in bundles:
+            li = int(bundle.layer_idx)
+            if resume:
+                resumed = self._try_resume_verified_layer(out_root, li)
+                if resumed is not None:
+                    l_rec, l_arts = resumed
+                    layer_receipts.append(l_rec)
+                    artifacts_index.extend(l_arts)
+                    if progress:
+                        print(
+                            f"[SpeedPack {self.profile.profile_name}] layer {li:02d} RESUMED verified "
+                            f"(min_cos={l_rec.pass1_lut2.min_oos_cos:.5f}, "
+                            f"rms_err={l_rec.pass2_rmsnorm.worst_max_abs_err:.2e})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
+
+            if not gpu_warmed:
+                self._warmup_cuda_once(dev_str, eng)
+                gpu_warmed = True
+
+            l_rec, l_arts = self._compile_single_layer_bundle(
+                bundle,
+                out_root,
+                dev_str=dev_str,
+                eng=eng,
+                model_fingerprint=model_fingerprint,
+            )
+            layer_receipts.append(l_rec)
+            artifacts_index.extend(l_arts)
+            if progress:
+                print(
+                    f"[SpeedPack {self.profile.profile_name}] layer {li:02d} COMPILED in {l_rec.layer_compile_time_s:.2f}s "
+                    f"(min_cos={l_rec.pass1_lut2.min_oos_cos:.5f}, rms_err={l_rec.pass2_rmsnorm.worst_max_abs_err:.2e})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        # ---- PASS 3: Pre-Baked `.hlx_lmhead` (zero-recompute reuse or fresh build) & Hot-65K `.hlx_ple` ----
+        lmhead_rec: dict[str, Any] | None = None
+        if reuse_prebaked_lmhead:
+            reused = reuse_prebaked_compressed_lmhead(
+                out_root,
+                profile=self.profile,
+                search_dirs=prebaked_lmhead_search_dirs,
+                link_if_same_fs=link_lmhead,
+            )
+            if reused is not None:
+                _lm_path, lmhead_rec = reused
+        if lmhead_rec is None and lm_head_weight is not None:
+            _lm_art, _lm_path, lmhead_rec = prebake_compressed_lmhead(
+                lm_head_weight,
+                out_root,
+                profile=self.profile,
+                bias=lm_head_bias,
+                num_clusters=lm_head_num_clusters,
+                subspace_rank=lm_head_subspace_rank,
+                model_fingerprint=model_fingerprint,
+                seed=self.seed,
+            )
+            del _lm_art
+        if lmhead_rec is not None:
+            artifacts_index.append(
+                {
+                    "kind": "hlx_lmhead",
+                    "layer_idx": -1,
+                    "rel_path": lmhead_rec["rel_path"],
+                    "file_bytes": lmhead_rec["file_bytes"],
+                    "file_sha256": lmhead_rec["file_sha256"],
+                    "header_sha256": lmhead_rec["header_sha256"],
+                    "payload_sha256": lmhead_rec["payload_sha256"],
+                    "oos_cos": lmhead_rec["oos_cos"],
+                }
+            )
+
+        ple_rec: dict[str, Any] | None = None
+        if ple_source is not None:
+            _ple_art, _ple_path, ple_rec = emit_hot65k_ple_artifact(
+                ple_source,
+                out_root,
+                profile=self.profile,
+                hot_token_ids=ple_hot_token_ids,
+                target_hot_entries=ple_target_hot_entries,
+                model_fingerprint=model_fingerprint,
+            )
+            del _ple_art
+            artifacts_index.append(
+                {
+                    "kind": "hlx_ple",
+                    "layer_idx": -1,
+                    "rel_path": ple_rec["rel_path"],
+                    "file_bytes": ple_rec["file_bytes"],
+                    "file_sha256": ple_rec["file_sha256"],
+                    "header_sha256": ple_rec["header_sha256"],
+                    "payload_sha256": ple_rec["payload_sha256"],
+                    "oos_cos": ple_rec["oos_cos"],
+                }
+            )
+
+        total_compile_s = time.perf_counter() - t0
+        return self._finalize_speedpack(
+            out_root=out_root,
+            dev_str=dev_str,
+            eng=eng,
+            layer_receipts=layer_receipts,
+            artifacts_index=artifacts_index,
+            lmhead_rec=lmhead_rec,
+            ple_rec=ple_rec,
+            total_model_layers=total_model_layers,
+            model_fingerprint=model_fingerprint,
+            total_compile_s=total_compile_s,
+            verify_after_compile=verify_after_compile,
+        )
+
     def compile_checkpoint(
         self,
         checkpoint_dir: str | Path,
         output_dir: str | Path | None = None,
         *,
         layers: Sequence[int] | None = None,
+        resume: bool = True,
+        reuse_prebaked_lmhead: bool = True,
+        link_lmhead: bool = False,
+        progress: bool = True,
         verify_after_compile: bool = True,
     ) -> SpeedPackCompileResult:
-        """Compile an on-disk `Qwen4-35B-A3B-E8-IQHQ` checkpoint directory into a verified SpeedPack."""
+        """O(1)-RAM streaming compiler from on-disk `Qwen4-35B-A3B-E8-IQHQ` checkpoint to verified SpeedPack.
+
+        Streams ONE layer shard at a time (extract -> compile -> write -> free, `< 2.0 GiB` peak RAM),
+        automatically skips already-verified existing `(layer_XX.hlx_lut2 + layer_XX.hlx_slab)` pairs when
+        `resume=True`, and reuses dual-SHA-256 verified pre-baked `lm_head_{profile}.hlx_lmhead` directly
+        without re-clustering or loading `lm_head.weight`!
+        """
+        t0 = time.perf_counter()
         ckpt = Path(checkpoint_dir)
         if not ckpt.is_dir():
             raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt}")
         out_root = Path(output_dir) if output_dir is not None else (ckpt / "speedpack")
+        out_root.mkdir(parents=True, exist_ok=True)
+
         discovered = _discover_checkpoint_layer_shards(ckpt)
         if not discovered:
             raise SpeedPackError(f"No compressed IQHQ layer shards found in {ckpt}")
@@ -5425,32 +5896,156 @@ class BlackwellIQHQSpeedPackCompiler:
         if not discovered:
             raise SpeedPackError("Requested layer filter matched 0 shards")
 
-        bundles = [_extract_iqhq_bundle_from_shard(sp) for _li, sp in discovered]
-
-        # Discover optional `lm_head.weight` inside checkpoint
-        lm_w = lm_b = None
-        idx_file = ckpt / "model.safetensors.index.json"
-        if idx_file.is_file():
+        # Pure-stdlib metadata fingerprint (ZERO shard loading!)
+        cfg_num_experts = QWEN4_NUM_EXPERTS
+        cfg_file = ckpt / "config.json"
+        if cfg_file.is_file():
             try:
-                lm_mod = _get_lmhead_mod()
-                lm_w, lm_b, _ = lm_mod._load_weight_from_input_path(ckpt)
+                cfg_json = json.loads(cfg_file.read_text(encoding="utf-8"))
+                cfg_num_experts = int(
+                    cfg_json.get("num_experts")
+                    or cfg_json.get("text_config", {}).get("num_experts")
+                    or QWEN4_NUM_EXPERTS
+                )
             except Exception:
-                lm_w = lm_b = None
-
+                pass
         model_fp = _sha256_canonical(
             {
                 "checkpoint_name": ckpt.name,
-                "layer_ids": [b.layer_idx for b in bundles],
-                "num_experts": bundles[0].num_experts,
+                "layer_ids": [li for li, _ in discovered],
+                "num_experts": cfg_num_experts,
             }
         )
-        return self.compile_layer_bundles(
-            bundles,
-            out_root,
-            lm_head_weight=lm_w,
-            lm_head_bias=lm_b,
+
+        dev_str = _resolve_device(self.device_pref)
+        eng = self._get_engine()
+        gpu_warmed = False
+
+        layer_receipts: list[SpeedPackLayerCompileReceipt] = []
+        artifacts_index: list[dict[str, Any]] = []
+        total_shards = len(discovered)
+
+        # ---- O(1) RAM Streaming Loop: extract -> compile -> write -> free ONE layer at a time! ----
+        for pos_idx, (li, shard_path) in enumerate(discovered, start=1):
+            if resume:
+                resumed = self._try_resume_verified_layer(out_root, li)
+                if resumed is not None:
+                    l_rec, l_arts = resumed
+                    layer_receipts.append(l_rec)
+                    artifacts_index.extend(l_arts)
+                    if progress:
+                        print(
+                            f"[SpeedPack {self.profile.profile_name}] layer {li:02d} ({pos_idx}/{total_shards}) "
+                            f"RESUMED verified (min_cos={l_rec.pass1_lut2.min_oos_cos:.5f}, "
+                            f"rms_err={l_rec.pass2_rmsnorm.worst_max_abs_err:.2e})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
+
+            if not gpu_warmed:
+                self._warmup_cuda_once(dev_str, eng)
+                gpu_warmed = True
+
+            bundle = _extract_iqhq_bundle_from_shard(shard_path)
+            l_rec, l_arts = self._compile_single_layer_bundle(
+                bundle,
+                out_root,
+                dev_str=dev_str,
+                eng=eng,
+                model_fingerprint=model_fp,
+            )
+            del bundle
+            gc.collect()
+            if dev_str.startswith("cuda"):
+                _get_torch().cuda.empty_cache()
+
+            layer_receipts.append(l_rec)
+            artifacts_index.extend(l_arts)
+            if progress:
+                p1 = l_rec.pass1_lut2
+                print(
+                    f"[SpeedPack {self.profile.profile_name}] layer {li:02d} ({pos_idx}/{total_shards}) "
+                    f"COMPILED in {l_rec.layer_compile_time_s:.2f}s "
+                    f"(min_cos={p1.min_oos_cos:.5f}, rms_err={l_rec.pass2_rmsnorm.worst_max_abs_err:.2e}, "
+                    f"s1/s2/fp8={p1.stage1_count}/{p1.stage2_count}/{p1.fp8_escalated_count})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        # ---- PASS 3A: Zero-Recompute Pre-Baked `.hlx_lmhead` Reuse (fallback to fresh build only if absent/corrupt) ----
+        lmhead_rec: dict[str, Any] | None = None
+        if reuse_prebaked_lmhead:
+            reused = reuse_prebaked_compressed_lmhead(
+                out_root,
+                profile=self.profile,
+                search_dirs=[ckpt],
+                link_if_same_fs=link_lmhead,
+            )
+            if reused is not None:
+                _lm_path, lmhead_rec = reused
+                if progress:
+                    print(
+                        f"[SpeedPack {self.profile.profile_name}] lm_head REUSED pre-baked verified "
+                        f"({lmhead_rec['reuse_method']}: {lmhead_rec['source_artifact_path']}, "
+                        f"oos_cos={lmhead_rec['oos_cos']:.6f}, zero re-clustering!)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        if lmhead_rec is None:
+            idx_file = ckpt / "model.safetensors.index.json"
+            if idx_file.is_file():
+                lm_w = lm_b = None
+                try:
+                    lm_mod = _get_lmhead_mod()
+                    lm_w, lm_b, _ = lm_mod._load_weight_from_input_path(ckpt)
+                except Exception:
+                    lm_w = lm_b = None
+                if lm_w is not None:
+                    if progress:
+                        print(
+                            f"[SpeedPack {self.profile.profile_name}] lm_head pre-baking fresh from checkpoint...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    _lm_art, _lm_path, lmhead_rec = prebake_compressed_lmhead(
+                        lm_w,
+                        out_root,
+                        profile=self.profile,
+                        bias=lm_b,
+                        model_fingerprint=model_fp,
+                        seed=self.seed,
+                    )
+                    del lm_w, lm_b, _lm_art
+                    gc.collect()
+
+        if lmhead_rec is not None:
+            artifacts_index.append(
+                {
+                    "kind": "hlx_lmhead",
+                    "layer_idx": -1,
+                    "rel_path": lmhead_rec["rel_path"],
+                    "file_bytes": lmhead_rec["file_bytes"],
+                    "file_sha256": lmhead_rec["file_sha256"],
+                    "header_sha256": lmhead_rec["header_sha256"],
+                    "payload_sha256": lmhead_rec["payload_sha256"],
+                    "oos_cos": lmhead_rec["oos_cos"],
+                }
+            )
+
+        total_compile_s = time.perf_counter() - t0
+        return self._finalize_speedpack(
+            out_root=out_root,
+            dev_str=dev_str,
+            eng=eng,
+            layer_receipts=layer_receipts,
+            artifacts_index=artifacts_index,
+            lmhead_rec=lmhead_rec,
+            ple_rec=None,
             total_model_layers=max(QWEN4_NUM_LAYERS, len(discovered)),
             model_fingerprint=model_fp,
+            total_compile_s=total_compile_s,
             verify_after_compile=verify_after_compile,
         )
 
@@ -5618,10 +6213,14 @@ def compile_iqhq_checkpoint_to_speedpack(
     scale_dtype: str = "fp16",
     batch_size: int = 16,
     layers: Sequence[int] | None = None,
+    resume: bool = True,
+    reuse_prebaked_lmhead: bool = True,
+    link_lmhead: bool = False,
+    progress: bool = True,
     verify_after_compile: bool = True,
     seed: int = 42,
 ) -> SpeedPackCompileResult:
-    """Top-level helper compiling an IQHQ checkpoint directory into a verified Blackwell SpeedPack."""
+    """Top-level O(1)-RAM streaming helper compiling an IQHQ checkpoint directory into a verified Blackwell SpeedPack."""
     compiler = BlackwellIQHQSpeedPackCompiler(
         profile=profile,
         device=device,
@@ -5637,6 +6236,10 @@ def compile_iqhq_checkpoint_to_speedpack(
         checkpoint_dir,
         output_dir=output_dir,
         layers=layers,
+        resume=resume,
+        reuse_prebaked_lmhead=reuse_prebaked_lmhead,
+        link_lmhead=link_lmhead,
+        progress=progress,
         verify_after_compile=verify_after_compile,
     )
 
@@ -6037,6 +6640,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-oos-cos-floor", type=float, default=MIN_OOS_COS_FLOOR, help="Fail-closed cosine floor.")
     parser.add_argument("--batch-size", type=int, default=16, help="Cold expert GPU transcode batch size.")
     parser.add_argument("--layers", type=str, default=None, help="Optional comma-separated layer indices.")
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip already-verified existing layer_XX.hlx_lut2 + layer_XX.hlx_slab artifacts (default: enabled).",
+    )
+    parser.add_argument(
+        "--reuse-prebaked-lmhead",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse dual-SHA-256 verified lm_head_<profile>.hlx_lmhead in checkpoint/output dir without re-clustering.",
+    )
+    parser.add_argument(
+        "--link-lmhead",
+        action="store_true",
+        help="Hardlink reused pre-baked .hlx_lmhead when on same filesystem (default: atomic copy).",
+    )
+    parser.add_argument("--quiet", action="store_true", help="Suppress per-layer progress messages on stderr.")
     parser.add_argument("--verify-only", dest="verify_dir", type=str, default=None, help="Verify a SpeedPack directory (zero torch/numpy).")
     parser.add_argument("--estimate-only", action="store_true", help="Print analytical 40L Qwen4 SpeedPack VRAM/speed estimate.")
     return parser
@@ -6077,6 +6698,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_oos_cos_floor=args.min_oos_cos_floor,
             batch_size=args.batch_size,
             layers=layer_list,
+            resume=bool(args.resume),
+            reuse_prebaked_lmhead=bool(args.reuse_prebaked_lmhead),
+            link_lmhead=bool(args.link_lmhead),
+            progress=not bool(args.quiet),
             verify_after_compile=True,
         )
         print(json.dumps(res.to_dict(), indent=2, sort_keys=True))

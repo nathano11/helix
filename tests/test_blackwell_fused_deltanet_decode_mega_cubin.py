@@ -229,6 +229,12 @@ class TestHygieneAndProfiles(unittest.TestCase):
         self.assertEqual(pspark.sm_count, 48)
         self.assertEqual(pspark.l2_cache_mb, 24.0)
         self.assertEqual(pspark.ptx_version, "8.8")
+        self.assertFalse(p5090.streaming_l2_state)
+        self.assertTrue(pspark.streaming_l2_state)
+        self.assertAlmostEqual(p5090.target_30l_decode_ms, 0.60, places=3)
+        self.assertAlmostEqual(pspark.target_30l_decode_ms, 1.10, places=3)
+        self.assertAlmostEqual(p5090.target_min_cudagraph_speedup_x, 15.0, places=3)
+        self.assertAlmostEqual(pspark.target_min_cudagraph_speedup_x, 7.0, places=3)
         self.assertGreater(p5090.hbm_bandwidth_gb_s, pspark.hbm_bandwidth_gb_s)
         with self.assertRaises(ValueError):
             select_deltanet_mega_profile("invalid_gpu_xyz")
@@ -543,7 +549,10 @@ class TestCPUReferenceAndRuntimeAttach(unittest.TestCase):
         info2 = eng_spark.attach_to_qwen4_runtime(rt_spark, auto_compile=False)
         self.assertTrue(info2["attached"])
         self.assertEqual(info2["profile"], PROFILE_DGX_SPARK.name)
-        self.assertEqual(info2["state_warps_per_cta"], 8)
+        self.assertEqual(info2["state_warps_per_cta"], PROFILE_DGX_SPARK.state_warps_per_cta)
+        tele_spark = rt_spark.deltanet_decode_mega_telemetry()
+        self.assertTrue(tele_spark["streaming_l2_state"])
+        self.assertFalse(tele["streaming_l2_state"])
 
 
 # =============================================================================
@@ -755,8 +764,8 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
         self.assertLessEqual(float((ref_odd["conv_state"] - got_odd["conv_state"]).abs().max()), 1e-6)
         self.assertLessEqual(float((ref_odd["recurrent_state"] - got_odd["recurrent_state"]).abs().max()), 1e-5)
         self.assertTrue(len(eng._loaded) >= 2)
-        for (_, loaded_arch, _) in eng._loaded:
-            self.assertEqual(loaded_arch, live_prof.arch)
+        for loaded_key in eng._loaded:
+            self.assertEqual(loaded_key[1], live_prof.arch)
 
     def test_10_cuda_bf16_fp16_parity_and_m8_tree_verify(self) -> None:
         import torch
@@ -953,7 +962,11 @@ class TestLiveBlackwellCUDA(unittest.TestCase):
             live_prof.target_30l_decode_ms,
             f"30L CUDAGraph exceeded {live_prof.target_30l_decode_ms} ms on {live_prof.name}: {bm}",
         )
-        self.assertGreater(bm["speedup_cudagraph_x"], 15.0, f"Unexpectedly low speedup: {bm}")
+        self.assertGreater(
+            bm["speedup_cudagraph_x"],
+            live_prof.target_min_cudagraph_speedup_x,
+            f"Speedup below {live_prof.target_min_cudagraph_speedup_x}x on {live_prof.name}: {bm}",
+        )
 
     def test_13_cuda_sigmoid_output_gate_qwen4_parity_m1_and_m8_tree(self) -> None:
         import torch

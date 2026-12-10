@@ -534,6 +534,145 @@ class TestExactFP64ReferenceAndCPUFallback(unittest.TestCase):
         finally:
             eng.close()
 
+    def test_08b_zero_copy_source_release_and_max_extra_vram_guard(self) -> None:
+        import torch
+        import torch.nn as nn
+
+        torch.manual_seed(4408)
+        k = 256
+        x = torch.randn((4, k), dtype=torch.float32) * 1.5
+
+        class _FP8AliasLinear(nn.Module):
+            """Supports either `(weight_fp8, weight_scale)` or `(w_fp8, row_scales)`."""
+
+            def __init__(self, out_f: int, *, use_short_names: bool = False, with_bias: bool = False) -> None:
+                super().__init__()
+                self._short = use_short_names
+                w = torch.randn((out_f, k), dtype=torch.float32) * 0.03
+                sc = (w.abs().amax(dim=1) / float(FP8_E4M3_MAX)).clamp_min(float(FP8_SCALE_FLOOR)).contiguous()
+                wf = (w / sc.unsqueeze(1)).clamp(-float(FP8_E4M3_MAX), float(FP8_E4M3_MAX)).to(torch.float8_e4m3fn).contiguous()
+                self.register_buffer("w_fp8" if use_short_names else "weight_fp8", wf)
+                self.register_buffer("row_scales" if use_short_names else "weight_scale", sc)
+                if with_bias:
+                    self.register_buffer("bias", torch.randn((out_f,), dtype=torch.float32) * 0.04)
+                else:
+                    self.register_buffer("bias", None)
+
+            def forward(self, inp: Any) -> Any:
+                wf = self.w_fp8 if self._short else self.weight_fp8
+                sc = self.row_scales if self._short else self.weight_scale
+                y = inp.to(torch.float32) @ (wf.to(torch.float32) * sc.unsqueeze(1)).T
+                return y + self.bias if self.bias is not None else y
+
+        # 1. Verify BOTH `(weight_fp8, weight_scale)` and `(w_fp8, row_scales)` zero-copy aliasing!
+        for short_names in (False, True):
+            m0 = _FP8AliasLinear(192, use_short_names=short_names, with_bias=True)
+            m1 = _FP8AliasLinear(64, use_short_names=short_names, with_bias=True)
+            m2 = _FP8AliasLinear(32, use_short_names=short_names, with_bias=True)
+
+            # Capture bit-exact pre-pack fallback outputs
+            ref0 = m0(x).clone()
+            ref1 = m1(x).clone()
+            ref2 = m2(x).clone()
+
+            # Without release_source_weights, strict 0 MiB budget raises MemoryError BEFORE alloc
+            with self.assertRaises(MemoryError):
+                PackedFP8MultiProjBank.from_linears(
+                    [("q", m0), ("k", m1), ("v", m2)],
+                    release_source_weights=False,
+                    max_extra_vram_mib=0.0,
+                )
+
+            # With release_source_weights=True, net extra bytes == 0 -> passes 0.0 MiB budget!
+            bank = PackedFP8MultiProjBank.from_linears(
+                [("q", m0), ("k", m1), ("v", m2)],
+                layer_idx=7,
+                layer_kind="full_attn",
+                release_source_weights=True,
+                max_extra_vram_mib=0.0,
+            )
+            self.assertTrue(bank.source_weights_released)
+            self.assertEqual(bank.net_extra_bytes, 0)
+            self.assertGreater(bank.released_source_bytes, 0)
+            self.assertIs(bank.w_fp8, bank.weight_fp8)
+            self.assertIs(bank.row_scales, bank.weight_scale)
+
+            # Verify exact zero-copy data_ptr() & storage aliasing for every segment!
+            off = 0
+            for mod, seg_n, ref_y in ((m0, 192, ref0), (m1, 64, ref1), (m2, 32, ref2)):
+                w_buf = mod.w_fp8 if short_names else mod.weight_fp8
+                s_buf = mod.row_scales if short_names else mod.weight_scale
+                self.assertTrue(w_buf.is_contiguous())
+                self.assertTrue(s_buf.is_contiguous())
+                self.assertTrue(mod.bias.is_contiguous())
+                self.assertEqual(w_buf.data_ptr(), bank.w_fp8[off : off + seg_n].data_ptr())
+                self.assertEqual(
+                    w_buf.untyped_storage().data_ptr(), bank.w_fp8.untyped_storage().data_ptr()
+                )
+                self.assertEqual(s_buf.data_ptr(), bank.row_scales[off : off + seg_n].data_ptr())
+                self.assertEqual(mod.bias.data_ptr(), bank.bias[off : off + seg_n].data_ptr())
+                # Individual fallback linear(x) is 0.0 bit-exact!
+                self.assertEqual(float((mod(x) - ref_y).abs().max().item()), 0.0)
+                off += seg_n
+
+        # 2. Verify attach_to_qwen4_runtime(..., release_source_weights=True, max_extra_vram_mib=...)
+        layer_dn = types.SimpleNamespace(
+            linear_attn=types.SimpleNamespace(
+                in_proj_qkvz=_FP8AliasLinear(256, with_bias=False),
+                in_proj_ba=_FP8AliasLinear(32, with_bias=False),
+            )
+        )
+        layer_fa = types.SimpleNamespace(
+            self_attn=types.SimpleNamespace(
+                q_proj=_FP8AliasLinear(256, with_bias=False),
+                k_proj=_FP8AliasLinear(64, with_bias=False),
+                v_proj=_FP8AliasLinear(64, with_bias=False),
+            )
+        )
+        rt = types.SimpleNamespace(layers=[layer_dn, layer_fa])
+        eng = BlackwellFusedFP8MultiProjEngine(profile=PROFILE_RTX5090)
+        try:
+            # Tiny budget without source release skips all layers cleanly without crashing
+            info_skip = attach_to_qwen4_runtime(
+                rt,
+                engine=eng,
+                release_source_weights=False,
+                max_extra_vram_mib=0.001,
+            )
+            self.assertEqual(info_skip["total_layers_packed"], 0)
+            self.assertEqual(info_skip["skipped_vram_budget_layers"], 2)
+
+            # With release_source_weights=True + 0.0 MiB budget, packs ALL layers with 0.0 MiB net extra!
+            ref_qkvz = layer_dn.linear_attn.in_proj_qkvz(x).clone()
+            ref_ba = layer_dn.linear_attn.in_proj_ba(x).clone()
+            info_zero = attach_to_qwen4_runtime(
+                rt,
+                engine=eng,
+                release_source_weights=True,
+                max_extra_vram_mib=0.0,
+            )
+            self.assertEqual(info_zero["total_layers_packed"], 2)
+            self.assertEqual(info_zero["skipped_vram_budget_layers"], 0)
+            self.assertEqual(info_zero["net_extra_vram_mb"], 0.0)
+            self.assertTrue(info_zero["release_source_weights"])
+            self.assertGreater(info_zero["released_source_mb"], 0.0)
+            bank0 = rt._wave44b_layer_banks[0]
+            self.assertEqual(
+                layer_dn.linear_attn.in_proj_qkvz.weight_fp8.data_ptr(),
+                bank0.w_fp8[0:256].data_ptr(),
+            )
+            self.assertEqual(
+                layer_dn.linear_attn.in_proj_ba.weight_fp8.data_ptr(),
+                bank0.w_fp8[256:288].data_ptr(),
+            )
+            self.assertEqual(float((layer_dn.linear_attn.in_proj_qkvz(x) - ref_qkvz).abs().max().item()), 0.0)
+            self.assertEqual(float((layer_dn.linear_attn.in_proj_ba(x) - ref_ba).abs().max().item()), 0.0)
+            telem = rt.fused_fp8_multi_proj_telemetry()
+            self.assertTrue(telem["release_source_weights"])
+            self.assertEqual(telem["net_extra_vram_bytes"], 0)
+        finally:
+            eng.close()
+
 
 @unittest.skipUnless(_has_live_blackwell_cuda(), "Live Blackwell CUDA GPU required")
 class TestLiveBlackwellCUDAParityAndBenchmark(unittest.TestCase):
@@ -812,6 +951,139 @@ class TestLiveBlackwellCUDAParityAndBenchmark(unittest.TestCase):
         self.assertGreater(telem["fused_rmsnorm_calls"], 0)
         self.assertGreater(telem["launches_saved"], 0)
         self.assertTrue(telem["all_compiled_zero_spill"])
+
+    def test_13b_live_cuda_zero_copy_source_release_net_zero_vram(self) -> None:
+        import torch
+        import torch.nn as nn
+
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+        k = QWEN4_HIDDEN_SIZE
+        gen = torch.Generator(device="cuda")
+        gen.manual_seed(4413)
+
+        class _CudaFP8Linear(nn.Module):
+            def __init__(self, out_f: int) -> None:
+                super().__init__()
+                raw_u8 = torch.randint(0, 126, (out_f, k), generator=gen, device="cuda", dtype=torch.uint8)
+                sign_u8 = torch.randint(0, 2, (out_f, k), generator=gen, device="cuda", dtype=torch.uint8) << 7
+                raw_u8.bitwise_or_(sign_u8)
+                del sign_u8
+                sc = (torch.rand((out_f,), generator=gen, device="cuda", dtype=torch.float32) * 0.002 + 0.0005).contiguous()
+                self.register_buffer("weight_fp8", raw_u8.view(torch.float8_e4m3fn).contiguous())
+                self.register_buffer("weight_scale", sc)
+                self.register_buffer("bias", None)
+
+            def forward(self, inp: Any) -> Any:
+                w_dq = self.weight_fp8.to(torch.float32) * self.weight_scale.unsqueeze(1)
+                return (inp.to(torch.float32) @ w_dq.T).to(inp.dtype)
+
+        # Build 4 DeltaNet (8192+64) + 2 FullAttn (8192+512+512) layers = ~100.7 MiB FP8 weights (< 512 MiB!)
+        layers_list: list[Any] = []
+        for _ in range(4):
+            layers_list.append(
+                types.SimpleNamespace(
+                    linear_attn=types.SimpleNamespace(
+                        in_proj_qkvz=_CudaFP8Linear(QWEN4_DELTANET_QKVZ_DIM),
+                        in_proj_ba=_CudaFP8Linear(QWEN4_DELTANET_BA_DIM),
+                    )
+                )
+            )
+        for _ in range(2):
+            layers_list.append(
+                types.SimpleNamespace(
+                    self_attn=types.SimpleNamespace(
+                        q_proj=_CudaFP8Linear(QWEN4_FULLATTN_Q_DIM + QWEN4_FULLATTN_G_DIM),
+                        k_proj=_CudaFP8Linear(QWEN4_FULLATTN_K_DIM),
+                        v_proj=_CudaFP8Linear(QWEN4_FULLATTN_V_DIM),
+                    )
+                )
+            )
+        rt = types.SimpleNamespace(layers=layers_list)
+        x_probe = torch.randn((4, k), generator=gen, device="cuda", dtype=torch.float32) * 0.5
+
+        # Capture exact pre-pack fallback outputs on layer 0 (DeltaNet) and layer 4 (FullAttn)
+        with torch.no_grad():
+            ref_dn_0 = layers_list[0].linear_attn.in_proj_qkvz(x_probe).clone()
+            ref_dn_1 = layers_list[0].linear_attn.in_proj_ba(x_probe).clone()
+            ref_fa_0 = layers_list[4].self_attn.q_proj(x_probe).clone()
+            ref_fa_1 = layers_list[4].self_attn.k_proj(x_probe).clone()
+            ref_fa_2 = layers_list[4].self_attn.v_proj(x_probe).clone()
+
+        gc.collect()
+        torch.cuda.synchronize()
+        alloc_before = int(torch.cuda.memory_allocated())
+        torch.cuda.reset_peak_memory_stats()
+
+        info = attach_to_qwen4_runtime(
+            rt,
+            engine=self.engine,
+            fuse_rmsnorm=False,
+            auto_compile=False,
+            release_source_weights=True,
+            max_extra_vram_mib=0.0,
+        )
+        torch.cuda.synchronize()
+        alloc_after = int(torch.cuda.memory_allocated())
+        peak_after = int(torch.cuda.max_memory_allocated())
+
+        net_delta_bytes = alloc_after - alloc_before
+        self.assertEqual(info["total_layers_packed"], 6)
+        self.assertEqual(info["net_extra_vram_mb"], 0.0)
+        self.assertGreater(info["released_source_mb"], 95.0)
+        # Net live allocated VRAM delta is EXACTLY 0 bytes (0.0 MiB)!
+        self.assertEqual(net_delta_bytes, 0, f"Expected 0 B net VRAM delta, got {net_delta_bytes} B")
+        # Peak VRAM stays far below 512 MiB (only ~1 layer transient during packing!)
+        self.assertLess((peak_after - alloc_before) / (1024.0 * 1024.0), 64.0)
+
+        # Verify exact zero-copy pointer aliasing on ALL 6 layers
+        for l_idx in range(4):
+            bank = rt._wave44b_layer_banks[l_idx]
+            la = layers_list[l_idx].linear_attn
+            self.assertEqual(la.in_proj_qkvz.weight_fp8.data_ptr(), bank.w_fp8[0 : QWEN4_DELTANET_QKVZ_DIM].data_ptr())
+            self.assertEqual(
+                la.in_proj_ba.weight_fp8.data_ptr(),
+                bank.w_fp8[QWEN4_DELTANET_QKVZ_DIM : QWEN4_DELTANET_TOTAL_DIM].data_ptr(),
+            )
+            self.assertEqual(
+                la.in_proj_qkvz.weight_scale.data_ptr(),
+                bank.row_scales[0 : QWEN4_DELTANET_QKVZ_DIM].data_ptr(),
+            )
+            self.assertEqual(
+                la.in_proj_ba.weight_scale.data_ptr(),
+                bank.row_scales[QWEN4_DELTANET_QKVZ_DIM : QWEN4_DELTANET_TOTAL_DIM].data_ptr(),
+            )
+        for l_idx in range(4, 6):
+            bank = rt._wave44b_layer_banks[l_idx]
+            sa = layers_list[l_idx].self_attn
+            qg_n = QWEN4_FULLATTN_Q_DIM + QWEN4_FULLATTN_G_DIM
+            self.assertEqual(sa.q_proj.weight_fp8.data_ptr(), bank.w_fp8[0:qg_n].data_ptr())
+            self.assertEqual(sa.k_proj.weight_fp8.data_ptr(), bank.w_fp8[qg_n : qg_n + QWEN4_FULLATTN_K_DIM].data_ptr())
+            self.assertEqual(
+                sa.v_proj.weight_fp8.data_ptr(),
+                bank.w_fp8[qg_n + QWEN4_FULLATTN_K_DIM : QWEN4_FULLATTN_TOTAL_DIM].data_ptr(),
+            )
+
+        # Verify BOTH individual fallback linear(x) (0.0 exact!) AND 1-launch fused cubin (<= 1e-4)!
+        with torch.no_grad():
+            self.assertEqual(float((layers_list[0].linear_attn.in_proj_qkvz(x_probe) - ref_dn_0).abs().max().item()), 0.0)
+            self.assertEqual(float((layers_list[0].linear_attn.in_proj_ba(x_probe) - ref_dn_1).abs().max().item()), 0.0)
+            self.assertEqual(float((layers_list[4].self_attn.q_proj(x_probe) - ref_fa_0).abs().max().item()), 0.0)
+            self.assertEqual(float((layers_list[4].self_attn.k_proj(x_probe) - ref_fa_1).abs().max().item()), 0.0)
+            self.assertEqual(float((layers_list[4].self_attn.v_proj(x_probe) - ref_fa_2).abs().max().item()), 0.0)
+
+            f_dn_0, f_dn_1 = rt.project_layer_inputs_fp8(0, x_probe, use_fused_rmsnorm=False, out_dtype="fp32")
+            f_fa_0, f_fa_1, f_fa_2 = rt.project_layer_inputs_fp8(4, x_probe, use_fused_rmsnorm=False, out_dtype="fp32")
+            self.assertLessEqual(float((f_dn_0 - ref_dn_0).abs().max().item()), 1e-4)
+            self.assertLessEqual(float((f_dn_1 - ref_dn_1).abs().max().item()), 1e-4)
+            self.assertLessEqual(float((f_fa_0 - ref_fa_0).abs().max().item()), 1e-4)
+            self.assertLessEqual(float((f_fa_1 - ref_fa_1).abs().max().item()), 1e-4)
+            self.assertLessEqual(float((f_fa_2 - ref_fa_2).abs().max().item()), 1e-4)
+
+        del rt, layers_list, x_probe, ref_dn_0, ref_dn_1, ref_fa_0, ref_fa_1, ref_fa_2
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def test_14_live_cuda_40l_benchmark_under_512mb_vram(self) -> None:
         prof = self.engine.profile

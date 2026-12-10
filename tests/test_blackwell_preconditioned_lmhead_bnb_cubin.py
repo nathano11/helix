@@ -52,6 +52,7 @@ from qwen_learning.blackwell_preconditioned_lmhead_bnb_cubin import (
     InvalidCubinError,
     OnlineActivationRMSTracker,
     PreconditionedExactLMHead,
+    PreconditionedLMHeadEngine,
     attach_to_qwen4_runtime,
     build_preconditioned_vocab_index,
     compute_diagonal_preconditioner,
@@ -61,6 +62,7 @@ from qwen_learning.blackwell_preconditioned_lmhead_bnb_cubin import (
     estimate_preconditioned_lmhead_bandwidth,
     generate_qwen4_outlier_benchmark_distribution,
     is_cuda_visible_env_enabled,
+    maybe_auto_build_from_online_rms,
     quantize_weight_fp8_e4m3,
     ref_precond_lmhead_bounds_f32,
     select_hardware_profile,
@@ -177,6 +179,7 @@ class HygieneAndLazyImportTests(unittest.TestCase):
 # =============================================================================
 class SiliconAutoDetectAndProfileTests(unittest.TestCase):
     def test_auto_detect_sm121a_vs_sm120a_explicit_and_mocked_capability(self) -> None:
+        self.assertIs(PreconditionedLMHeadEngine, BlackwellPreconditionedLMHeadEngine)
         self.assertEqual(detect_blackwell_arch(device_capability=(12, 1)), ARCH_DGX_SPARK)
         self.assertEqual(detect_blackwell_arch(device_capability=(12, 0)), ARCH_RTX5090)
         self.assertEqual(select_hardware_profile(device_capability=(12, 1)), PROFILE_DGX_SPARK)
@@ -188,8 +191,35 @@ class SiliconAutoDetectAndProfileTests(unittest.TestCase):
         ), mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(
             torch.cuda, "get_device_capability", return_value=(12, 1)
         ):
-            self.assertEqual(detect_blackwell_arch(device="cuda:0"), ARCH_DGX_SPARK)
-            self.assertEqual(select_hardware_profile(device="cuda:0"), PROFILE_DGX_SPARK)
+            for dev in (None, 0, "cuda", "cuda:0", torch.device("cuda"), torch.device("cuda:0")):
+                self.assertEqual(detect_blackwell_arch(device=dev), ARCH_DGX_SPARK, f"device={dev!r}")
+                self.assertEqual(select_hardware_profile(device=dev), PROFILE_DGX_SPARK, f"device={dev!r}")
+                self.assertEqual(select_hardware_profile("auto", device=dev), PROFILE_DGX_SPARK, f"device={dev!r}")
+
+            eng = PreconditionedLMHeadEngine()
+            # Error-209 prevention: requesting incompatible sm_120a on live (12, 1) GB10 maps to sm_121a!
+            self.assertEqual(eng._resolve_live_device_arch(requested_arch=ARCH_RTX5090, device_ordinal=0), ARCH_DGX_SPARK)
+            self.assertEqual(eng._resolve_live_device_arch(requested_arch="auto", device_ordinal=0), ARCH_DGX_SPARK)
+
+            w_tiny = np.random.default_rng(7).standard_normal((32, 16)).astype(np.float32)
+            idx_tiny = build_preconditioned_vocab_index(w_tiny, num_clusters=4, global_rank=2, cluster_rank=1)
+            idx_tiny.device = "cuda"
+            head_gb10 = PreconditionedExactLMHead(idx_tiny, engine=eng)
+            self.assertEqual(head_gb10.profile, PROFILE_DGX_SPARK)
+            if discover_ptxas(arch=ARCH_DGX_SPARK) is not None:
+                warm = head_gb10.warmup(verify_dual_arch=False)
+                self.assertEqual(warm["arch"], ARCH_DGX_SPARK)
+                self.assertIn(ARCH_DGX_SPARK, warm["kernels"])
+                self.assertNotIn(ARCH_RTX5090, warm["kernels"])
+
+            rt_auto = types.SimpleNamespace(
+                device="cuda",
+                _hardware_profile={"arch": "auto"},
+                model=types.SimpleNamespace(lm_head=torch.nn.Linear(16, 32, bias=False)),
+            )
+            att = attach_to_qwen4_runtime(rt_auto, num_clusters=4, global_rank=2, cluster_rank=1)
+            self.assertEqual(att["profile"], PROFILE_DGX_SPARK.name)
+            self.assertEqual(rt_auto._preconditioned_lmhead.profile.arch, ARCH_DGX_SPARK)
 
         with mock.patch(
             "qwen_learning.blackwell_preconditioned_lmhead_bnb_cubin.is_cuda_visible_env_enabled",
@@ -197,8 +227,12 @@ class SiliconAutoDetectAndProfileTests(unittest.TestCase):
         ), mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(
             torch.cuda, "get_device_capability", return_value=(12, 0)
         ):
-            self.assertEqual(detect_blackwell_arch(device="cuda:0"), ARCH_RTX5090)
-            self.assertEqual(select_hardware_profile(device="cuda:0"), PROFILE_RTX5090)
+            for dev in (None, 0, "cuda", "cuda:0", torch.device("cuda"), torch.device("cuda:0")):
+                self.assertEqual(detect_blackwell_arch(device=dev), ARCH_RTX5090, f"device={dev!r}")
+                self.assertEqual(select_hardware_profile(device=dev), PROFILE_RTX5090, f"device={dev!r}")
+                self.assertEqual(select_hardware_profile("auto", device=dev), PROFILE_RTX5090, f"device={dev!r}")
+            eng5090 = PreconditionedLMHeadEngine()
+            self.assertEqual(eng5090._resolve_live_device_arch(requested_arch=ARCH_DGX_SPARK, device_ordinal=0), ARCH_RTX5090)
 
     def test_dual_profiles_and_roofline_bandwidth_model(self) -> None:
         self.assertEqual(PROFILE_RTX5090.name, "rtx5090_sm120a")
@@ -583,6 +617,138 @@ class RuntimeAttachmentAndTelemetryTests(unittest.TestCase):
         self.assertIsNone(runtime._preconditioned_lmhead)
         self.assertIsNone(runtime._hierarchical_lmhead)
 
+    def test_maybe_auto_build_from_online_rms_idempotent_vram_guard_and_rebuild(self) -> None:
+        """Verify VRAM-guarded, idempotent `maybe_auto_build_from_online_rms` on 193x-outlier states!"""
+        dist = generate_qwen4_outlier_benchmark_distribution(
+            vocab_size=1024,
+            hidden_size=128,
+            num_true_clusters=32,
+            num_queries=16,
+            num_calibration=24,
+            target_h_norm=65.0,
+            outlier_ratio=195.0,
+            global_rank_true=8,
+            cluster_rank_true=2,
+            quantize_fp8=False,
+            seed=44,
+        )
+        lin = torch.nn.Linear(128, 1024, bias=False)
+        with torch.no_grad():
+            lin.weight.copy_(torch.from_numpy(dist["weight"]))
+        tracker = OnlineActivationRMSTracker(128)
+        eng = PreconditionedLMHeadEngine()
+        flushed = {"count": 0}
+        rt = types.SimpleNamespace(
+            device="cpu",
+            _hardware_profile={"arch": "auto"},
+            _precond_lmhead_engine=eng,
+            _precond_lmhead_rms_tracker=tracker,
+            _precond_lmhead_head=None,
+            _precond_lmhead_attach_info={"index_built": False},
+            _hierarchical_lmhead=None,
+            _hierarchical_lmhead_status="standby",
+            _flush_wave44a_rms_tracker=lambda: flushed.__setitem__("count", flushed["count"] + 1),
+            model=types.SimpleNamespace(lm_head=lin),
+        )
+
+        # 1. Waiting when sample_count < min_samples
+        tracker.update(dist["h_cal"][:8])
+        r_wait = eng.maybe_auto_build_from_online_rms(runtime=rt, min_samples=16, num_clusters=32, auto_warmup=False)
+        self.assertEqual(r_wait["status"], "waiting_for_samples")
+        self.assertFalse(r_wait["built"])
+        self.assertEqual(r_wait["rms_samples_observed"], 8)
+        self.assertGreaterEqual(flushed["count"], 1)
+
+        # 2. VRAM guard skips cleanly when CUDA free memory is too tight
+        with mock.patch(
+            "qwen_learning.blackwell_preconditioned_lmhead_bnb_cubin.is_cuda_visible_env_enabled",
+            return_value=True,
+        ), mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(
+            torch.cuda, "mem_get_info", return_value=(128 * 1024 * 1024, 32 * 1024**3)
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(12, 1)
+        ):
+            tracker.update(dist["h_cal"][8:22])  # 22 total samples, ~193x outlier ratio!
+            self.assertGreater(tracker.channel_rms_ratio, 100.0)
+            r_vram = eng.maybe_auto_build_from_online_rms(
+                runtime=rt,
+                min_samples=16,
+                num_clusters=32,
+                target_device="cuda",
+                min_free_vram_mib=640.0,
+                auto_warmup=False,
+            )
+            self.assertEqual(r_vram["status"], "skipped_vram_guard")
+            self.assertFalse(r_vram["built"])
+            self.assertIsNone(rt._precond_lmhead_head)
+
+        # 3. Auto-build triggers once samples >= 16 on CPU, attaches cleanly, and achieves >= 90% exact prune!
+        r_built = maybe_auto_build_from_online_rms(
+            runtime=rt,
+            min_samples=16,
+            num_clusters=32,
+            global_rank=8,
+            cluster_rank=2,
+            kmeans_iters=8,
+            auto_warmup=False,
+        )
+        self.assertEqual(r_built["status"], "built")
+        self.assertTrue(r_built["built"])
+        self.assertTrue(r_built["attached"])
+        self.assertEqual(r_built["rms_samples_observed"], 22)
+        self.assertGreater(r_built["channel_rms_ratio"], 100.0)
+        head = r_built["head"]
+        self.assertIs(rt._precond_lmhead_head, head)
+        self.assertTrue(rt._precond_lmhead_attach_info["index_built"])
+        self.assertEqual(rt._hierarchical_lmhead_status, "ready")
+
+        rep = head.verify_exactness(dist["h_eval"], k_values=(1, 8), tol=1.0e-4)
+        self.assertTrue(rep["exact_argmax_verified"])
+        self.assertEqual(rep["argmax_mismatches"], 0)
+        self.assertEqual(rep["topk_set_mismatches"], 0)
+        self.assertGreaterEqual(rep["per_k"][1]["prune_ratio"], 0.90)
+
+        # 4. Idempotent second call returns immediately without rebuilding!
+        r_again = eng.maybe_auto_build_from_online_rms(runtime=rt, min_samples=16, num_clusters=32, auto_warmup=False)
+        self.assertEqual(r_again["status"], "already_built")
+        self.assertFalse(r_again["built"])
+        self.assertTrue(r_again["already_built"])
+        self.assertIs(r_again["head"], head)
+
+        # 5. Standalone PreconditionedExactLMHead.maybe_auto_build_from_online_rms upgrades an unpreconditioned head!
+        head_un = PreconditionedExactLMHead.from_weight(
+            dist["weight"],
+            precond_mode="none",
+            num_clusters=32,
+            global_rank=0,
+            cluster_rank=0,
+            store_coord_box=False,
+            kmeans_iters=4,
+            seed=44,
+        )
+        _, _, st_before = head_un.forward_topk(dist["h_eval"], k=1, return_stats=True)
+        self.assertLess(st_before["prune_ratio"], 0.10)
+        # Feeds online RMS via normal inference (16 queries observed!)
+        self.assertEqual(head_un.rms_tracker.sample_count, 16)
+        r_reb = head_un.maybe_auto_build_from_online_rms(
+            min_samples=16,
+            num_clusters=32,
+            global_rank=8,
+            cluster_rank=2,
+            kmeans_iters=8,
+            auto_warmup=False,
+        )
+        self.assertEqual(r_reb["status"], "rebuilt")
+        self.assertTrue(r_reb["rebuilt"])
+        rep_reb = head_un.verify_exactness(dist["h_eval"], k_values=(1, 8), tol=1.0e-4)
+        self.assertTrue(rep_reb["exact_argmax_verified"])
+        self.assertGreaterEqual(rep_reb["per_k"][1]["prune_ratio"], 0.90)
+        # Idempotent repeat call on head_un returns already_built
+        r_reb2 = head_un.maybe_auto_build_from_online_rms(min_samples=16, auto_warmup=False)
+        self.assertEqual(r_reb2["status"], "already_built")
+        self.assertFalse(r_reb2["rebuilt"])
+        self.assertTrue(head_un.telemetry()["auto_built_from_online_rms"])
+
 
 # =============================================================================
 # 6. Live RTX 5090 CUDA Tests (`< 512 MiB` VRAM, Real `||h||=65` 248,320 Proof!)
@@ -591,8 +757,10 @@ class LiveRTX5090PreconditionedCUDATests(unittest.TestCase):
     def setUp(self) -> None:
         if not _cuda_live_available():
             self.skipTest("Live CUDA GPU disabled or unavailable")
-        if discover_ptxas(arch=ARCH_RTX5090) is None:
-            self.skipTest("ptxas unavailable")
+        self.active_arch = detect_blackwell_arch(device="cuda")
+        self.active_profile = select_hardware_profile(device="cuda")
+        if discover_ptxas(arch=self.active_arch) is None:
+            self.skipTest(f"ptxas unavailable for active arch {self.active_arch}")
 
     def test_live_cuda_parity_all_modes_dtypes_and_cudagraph_invariance(self) -> None:
         torch.cuda.empty_cache()
@@ -632,7 +800,9 @@ class LiveRTX5090PreconditionedCUDATests(unittest.TestCase):
 
         for use_box in (False, True):
             head = PreconditionedExactLMHead(idx, use_coord_box=use_box)
-            head.warmup()
+            self.assertEqual(head.profile.arch, self.active_arch)
+            warm_sub = head.warmup()
+            self.assertEqual(warm_sub["arch"], self.active_arch)
             # Kernel 1 GPU vs CPU bit parity
             scr = head._ensure_scratchpad(h_gpu_f32.device)
             dots_c, ub_c, hst_c = ref_precond_lmhead_bounds_f32(dist["h_eval"][:16], idx, use_coord_box=use_box)
@@ -708,6 +878,38 @@ class LiveRTX5090PreconditionedCUDATests(unittest.TestCase):
         _, z_ids = head_odd.forward_topk(torch.zeros((1, 131), device="cuda"), k=8)
         self.assertEqual(z_ids[0].cpu().tolist(), list(range(8)))
 
+        # Live CUDA `maybe_auto_build_from_online_rms` (idempotent, VRAM-guarded, auto-arch!)
+        eng_auto = PreconditionedLMHeadEngine()
+        tr_auto = OnlineActivationRMSTracker(256)
+        tr_auto.update(dist["h_cal"][:22])
+        lin_fp8 = types.SimpleNamespace(
+            weight=torch.from_numpy(dist["weight"]).to("cuda"),
+            weight_scale=torch.from_numpy(dist["row_scales"]).to("cuda"),
+            bias=None,
+        )
+        res_auto = eng_auto.maybe_auto_build_from_online_rms(
+            lin_fp8,
+            rms_tracker=tr_auto,
+            min_samples=16,
+            num_clusters=64,
+            global_rank=16,
+            cluster_rank=4,
+            kmeans_iters=6,
+            target_device="cuda",
+            max_temp_vram_mib=512.0,
+            min_free_vram_mib=128.0,
+            auto_warmup=True,
+        )
+        self.assertEqual(res_auto["status"], "built")
+        self.assertEqual(res_auto["arch"], self.active_arch)
+        self.assertLess(res_auto["peak_temp_vram_mib"], 512.0)
+        rep_auto = res_auto["head"].verify_exactness(h_gpu_f32[:16], k_values=(1, 8), tol=1.0e-4)
+        self.assertTrue(rep_auto["exact_argmax_verified"])
+        self.assertGreaterEqual(rep_auto["per_k"][1]["prune_ratio"], 0.90)
+        res_auto2 = eng_auto.maybe_auto_build_from_online_rms(lin_fp8, rms_tracker=tr_auto, min_samples=16)
+        self.assertEqual(res_auto2["status"], "already_built")
+        del res_auto, res_auto2, lin_fp8, head_odd, head_g, idx
+
         peak_mib = torch.cuda.max_memory_allocated() / (1024.0**2)
         self.assertLess(peak_mib, 512.0)
 
@@ -780,7 +982,9 @@ class LiveRTX5090PreconditionedCUDATests(unittest.TestCase):
         gc.collect()
 
         head = PreconditionedExactLMHead(idx_pr, use_coord_box=False)
+        self.assertEqual(head.profile.arch, self.active_arch)
         warm = head.warmup(verify_dual_arch=False)
+        self.assertEqual(warm["arch"], self.active_arch)
         for kstats in warm["kernels"][head.profile.arch].values():
             self.assertTrue(kstats["zero_spill"])
             self.assertEqual(kstats["lmem_bytes"], 0)
@@ -799,11 +1003,81 @@ class LiveRTX5090PreconditionedCUDATests(unittest.TestCase):
             self.assertLessEqual(max_err, 1.0e-4, f"Logit error at k={kv}: {max_err:.3e}")
             self.assertGreaterEqual(st["prune_ratio"], 0.85, f"Expected >= 85% prune, got {st['prune_ratio']:.4f}")
 
+        # Architecture-aware CUDAGraph latency & speedup verification (RTX 5090 sm_120a vs GB10 sm_121a!)
+        h1 = h_gpu[0:1].contiguous()
+        for _ in range(3):
+            head.forward_topk(h1, k=8, sync_stats=False, copy_output=False)
+        torch.cuda.synchronize()
+        g_bnb = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_bnb):
+            head.forward_topk(h1, k=8, sync_stats=False, copy_output=False)
+        torch.cuda.synchronize()
+        bnb_us_list: list[float] = []
+        for _ in range(10):
+            ev_s = torch.cuda.Event(enable_timing=True)
+            ev_e = torch.cuda.Event(enable_timing=True)
+            ev_s.record()
+            for _ in range(10):
+                g_bnb.replay()
+            ev_e.record()
+            torch.cuda.synchronize()
+            bnb_us_list.append(ev_s.elapsed_time(ev_e) * 1000.0 / 10.0)
+        del g_bnb
+
+        scr = head._ensure_scratchpad(h1.device)
+        c_cnt = idx_pr.num_clusters
+        all_st = idx_pr.cluster_offsets[:c_cnt].to(torch.int32).unsqueeze(0).contiguous()
+        all_pf = idx_pr.cluster_offsets[: c_cnt + 1].to(torch.int32).unsqueeze(0).contiguous()
+        all_mt = torch.tensor([[c_cnt, idx_pr.vocab_size]], device=h1.device, dtype=torch.int32)
+        g_den = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_den):
+            head.engine.launch_precond_refine(
+                h=h1,
+                index=idx_pr,
+                active_starts=all_st,
+                active_prefix=all_pf,
+                active_meta=all_mt,
+                out_topk_vals=scr.final_topk_vals,
+                out_topk_ids=scr.final_topk_ids_i32,
+                scratch_vals=scr.scratch_vals,
+                scratch_ids=scr.scratch_ids,
+                arrival=scr.arrival_k2_rem,
+                k_eff=8,
+                active_stride=c_cnt,
+                num_ctas=head.profile.stage2_rem_ctas,
+                profile=head.profile,
+            )
+        torch.cuda.synchronize()
+        den_us_list: list[float] = []
+        for _ in range(8):
+            ev_s = torch.cuda.Event(enable_timing=True)
+            ev_e = torch.cuda.Event(enable_timing=True)
+            ev_s.record()
+            for _ in range(5):
+                g_den.replay()
+            ev_e.record()
+            torch.cuda.synchronize()
+            den_us_list.append(ev_s.elapsed_time(ev_e) * 1000.0 / 5.0)
+        del g_den, all_st, all_pf, all_mt
+
+        bnb_min_us = min(bnb_us_list)
+        den_min_us = min(den_us_list)
+        speedup_x = den_min_us / max(bnb_min_us, 1e-3)
+        if self.active_arch == ARCH_DGX_SPARK:
+            # DGX Spark GB10 LPDDR5X (273 GB/s): architecture-aware latency & speedup gates!
+            self.assertLess(bnb_min_us, 2500.0, f"GB10 BnB latency {bnb_min_us:.1f} us too slow")
+            self.assertGreaterEqual(speedup_x, 3.0, f"GB10 speedup {speedup_x:.2f}x < 3.0x")
+        else:
+            # RTX 5090 GDDR7 (1792 GB/s): strict speedup gate (tolerant of live :8000 GPU contention)
+            self.assertLess(bnb_min_us, 1000.0, f"RTX 5090 BnB latency {bnb_min_us:.1f} us too slow")
+            self.assertGreaterEqual(speedup_x, 5.0, f"RTX 5090 speedup {speedup_x:.2f}x < 5.0x")
+
         # Verify strictly < 512 MiB peak allocated GPU VRAM at full 248,320 x 2048!
         peak_alloc_mib = torch.cuda.max_memory_allocated() / (1024.0**2)
         self.assertLess(peak_alloc_mib, 512.0, f"Peak VRAM {peak_alloc_mib:.2f} MiB exceeded 512 MiB cap!")
 
         tel = head.telemetry()
+        self.assertEqual(tel["arch"], self.active_arch)
         self.assertTrue(tel["zero_spill_verified"])
         self.assertGreaterEqual(tel["mean_prune_ratio"], 0.85)
         self.assertGreaterEqual(tel["bandwidth_reduction_x"], 7.0)

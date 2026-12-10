@@ -2175,7 +2175,7 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
     tree = ast.parse(src)
     funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
 
-    # 1. All 5 new Wave 31 Blackwell Triton kernels exist & use `z64 = tl.zeros((), dtype=tl.int64)` (zero scalar `.to(tl.int64)`!)
+    # 1. All Wave 31/34A Blackwell Triton kernels exist & use `z64 = tl.zeros((), dtype=tl.int64)` (zero scalar `.to(tl.int64)`!)
     new_kernels = (
         "_triton_fp8_e4m3_gemv_kernel",
         "_triton_batched_signed_fwht_hero_kernel",
@@ -2185,6 +2185,17 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
         "_triton_fused_batched_fp8_gate_up_silu_kernel",
         "_triton_batched_fp8_gemv_kernel",
         "_triton_causal_conv1d_dilated_step_kernel",
+        "_triton_fused_batched_nvfp4_gate_up_silu_kernel",
+        "_triton_batched_nvfp4_gemv_kernel",
+        "_triton_grouped_fp8_gate_up_silu_kernel",
+        "_triton_grouped_fp8_gemm_kernel",
+        "_triton_grouped_nvfp4_gate_up_silu_kernel",
+        "_triton_grouped_nvfp4_gemm_kernel",
+        "_triton_fp8_e4m3_gemv_splitk_kernel",
+        "_triton_fp8_e4m3_splitk_reduce_kernel",
+        "_triton_deltanet_gate_beta_kernel",
+        "_triton_rmsnorm_silu_gate_kernel",
+        "_triton_tree_gather_buf_kernel",
     )
     for kname in new_kernels:
         assert kname in funcs, f"Missing Triton kernel {kname}"
@@ -2192,7 +2203,7 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
         assert "tl.zeros((), dtype=tl.int64)" in ksrc, f"{kname} must define z64 for scalar int64 promotion"
         assert ".to(tl.int64)" in ksrc, f"{kname} must compute pointer offsets in tl.int64"
 
-    # 2. All 11 batched E8 / Hero / Warm-FP8 Triton kernels implement `< 0` zero-sync sentinel early-exit!
+    # 2. All 13 batched E8 / Hero / Warm-FP8 / Cold-NVFP4 Triton kernels implement `< 0` zero-sync sentinel early-exit!
     sentinel_kernels = (
         "_triton_batched_blocked_fwht_kernel",
         "_triton_batched_e8_1p6bit_gemv_kernel",
@@ -2205,6 +2216,8 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
         "_triton_batched_hero_nvfp4_lorc_gemv_kernel",
         "_triton_fused_batched_fp8_gate_up_silu_kernel",
         "_triton_batched_fp8_gemv_kernel",
+        "_triton_fused_batched_nvfp4_gate_up_silu_kernel",
+        "_triton_batched_nvfp4_gemv_kernel",
     )
     for kname in sentinel_kernels:
         assert kname in funcs, f"Missing batched Triton kernel {kname}"
@@ -2213,7 +2226,7 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
             f"{kname} missing `< 0` zero-sync sentinel early-exit"
         )
 
-    # 3. Verify key Wave 31/33 runtime invariants: predecoded_static drop, BLOCK_M=16/32, b_e>=16 prefill, ADD_ONE=True
+    # 3. Verify key Wave 31/33/34A runtime invariants
     assert "predecoded_static=True" in src
     assert "tans_stream=None" in src
     assert "block_m = 16 if m <= 4096 else 32" in src
@@ -2225,6 +2238,22 @@ def test_wave31_triton_kernels_int64_and_zero_sync_sentinel_ast() -> None:
     assert "torch.cuda.CUDAGraph" in src
     assert "rtx5090-max-speed" in src
     assert "spark-gb10-max-speed" in src
+    assert "m_tok == 1" in src and "m_tok >= 2" in src
+    assert "_init_verified_hlx_cubin_engines" in src
+    assert "run_causal_conv1d_update" in src
+    assert "run_deltanet_chunk_prefill" in src
+    assert "run_deltanet_step" in src
+    assert "run_fused_rmsnorm_gated_residual" in src
+    assert "_enqueue_prefix_snapshot_async" in src
+    assert "_migrate_graph_state" in src
+    assert "_gpu_hot_cache_enabled" in src
+    assert "fp8_min_out_dim" in src
+    assert "step_pair_gpu" in src
+    assert "out_argmax" in src
+    assert "_compute_ple_ngram_ids_cpu" in src
+    assert "_ensure_tree_graph_captured" in src
+    assert "_commit_tree_winning_path" in src
+    assert "_forward_mixed_tier_zero_sync_multi" in src
 
 
 def test_wave31_runtime_fp8_and_kernel_telemetry_exposure(tmp_path: Path) -> None:
@@ -2507,8 +2536,840 @@ def test_wave33_qsa_short_context_bypass_and_ple_dilated_conv1d_bit_exact() -> N
         assert qsa_info["bypass_steps"] == 6  # must NOT bypass above token_budget!
 
 
+def test_wave34a_zero_svd_nvfp4_pack_cold_reconstruct_and_dual_silicon_parity() -> None:
+    """Verify Wave 34A Zero-SVD NVFP4 (`4.5 bpw`) pack/unpack, Cold spatial reconstruction, & Dual-Silicon profiles."""
+    from qwen_learning.adaptive_moe_efficiency import BlackwellNVFP4Microscaler
+    from qwen_learning.qwen4_e8_native_runtime import (
+        _pack_zero_svd_nvfp4_fast,
+        _unpack_zero_svd_nvfp4_f32,
+        resolve_hardware_profile,
+    )
+
+    if not hasattr(torch, "float8_e4m3fn"):
+        pytest.skip("torch.float8_e4m3fn is not available in this torch build")
+
+    # 1. Dual-Silicon Wave 34A profile contracts (RTX 5090 `sm_120a` vs DGX Spark `sm_121a` vs CPU clamp)
+    p5090 = resolve_hardware_profile("rtx5090-max-speed", None)
+    assert p5090["promote_hero_fp8"] is True
+    assert p5090["promote_warm_fp8"] is True
+    assert p5090["cold_promote_mode"] == "nvfp4"
+    assert tuple(p5090["cuda_graph_buckets"]) == (512, 2048)
+    assert p5090["ple_gpu_hot_cache_slots"] == 65536
+    assert p5090["use_hlx_cubin_kernels"] is True
+
+    pspark = resolve_hardware_profile("spark-gb10-max-speed", None)
+    assert pspark["promote_hero_fp8"] is True
+    assert pspark["promote_warm_fp8"] is True
+    assert pspark["cold_promote_mode"] == "fp8"
+    assert tuple(pspark["cuda_graph_buckets"]) == (512, 2048)
+    assert pspark["promote_vram_budget_gib"] == pytest.approx(48.0)
+    assert pspark["deltanet_chunk_size"] == 32
+    assert pspark["thermal_cap_c"] == pytest.approx(75.0)
+    assert pspark["use_hlx_cubin_kernels"] is True
+
+    p5090_cpu = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    assert p5090_cpu["promote_hero_fp8"] is False
+    assert p5090_cpu["cold_promote_mode"] == "none"
+    assert p5090_cpu["ple_gpu_hot_cache_slots"] == 0
+    assert p5090_cpu["use_hlx_cubin_kernels"] is False
+
+    # 2. Zero-SVD NVFP4 (`4.5 bpw`, NO FWHT, NO SVD) matches `BlackwellNVFP4Microscaler` & hits cos >= 0.994!
+    torch.manual_seed(3401)
+    w_orig = torch.randn((48, 64), dtype=torch.float32) * 0.15
+    p_i64, sc_fp8, gsc = _pack_zero_svd_nvfp4_fast(w_orig)
+    assert p_i64.dtype == torch.int64 and tuple(p_i64.shape) == (48, 4)
+    assert sc_fp8.dtype == torch.float8_e4m3fn and tuple(sc_fp8.shape) == (48, 4)
+    # Exact 4.5 bpw = 0.5625 bytes/weight!
+    bytes_per_w = float(p_i64.numel() * 8 + sc_fp8.numel()) / float(w_orig.numel())
+    assert bytes_per_w == pytest.approx(0.5625)
+
+    w_rec = _unpack_zero_svd_nvfp4_f32(p_i64, sc_fp8, gsc)
+    cos_rt = float(F.cosine_similarity(w_orig.reshape(-1), w_rec.reshape(-1), dim=0).item())
+    assert cos_rt >= 0.994, f"Zero-SVD NVFP4 round-trip cosine too low: {cos_rt:.5f}"
+
+    ref_pkg = BlackwellNVFP4Microscaler.pack_nvfp4(w_orig, use_hadamard=False)
+    w_ref_pkg = BlackwellNVFP4Microscaler.unpack_nvfp4(ref_pkg).to(torch.float32)
+    err_vs_scaler = float((w_rec - w_ref_pkg).abs().max().item())
+    assert err_vs_scaler < 1e-5, f"Fast Zero-SVD NVFP4 pack drifted vs BlackwellNVFP4Microscaler: {err_vs_scaler:.3e}"
+
+    # 3. Cold spatial reconstruction (`_reconstruct_cold_expert_weight_f32`) exact parity (< 1e-4) + NVFP4/FP8 promotion!
+    d_m, h_i = 64, 32
+    gate_up, down, x_cal = _make_synthetic_moe_weights(n_exp=6, d_model=d_m, h_inter=h_i, seed=3402)
+    comp = compress_dense_qwen4_experts(
+        gate_up,
+        down,
+        layer_idx=1,
+        hero_expert_ids=(0, 1),
+        warm_expert_ids=(2, 3),
+        cold_codec="e8_tans_ldlq",
+        cold_e8_mode="e8_1p6bit",
+        warm_codec="e8_2bit",
+        hero_svd_rank=4,
+        warm_tower_rank=4,
+        cold_shared_rank=4,
+        activations=x_cal,
+        device="cpu",
+        seed=3402,
+    )
+    mod_cold = Qwen4CompressedE8Experts(
+        comp, hidden_act="silu", device="cpu", compute_dtype=torch.float32, force_torch=True
+    )
+    x_test = torch.randn((5, d_m), dtype=torch.float32)
+    idx_cold = torch.tensor([[4, 5]] * 5, dtype=torch.long)
+    w_cold = torch.tensor([[0.65, 0.35]] * 5, dtype=torch.float32)
+    y_e8 = mod_cold(x_test, idx_cold, w_cold)
+
+    # Reconstruct Cold experts 4 & 5 directly via `_reconstruct_cold_expert_weight_f32`
+    y_rec_acc = torch.zeros_like(y_e8)
+    y_nv4_acc = torch.zeros_like(y_e8)
+    y_fp8_acc = torch.zeros_like(y_e8)
+    for col_k, eid in enumerate((4, 5)):
+        wg = mod_cold._reconstruct_cold_expert_weight_f32(mod_cold.cold_e8_gate, eid, torch.device("cpu"))
+        wu = mod_cold._reconstruct_cold_expert_weight_f32(mod_cold.cold_e8_up, eid, torch.device("cpu"))
+        wd = mod_cold._reconstruct_cold_expert_weight_f32(mod_cold.cold_e8_down, eid, torch.device("cpu"))
+        w_sc = w_cold[:, col_k : col_k + 1]
+        y_rec_acc += w_sc * F.linear(F.silu(F.linear(x_test, wg)) * F.linear(x_test, wu), wd)
+
+        # Promote to Zero-SVD NVFP4 (RTX 5090 target)
+        wg_n = _unpack_zero_svd_nvfp4_f32(*_pack_zero_svd_nvfp4_fast(wg))
+        wu_n = _unpack_zero_svd_nvfp4_f32(*_pack_zero_svd_nvfp4_fast(wu))
+        wd_n = _unpack_zero_svd_nvfp4_f32(*_pack_zero_svd_nvfp4_fast(wd))
+        y_nv4_acc += w_sc * F.linear(F.silu(F.linear(x_test, wg_n)) * F.linear(x_test, wu_n), wd_n)
+
+        # Promote to per-row FP8 E4M3fn (DGX Spark target)
+        def _qfp8(mat: torch.Tensor) -> torch.Tensor:
+            rs = (mat.abs().amax(dim=1) / 448.0).clamp_min(1e-12)
+            q = (mat / rs.unsqueeze(1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            return q.to(torch.float32) * rs.unsqueeze(1)
+
+        y_fp8_acc += w_sc * F.linear(F.silu(F.linear(x_test, _qfp8(wg))) * F.linear(x_test, _qfp8(wu)), _qfp8(wd))
+
+    max_err_rec = float((y_e8 - y_rec_acc).abs().max().item())
+    assert max_err_rec < 1e-4, f"Cold spatial reconstruction mismatch: {max_err_rec:.3e}"
+    cos_nv4 = float(F.cosine_similarity(y_e8.reshape(-1), y_nv4_acc.reshape(-1), dim=0).item())
+    cos_fp8 = float(F.cosine_similarity(y_e8.reshape(-1), y_fp8_acc.reshape(-1), dim=0).item())
+    assert cos_nv4 >= 0.99, f"Zero-SVD NVFP4 Cold promotion cosine too low: {cos_nv4:.5f}"
+    assert cos_fp8 >= 0.998, f"FP8 Cold promotion cosine too low: {cos_fp8:.5f}"
 
 
+def test_wave34a_fp8_m_ge_2_async_prefix_snapshot_buckets_and_telemetry(tmp_path: Path) -> None:
+    """Verify Wave 34A `BlackwellFP8Linear` M=1..33, bucketed `CUDAGraph` 512->2048 migration, async prefix snapshot & telemetry."""
+    import torch.nn as nn
+    from types import SimpleNamespace
+    from qwen_learning.qwen4_e8_native_runtime import (
+        BlackwellFP8Linear,
+        Qwen4E8NativeRuntime,
+        _StaticCUDAGraphState,
+        resolve_hardware_profile,
+    )
+
+    # 1. BlackwellFP8Linear parity across M=1, 2, 5, 8, 16, 33 (covers M=5..8 verify & M>=16 prefill!)
+    if hasattr(torch, "float8_e4m3fn"):
+        torch.manual_seed(3410)
+        lin = nn.Linear(64, 96, bias=True, dtype=torch.bfloat16)
+        fp8_lin = BlackwellFP8Linear.from_linear(lin)
+        for m_tok in (1, 2, 5, 8, 16, 33):
+            x = torch.randn((m_tok, 64), dtype=torch.bfloat16)
+            y_ref = lin(x).to(torch.float32)
+            y_fp8 = fp8_lin(x).to(torch.float32)
+            cos = float(F.cosine_similarity(y_ref.reshape(-1), y_fp8.reshape(-1), dim=0).item())
+            assert cos > 0.999, f"BlackwellFP8Linear M={m_tok} cosine {cos:.6f} <= 0.999"
+
+    # 2. Bucketed CUDAGraph bucket selection (512 -> 2048) & bit-exact state migration (`0.0` drift!)
+    class _DummyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+    cfg = SimpleNamespace(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=64,
+        layer_types=["linear_attention", "full_attention"],
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        ple_layer_ids=[],
+    )
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=64)
+    p5090 = resolve_hardware_profile("rtx5090-max-speed", None)
+    rt = Qwen4E8NativeRuntime(
+        model=_DummyModel(),
+        text_config=cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        hardware_profile=p5090,
+        enable_prefix_cache=True,
+    )
+    try:
+        assert rt._cuda_graph_buckets == (512, 2048)
+        assert rt._select_cuda_graph_bucket(1) == 512
+        assert rt._select_cuda_graph_bucket(512) == 512
+        assert rt._select_cuda_graph_bucket(513) == 2048
+        assert rt._select_cuda_graph_bucket(2048) == 2048
+        assert rt._select_cuda_graph_bucket(2049) is None
+
+        def _make_gstate(cap: int, conv_dt: Any) -> _StaticCUDAGraphState:
+            return _StaticCUDAGraphState(
+                max_kv_len=cap,
+                input_ids=torch.zeros((1, 1), dtype=torch.long),
+                pos_ids=torch.zeros((3, 1, 1), dtype=torch.long),
+                pos_idx=torch.zeros((1,), dtype=torch.long),
+                kv_arange=torch.arange(cap, dtype=torch.long),
+                attn_mask_buf=torch.zeros((1, 1, 1, cap), dtype=torch.bool),
+                k_bufs={1: torch.zeros((1, 2, cap, 16), dtype=torch.bfloat16)},
+                v_bufs={1: torch.zeros((1, 2, cap, 16), dtype=torch.bfloat16)},
+                dn_conv_bufs={0: torch.zeros((1, 16, 4), dtype=conv_dt)},
+                dn_rec_bufs={0: torch.zeros((1, 4, 8, 8), dtype=torch.float32)},
+                ple_emb_bufs={},
+                ple_conv_bufs={0: torch.zeros((1, 8, 4), dtype=torch.bfloat16)},
+                ple_conv_orig_lens={0: 4},
+                out_logits=torch.zeros((64,), dtype=torch.float32),
+                active=False,
+                first_attn_layer=1,
+            )
+
+        st_512 = _make_gstate(512, torch.float32)
+        st_2048 = _make_gstate(2048, torch.float32)
+        torch.manual_seed(3411)
+        st_512.k_bufs[1].copy_(torch.randn_like(st_512.k_bufs[1]))
+        st_512.v_bufs[1].copy_(torch.randn_like(st_512.v_bufs[1]))
+        st_512.dn_conv_bufs[0].copy_(torch.randn_like(st_512.dn_conv_bufs[0]))
+        st_512.dn_rec_bufs[0].copy_(torch.randn_like(st_512.dn_rec_bufs[0]))
+        st_512.ple_conv_bufs[0].copy_(torch.randn_like(st_512.ple_conv_bufs[0]))
+
+        rt._migrate_graph_state(st_512, st_2048, cur_pos=512)
+        assert torch.equal(st_2048.k_bufs[1][:, :, :512, :], st_512.k_bufs[1])
+        assert torch.equal(st_2048.v_bufs[1][:, :, :512, :], st_512.v_bufs[1])
+        assert torch.equal(st_2048.dn_conv_bufs[0], st_512.dn_conv_bufs[0])
+        assert torch.equal(st_2048.dn_rec_bufs[0], st_512.dn_rec_bufs[0])
+        assert torch.equal(st_2048.ple_conv_bufs[0], st_512.ple_conv_bufs[0])
+        assert float(st_2048.k_bufs[1][:, :, 512:, :].abs().max().item()) == 0.0
+
+        # 3. Async background prefix snapshot: enqueue -> mutate live cache -> flush -> Turn-2 restore has 0.0 drift!
+        class _FakeLayer:
+            def __init__(self, is_attn: bool) -> None:
+                self.keys = torch.randn((1, 2, 6, 16), dtype=torch.float32) if is_attn else None
+                self.values = torch.randn((1, 2, 6, 16), dtype=torch.float32) if is_attn else None
+                self.conv_states = {} if is_attn else {0: torch.randn((1, 16, 4), dtype=torch.float32)}
+                self.recurrent_states = {} if is_attn else {0: torch.randn((1, 4, 8, 8), dtype=torch.float32)}
+                self.has_previous_state = {} if is_attn else {0: True}
+                self.conv_kernel_size = {} if is_attn else {0: 4}
+                self.compressed_states = {}
+                self.compression_tails = {}
+
+        class _FakeCache:
+            def __init__(self) -> None:
+                self.layers = [_FakeLayer(False), _FakeLayer(True)]
+
+            def get_conv_state(self, li: int, state_idx: int = 0) -> Any:
+                return self.layers[li].conv_states.get(state_idx)
+
+            def get_recurrent_state(self, li: int, state_idx: int = 0) -> Any:
+                return self.layers[li].recurrent_states.get(state_idx)
+
+        fake_cache = _FakeCache()
+        orig_k = fake_cache.layers[1].keys.clone()
+        orig_r = fake_cache.layers[0].recurrent_states[0].clone()
+        assert rt._enqueue_prefix_snapshot_async(fake_cache, [10, 11, 12, 13, 14, 15]) is True
+        # Immediately clobber live cache to prove clone isolation against ongoing decode!
+        fake_cache.layers[1].keys.zero_()
+        fake_cache.layers[0].recurrent_states[0].zero_()
+        assert rt._flush_pending_prefix_snapshots(timeout=5.0) is True
+
+        pc_tel = rt.prefix_cache_telemetry()
+        assert pc_tel["async_snapshots_enqueued"] == 1
+        assert pc_tel["async_snapshots_completed"] == 1
+        assert pc_tel["async_snapshots_pending"] == 0
+        assert pc_tel["snapshots_total"] == 1
+
+        # Match Turn-2 prompt sharing the 6-token prefix directly in HybridPrefixRadixCache!
+        with rt._prefix_lock:
+            mres = rt._prefix_cache.match_prefix(
+                [10, 11, 12, 13, 14, 15, 99], min_delta_tokens=1, verify_checksum=True
+            )
+        assert mres.hit is True and mres.matched_len == 6 and mres.restored_state is not None
+        assert torch.equal(mres.restored_state.full_attn_kv[1][0], orig_k)
+        assert torch.equal(mres.restored_state.deltanet_recurrent_states[0], orig_r)
+
+        # 4. Verify all 6 required Wave 34A telemetry keys are exposed cleanly
+        ktel = rt.kernel_telemetry()
+        for k_req in (
+            "hero_fp8_promoted_layers",
+            "cold_nvfp4_promoted_layers",
+            "unified_fp8_layers",
+            "cuda_graph_buckets",
+            "ple_gpu_hot_cache",
+            "cubin_kernels_active",
+        ):
+            assert k_req in ktel, f"Missing Wave 34A key {k_req!r} in kernel_telemetry()"
+        assert ktel["cuda_graph_buckets"] == [512, 2048]
+        assert ktel["cuda_graph"]["buckets"] == [512, 2048]
+        assert ktel["cubin_kernels_active"]["any_active"] is False
+        assert ktel["ple_gpu_hot_cache"]["enabled"] is False
+
+        etel = rt.expert_telemetry()
+        for k_req in ("hero_fp8_promoted_layers", "cold_nvfp4_promoted_layers", "unified_fp8_layers"):
+            assert k_req in etel, f"Missing Wave 34A key {k_req!r} in expert_telemetry()"
+    finally:
+        rt.unload()
 
 
+def test_wave34b_small_n_bf16_guard_and_cpu_ple_exact_parity() -> None:
+    """Verify Wave 34B `min_out_dim=1024` BF16 guard, Dual-Silicon profile flags, & 0-diff CPU PLE n-gram hashing."""
+    import torch.nn as nn
+    from qwen_learning.qwen4_e8_native_runtime import (
+        BlackwellFP8Linear,
+        HARDWARE_PROFILES,
+        _compute_ple_ngram_ids_cpu,
+        _convert_backbone_linears_to_fp8,
+        _extract_ple_cpu_desc,
+        _i64_wrap,
+        resolve_hardware_profile,
+    )
+
+    # 1. Dual-Silicon Wave 34B profile invariants
+    for pname in ("rtx5090-max-speed", "spark-gb10-max-speed"):
+        prof = HARDWARE_PROFILES[pname]
+        assert int(prof["fp8_min_out_dim"]) == 1024
+        assert prof["tree_spec"] is True
+        assert int(prof["tree_budget"]) == 8
+    p_cpu = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    assert p_cpu["tree_spec"] is False
+
+    # 2. Small-N (`N <= 512`) linears stay in native BF16 while `N >= 1024` convert to `BlackwellFP8Linear`!
+    if hasattr(torch, "float8_e4m3fn"):
+        class _MixedWidthBackbone(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.hc_small = nn.Linear(1024, 256, bias=False, dtype=torch.bfloat16)   # (256, 1024) -> KEEP BF16!
+                self.kv_small = nn.Linear(1024, 512, bias=False, dtype=torch.bfloat16)   # (512, 1024) -> KEEP BF16!
+                self.q_large = nn.Linear(1024, 1024, bias=False, dtype=torch.bfloat16)   # (1024, 1024) -> FP8!
+                self.lm_head = nn.Linear(1024, 2048, bias=False, dtype=torch.bfloat16)   # (2048, 1024) -> FP8!
+
+        m_bw = _MixedWidthBackbone()
+        fp8_rep = _convert_backbone_linears_to_fp8(
+            m_bw, torch.device("cpu"), mode="on", min_dim=256, min_out_dim=1024
+        )
+        assert fp8_rep["enabled"] is True
+        assert fp8_rep["layers_converted"] == 2
+        assert fp8_rep["lm_head_fp8"] is True
+        assert fp8_rep["small_n_bf16_kept"] == 2
+        assert fp8_rep["min_out_dim"] == 1024
+        assert isinstance(m_bw.hc_small, nn.Linear) and not isinstance(m_bw.hc_small, BlackwellFP8Linear)
+        assert isinstance(m_bw.kv_small, nn.Linear) and not isinstance(m_bw.kv_small, BlackwellFP8Linear)
+        assert isinstance(m_bw.q_large, BlackwellFP8Linear)
+        assert isinstance(m_bw.lm_head, BlackwellFP8Linear)
+
+    # 3. Signed 64-bit wraparound & pure-CPU PLE n-gram hash vs PyTorch int64 reference (unconditional)
+    assert _i64_wrap((1 << 63) - 1) == (1 << 63) - 1
+    assert _i64_wrap(1 << 63) == -(1 << 63)
+    big_mult = (0x9E3779B97F4A7C15 - (1 << 64))  # negative signed int64 multiplier (-7046029254386353131)
+    t_a = torch.tensor(248319, dtype=torch.long)
+    t_m = torch.tensor(big_mult, dtype=torch.long)
+    assert _i64_wrap(248319 * big_mult) == int((t_a * t_m).item())
+
+    # 4. 0-diff exact integer parity vs real HF `Qwen4MoeTextNGramEmbedding.forward` (including EOS resets & large IDs!)
+    if is_native_qwen4_available():
+        from transformers.cache_utils import DynamicCache
+        from transformers.models.qwen4_moe import Qwen4MoeTextConfig
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextNGramEmbedding
+
+        torch.manual_seed(3420)
+        ple_cfg = Qwen4MoeTextConfig(
+            vocab_size=248320,
+            hidden_size=32,
+            num_hidden_layers=2,
+            layer_types=["linear_attention", "indexed_attention"],
+            ple_layer_ids=[1],
+            ple_embed_dim=48,
+            ngram_size=4,
+            heads_per_ngram=2,
+            ngram_vocab_size_base=64,
+            make_ngram_vocab_size_divisible_by=16,
+            split_ngram_parts=1,
+            eos_token_id=2,
+            bos_token_id=1,
+        )
+        ng_mod = Qwen4MoeTextNGramEmbedding(ple_cfg, embedding_dim=48, layer_idx=0).eval()
+        desc = _extract_ple_cpu_desc(ng_mod)
+        assert desc is not None and desc["ngram_size"] == 4 and desc["context_len"] == 3
+
+        # Feed sequence containing EOS segment resets, small IDs, and huge Qwen4 vocab IDs (up to 248319!)
+        seq = [17, 248319, 2, 101, 240001, 199999, 2, 2, 42, 248000, 123456, 77777]
+        cache_ref = DynamicCache(config=ple_cfg)
+        hist: list[int] = [int(desc["eos_token_id"])] * int(desc["context_len"])
+        with torch.no_grad():
+            for tok_v in seq:
+                ref_emb = ng_mod(torch.tensor([[tok_v]], dtype=torch.long), cache_ref)
+                win = hist + [tok_v]
+                cpu_ids = _compute_ple_ngram_ids_cpu(desc, win)
+                hist = win[-int(desc["context_len"]) :]
+                cpu_emb = ng_mod.ngram_embedding(torch.tensor(cpu_ids, dtype=torch.long)).reshape(1, 1, -1)
+                assert torch.equal(ref_emb, cpu_emb), f"CPU PLE hash drifted at tok={tok_v}!"
+
+
+def test_wave34b_lossless_tree_spec_exact_parity_real_qwen4(tmp_path: Path) -> None:
+    """Prove 100.0% bit-exact token parity (`tree_spec='on'` vs `'off'`) on real `Qwen4MoeForCausalLM` (DeltaNet+QSA+PLE!)."""
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe is not installed in this environment")
+
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4E8NativeRuntime
+
+    torch.manual_seed(3430)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        enable_prefix_cache=False,
+    )
+    rt_on = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        enable_prefix_cache=False,
+    )
+    try:
+        # Step 1: Discover model's natural greedy trajectory on a short prompt, then include a repeating motif
+        # in the prompt so SAM + OnlineNGram build multi-branch trees with BOTH real accepts AND real rollbacks!
+        seed_prompt = [5, 11, 17, 23, 5, 11, 17, 23, 29, 31]
+        probe = rt_off.generate_ids(seed_prompt, max_new_tokens=16, temperature=0.0, repetition_penalty=1.0, seed=42)
+        # Embed a snippet of the model's continuation + decoy branches into the prompt to exercise SAM branching!
+        motif = probe.token_ids[:6] if len(probe.token_ids) >= 6 else [11, 17, 23, 29, 31, 37]
+        prompt = [5, 11, 17] + motif + [41, 43] + motif[:3] + [55, 59] + seed_prompt
+
+        # A. Greedy (T == 0.0, repetition_penalty == 1.0): 100.0% bit-exact parity!
+        res_off = rt_off.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        res_on = rt_on.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        assert res_on.token_ids == res_off.token_ids, (
+            f"Tree-spec greedy mismatch!\noff={res_off.token_ids}\non ={res_on.token_ids}"
+        )
+        assert res_on.tree_spec["enabled"] is True
+        assert res_on.tree_spec["tree_budget"] == 8
+        assert res_on.tree_spec["steps"] >= 1
+        assert res_on.tree_spec["draft_nodes_evaluated"] > 0
+        # Seed drafter with prompt + continuation once so second run also guarantees multi-token acceptance!
+        res_on_2 = rt_on.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        assert res_on_2.token_ids == res_off.token_ids
+        assert res_on_2.tree_spec["accepted_tokens"] > 0, f"Expected SAM+NGram multi-token accepts: {res_on_2.tree_spec}"
+        assert res_on_2.tree_spec["mean_accepted_per_step"] > 1.0
+        assert res_on_2.tree_spec["exact_rollbacks"] >= 1 or res_on_2.tree_spec["accepted_tokens"] >= 10
+
+        # B. Greedy WITH repetition_penalty == 1.18: 100.0% bit-exact parity!
+        res_off_rp = rt_off.generate_ids(prompt, max_new_tokens=18, temperature=0.0, repetition_penalty=1.18, seed=2026)
+        res_on_rp = rt_on.generate_ids(prompt, max_new_tokens=18, temperature=0.0, repetition_penalty=1.18, seed=2026)
+        assert res_on_rp.token_ids == res_off_rp.token_ids, (
+            f"Tree-spec repetition_penalty mismatch!\noff={res_off_rp.token_ids}\non ={res_on_rp.token_ids}"
+        )
+
+        # C. Stochastic (T == 0.7, top_p == 0.95, top_k == 10, same seed): 100.0% lossless bit-exact parity!
+        res_off_st = rt_off.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, seed=777
+        )
+        res_on_st = rt_on.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, seed=777
+        )
+        assert res_on_st.token_ids == res_off_st.token_ids, (
+            f"Tree-spec stochastic mismatch!\noff={res_off_st.token_ids}\non ={res_on_st.token_ids}"
+        )
+
+        # D. Runtime telemetry surface check
+        ts_tel = rt_on.tree_spec_telemetry()
+        assert ts_tel["enabled"] is True
+        assert ts_tel["mode"] == "on"
+        assert ts_tel["tree_budget"] == 8
+        assert ts_tel["steps"] >= 3
+        assert ts_tel["accepted_tokens"] > 0
+        ktel = rt_on.kernel_telemetry()
+        assert "tree_spec" in ktel and ktel["tree_spec"]["accepted_tokens"] == ts_tel["accepted_tokens"]
+    finally:
+        rt_off.unload()
+        rt_on.unload()
+
+
+def test_wave35a_fused_transformer_cubin_wiring_and_fp8_autograd(tmp_path: Path) -> None:
+    """Verify Wave 35A 4-cubin wiring invariants, telemetry surfaces, & `BlackwellFP8Linear` sparse-column autograd."""
+    from types import SimpleNamespace
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from qwen_learning.qwen4_e8_native_runtime import (
+        BlackwellFP8Linear,
+        HARDWARE_PROFILES,
+        Qwen4E8NativeRuntime,
+        _convert_backbone_linears_to_fp8,
+        _init_verified_hlx_cubin_engines,
+        _install_moe_router_cubin_fast_path,
+        resolve_hardware_profile,
+    )
+
+    # 1. Dual-Silicon profile flags + source wiring invariants
+    for pname in ("rtx5090-max-speed", "spark-gb10-max-speed"):
+        assert HARDWARE_PROFILES[pname]["eagle_draft"] is True
+    assert resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))["eagle_draft"] is False
+
+    rt_src = (Path(__file__).resolve().parent.parent / "qwen_learning" / "qwen4_e8_native_runtime.py").read_text(
+        encoding="utf-8"
+    )
+    for sym in (
+        "HLXFusedTransformerCubinEngine",
+        "run_hc_4stream_rmsnorm",
+        "run_qk_rope_kv_scatter",
+        "run_moe_router_topk",
+        "run_fp8_splitk_gemv",
+        "_install_moe_router_cubin_fast_path",
+        "BlackwellEagleHiddenDrafter",
+        "OnlineEagleDistiller",
+        "eagle_draft_telemetry",
+        "_ensure_eagle_engine",
+    ):
+        assert sym in rt_src, f"Expected Wave 35 symbol {sym!r} in qwen4_e8_native_runtime.py"
+
+    # 2. CPU fail-closed cubin init + telemetry schema
+    p_cpu = resolve_hardware_profile("rtx5090-max-speed", torch.device("cpu"))
+    cb = _init_verified_hlx_cubin_engines(torch.device("cpu"), p_cpu)
+    ft = cb["fused_transformer_cubins"]
+    assert ft["any_active"] is False
+    for k in ("hc_4stream_rmsnorm", "qk_rope_kv_scatter", "moe_router_topk", "fp8_splitk_gemv"):
+        assert ft[k] is False
+
+    class _DummyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lm_head = nn.Linear(32, 64, bias=False)
+
+    m_dummy = _DummyModel()
+    mr_info = _install_moe_router_cubin_fast_path(m_dummy, torch.device("cpu"), cubin_bundle=cb)
+    assert mr_info["enabled"] is False and mr_info["cubin_active"] is False
+
+    cfg = SimpleNamespace(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=64,
+        layer_types=["linear_attention", "full_attention"],
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_value_heads=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        ple_layer_ids=[],
+    )
+    rt = Qwen4E8NativeRuntime(
+        model=m_dummy,
+        text_config=cfg,
+        tokenizer=Qwen4TiktokenTokenizer(None, vocab_size=64),
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        moe_router_info=mr_info,
+        cubin_bundle=cb,
+        eagle_draft="auto",
+        eagle_state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        ctel = rt.cubin_telemetry()
+        assert "fused_transformer_cubins" in ctel
+        for k in ("any_active", "arch", "hc_4stream_rmsnorm", "qk_rope_kv_scatter", "moe_router_topk", "fp8_splitk_gemv"):
+            assert k in ctel["fused_transformer_cubins"]
+        ktel = rt.kernel_telemetry()
+        assert ktel["fused_transformer_cubins"] == ctel["fused_transformer_cubins"]
+        assert "moe_router_cubin" in ktel
+        assert "eagle_draft" in ktel
+        ed_tel = rt.eagle_draft_telemetry()
+        assert ed_tel["mode"] == "auto" and ed_tel["enabled"] is False and ed_tel["state_dir"] == str(tmp_path)
+    finally:
+        rt.unload()
+
+    # 3. `BlackwellFP8Linear` sparse-column autograd backward parity (for OnlineEagleDistiller over FP8 lm_head!)
+    if hasattr(torch, "float8_e4m3fn"):
+        torch.manual_seed(3501)
+        base_lin = nn.Linear(64, 512, bias=True, dtype=torch.float32)
+        fp8_lin = BlackwellFP8Linear.from_linear(base_lin, force_torch=True)
+        w_deq = fp8_lin.weight_fp8.to(torch.float32) * fp8_lin.weight_scale.unsqueeze(1)
+        b_ref = fp8_lin.bias.to(torch.float32)
+
+        # Sparse top-K gather loss (simulating OnlineEagleDistiller's B*K top-K KL backward!)
+        x_a = torch.randn((4, 64), dtype=torch.float32, requires_grad=True)
+        x_b = x_a.detach().clone().requires_grad_(True)
+        topk_idx = torch.randint(0, 512, (4, 8), dtype=torch.long)
+
+        y_fp8 = fp8_lin(x_a).gather(-1, topk_idx)
+        y_ref = F.linear(x_b, w_deq, b_ref).gather(-1, topk_idx)
+        assert float((y_fp8 - y_ref).abs().max().item()) < 1e-5
+
+        loss_a = (y_fp8 ** 2).mean()
+        loss_b = (y_ref ** 2).mean()
+        loss_a.backward()
+        loss_b.backward()
+        assert x_a.grad is not None and x_b.grad is not None
+        grad_err = float((x_a.grad - x_b.grad).abs().max().item())
+        assert grad_err < 1e-5, f"BlackwellFP8Linear sparse autograd grad_x mismatch: {grad_err:.3e}"
+
+        # Also verify zero-grad edge case & cubin_bundle propagation on `_convert_backbone_linears_to_fp8`
+        x_z = torch.randn((2, 64), dtype=torch.float32, requires_grad=True)
+        (fp8_lin(x_z) * 0.0).sum().backward()
+        assert x_z.grad is not None and float(x_z.grad.abs().max().item()) == 0.0
+
+        class _SmallModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+        fp8_rep = _convert_backbone_linears_to_fp8(
+            _SmallModel(), torch.device("cpu"), mode="on", min_dim=256, min_out_dim=256, cubin_bundle=cb
+        )
+        assert fp8_rep["fp8_splitk_cubin_active"] is False and fp8_rep["layers_converted"] == 1
+
+
+def test_wave35b_eagle_hidden_draft_lossless_parity_and_online_distill_real_qwen4(tmp_path: Path) -> None:
+    """Prove 100.0% bit-exact parity (`eagle_draft='on'` vs `'off'`) + live online distillation on real Qwen4."""
+    if not is_native_qwen4_available():
+        pytest.skip("transformers.models.qwen4_moe is not installed in this environment")
+
+    import math
+    from transformers.models.qwen4_moe import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+    from qwen_learning.blackwell_eagle_hidden_drafter import verify_checkpoint_integrity
+    from qwen_learning.qwen4_e8_native_runtime import Qwen4E8NativeRuntime
+
+    torch.manual_seed(3520)
+    tiny_cfg = Qwen4MoeTextConfig(
+        vocab_size=96,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "indexed_attention"],
+        hc_count=2,
+        hc_lowrank=16,
+        ple_layer_ids=[1],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=32,
+        make_ngram_vocab_size_divisible_by=16,
+        split_ngram_parts=1,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=64,
+        indexer_compress_ratio=4,
+        eos_token_id=2,
+        bos_token_id=1,
+        rope_parameters={
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000,
+            "rope_type": "default",
+        },
+        use_cache=True,
+    )
+    tiny_cfg._attn_implementation = "eager"
+    model = Qwen4MoeForCausalLM(tiny_cfg).to(dtype=torch.float32).eval()
+    with torch.no_grad():
+        model.lm_head.weight.mul_(2.5)
+
+    tok = Qwen4TiktokenTokenizer(None, vocab_size=96)
+    rt_off = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="off",
+        eagle_draft="off",
+        enable_prefix_cache=False,
+    )
+    rt_eagle = Qwen4E8NativeRuntime(
+        model=model,
+        text_config=tiny_cfg,
+        tokenizer=tok,
+        device=torch.device("cpu"),
+        compute_dtype=torch.float32,
+        kv_tier="10b",
+        model_dir=tmp_path,
+        load_report={"layers_loaded": 2},
+        expert_modules=[],
+        ple_modules=[],
+        tree_spec="on",
+        tree_budget=8,
+        eagle_draft="on",
+        eagle_state_dir=tmp_path,
+        enable_prefix_cache=False,
+    )
+    try:
+        prompt = [5, 11, 17, 23, 5, 11, 17, 23, 29, 31, 37, 41]
+
+        # A. Greedy (T == 0.0, rep_pen == 1.0): 100.0% bit-exact parity!
+        res_off = rt_off.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        res_e1 = rt_eagle.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        assert res_e1.token_ids == res_off.token_ids, (
+            f"Wave 35B EAGLE greedy mismatch!\noff  ={res_off.token_ids}\neagle={res_e1.token_ids}"
+        )
+        assert res_e1.eagle_draft["active"] is True
+        assert res_e1.eagle_draft["enabled"] is True
+        assert res_e1.eagle_draft["initialized"] is True
+        assert res_e1.eagle_draft["fp8_mb"] > 0.0
+        assert res_e1.eagle_draft["run_trees_built"] >= 1
+        assert res_e1.eagle_draft["run_transitions_recorded"] >= 1
+
+        # B. Greedy WITH repetition_penalty == 1.18: 100.0% bit-exact parity!
+        res_off_rp = rt_off.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.18, seed=2026)
+        res_e_rp = rt_eagle.generate_ids(prompt, max_new_tokens=20, temperature=0.0, repetition_penalty=1.18, seed=2026)
+        assert res_e_rp.token_ids == res_off_rp.token_ids
+
+        # C. Stochastic (T == 0.7, top_p == 0.95, top_k == 10, same seed): 100.0% lossless bit-exact parity!
+        res_off_st = rt_off.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, seed=777
+        )
+        res_e_st = rt_eagle.generate_ids(
+            prompt, max_new_tokens=16, temperature=0.7, top_p=0.95, top_k=10, repetition_penalty=1.05, seed=777
+        )
+        assert res_e_st.token_ids == res_off_st.token_ids
+
+        # D. Wait for any triggered async round, verify harvested buffers & run explicit online distillation round!
+        rt_eagle._wait_eagle_distiller_idle(timeout=15.0)
+        dist = rt_eagle._eagle_distiller
+        assert dist is not None
+        assert len(dist.train_buffer) >= 16 and len(dist.val_buffer) >= 8, (
+            f"Expected harvested transitions in train & val buffers, got train={len(dist.train_buffer)} val={len(dist.val_buffer)}"
+        )
+        rep = dist.run_distillation_round(steps=12)
+        assert rep.steps_run == 12
+        assert math.isfinite(rep.train_loss_start) and math.isfinite(rep.train_loss_end)
+        assert dist.rounds_run >= 1
+
+        # E. Verify atomic SHA-256 checkpoint save + integrity verify + fail-closed reload under `<tmp_path>/eagle_drafter/`!
+        if rep.checkpoint_path is None:
+            dist.save_checkpoint(tmp_path)
+        ver = verify_checkpoint_integrity(tmp_path)
+        assert ver["ok"] is True
+        reloaded = dist.load_checkpoint(tmp_path)
+        assert reloaded["ok"] is True
+
+        # F. Verify post-distillation EAGLE telemetry & continued 100.0% bit-exact parity!
+        res_e_post = rt_eagle.generate_ids(prompt, max_new_tokens=24, temperature=0.0, repetition_penalty=1.0, seed=2026)
+        assert res_e_post.token_ids == res_off.token_ids
+        ed_tel = rt_eagle.eagle_draft_telemetry()
+        for k_req in (
+            "enabled",
+            "mode",
+            "initialized",
+            "fp8_mb",
+            "distill_rounds",
+            "promoted_updates",
+            "rollbacks",
+            "heldout_top1",
+            "heldout_top4",
+            "eagle_branches_accepted",
+            "trees_built",
+            "transitions_recorded",
+            "train_buffer_len",
+            "val_buffer_len",
+        ):
+            assert k_req in ed_tel, f"Missing Wave 35B key {k_req!r} in eagle_draft_telemetry()"
+        assert ed_tel["distill_rounds"] >= 1
+        assert ed_tel["trees_built"] >= 4
+        assert ed_tel["transitions_recorded"] >= 24
+        assert rt_eagle.kernel_telemetry()["eagle_draft"]["distill_rounds"] == ed_tel["distill_rounds"]
+    finally:
+        rt_off.unload()
+        rt_eagle.unload()
 

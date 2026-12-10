@@ -1189,6 +1189,8 @@ class GenerationResult:
     prefix_cache_restore_ms: float = 0.0
     self_critic_telemetry: dict[str, Any] = dataclasses.field(default_factory=dict)
     lookahead_speculation: dict[str, Any] = dataclasses.field(default_factory=dict)
+    tree_spec: dict[str, Any] = dataclasses.field(default_factory=dict)
+    eagle_draft: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 def _is_native_qwen4_checkpoint(hf_config: dict[str, Any]) -> bool:
@@ -1285,6 +1287,10 @@ class CompressedModelRuntime:
         fp8_backbone: str = "auto",
         hardware_profile: str = "auto",
         cuda_graph: str = "auto",
+        tree_spec: str = "auto",
+        tree_budget: int | None = None,
+        eagle_draft: str = "auto",
+        eagle_state_dir: str | Path | None = None,
     ) -> None:
         kv_engine, max_ctx, kv_levels = _resolve_kv_spec(kv_mode, kv_tier)
         self.model_dir = Path(model_dir).resolve()
@@ -1313,6 +1319,14 @@ class CompressedModelRuntime:
         self.fp8_backbone: str = str(fp8_backbone or "auto").strip().lower()
         self.hardware_profile: str = str(hardware_profile or "auto").strip().lower()
         self.cuda_graph: str = str(cuda_graph or "auto").strip().lower()
+        self.tree_spec: str = str(tree_spec or "auto").strip().lower()
+        self.tree_budget: int | None = (int(tree_budget) if tree_budget is not None else None)
+        self.eagle_draft: str = str(eagle_draft or "auto").strip().lower()
+        self.eagle_state_dir: str | None = (
+            str(Path(eagle_state_dir).resolve())
+            if eagle_state_dir is not None and str(eagle_state_dir).strip()
+            else None
+        )
         self._lock = threading.Lock()
         self.created_ts = int(time.time())
         self.requests_served = 0
@@ -1397,6 +1411,10 @@ class CompressedModelRuntime:
                 fp8_backbone=self.fp8_backbone,
                 hardware_profile=self.hardware_profile,
                 cuda_graph=self.cuda_graph,
+                tree_spec=self.tree_spec,
+                tree_budget=self.tree_budget,
+                eagle_draft=self.eagle_draft,
+                eagle_state_dir=self.eagle_state_dir,
                 verify_checkpoint=False,
                 verbose=True,
             )
@@ -2060,6 +2078,8 @@ class CompressedModelRuntime:
             prefix_cache_restore_ms=round(float(getattr(nres, "prefix_cache_restore_ms", 0.0)), 3),
             self_critic_telemetry=dict(getattr(nres, "self_critic_telemetry", None) or {}),
             lookahead_speculation=dict(getattr(nres, "lookahead_speculation", None) or {}),
+            tree_spec=dict(getattr(nres, "tree_spec", None) or {}),
+            eagle_draft=dict(getattr(nres, "eagle_draft", None) or {}),
         )
 
     def _estimate_chat_prompt_tokens(
@@ -2812,6 +2832,29 @@ class CompressedModelRuntime:
                 self._native_qwen4.conformal_routing_telemetry
             ):
                 payload["conformal_routing"] = self._native_qwen4.conformal_routing_telemetry()
+            ts_mode_h = str(getattr(self, "tree_spec", "auto"))
+            ts_bud_h = int(getattr(self, "tree_budget", None) or 8)
+            if hasattr(self._native_qwen4, "tree_spec_telemetry") and callable(
+                self._native_qwen4.tree_spec_telemetry
+            ):
+                payload["tree_spec"] = self._native_qwen4.tree_spec_telemetry()
+            else:
+                payload["tree_spec"] = {
+                    "enabled": False,
+                    "mode": ts_mode_h,
+                    "tree_budget": ts_bud_h,
+                    "graph_captured": False,
+                    "graph_captures": 0,
+                    "graph_replays": 0,
+                    "steps": 0,
+                    "draft_nodes_evaluated": 0,
+                    "accepted_tokens": 0,
+                    "bonus_tokens": 0,
+                    "total_emitted": 0,
+                    "mean_accepted_per_step": 0.0,
+                    "exact_rollbacks": 0,
+                    "b1_fallbacks": 0,
+                }
             fp8_mode = str(getattr(self, "fp8_backbone", "auto"))
             hw_prof_req = str(getattr(self, "hardware_profile", "auto"))
             cg_mode = str(getattr(self, "cuda_graph", "auto"))
@@ -2829,10 +2872,127 @@ class CompressedModelRuntime:
                 payload["cuda_graph"] = dict(
                     ktel.get("cuda_graph") or {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
                 )
+                payload["hero_fp8_promoted_layers"] = int(
+                    ktel.get("hero_fp8_promoted_layers", lrep.get("hero_fp8_promoted_layers", 0))
+                )
+                payload["cold_nvfp4_promoted_layers"] = int(
+                    ktel.get("cold_nvfp4_promoted_layers", lrep.get("cold_nvfp4_promoted_layers", 0))
+                )
+                payload["unified_fp8_layers"] = int(
+                    ktel.get("unified_fp8_layers", lrep.get("unified_fp8_layers", 0))
+                )
+                payload["cuda_graph_buckets"] = list(
+                    ktel.get("cuda_graph_buckets") or lrep.get("cuda_graph_buckets") or []
+                )
+                payload["ple_gpu_hot_cache"] = dict(
+                    ktel.get("ple_gpu_hot_cache")
+                    or lrep.get("ple_gpu_hot_cache")
+                    or {"enabled": False, "slots": 0, "gpu_mb": 0.0, "gpu_hits": 0, "gpu_misses": 0, "hit_rate": 0.0}
+                )
+                payload["cubin_kernels_active"] = dict(
+                    ktel.get("cubin_kernels_active")
+                    or lrep.get("cubin_kernels_active")
+                    or {
+                        "any_active": False,
+                        "arch": "cpu",
+                        "deltanet_step": False,
+                        "conv1d_update": False,
+                        "deltanet_prefill": False,
+                        "gated_residual": False,
+                    }
+                )
+                payload["fused_transformer_cubins"] = dict(
+                    ktel.get("fused_transformer_cubins")
+                    or (payload["cubin_kernels_active"].get("fused_transformer_cubins") if isinstance(payload["cubin_kernels_active"], dict) else None)
+                    or lrep.get("fused_transformer_cubins")
+                    or {
+                        "any_active": False,
+                        "arch": "cpu",
+                        "hc_4stream_rmsnorm": False,
+                        "qk_rope_kv_scatter": False,
+                        "moe_router_topk": False,
+                        "fp8_splitk_gemv": False,
+                    }
+                )
+                payload["eagle_draft"] = dict(
+                    ktel.get("eagle_draft")
+                    or (
+                        self._native_qwen4.eagle_draft_telemetry()
+                        if hasattr(self._native_qwen4, "eagle_draft_telemetry") and callable(self._native_qwen4.eagle_draft_telemetry)
+                        else {
+                            "enabled": False,
+                            "mode": str(getattr(self, "eagle_draft", "auto")),
+                            "initialized": False,
+                            "fp8_mb": 0.0,
+                            "distill_rounds": 0,
+                            "promoted_updates": 0,
+                            "rollbacks": 0,
+                            "heldout_top1": 0.0,
+                            "heldout_top4": 0.0,
+                            "eagle_branches_accepted": 0,
+                            "trees_built": 0,
+                            "transitions_recorded": 0,
+                            "train_buffer_len": 0,
+                            "val_buffer_len": 0,
+                            "state_dir": getattr(self, "eagle_state_dir", None),
+                        }
+                    )
+                )
             else:
                 payload["fp8_backbone"] = dict(lrep.get("fp8_backbone") or {"enabled": False, "mode": fp8_mode})
                 payload["hardware_profile"] = dict(lrep.get("hardware_profile") or {"name": hw_prof_req})
                 payload["cuda_graph"] = {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
+                payload["hero_fp8_promoted_layers"] = int(lrep.get("hero_fp8_promoted_layers", 0))
+                payload["cold_nvfp4_promoted_layers"] = int(lrep.get("cold_nvfp4_promoted_layers", 0))
+                payload["unified_fp8_layers"] = int(lrep.get("unified_fp8_layers", 0))
+                payload["cuda_graph_buckets"] = list(lrep.get("cuda_graph_buckets") or [])
+                payload["ple_gpu_hot_cache"] = dict(
+                    lrep.get("ple_gpu_hot_cache")
+                    or {"enabled": False, "slots": 0, "gpu_mb": 0.0, "gpu_hits": 0, "gpu_misses": 0, "hit_rate": 0.0}
+                )
+                payload["cubin_kernels_active"] = dict(
+                    lrep.get("cubin_kernels_active")
+                    or {
+                        "any_active": False,
+                        "arch": "cpu",
+                        "deltanet_step": False,
+                        "conv1d_update": False,
+                        "deltanet_prefill": False,
+                        "gated_residual": False,
+                    }
+                )
+                payload["fused_transformer_cubins"] = dict(
+                    lrep.get("fused_transformer_cubins")
+                    or {
+                        "any_active": False,
+                        "arch": "cpu",
+                        "hc_4stream_rmsnorm": False,
+                        "qk_rope_kv_scatter": False,
+                        "moe_router_topk": False,
+                        "fp8_splitk_gemv": False,
+                    }
+                )
+                payload["eagle_draft"] = (
+                    self._native_qwen4.eagle_draft_telemetry()
+                    if hasattr(self._native_qwen4, "eagle_draft_telemetry") and callable(self._native_qwen4.eagle_draft_telemetry)
+                    else {
+                        "enabled": False,
+                        "mode": str(getattr(self, "eagle_draft", "auto")),
+                        "initialized": False,
+                        "fp8_mb": 0.0,
+                        "distill_rounds": 0,
+                        "promoted_updates": 0,
+                        "rollbacks": 0,
+                        "heldout_top1": 0.0,
+                        "heldout_top4": 0.0,
+                        "eagle_branches_accepted": 0,
+                        "trees_built": 0,
+                        "transitions_recorded": 0,
+                        "train_buffer_len": 0,
+                        "val_buffer_len": 0,
+                        "state_dir": getattr(self, "eagle_state_dir", None),
+                    }
+                )
         else:
             fp8_mode = str(getattr(self, "fp8_backbone", "auto"))
             hw_prof_req = str(getattr(self, "hardware_profile", "auto"))
@@ -2846,6 +3006,51 @@ class CompressedModelRuntime:
             }
             payload["hardware_profile"] = {"name": hw_prof_req}
             payload["cuda_graph"] = {"enabled": False, "mode": cg_mode, "captured": False, "replays": 0}
+            payload["hero_fp8_promoted_layers"] = 0
+            payload["cold_nvfp4_promoted_layers"] = 0
+            payload["unified_fp8_layers"] = 0
+            payload["cuda_graph_buckets"] = []
+            payload["ple_gpu_hot_cache"] = {
+                "enabled": False,
+                "slots": 0,
+                "gpu_mb": 0.0,
+                "gpu_hits": 0,
+                "gpu_misses": 0,
+                "hit_rate": 0.0,
+            }
+            payload["cubin_kernels_active"] = {
+                "any_active": False,
+                "arch": "cpu",
+                "deltanet_step": False,
+                "conv1d_update": False,
+                "deltanet_prefill": False,
+                "gated_residual": False,
+            }
+            payload["fused_transformer_cubins"] = {
+                "any_active": False,
+                "arch": "cpu",
+                "hc_4stream_rmsnorm": False,
+                "qk_rope_kv_scatter": False,
+                "moe_router_topk": False,
+                "fp8_splitk_gemv": False,
+            }
+            payload["eagle_draft"] = {
+                "enabled": False,
+                "mode": str(getattr(self, "eagle_draft", "auto")),
+                "initialized": False,
+                "fp8_mb": 0.0,
+                "distill_rounds": 0,
+                "promoted_updates": 0,
+                "rollbacks": 0,
+                "heldout_top1": 0.0,
+                "heldout_top4": 0.0,
+                "eagle_branches_accepted": 0,
+                "trees_built": 0,
+                "transitions_recorded": 0,
+                "train_buffer_len": 0,
+                "val_buffer_len": 0,
+                "state_dir": getattr(self, "eagle_state_dir", None),
+            }
             payload["prefix_cache"] = {"enabled": False, "hits": 0, "misses": 0, "total_prefill_tokens_saved": 0}
             payload["prefix_cache_hit_tokens"] = 0
             payload["prefix_delta_tokens"] = 0
@@ -2873,6 +3078,22 @@ class CompressedModelRuntime:
                 "experts_pruned": 0,
                 "aci_steps": 0,
                 "aci_alpha_live": 0.0,
+            }
+            payload["tree_spec"] = {
+                "enabled": False,
+                "mode": str(getattr(self, "tree_spec", "auto")),
+                "tree_budget": int(getattr(self, "tree_budget", None) or 8),
+                "graph_captured": False,
+                "graph_captures": 0,
+                "graph_replays": 0,
+                "steps": 0,
+                "draft_nodes_evaluated": 0,
+                "accepted_tokens": 0,
+                "bonus_tokens": 0,
+                "total_emitted": 0,
+                "mean_accepted_per_step": 0.0,
+                "exact_rollbacks": 0,
+                "b1_fallbacks": 0,
             }
             payload["hlx_native_kernels"] = {
                 "triton_backend": "unavailable",
@@ -3241,6 +3462,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
                     "self_critic": dict(res.self_critic_telemetry),
                     "lookahead_speculation": dict(res.lookahead_speculation),
+                    "tree_spec": dict(res.tree_spec),
+                    "eagle_draft": dict(res.eagle_draft),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3324,6 +3547,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_restore_ms": float(final_res.prefix_cache_restore_ms),
                     "self_critic": dict(final_res.self_critic_telemetry),
                     "lookahead_speculation": dict(final_res.lookahead_speculation),
+                    "tree_spec": dict(final_res.tree_spec),
+                    "eagle_draft": dict(final_res.eagle_draft),
                     "repetition_loop_detected": bool(final_res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(final_res.repetition_loop_recovered),
                     "kv_mode": final_res.kv_mode,
@@ -3405,6 +3630,8 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
                     "prefix_cache_restore_ms": float(res.prefix_cache_restore_ms),
                     "self_critic": dict(res.self_critic_telemetry),
                     "lookahead_speculation": dict(res.lookahead_speculation),
+                    "tree_spec": dict(res.tree_spec),
+                    "eagle_draft": dict(res.eagle_draft),
                     "repetition_loop_detected": bool(res.repetition_loop_detected),
                     "repetition_loop_recovered": bool(res.repetition_loop_recovered),
                     "kv_mode": res.kv_mode,
@@ -3817,6 +4044,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Full-model static B=1 torch.cuda.CUDAGraph decode mode: auto (default), on, or off.",
     )
+    p.add_argument(
+        "--tree-spec",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 33A/34B Lossless CUDAGraph Tree-Speculative Verification (0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--tree-budget",
+        type=int,
+        default=None,
+        help="Static tree verification node budget M (8 or 16; default: profile auto = 8).",
+    )
+    p.add_argument(
+        "--eagle-draft",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Wave 35B Blackwell EAGLE Hidden-State Drafter + Online Shadow Distiller (0.0%% IQ loss!): auto (default), on, or off.",
+    )
+    p.add_argument(
+        "--eagle-state-dir",
+        type=str,
+        default=None,
+        help="Optional persistent directory for SHA-256 verified `<state_dir>/eagle_drafter/` checkpoints.",
+    )
     p.add_argument("--self-test", action="store_true", help="Run end-to-end live HTTP + SSE self-test and exit.")
     p.add_argument("--bench-synthetic", action="store_true", help="Run synthetic compressed decode + HTTP benchmark and exit.")
     p.add_argument("--bench-tokens", type=int, default=16, help="Tokens to generate in --bench-synthetic (default: 16).")
@@ -3904,6 +4155,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         fp8_backbone=str(args.fp8_backbone),
         hardware_profile=str(args.hardware_profile),
         cuda_graph=str(args.cuda_graph),
+        tree_spec=str(args.tree_spec),
+        tree_budget=(int(args.tree_budget) if args.tree_budget is not None else None),
+        eagle_draft=str(args.eagle_draft),
+        eagle_state_dir=args.eagle_state_dir,
     )
     srv = CompressedModelHTTPServer(
         (str(args.host), int(args.port)),

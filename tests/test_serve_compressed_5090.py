@@ -1754,6 +1754,329 @@ def test_16_wave33_hardware_profile_and_cuda_graph_cli_and_health() -> None:
         th.join(timeout=5)
 
 
+def test_17_wave34a_health_telemetry_promotion_buckets_ple_and_cubin() -> None:
+    """Verify Wave 34A `/health` exposes Dual-Silicon promotion, bucketed `CUDAGraph`, GPU PLE cache, & `.cubin` flags."""
+
+    class _MockWave34ANative:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {
+                "deltanet_fused_layers_patched": 30,
+                "ple_gpu_triton_enabled": True,
+                "hero_fp8_promoted_layers": 40,
+                "cold_nvfp4_promoted_layers": 40,
+                "unified_fp8_layers": 0,
+                "cuda_graph_buckets": [512, 2048],
+                "ple_gpu_hot_cache": {
+                    "enabled": True,
+                    "slots": 65536,
+                    "gpu_mb": 16.5,
+                    "gpu_hits": 420,
+                    "gpu_misses": 30,
+                    "hit_rate": 0.9333,
+                },
+                "cubin_kernels_active": {
+                    "any_active": True,
+                    "arch": "sm_120a",
+                    "deltanet_step": True,
+                    "conv1d_update": True,
+                    "deltanet_prefill": True,
+                    "gated_residual": True,
+                },
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "hardware_profile": {
+                    "name": "rtx5090-max-speed",
+                    "arch": "sm_120a",
+                    "cold_promote_mode": "nvfp4",
+                },
+                "hero_fp8_promoted_layers": 40,
+                "warm_fp8_promoted_layers": 40,
+                "cold_nvfp4_promoted_layers": 40,
+                "unified_fp8_layers": 0,
+                "cuda_graph_buckets": [512, 2048],
+                "cuda_graph": {
+                    "enabled": True,
+                    "mode": "auto",
+                    "captured": True,
+                    "replays": 160,
+                    "max_kv_len": 2048,
+                    "buckets": [512, 2048],
+                    "captured_buckets": [512],
+                    "replays_by_bucket": {"512": 160},
+                },
+                "ple_gpu_hot_cache": dict(self.load_report["ple_gpu_hot_cache"]),
+                "cubin_kernels_active": dict(self.load_report["cubin_kernels_active"]),
+            }
+
+    rt = _make_stub_runtime(_MockWave34ANative())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        st_h, _, health = _http_json(f"http://127.0.0.1:{port}/health")
+        assert st_h == 200
+        assert health["hero_fp8_promoted_layers"] == 40
+        assert health["cold_nvfp4_promoted_layers"] == 40
+        assert health["unified_fp8_layers"] == 0
+        assert health["cuda_graph_buckets"] == [512, 2048]
+        assert health["cuda_graph"]["captured_buckets"] == [512]
+        assert health["ple_gpu_hot_cache"]["enabled"] is True
+        assert health["ple_gpu_hot_cache"]["slots"] == 65536
+        assert health["ple_gpu_hot_cache"]["hit_rate"] == pytest.approx(0.9333)
+        assert health["cubin_kernels_active"]["any_active"] is True
+        assert health["cubin_kernels_active"]["arch"] == "sm_120a"
+        assert health["cubin_kernels_active"]["deltanet_step"] is True
+        assert health["cubin_kernels_active"]["conv1d_update"] is True
+        assert health["cubin_kernels_active"]["deltanet_prefill"] is True
+        assert health["cubin_kernels_active"]["gated_residual"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
 
 
+def test_18_wave34b_tree_spec_cli_and_health_telemetry() -> None:
+    """Verify Wave 34B `--tree-spec`, `--tree-budget` CLI flags, `/health` & `helix_telemetry` exposure."""
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.tree_spec == "auto"
+    assert a_def.tree_budget is None
+
+    a_on = parser.parse_args(["--tree-spec", "on", "--tree-budget", "16"])
+    assert a_on.tree_spec == "on"
+    assert a_on.tree_budget == 16
+
+    a_off = parser.parse_args(["--tree-spec", "off", "--tree-budget", "8"])
+    assert a_off.tree_spec == "off"
+    assert a_off.tree_budget == 8
+
+    class _MockWave34BNative:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {
+                "deltanet_fused_layers_patched": 30,
+                "ple_gpu_triton_enabled": True,
+                "tree_spec_mode": "auto",
+                "tree_budget": 8,
+            }
+
+        def tree_spec_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "auto",
+                "tree_budget": 8,
+                "graph_captured": True,
+                "graph_captures": 1,
+                "graph_replays": 24,
+                "steps": 24,
+                "draft_nodes_evaluated": 168,
+                "accepted_tokens": 72,
+                "bonus_tokens": 24,
+                "total_emitted": 96,
+                "mean_accepted_per_step": 4.0,
+                "exact_rollbacks": 18,
+                "b1_fallbacks": 2,
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "tree_spec": self.tree_spec_telemetry(),
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            yield {"type": "delta", "text": "Tree ", "token_id": 41}
+            yield {"type": "delta", "text": "200+ tok/s!", "token_id": 42}
+            res = _MockNativeResult("Tree 200+ tok/s!", [41, 42], prompt_tokens=64)
+            res.tree_spec = {
+                "enabled": True,
+                "mode": "auto",
+                "tree_budget": 8,
+                "steps": 1,
+                "draft_nodes_evaluated": 7,
+                "accepted_tokens": 3,
+                "bonus_tokens": 1,
+                "total_emitted": 4,
+                "mean_accepted_per_step": 4.0,
+                "exact_rollbacks": 1,
+                "b1_fallbacks": 0,
+                "graph_captured": True,
+            }
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave34BNative())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        assert health["tree_spec"]["enabled"] is True
+        assert health["tree_spec"]["tree_budget"] == 8
+        assert health["tree_spec"]["graph_captured"] is True
+        assert health["tree_spec"]["mean_accepted_per_step"] == pytest.approx(4.0)
+        assert health["tree_spec"]["exact_rollbacks"] == 18
+
+        req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Go 200+ tok/s"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req)
+        assert st_c == 200
+        assert resp["helix_telemetry"]["tree_spec"]["enabled"] is True
+        assert resp["helix_telemetry"]["tree_spec"]["accepted_tokens"] == 3
+        assert resp["helix_telemetry"]["tree_spec"]["mean_accepted_per_step"] == pytest.approx(4.0)
+
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(req, stream=True),
+        )
+        assert saw_done is True and sse_c == "Tree 200+ tok/s!"
+        assert sse_tel is not None
+        assert sse_tel["tree_spec"]["enabled"] is True
+        assert sse_tel["tree_spec"]["mean_accepted_per_step"] == pytest.approx(4.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_19_wave35_fused_cubins_and_eagle_draft_cli_health_telemetry() -> None:
+    """Verify Wave 35A `fused_transformer_cubins` & Wave 35B `--eagle-draft` / `--eagle-state-dir`, `/health`, & SSE telemetry."""
+    parser = s5.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.eagle_draft == "auto"
+    assert a_def.eagle_state_dir is None
+
+    a_on = parser.parse_args(["--eagle-draft", "on", "--eagle-state-dir", "C:/helix_state"])
+    assert a_on.eagle_draft == "on"
+    assert a_on.eagle_state_dir == "C:/helix_state"
+
+    a_off = parser.parse_args(["--eagle-draft", "off"])
+    assert a_off.eagle_draft == "off"
+
+    class _MockWave35Native:
+        def __init__(self) -> None:
+            self.tokenizer = _MockNativeTokenizer()
+            self.load_report = {
+                "deltanet_fused_layers_patched": 30,
+                "ple_gpu_triton_enabled": True,
+                "eagle_draft_mode": "auto",
+            }
+
+        def eagle_draft_telemetry(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "mode": "auto",
+                "initialized": True,
+                "fp8_mb": 23.61,
+                "distill_rounds": 3,
+                "promoted_updates": 2,
+                "rollbacks": 1,
+                "heldout_top1": 0.625,
+                "heldout_top4": 0.875,
+                "eagle_branches_accepted": 44,
+                "trees_built": 18,
+                "transitions_recorded": 112,
+                "train_buffer_len": 90,
+                "val_buffer_len": 22,
+                "state_dir": "C:/helix_state",
+            }
+
+        def kernel_telemetry(self) -> dict[str, Any]:
+            ft = {
+                "any_active": True,
+                "arch": "sm_120a",
+                "hc_4stream_rmsnorm": True,
+                "qk_rope_kv_scatter": True,
+                "moe_router_topk": True,
+                "fp8_splitk_gemv": True,
+            }
+            return {
+                "triton_backend": "native",
+                "hlx_native_kernels_active": True,
+                "cubin_kernels_active": {
+                    "any_active": True,
+                    "arch": "sm_120a",
+                    "deltanet_step": True,
+                    "conv1d_update": True,
+                    "deltanet_prefill": True,
+                    "gated_residual": True,
+                    "fused_transformer_cubins": ft,
+                },
+                "fused_transformer_cubins": ft,
+                "eagle_draft": self.eagle_draft_telemetry(),
+            }
+
+        def stream_generate_chat(self, messages: Any, **kwargs: Any) -> Any:
+            yield {"type": "delta", "text": "EAGLE ", "token_id": 51}
+            yield {"type": "delta", "text": "5090!", "token_id": 52}
+            res = _MockNativeResult("EAGLE 5090!", [51, 52], prompt_tokens=64)
+            res.eagle_draft = dict(self.eagle_draft_telemetry(), active=True, run_trees_built=2, run_eagle_branches_accepted=5)
+            yield {"type": "done", "result": res}
+
+    rt = _make_stub_runtime(_MockWave35Native())
+    srv = s5.CompressedModelHTTPServer(("127.0.0.1", 0), rt)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        st_h, _, health = _http_json(f"{base}/health")
+        assert st_h == 200
+        ft_h = health["fused_transformer_cubins"]
+        assert ft_h["any_active"] is True
+        assert ft_h["arch"] == "sm_120a"
+        assert ft_h["hc_4stream_rmsnorm"] is True
+        assert ft_h["qk_rope_kv_scatter"] is True
+        assert ft_h["moe_router_topk"] is True
+        assert ft_h["fp8_splitk_gemv"] is True
+        assert health["cubin_kernels_active"]["fused_transformer_cubins"] == ft_h
+
+        ed_h = health["eagle_draft"]
+        assert ed_h["enabled"] is True
+        assert ed_h["fp8_mb"] == pytest.approx(23.61)
+        assert ed_h["distill_rounds"] == 3
+        assert ed_h["promoted_updates"] == 2
+        assert ed_h["rollbacks"] == 1
+        assert ed_h["heldout_top1"] == pytest.approx(0.625)
+        assert ed_h["heldout_top4"] == pytest.approx(0.875)
+        assert ed_h["eagle_branches_accepted"] == 44
+        assert ed_h["trees_built"] == 18
+        assert ed_h["train_buffer_len"] == 90
+        assert ed_h["val_buffer_len"] == 22
+
+        req = {
+            "model": rt.model_id,
+            "messages": [{"role": "user", "content": "Fly EAGLE"}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+        st_c, _, resp = _http_json(f"{base}/v1/chat/completions", method="POST", payload=req)
+        assert st_c == 200
+        assert resp["helix_telemetry"]["eagle_draft"]["enabled"] is True
+        assert resp["helix_telemetry"]["eagle_draft"]["active"] is True
+        assert resp["helix_telemetry"]["eagle_draft"]["run_eagle_branches_accepted"] == 5
+
+        _, sse_c, _, _, sse_tel, saw_done = _http_sse_chat(
+            f"{base}/v1/chat/completions", dict(req, stream=True),
+        )
+        assert saw_done is True and sse_c == "EAGLE 5090!"
+        assert sse_tel is not None
+        assert sse_tel["eagle_draft"]["enabled"] is True
+        assert sse_tel["eagle_draft"]["fp8_mb"] == pytest.approx(23.61)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
 

@@ -544,7 +544,7 @@ LOCK_FREE_POSTS = frozenset({"/api/research", "/api/user/login", "/api/user/regi
                              "/api/omni/generate", "/api/omni/ingest", "/api/settings", "/api/tool-doc", "/api/user/magic", "/api/mail",
                              "/api/chat-stop", "/api/autonomy", "/api/team", "/api/upload",
                              "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear",
-                             "/api/memory/search", "/api/memory/remember", "/api/memory/forget"})
+                             "/api/memory/search", "/api/memory/remember", "/api/memory/forget", "/api/agents"})
 
 # The page token is printed into the page, so everyone who can open the page
 # holds it. Until the first account exists (or with multiuser off) that token
@@ -559,12 +559,13 @@ MEMBER_GETS = frozenset({"/api/chats", "/api/status", "/api/health", "/api/metri
                          "/api/company", "/api/team", "/api/team/feed", "/api/team/transcript",
                          "/api/team/stream", "/api/autonomy", "/api/tool-policy", "/api/research",
                          "/api/memory/stats", "/api/omni/status", "/api/omni/controls",
-                         "/api/voice/identity", "/api/context-library"})
+                         "/api/voice/identity", "/api/context-library", "/api/agents"})
 MEMBER_POSTS = frozenset({"/api/chat", "/api/chat-stream", "/api/chat-stop", "/api/chats", "/api/memory/search",
                           "/api/voice/transcribe", "/api/voice/speak", "/api/tool-doc", "/api/comfyui",
                           "/api/company", "/api/team", "/api/autonomy", "/api/tool-policy", "/api/geometry",
                           "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest", "/api/upload",
-                          "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear"})
+                          "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear",
+                          "/api/agents"})
 # Slash commands a member may type. They act on that person's own chat folder
 # or only read; the rest change what HELIX has learned or reach other machines.
 MEMBER_COMMANDS = frozenset({"/help", "/clear", "/compact", "/status", "/tools", "/tool", "/quantum",
@@ -584,7 +585,8 @@ POST_PATHS = {"/api/job", "/api/job-stream", "/api/solve", "/api/auto", "/api/ch
               "/api/user/login", "/api/user/register", "/api/user/logout", "/api/user/magic", "/api/mail",
               "/api/comfyui", "/api/chats", "/api/omni/chat", "/api/omni/generate", "/api/omni/ingest", "/api/upload",
               "/api/context-library/upload", "/api/context-library/manage", "/api/context-library/clear",
-              "/api/settings", "/api/company", "/api/team", "/api/autonomy", "/api/research", "/api/tool-policy"}
+              "/api/settings", "/api/company", "/api/team", "/api/autonomy", "/api/research", "/api/tool-policy",
+              "/api/agents"}
 
 
 UI_PATH = Path(__file__).with_name("ui.html")
@@ -695,6 +697,67 @@ class ServiceApp:
         except Exception:
             self._router = None  # routing is an armed-only feature
         self._routed_clients = {}
+        self._scheduler_daemon = None
+        self._start_autonomy()
+
+    def _agents_overview(self):
+        """GET /api/agents: the persistent agent hierarchy, roster, plan and shared board."""
+        state_dir = self._state_path()
+        if state_dir is None or not state_dir.is_dir():
+            return {"ok": False, "error": "agent hierarchy needs a state directory"}
+        from .agent_hierarchy import get_swarm_overview
+        return get_swarm_overview(state_dir)
+
+    def _agents_request(self, payload):
+        """POST /api/agents: chat with one agent, delegate, control its lifecycle, or post to the board."""
+        state_dir = self._state_path()
+        if state_dir is None or not state_dir.is_dir():
+            raise ValueError("agent hierarchy needs a state directory")
+        from . import agent_hierarchy as hier
+        from .agent_runtime_bridge import make_agent_runner
+        op = str(payload.get("op") or "").strip().lower()
+        agent_id = str(payload.get("agent_id") or "").strip()
+        runner = make_agent_runner(self._inference_client) if self._inference_client is not None else None
+        if op == "chat":
+            return hier.chat_with_agent(state_dir, agent_id=agent_id,
+                                        user_message=str(payload.get("message") or ""), runner_fn=runner)
+        if op == "delegate":
+            return hier.delegate_task(state_dir, agent_id=agent_id, task=str(payload.get("task") or ""),
+                                      wait=True, runner_fn=runner)
+        if op == "control":
+            return hier.control_agent(state_dir, agent_id=agent_id, action=str(payload.get("action") or ""),
+                                      cascade=payload.get("cascade") is True)
+        if op == "board_post":
+            return hier.post_board_message(state_dir, text=str(payload.get("text") or ""), agent_id="user")
+        if op == "transcript":
+            return hier.read_agent_inbox(state_dir, agent_id=agent_id, limit=60, include_sent=True)
+        raise ValueError("op must be chat, delegate, control, board_post or transcript")
+
+    def _start_autonomy(self):
+        """Bring back persistent subagents and start the model's own scheduled-wakeup daemon.
+
+        Best-effort: a missing state directory or client simply leaves these off."""
+        try:
+            state_dir = self._state_path()
+            if state_dir is None or not state_dir.is_dir():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        try:
+            from .agent_hierarchy import restore_persistent_agents
+            restore_persistent_agents(state_dir)
+        except Exception:  # noqa: BLE001 - an unreadable hierarchy never blocks the server
+            pass
+        client = self._inference_client
+        if client is None or not callable(getattr(client, "chat", None)):
+            return
+        try:
+            from .agent_runtime_bridge import make_schedule_runner
+            from .scheduler_tools import ModelSchedulerDaemon
+            self._scheduler_daemon = ModelSchedulerDaemon(
+                state_dir, make_schedule_runner(client), poll_interval=5.0).start()
+        except Exception:  # noqa: BLE001 - scheduled wakeups are optional
+            self._scheduler_daemon = None
 
     def handle(self, method, path, headers, body=b"", remote=None, local=None):
         headers = {key.lower(): value for key, value in headers.items()}
@@ -988,6 +1051,8 @@ class ServiceApp:
                 "upstream_health": upstream_info,
                 "native_weights_changed": False,
             })
+        if method == "GET" and clean_route == "/api/agents":
+            return self._json(200, self._agents_overview())
         if method == "GET" and clean_route == "/api/context-library":
             try:
                 return self._json(200, self._context_library_list(headers))
@@ -1146,6 +1211,7 @@ class ServiceApp:
                    "/api/context-library/manage": {"op", "selection", "section_id", "name", "book_id", "book_ids",
                                                    "included", "target_section_id"},
                    "/api/context-library/clear": {"section_id"},
+                   "/api/agents": {"op", "agent_id", "message", "task", "action", "cascade", "text"},
                    "/api/user/login": {"name", "password"},
                    "/api/user/register": {"name", "password"},
                    "/api/user/magic": {"email", "token"},
@@ -1397,6 +1463,8 @@ class ServiceApp:
             return self._context_library_manage(headers, payload)
         if path == "/api/context-library/clear":
             return self._context_library_clear(headers, payload)
+        if path == "/api/agents":
+            return self._agents_request(payload)
         return self._chat_request(path, payload, headers, remote)
 
     @staticmethod
@@ -2688,6 +2756,34 @@ class ServiceApp:
         # answers anything, so only a real True counts).
         can_cancel = getattr(client, "supports_cancel", False) is True
         events = queue.Queue()
+        # 1-second lagged live checker: the only automatic stop besides the model's own
+        # end of turn is a detected loop. It runs on its own thread, never on the decode path.
+        live_checker = None
+        checker_state = {"loop": None}
+        try:
+            from .lagged_live_checker import create_stream_checker
+
+            lag_s = 1.0
+            try:
+                from .adaptive_constant_learner import get_learned_constant
+                lag_s = float(get_learned_constant("checker_lag_seconds", default=1.0, state_dir=state_dir) or 1.0)
+            except Exception:  # noqa: BLE001 - learned constants are optional
+                lag_s = 1.0
+
+            def _checker_sink(evt):
+                payload = evt.to_dict() if hasattr(evt, "to_dict") else dict(evt)
+                if payload.get("kind") == "loop_stop":
+                    checker_state["loop"] = payload
+                events.put(("checker", payload))
+
+            live_checker = create_stream_checker(
+                submitted if isinstance(submitted, str) else "",
+                cancel_fn=cancel.cancel,
+                event_sink=_checker_sink,
+                lag_seconds=max(0.3, min(3.0, lag_s)),
+            )
+        except Exception:  # noqa: BLE001 - the checker is a guard, never a dependency
+            live_checker = None
         finished = object()
 
         def sampling():
@@ -2984,9 +3080,13 @@ class ServiceApp:
                         phase = "prompt"
                 elif kind == "limit":
                     finish = value
+                elif kind == "checker":
+                    yield format_sse(event="checker", data=json.dumps(value, default=str))
                 elif kind == "tool_call":
                     close_round()
                     phase = "tool"
+                    if live_checker is not None:
+                        live_checker.feed(tool_call=value)
                     arguments = value.get("arguments")
                     if isinstance(arguments, str) and len(arguments) > 4000:
                         value = dict(value, arguments=arguments[:4000] + "…")
@@ -3110,6 +3210,8 @@ class ServiceApp:
                         if first_token is None:
                             first_token = now
                     if isinstance(reasoning, str) and reasoning:
+                        if live_checker is not None:
+                            live_checker.feed(reasoning=reasoning)
                         if thinking_since is None:
                             thinking_since = now
                         thinking_last = now
@@ -3134,8 +3236,14 @@ class ServiceApp:
                         phase = "writing"
                         total_chars += len(delta)
                         reply_parts.append(delta)
+                        if live_checker is not None:
+                            live_checker.feed(text=delta)
                         yield format_sse(event="delta", data=delta)
             close_round()
+            if checker_state["loop"] is not None:
+                # The live checker cut a runaway loop: a clean, deliberate end, not a stop.
+                stopped = False
+                finish = "loop"
             if stopped:
                 # Stopped on request: whatever broke after that broke because
                 # the model request was hung up on, and is not an error.
@@ -3143,6 +3251,11 @@ class ServiceApp:
             complete = failure is None and not stopped
         finally:
             cancel.cancel()
+            if live_checker is not None:
+                try:
+                    live_checker.close()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 if worker_started:
                     # Once cancelled the worker starts no further model round

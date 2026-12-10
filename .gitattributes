@@ -1,3 +1,12 @@
 # The compact arm authenticates these exact bytes before loading them.
 qwen_learning/vendor/reimann_group_compact.py -text
 qwen_learning/vendor/compact.weights.json -text
+
+# HELIX source is strict LF on every platform.
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.html text eol=lf
+*.sgl text eol=lf
+Makefile text eol=lf
+docs/MULTIMODAL_COMPRESSION_PLAN.md text eol=lf

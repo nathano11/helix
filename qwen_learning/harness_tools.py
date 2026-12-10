@@ -71,7 +71,11 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "open_script_window", "open_terminal_window",
               "open_workspace_window", "screenshot_env",
               "library_list", "library_create_section",
-              "library_write_book", "library_recall")
+              "library_write_book", "library_recall",
+              "schedule_create", "schedule_list", "schedule_cancel",
+              "schedule_history",
+              "agent_spawn", "agent_tree", "agent_delegate", "agent_message",
+              "agent_control", "board_post", "board_read")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -384,6 +388,16 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
             )
         )
     except Exception:  # noqa: BLE001 - optional window/app builder schemas
+        pass
+    try:
+        from .scheduler_tools import get_scheduler_tool_schemas
+        schemas.extend(get_scheduler_tool_schemas())
+    except Exception:  # noqa: BLE001 - optional scheduler schemas
+        pass
+    try:
+        from .agent_hierarchy import get_agent_hierarchy_tool_schemas
+        schemas.extend(get_agent_hierarchy_tool_schemas())
+    except Exception:  # noqa: BLE001 - optional agent hierarchy schemas
         pass
     if state_dir is not None:
         try:
@@ -1821,6 +1835,16 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 base_url=eff_base,
                 actor=actor_session or "agent",
             )(safe_args)
+        if short in ("schedule_create", "schedule_list", "schedule_cancel", "schedule_history"):
+            from .scheduler_tools import dispatch_scheduler_tool
+            return dispatch_scheduler_tool(name, arguments, state_dir=state_dir, user=user)
+        if short in ("agent_spawn", "agent_tree", "agent_delegate", "agent_message",
+                     "agent_control", "board_post", "board_read"):
+            from .agent_hierarchy import dispatch_agent_hierarchy_tool
+            from .agent_runtime_bridge import make_agent_runner
+            wf_client = getattr(workflow, "client", None) if workflow is not None else None
+            runner = make_agent_runner(wf_client) if wf_client is not None else None
+            return dispatch_agent_hierarchy_tool(name, arguments, state_dir=state_dir, runner_fn=runner)
         if short in (
             "library_list", "library_create_section",
             "library_write_book", "library_recall",

@@ -66,7 +66,10 @@ MEMBER_KINDS = frozenset({
     "omni_generate", "self_inspect", "list_window_apps", "3d_model",
     "open_script_window", "open_terminal_window", "open_workspace_window",
     "screenshot_env",
-    "library_list", "library_create_section", "library_write_book", "library_recall"})
+    "library_list", "library_create_section", "library_write_book", "library_recall",
+    "schedule_create", "schedule_list", "schedule_cancel", "schedule_history",
+    "agent_spawn", "agent_tree", "agent_delegate", "agent_message", "agent_control",
+    "board_post", "board_read"})
 
 # Harness kinds a member may call only with these sub-operations.
 MEMBER_SUBS = {

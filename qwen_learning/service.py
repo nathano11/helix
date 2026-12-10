@@ -2635,6 +2635,14 @@ class ServiceApp:
         except Exception:  # noqa: BLE001 - tools are an extra; chat itself must keep working
             pass
         plan["messages"] = self._inject_context_library(identity, plan["messages"])
+        try:
+            from .sigil_12plus1_shortcut import fold_conversation_12plus1
+            folded_msgs, sc_info = fold_conversation_12plus1(plan["messages"])
+            plan["messages"] = folded_msgs
+            if sc_info.get("folded"):
+                plan["convo_shortcut"] = sc_info
+        except Exception:  # noqa: BLE001 - convo shortcut must never break chat
+            pass
         return plan
 
     def _chat_stream(self, messages, client, *, identity, chat_id, options, submitted, plan=None,
@@ -4715,6 +4723,7 @@ class ServiceApp:
             if not entries:
                 return ""
             blobs_root = blobs_dir.resolve() if blobs_dir.is_dir() else None
+            loaded_pairs = []
             blocks = []
             total_tokens = 0
             for entry in entries:
@@ -4727,12 +4736,21 @@ class ServiceApp:
                     text = blob_path.read_text(encoding="utf-8")
                 except (OSError, UnicodeDecodeError):
                     continue
+                enriched_entry = {**entry, "section_name": sec_names.get(entry["section_id"], "General")}
+                loaded_pairs.append((enriched_entry, text))
                 blocks.append(f"--- FILE: {entry['path']} ---\n{text}\n--- END FILE: {entry['path']} ---")
                 total_tokens += entry["estimated_tokens"]
             active_sel = index.get("active_selection", "all")
             sec_label = f" · Section: {sec_names[active_sel]}" if active_sel in sec_names else ""
         if not blocks:
             return ""
+        try:
+            from .sigil_12plus1_shortcut import digest_library_12plus1
+            compact_digest = digest_library_12plus1(loaded_pairs, sec_label=sec_label)
+            if compact_digest:
+                return compact_digest
+        except Exception:  # noqa: BLE001 - fall back to verbatim inline prompt
+            pass
         header = (
             f"[CONTEXT LIBRARY: {len(blocks)} file{'s' if len(blocks) != 1 else ''}{sec_label}, "
             f"~{total_tokens:,} estimated tokens]\n"

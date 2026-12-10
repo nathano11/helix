@@ -64,7 +64,8 @@ MEMBER_KINDS = frozenset({
     "ui_panel_list", "tune_current", "tune_propose", "learner_artifacts",
     "generate_image", "generate_video", "generate_music", "generate_3d", "speak",
     "omni_generate", "self_inspect", "list_window_apps", "3d_model",
-    "open_script_window", "open_terminal_window", "open_workspace_window"})
+    "open_script_window", "open_terminal_window", "open_workspace_window",
+    "library_list", "library_create_section", "library_write_book", "library_recall"})
 
 # Harness kinds a member may call only with these sub-operations.
 MEMBER_SUBS = {
@@ -530,6 +531,8 @@ def run_tool_call(call, *, role, state_dir, memory=None, memory_factory=None, wo
                 except Exception:  # noqa: BLE001 - memory tools then answer "memory unavailable"
                     memory = None
             extra_kw = {"omni_factory": omni_factory} if omni_factory is not None else {}
+            if user is not None:
+                extra_kw["user"] = user
             result = execute_harness_tool(name, arguments, state_dir=state_dir, memory=memory,
                                           workflow=workflow, **extra_kw)
     except Exception as exc:  # noqa: BLE001 - a tool can never break the chat turn

@@ -96,10 +96,10 @@ def test_parse_all_1char_opcodes_and_canonical_chains() -> None:
     assert k0.has_pdl is True
     assert k0.load_cache_hint == "ca"
 
-    # Exercise all 17 primary opcodes (12 core + 5 deep-math w/e/d/b/k) + pipe `>`
+    # Exercise all 18 primary opcodes (12 core + 5 deep-math w/e/d/b/k + z 12+1) + pipe `>`
     full_src = """
     // Full SIGIL opcode coverage test
-    a0: w,x -> @s>$a>~4>*m>+4>%r>^i>s*>?8>#p>!w>&>w>e>d>b>k
+    a0: w,x -> @s>$a>~4>*m>+4>%r>^i>s*>?8>#p>!w>&>w>e>d>b>k>z
     """
     p_full = parse_sigil(full_src)
     ka = p_full.get("a0")
@@ -109,10 +109,10 @@ def test_parse_all_1char_opcodes_and_canonical_chains() -> None:
     assert ka.has_pdl is True
     assert ka.load_cache_hint == "cs"
 
-    # Built-in 4 kernels parse cleanly
+    # Built-in kernels parse cleanly
     combined = "\n".join(BUILTIN_SIGIL_KERNELS.values())
     p_all = parse_sigil(combined)
-    assert len(p_all) == 4
+    assert len(p_all) == len(BUILTIN_SIGIL_KERNELS)
     assert p_all.get("sgl_resid_rmsnorm_pdl").canonical_chain == "+>%z>!"
     assert p_all.get("sgl_uva_fp8_gemv").canonical_chain == "@>~8>*"
     assert p_all.get("sgl_swiglu_lut2_wire").canonical_chain == "@>~2>s*>*"
@@ -164,7 +164,7 @@ def test_dual_arch_zero_spill_cubins_and_sealed_sgb_roundtrip() -> None:
 
     for arch in SUPPORTED_ARCHS:
         compiled = compile_sigil_to_cubin(all_src, arch=arch, enforce_zero_spill=True)
-        assert len(compiled) == 5
+        assert len(compiled) == len(BUILTIN_SIGIL_KERNELS) + 1
         for name, art in compiled.items():
             assert art.cubin[:4] == b"\x7fELF", f"Invalid ELF for {name}/{arch}"
             assert art.stats.zero_spill, f"Spill detected in {name}/{arch}: {art.stats}"
@@ -198,7 +198,7 @@ def test_dual_arch_zero_spill_cubins_and_sealed_sgb_roundtrip() -> None:
     unseal_ms = (time.perf_counter() - t0) * 1000.0
     assert unseal_ms < 25.0
     assert bundle.source_compression_x >= 15.0
-    assert len(bundle.records) == 5
+    assert len(bundle.records) == len(BUILTIN_SIGIL_KERNELS) + 1
     for name in BUILTIN_SIGIL_KERNELS:
         rec = bundle.get_by_name(name)
         assert set(rec.cubins.keys()) == set(SUPPORTED_ARCHS)

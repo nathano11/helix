@@ -69,7 +69,9 @@ SAFE_KINDS = ("search", "observe", "memory_search", "memory_remember",
               "self_edit_env", "build_window_app", "list_window_apps",
               "create_tool", "run_custom_tool", "manage_env", "3d_model",
               "open_script_window", "open_terminal_window",
-              "open_workspace_window")
+              "open_workspace_window",
+              "library_list", "library_create_section",
+              "library_write_book", "library_recall")
 
 
 def harness_tools_schema(state_dir=None) -> list[dict]:
@@ -338,6 +340,35 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"id": {"type": "string"}}, ["id"]),
         tool("harness_ui_panel_list", "List the sanitized agent-declared dashboard panels.",
              {}, []),
+        tool("harness_library_list",
+             "List sections, books, active selection, and token sizes in the user's Context Library.",
+             {"section": {"type": "string", "description": "Optional section name or id filter."},
+              "include_inactive": {"type": "boolean", "description": "Include unchecked/inactive books (default true)."}},
+             []),
+        tool("harness_library_create_section",
+             "Create a new named section in the user's Context Library (persisted immediately to the Library UI).",
+             {"name": {"type": "string", "description": "Section name (1-80 chars)."},
+              "select": {"type": "boolean", "description": "Optionally switch active library selection to this section."}},
+             ["name"]),
+        tool("harness_library_write_book",
+             "Write, update, or append your own book/document inside a Context Library section (creates the section if named and missing).",
+             {"path": {"type": "string", "description": "Book path/filename inside the section (e.g. 'notes/plan.md' or 'summary.txt')."},
+              "content": {"type": "string", "description": "Full UTF-8 text content to write or append."},
+              "section_name": {"type": "string", "description": "Target section name (created automatically if missing; defaults to General)."},
+              "section_id": {"type": "string", "description": "Optional explicit section_id."},
+              "mode": {"type": "string", "enum": ["replace", "append"], "description": "Overwrite ('replace', default) or append ('append') to an existing book."},
+              "included": {"type": "boolean", "description": "Whether the book is included/checked in its section (default true)."},
+              "name": {"type": "string", "description": "Optional display title for the book."}},
+             ["path", "content"]),
+        tool("harness_library_recall",
+             "Recall verbatim excerpts or read books from the user's Context Library when Library is enabled (respects active section/book selection and uses SIGIL 12+1 outlier-aware ranking).",
+             {"query": {"type": "string", "description": "Search query or topic to recall from active library books."},
+              "section": {"type": "string", "description": "Optional section name or id to scope recall."},
+              "book_id": {"type": "string", "description": "Optional exact book id to read directly."},
+              "path": {"type": "string", "description": "Optional exact book path or filename to read directly."},
+              "max_chars": {"type": "integer", "minimum": 400, "maximum": 24000, "description": "Total excerpt character budget (default 6000)."},
+              "max_hits": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum passages to return (default 6)."}},
+             []),
     ]
     from .self_awareness import SelfEnvEditTool, SelfInspectTool
     schemas.append(SelfInspectTool.schema(use_harness_name=True))
@@ -553,7 +584,7 @@ def _verify_and_enrich_legacy_media_result(
 def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                          actor_session=None, omni_factory=None,
                          specialist_runtime=None, model_root=None,
-                         silicon_id=None) -> dict:
+                         silicon_id=None, user=None) -> dict:
     """Dispatch one harness tool call through the same gated functions the
     commands use. Returns a JSON-safe result dict; honest errors on
     unknown names or bad arguments (never a crash).
@@ -1788,6 +1819,52 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 base_url=eff_base,
                 actor=actor_session or "agent",
             )(safe_args)
+        if short in (
+            "library_list", "library_create_section",
+            "library_write_book", "library_recall",
+        ):
+            from .context_library_tools import (
+                library_create_section,
+                library_list,
+                library_recall,
+                library_write_book,
+            )
+            if short == "library_list":
+                return library_list(
+                    state_dir,
+                    user=user,
+                    section=arguments.get("section"),
+                    include_inactive=bool(arguments.get("include_inactive", True)),
+                )
+            if short == "library_create_section":
+                return library_create_section(
+                    state_dir,
+                    name=str(arguments.get("name") or ""),
+                    user=user,
+                    select=bool(arguments.get("select", False)),
+                )
+            if short == "library_write_book":
+                return library_write_book(
+                    state_dir,
+                    path=str(arguments.get("path") or ""),
+                    content=arguments.get("content", ""),
+                    user=user,
+                    section_name=arguments.get("section_name"),
+                    section_id=arguments.get("section_id"),
+                    mode=str(arguments.get("mode") or "replace"),
+                    included=bool(arguments.get("included", True)),
+                    name=arguments.get("name"),
+                )
+            return library_recall(
+                state_dir,
+                user=user,
+                query=str(arguments.get("query") or ""),
+                section=arguments.get("section"),
+                book_id=arguments.get("book_id"),
+                path=arguments.get("path"),
+                max_chars=int(arguments.get("max_chars") or 6000),
+                max_hits=int(arguments.get("max_hits") or 6),
+            )
         if short in (
             "build_window_app", "list_window_apps", "create_tool",
             "run_custom_tool", "manage_env", "3d_model",

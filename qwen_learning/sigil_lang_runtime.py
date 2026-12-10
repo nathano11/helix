@@ -96,12 +96,14 @@ SIGIL_SRC_UVA_FP8_GEMV_SM121: str = "sgl_uva_fp8_gemv: w,s,x -> @s>~8>*"
 SIGIL_SRC_UVA_FP8_GEMV_AUTO: str = "sgl_uva_fp8_gemv: w,s,x -> @>~8>*"
 SIGIL_SRC_SWIGLU_LUT2_WIRE: str = "sgl_swiglu_lut2_wire: g,u,d,x -> @>~2>s*>*"
 SIGIL_SRC_KV_PAGED_APPEND_ROPE: str = "sgl_kv_paged_append_rope: k,v -> ^>&"
+SIGIL_SRC_OUTLIER_12PLUS1: str = "sgl_12plus1_shortcut: x -> @>z>!"
 
 BUILTIN_SIGIL_KERNELS: dict[str, str] = {
     "sgl_resid_rmsnorm_pdl": SIGIL_SRC_RESID_RMSNORM_PDL,
     "sgl_uva_fp8_gemv": SIGIL_SRC_UVA_FP8_GEMV_AUTO,
     "sgl_swiglu_lut2_wire": SIGIL_SRC_SWIGLU_LUT2_WIRE,
     "sgl_kv_paged_append_rope": SIGIL_SRC_KV_PAGED_APPEND_ROPE,
+    "sgl_12plus1_shortcut": SIGIL_SRC_OUTLIER_12PLUS1,
 }
 
 # 1-character primary opcode table: opcode_char -> (bytecode_id, allowed_modifiers)
@@ -123,6 +125,7 @@ SIGIL_OPCODES: dict[str, tuple[int, frozenset[str]]] = {
     "d": (0x10, frozenset({"", "w", "s"})),       # Gated DeltaNet state recurrence / Chunk-64 WY prefill
     "b": (0x11, frozenset({"", "k", "s"})),       # Cauchy-Schwarz Spherical-Cap BnB exact prune / argmax
     "k": (0x12, frozenset({"", "2", "4"})),       # Koopman / Spectral-Ridge linearized multi-step jump
+    "z": (0x13, frozenset({"", "1", "2", "w"})),  # 12+1 Outlier Shortcut (12 similar -> centroid + ln(12) mass, 13th outlier verbatim)
 }
 SIGIL_PIPE_CHAR: str = ">"
 SIGIL_PIPE_BYTECODE: int = 0x0F
@@ -1613,6 +1616,19 @@ def optimize_sigil_with_egraph(
             ):
                 fused.pop()
                 rules_fired.append("HADAMARD_INVOLUTION_CANCEL(w>w->I)")
+                hbm_saved += 2
+                i += 1
+                continue
+            # Rule 3E (12+1 Outlier Shortcut): Fuse stacked `z>z` into hierarchical 2-level `z2` (42.25x fold!)
+            if (
+                cur.opcode == "z"
+                and cur.modifier in {"", "1"}
+                and fused
+                and fused[-1].opcode == "z"
+                and fused[-1].modifier in {"", "1"}
+            ):
+                fused[-1] = SigilOp(opcode="z", modifier="2", bytecode=cur.bytecode)
+                rules_fired.append("SIGIL_12PLUS1_HIERARCHICAL_FOLD(z>z->z2)")
                 hbm_saved += 2
                 i += 1
                 continue

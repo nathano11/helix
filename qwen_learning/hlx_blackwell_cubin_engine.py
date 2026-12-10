@@ -376,144 +376,36 @@ def select_ptx_version_for_arch(arch: str) -> str:
     return DEFAULT_PTX_VERSION
 
 
-def discover_ptxas(explicit_path: str | Path | None = None) -> Path | None:
-    """Auto-discover `ptxas.exe` / `ptxas` without eagerly importing `torch` or `triton`.
-
-    Search order:
-      1. Explicit path argument (if provided).
-      2. System `PATH` (`shutil.which`).
-      3. Current environment's `triton` package via `importlib.util.find_spec("triton")`
-         (strictly zero import side effects!) -> `backends/nvidia/bin/ptxas[.exe]`.
-      4. `CUDA_PATH` / `CUDA_HOME` -> `bin/ptxas[.exe]`.
-      5. Local Python virtualenvs under `~/.venvs/*/Lib/site-packages/triton/backends/nvidia/bin/`
-         (Windows) and `~/.venvs/*/lib/python*/site-packages/triton/backends/nvidia/bin/` (POSIX).
-      6. Standard NVIDIA CUDA Toolkit install directories (newest version first).
-    """
-    exe_names = ("ptxas.exe", "ptxas") if sys.platform == "win32" else ("ptxas", "ptxas.exe")
-
-    def _valid_file(p: Path | None) -> Path | None:
-        if p is None:
-            return None
-        try:
-            if p.is_file():
-                return p.resolve()
-        except OSError:
-            return None
-        return None
-
-    # 1. Explicit path
-    if explicit_path is not None:
-        cand = _valid_file(Path(explicit_path))
-        if cand is not None:
-            return cand
-        return None
-
-    # 2. PATH
-    for name in exe_names:
-        found = shutil.which(name)
-        if found:
-            cand = _valid_file(Path(found))
-            if cand is not None:
-                return cand
-
-    # 3. Current Python's triton package location via find_spec (ZERO triton import!)
-    try:
-        spec = importlib.util.find_spec("triton")
-    except Exception:
-        spec = None
-    if spec is not None:
-        locs: list[Path] = []
-        if spec.submodule_search_locations:
-            locs.extend(Path(str(x)) for x in spec.submodule_search_locations)
-        elif spec.origin:
-            locs.append(Path(spec.origin).parent)
-        for root in locs:
-            for name in exe_names:
-                cand = _valid_file(root / "backends" / "nvidia" / "bin" / name)
-                if cand is not None:
-                    return cand
-
-    # 4. CUDA_PATH / CUDA_HOME
-    for env_key in ("CUDA_PATH", "CUDA_HOME"):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            for name in exe_names:
-                cand = _valid_file(Path(raw) / "bin" / name)
-                if cand is not None:
-                    return cand
-
-    # 5. User virtualenvs (e.g., ~/.venvs/helix-blackwell/.../triton/backends/nvidia/bin/ptxas.exe)
-    home = Path.home()
-    venvs_dir = home / ".venvs"
-    if venvs_dir.is_dir():
-        preferred_dirs: list[Path] = []
-        hb = venvs_dir / "helix-blackwell"
-        if hb.is_dir():
-            preferred_dirs.append(hb)
-        try:
-            for child in sorted(venvs_dir.iterdir()):
-                if child.is_dir() and child != hb:
-                    preferred_dirs.append(child)
-        except OSError:
-            pass
-        for vdir in preferred_dirs:
-            for name in exe_names:
-                cand = _valid_file(
-                    vdir / "Lib" / "site-packages" / "triton" / "backends" / "nvidia" / "bin" / name
-                )
-                if cand is not None:
-                    return cand
-            lib_dir = vdir / "lib"
-            if lib_dir.is_dir():
-                try:
-                    for py_dir in sorted(lib_dir.glob("python*"), reverse=True):
-                        for name in exe_names:
-                            cand = _valid_file(
-                                py_dir
-                                / "site-packages"
-                                / "triton"
-                                / "backends"
-                                / "nvidia"
-                                / "bin"
-                                / name
-                            )
-                            if cand is not None:
-                                return cand
-                except OSError:
-                    pass
-
-    # 6. Standard NVIDIA CUDA Toolkit locations
-    if sys.platform == "win32":
-        cuda_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / (
-            "NVIDIA GPU Computing Toolkit"
-        ) / "CUDA"
-        if cuda_root.is_dir():
-            try:
-                for ver_dir in sorted(cuda_root.iterdir(), reverse=True):
-                    cand = _valid_file(ver_dir / "bin" / "ptxas.exe")
-                    if cand is not None:
-                        return cand
-            except OSError:
-                pass
-    else:
-        for base in (Path("/usr/local/cuda/bin"), Path("/usr/bin")):
-            cand = _valid_file(base / "ptxas")
-            if cand is not None:
-                return cand
-        usr_local = Path("/usr/local")
-        if usr_local.is_dir():
-            try:
-                for cuda_dir in sorted(usr_local.glob("cuda-*"), reverse=True):
-                    cand = _valid_file(cuda_dir / "bin" / "ptxas")
-                    if cand is not None:
-                        return cand
-            except OSError:
-                pass
-
-    return None
-
-
 _PTXAS_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+_PTXAS_CAPABILITY_CACHE: dict[
+    tuple[str, int, int], tuple[tuple[int, int, int], frozenset[str], str]
+] = {}
+_RE_CUDA_VER_V = re.compile(r"\bV(\d+)\.(\d+)(?:\.(\d+))?")
+_RE_CUDA_VER_NUM = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_RE_SM_TOKEN = re.compile(r"['\"]?(sm_\d+[af]?)['\"]?", re.IGNORECASE)
+
+
+def _parse_cuda_version_tuple(text: str) -> tuple[int, int, int]:
+    """Extract numeric `(major, minor, patch)` version tuple from ptxas version or dir name."""
+    s = str(text)
+    m = _RE_CUDA_VER_V.search(s) or _RE_CUDA_VER_NUM.search(s)
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _fallback_supported_archs_for_version(ver: tuple[int, int, int]) -> frozenset[str]:
+    """Conservative fallback architecture set if `ptxas --help` omits `--gpu-name` values."""
+    archs: set[str] = set()
+    if ver >= (11, 0, 0):
+        archs.update(("sm_80", "sm_86"))
+    if ver >= (11, 8, 0):
+        archs.update(("sm_89", "sm_90", "sm_90a"))
+    if ver >= (12, 8, 0):
+        archs.update(("sm_120", "sm_120a"))
+    if ver >= (12, 9, 0):
+        archs.update(("sm_121", "sm_121a"))
+    return frozenset(archs)
 
 
 def probe_ptxas_version(ptxas_path: str | Path) -> str:
@@ -555,6 +447,245 @@ def probe_ptxas_version(ptxas_path: str | Path) -> str:
     if cache_key is not None:
         _PTXAS_VERSION_CACHE[cache_key] = ver
     return ver
+
+
+def probe_ptxas_capabilities(
+    ptxas_path: str | Path,
+) -> tuple[tuple[int, int, int], frozenset[str], str]:
+    """Probe `(version_tuple, supported_archs, version_str)` for a `ptxas` binary (stat-cached)."""
+    p = Path(ptxas_path)
+    if not p.is_file():
+        raise PTXToolchainNotFoundError(f"ptxas executable not found at {p}")
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        cache_key = None
+    if cache_key is not None and cache_key in _PTXAS_CAPABILITY_CACHE:
+        return _PTXAS_CAPABILITY_CACHE[cache_key]
+
+    ver_str = probe_ptxas_version(p)
+    ver_tuple = _parse_cuda_version_tuple(ver_str)
+    supported: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [str(p), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        help_text = proc.stdout + "\n" + proc.stderr
+        if proc.returncode == 0 and help_text:
+            for m in _RE_SM_TOKEN.finditer(help_text):
+                supported.add(m.group(1).lower())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    archs = frozenset(supported) if supported else _fallback_supported_archs_for_version(ver_tuple)
+    result = (ver_tuple, archs, ver_str)
+    if cache_key is not None:
+        _PTXAS_CAPABILITY_CACHE[cache_key] = result
+    return result
+
+
+def discover_ptxas_candidates(*, platform_name: str | None = None) -> list[Path]:
+    """Enumerate all unique existing `ptxas` candidate binaries without importing `torch`/`triton`.
+
+    Includes system CUDA Toolkit installs (`/usr/local/cuda-*/bin/ptxas` sorted newest-first
+    numerically, `/usr/local/cuda/bin/ptxas`, `/usr/bin/ptxas`, Windows CUDA Toolkit),
+    `CUDA_PATH`/`CUDA_HOME`, `PATH`, current Python's `triton` via `importlib.util.find_spec`,
+    and local virtualenvs under `~/.venvs/*`.
+    """
+    plat = (platform_name or sys.platform).lower()
+    is_win = plat == "win32" or plat.startswith("win")
+    exe_names = ("ptxas.exe", "ptxas") if is_win else ("ptxas", "ptxas.exe")
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            if not p.is_file():
+                return
+            resolved = p.resolve()
+        except OSError:
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    # 1. Standard NVIDIA CUDA Toolkit directories (newest numeric version first, e.g. cuda-13.0 > cuda-12.8!)
+    if is_win:
+        cuda_root = (
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            / "NVIDIA GPU Computing Toolkit"
+            / "CUDA"
+        )
+        if cuda_root.is_dir():
+            try:
+                ver_dirs = sorted(
+                    (d for d in cuda_root.iterdir() if d.is_dir()),
+                    key=lambda d: (_parse_cuda_version_tuple(d.name), d.name),
+                    reverse=True,
+                )
+                for ver_dir in ver_dirs:
+                    _add(ver_dir / "bin" / "ptxas.exe")
+            except OSError:
+                pass
+    else:
+        usr_local = Path("/usr/local")
+        if usr_local.is_dir():
+            try:
+                cuda_dirs = sorted(
+                    (d for d in usr_local.glob("cuda-*") if d.is_dir()),
+                    key=lambda d: (_parse_cuda_version_tuple(d.name), d.name),
+                    reverse=True,
+                )
+                for cuda_dir in cuda_dirs:
+                    _add(cuda_dir / "bin" / "ptxas")
+            except OSError:
+                pass
+        for base in (Path("/usr/local/cuda/bin"), Path("/usr/bin")):
+            _add(base / "ptxas")
+
+    # 2. CUDA_PATH / CUDA_HOME
+    for env_key in ("CUDA_PATH", "CUDA_HOME"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            for name in exe_names:
+                _add(Path(raw) / "bin" / name)
+
+    # 3. PATH
+    for name in exe_names:
+        found = shutil.which(name)
+        if found:
+            _add(Path(found))
+
+    # 4. Current Python's triton package location via find_spec (ZERO triton import!)
+    try:
+        spec = importlib.util.find_spec("triton")
+    except Exception:
+        spec = None
+    if spec is not None:
+        locs: list[Path] = []
+        if spec.submodule_search_locations:
+            locs.extend(Path(str(x)) for x in spec.submodule_search_locations)
+        elif spec.origin:
+            locs.append(Path(spec.origin).parent)
+        for root in locs:
+            for name in exe_names:
+                _add(root / "backends" / "nvidia" / "bin" / name)
+
+    # 5. User virtualenvs (e.g., ~/.venvs/helix-blackwell/.../triton/backends/nvidia/bin/ptxas.exe)
+    venvs_dir = Path.home() / ".venvs"
+    if venvs_dir.is_dir():
+        preferred_dirs: list[Path] = []
+        hb = venvs_dir / "helix-blackwell"
+        if hb.is_dir():
+            preferred_dirs.append(hb)
+        try:
+            for child in sorted(venvs_dir.iterdir()):
+                if child.is_dir() and child != hb:
+                    preferred_dirs.append(child)
+        except OSError:
+            pass
+        for vdir in preferred_dirs:
+            for name in exe_names:
+                _add(
+                    vdir / "Lib" / "site-packages" / "triton" / "backends" / "nvidia" / "bin" / name
+                )
+            lib_dir = vdir / "lib"
+            if lib_dir.is_dir():
+                try:
+                    for py_dir in sorted(lib_dir.glob("python*"), reverse=True):
+                        for name in exe_names:
+                            _add(
+                                py_dir
+                                / "site-packages"
+                                / "triton"
+                                / "backends"
+                                / "nvidia"
+                                / "bin"
+                                / name
+                            )
+                except OSError:
+                    pass
+
+    return candidates
+
+
+def discover_ptxas(
+    explicit_path: str | Path | None = None,
+    *,
+    arch: str | None = None,
+    candidate_paths: Sequence[str | Path] | None = None,
+) -> Path | None:
+    """Auto-discover the newest compatible `ptxas` binary without importing `torch` or `triton`.
+
+    Probes all discovered candidates (`/usr/local/cuda-*/bin/ptxas` sorted newest-first,
+    `/usr/local/cuda/bin/ptxas`, Windows CUDA Toolkit, `CUDA_PATH`, `PATH`, and Triton's
+    NVIDIA backend bin) and selects the newest `ptxas` version that supports `arch` (e.g.,
+    automatically choosing CUDA 13.0 `/usr/local/cuda-13.0/bin/ptxas` over an older CUDA 12.8
+    Triton `ptxas` on DGX Spark `sm_121a`!).
+    """
+    def _valid_file(p: Path | None) -> Path | None:
+        if p is None:
+            return None
+        try:
+            if p.is_file():
+                return p.resolve()
+        except OSError:
+            return None
+        return None
+
+    # 1. Explicit caller override
+    if explicit_path is not None:
+        return _valid_file(Path(explicit_path))
+
+    # 2. Gather candidate list
+    if candidate_paths is not None:
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+        for raw_p in candidate_paths:
+            vp = _valid_file(Path(raw_p))
+            if vp is not None and vp not in seen:
+                seen.add(vp)
+                candidates.append(vp)
+    else:
+        candidates = discover_ptxas_candidates()
+
+    if not candidates:
+        return None
+
+    # Fast path when only one candidate exists and no arch check is requested
+    if len(candidates) == 1 and arch is None:
+        return candidates[0]
+
+    arch_norm = str(arch).strip().lower() if arch is not None else None
+    probed: list[tuple[tuple[int, int, int], int, Path]] = []
+    for idx, cand in enumerate(candidates):
+        try:
+            ver_tuple, supported_archs, _ver_str = probe_ptxas_capabilities(cand)
+        except (OSError, BlackwellCubinError, subprocess.SubprocessError):
+            continue
+        if arch_norm is not None and arch_norm not in supported_archs:
+            continue
+        probed.append((ver_tuple, -idx, cand))
+
+    if probed:
+        probed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return probed[0][2]
+
+    if arch_norm is not None:
+        return None
+    return candidates[0]
+
+
+# Public alias matching cross-module callers (`find_ptxas` / `discover_ptxas`)
+find_ptxas = discover_ptxas
 
 
 def validate_cubin_elf(cubin_bytes: bytes) -> dict[str, int | bool]:
@@ -1749,6 +1880,7 @@ class BlackwellPTXAssembler:
 
         self._explicit_ptxas = Path(ptxas_path) if ptxas_path is not None else None
         self._resolved_ptxas: Path | None = None
+        self._resolved_ptxas_by_arch: dict[str, Path] = {}
         self._ptxas_version: str | None = None
         self.default_arch: str = str(default_arch)
         self.opt_level: int = int(opt_level)
@@ -1763,19 +1895,37 @@ class BlackwellPTXAssembler:
         self._hits_disk: int = 0
         self._compiles: int = 0
 
+    def _resolve_ptxas_for_arch(self, arch: str | None = None) -> Path:
+        """Resolve the newest compatible `ptxas` for `arch` (or explicit path override)."""
+        eff_arch = str(arch or self.default_arch)
+        with self._lock:
+            if self._explicit_ptxas is not None:
+                if self._resolved_ptxas is None:
+                    found = discover_ptxas(self._explicit_ptxas)
+                    if found is None:
+                        raise PTXToolchainNotFoundError(
+                            f"Explicit `ptxas` executable not found at {self._explicit_ptxas}"
+                        )
+                    self._resolved_ptxas = found
+                return self._resolved_ptxas
+            cached = self._resolved_ptxas_by_arch.get(eff_arch)
+            if cached is not None:
+                return cached
+            found = discover_ptxas(None, arch=eff_arch)
+            if found is None:
+                raise PTXToolchainNotFoundError(
+                    f"Unable to locate a `ptxas` binary supporting `{eff_arch}` via "
+                    "/usr/local/cuda-*/bin/ptxas, CUDA Toolkit, CUDA_PATH, PATH, or Triton"
+                )
+            self._resolved_ptxas_by_arch[eff_arch] = found
+            if eff_arch == self.default_arch:
+                self._resolved_ptxas = found
+            return found
+
     @property
     def ptxas_path(self) -> Path:
         """Lazily resolve and return the `ptxas` executable path (fail-closed if missing)."""
-        with self._lock:
-            if self._resolved_ptxas is None:
-                found = discover_ptxas(self._explicit_ptxas)
-                if found is None:
-                    raise PTXToolchainNotFoundError(
-                        "Unable to locate `ptxas` / `ptxas.exe` via explicit path, PATH, "
-                        "triton NVIDIA backend, CUDA_PATH, or local virtualenvs"
-                    )
-                self._resolved_ptxas = found
-            return self._resolved_ptxas
+        return self._resolve_ptxas_for_arch(self.default_arch)
 
     @property
     def ptxas_version(self) -> str:
@@ -2014,8 +2164,8 @@ class BlackwellPTXAssembler:
         flags_tuple = tuple(str(f) for f in extra_flags)
         ptx_bytes = ptx_source.encode("utf-8")
         ptx_sha256 = hashlib.sha256(ptx_bytes).hexdigest()
-        ptxas_bin = self.ptxas_path
-        ptxas_ver = self.ptxas_version
+        ptxas_bin = self._resolve_ptxas_for_arch(eff_arch)
+        ptxas_ver = probe_ptxas_version(ptxas_bin)
         cache_key = self._compute_cache_key(
             ptx_sha256=ptx_sha256,
             arch=eff_arch,
@@ -3363,8 +3513,11 @@ __all__ = [
     "LoadedCubinKernel",
     "DriverDeviceInfo",
     "select_ptx_version_for_arch",
+    "discover_ptxas_candidates",
     "discover_ptxas",
+    "find_ptxas",
     "probe_ptxas_version",
+    "probe_ptxas_capabilities",
     "validate_cubin_elf",
     "parse_ptxas_verbose_log",
     "emit_fused_rmsnorm_gated_residual_ptx",

@@ -52,11 +52,15 @@ from qwen_learning.hlx_blackwell_cubin_engine import (
     PTXZeroSpillViolationError,
     build_hlx_v3_kernel_source,
     discover_ptxas,
+    discover_ptxas_candidates,
     emit_builtin_kernel_ptx,
     emit_hlx_v3_blackwell_ptx,
+    find_ptxas,
     is_cuda_visible_env_enabled,
     parse_ptxas_verbose_log,
+    probe_ptxas_capabilities,
     probe_ptxas_version,
+    _parse_cuda_version_tuple,
     ref_deltanet_step_f32,
     ref_e8_2bit_voronoi_dot_f32,
     ref_fused_rmsnorm_gated_residual_f32,
@@ -381,6 +385,101 @@ class RealPTXASBlackwellCompilationTests(unittest.TestCase):
         self.assertFalse(asm.is_ptxas_available())
         with self.assertRaises(PTXToolchainNotFoundError):
             _ = asm.ptxas_path
+
+    def test_find_ptxas_selects_newest_sm121a_capable_cuda13_over_cuda128(self) -> None:
+        self.assertIs(find_ptxas, discover_ptxas)
+        # Verify real ptxas.exe on this machine reports sm_120a & sm_121a capabilities
+        ver_t, archs, ver_s = probe_ptxas_capabilities(self.ptxas)  # type: ignore[arg-type]
+        self.assertGreaterEqual(ver_t, (12, 9, 0))
+        self.assertIn("sm_120a", archs)
+        self.assertIn("sm_121a", archs)
+        self.assertIn("CUDA", ver_s)
+
+        # Simulate DGX Spark Linux layout: Triton CUDA 12.8 (no sm_121a) + CUDA 12.9 + CUDA 13.0
+        triton_128 = self.cache_dir / "triton" / "backends" / "nvidia" / "bin" / "ptxas"
+        cuda_129 = self.cache_dir / "cuda-12.9" / "bin" / "ptxas"
+        cuda_130 = self.cache_dir / "cuda-13.0" / "bin" / "ptxas"
+        broken_bin = self.cache_dir / "broken" / "ptxas"
+        for p in (triton_128, cuda_129, cuda_130, broken_bin):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"stub")
+
+        caps_by_path = {
+            triton_128.resolve(): (
+                (12, 8, 93),
+                frozenset(("sm_89", "sm_90a", "sm_120", "sm_120a")),
+                "CUDA 12.8 (V12.8.93)",
+            ),
+            cuda_129.resolve(): (
+                (12, 9, 86),
+                frozenset(("sm_89", "sm_90a", "sm_120", "sm_120a", "sm_121", "sm_121a")),
+                "CUDA 12.9 (V12.9.86)",
+            ),
+            cuda_130.resolve(): (
+                (13, 0, 88),
+                frozenset(("sm_89", "sm_90a", "sm_120", "sm_120a", "sm_121", "sm_121a")),
+                "CUDA 13.0 (V13.0.88)",
+            ),
+        }
+
+        def _fake_probe(path: Path) -> tuple[tuple[int, int, int], frozenset[str], str]:
+            rp = Path(path).resolve()
+            if rp not in caps_by_path:
+                raise PTXAssemblyError("broken stub", returncode=1)
+            return caps_by_path[rp]
+
+        with mock.patch(
+            "qwen_learning.hlx_blackwell_cubin_engine.probe_ptxas_capabilities",
+            side_effect=_fake_probe,
+        ):
+            # Even when older Triton CUDA 12.8 is listed first, sm_121a picks newest CUDA 13.0!
+            chosen_121 = find_ptxas(
+                arch="sm_121a",
+                candidate_paths=[broken_bin, triton_128, cuda_129, cuda_130],
+            )
+            self.assertEqual(chosen_121, cuda_130.resolve())
+
+            # Even with arch=None (e.g., cross-module caller), picks newest CUDA 13.0 over 12.8!
+            chosen_any = find_ptxas(
+                arch=None,
+                candidate_paths=[triton_128, cuda_130, cuda_129],
+            )
+            self.assertEqual(chosen_any, cuda_130.resolve())
+
+            # Fail-closed when ONLY CUDA 12.8 exists and sm_121a is requested
+            self.assertIsNone(find_ptxas(arch="sm_121a", candidate_paths=[triton_128]))
+
+            # CUDA 12.8 is still accepted when sm_120a is requested and no newer binary exists
+            self.assertEqual(
+                find_ptxas(arch="sm_120a", candidate_paths=[triton_128]),
+                triton_128.resolve(),
+            )
+
+            # Explicit path override always wins directly
+            self.assertEqual(
+                find_ptxas(triton_128, arch="sm_121a"),
+                triton_128.resolve(),
+            )
+
+    def test_cuda_version_tuple_numeric_ordering_beats_lexicographic(self) -> None:
+        names = ["cuda-9.2", "cuda-12.8", "cuda-12.9", "cuda-13.0", "cuda-13.1"]
+        ordered = sorted(names, key=lambda n: (_parse_cuda_version_tuple(n), n), reverse=True)
+        self.assertEqual(ordered, ["cuda-13.1", "cuda-13.0", "cuda-12.9", "cuda-12.8", "cuda-9.2"])
+        self.assertEqual(_parse_cuda_version_tuple("CUDA 13.0 (V13.0.88)"), (13, 0, 88))
+        self.assertGreaterEqual(len(discover_ptxas_candidates()), 1)
+
+    def test_assembler_resolves_ptxas_per_arch_fail_closed(self) -> None:
+        asm = BlackwellPTXAssembler(cache_dir=self.cache_dir, default_arch="sm_120a")
+        with mock.patch(
+            "qwen_learning.hlx_blackwell_cubin_engine.discover_ptxas",
+            side_effect=lambda explicit=None, arch=None, **kw: (
+                None if arch == "sm_121a" else self.ptxas
+            ),
+        ):
+            self.assertEqual(asm.ptxas_path, self.ptxas)
+            ptx_121 = emit_builtin_kernel_ptx("hlx_fused_silu_mul_f32", arch="sm_121a")
+            with self.assertRaises(PTXToolchainNotFoundError):
+                asm.compile_ptx_to_cubin(ptx_121, arch="sm_121a", use_cache=False)
 
 
 # ---------------------------------------------------------------------------

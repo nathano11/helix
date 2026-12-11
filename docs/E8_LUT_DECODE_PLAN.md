@@ -96,3 +96,31 @@ Projected end-to-end (labelled projection; GB10-calibrated ALU efficiency 0.65, 
 4. (1 day) A/B L6, retune `BLOCK_M`, test promotions-off (W2).
 5. (later) expert-grouped verify (LUT `BATCH` axis) and LUT v2.
 Rollback: flag off (default) restores today's kernels bit-for-bit.
+
+## 9. v2b addendum (2026-12-11, after GB10 G5; layout stage after the CPU proof) — supersedes the "v2 = follow-up" remarks above
+
+**Measured (GB10, G5b, 65,536-row matrix, 32 MiB of codes; audit §0c.3).** v2b = one 64-bit gather per code + 2×`dp4a` against int8-quantised activations (per-8-block scale):
+
+| B | Voronoi baseline | v1 (best tile) | v2b (best tile 128) | v2b ÷ v1 | v2b ÷ baseline | v2b max / RMS rel. error vs fp32 |
+|---|---|---|---|---|---|---|
+| 1 | 2.038 ms | 1.029 ms | 0.626 ms | 1.64× | **3.26×** | 0.35 % / 0.38 % |
+| 8 | 16.088 ms | 2.539 ms | 1.307 ms | 1.94× | **12.3×** | 0.45 % / 0.40 % |
+
+Static cost 3.88 instr/weight at tile 128 (7.75 at tile 64; 15.5 at tile 32, where v2b is *slower* than v1: 0.86×). v2a (64-bit gather, fp32) is bit-identical to the baseline decode. Unfused activation quantiser: 0.06 ms (~10 % of v2b at B = 1) — it must fold into the existing blocked-FWHT/rotation kernel (`batched_blocked_fwht`, which already writes `x_rot`); then it adds no launch.
+
+**Modes (replaces the single flag of §3):** `e8_lut_decode ∈ {0, 1, 2}` — `0` = today's Voronoi kernels; `1` = v1/v2a (**bit-exact**: L0–L3 gates, accuracy-free); `2` = v2b dp4a (**not bit-exact**). Mode 2 requires the **KL gate (L4) before it can be enabled anywhere**: mean KL(top-20) < 1e-4, top-1 agreement ≥ 99.9 % on ≥ 2,000 held-out positions, then the official-suite subset (≥ 100 items per suite, |Δaccuracy| ≤ 1.0 pt, McNemar p > 0.3) with temperature 0 token-by-token comparison reported. Expectation (hypothesis): activation noise 0.4 % max-rel is ~100× below the cold tier's own weight-quantisation error (layer-output cosine 0.85–0.94), so KL should be negligible, but that is exactly what the gate checks. Keep mode 1 as the safe fallback and as the reference for L2/L3 in mode 2 tests (compare v2b against v2a, not only against Voronoi).
+
+**Tile / grid requirements (the part G5b did not cover).**
+* v2b needs **tile ≥ 64 rows (≥ 128 preferred)** — at tile 32 Triton replicates the per-row work across the 128 threads (15.5 instr/weight) and the kernel loses to v1. 
+* Production expert matrices are only **512 rows (gate/up) and 2,048 rows (down)**, with K = 8 experts on grid axis 1: tile 128 gives **32 / 128 CTAs per launch** (48 SMs on GB10, 170 on the 5090). The 3.26× is therefore an upper bound until G6 reports production-shape speed-ups (runbook `gb10_runbook_g6.md`). If tile 128 under-fills, the fix options are (i) tile 64 (64 / 256 CTAs), (ii) split the 256 K-blocks across CTAs and reduce (2-stage or `atomic_add`), (iii) several experts' rows per CTA, (iv) for tree-verify, put tokens-per-expert on the batch axis (B) as measured (B = 8: 12.3×).
+* Register budget: v2b g8 variants reach ~128 regs at B = 8 / tile 128 (ptxas, 0 spills) — watch occupancy; tile 64 uses 72.
+* All three modes share the same table (`lut64` = 65,536 × int64 = 512 KiB; mode 1's byte table is a view of it): no additional memory.
+
+**Optional stage: coalesced (tile-major) cold-code layout.** G5c: a row-strided read of the codes (lanes one 512-byte row apart) caps at **123–132 GB/s = 0.53 of the 245 GB/s coalesced peak**, independent of load width; v2b at B = 1 only moves ~54 GB/s of codes today, so the cap binds only once decode gets faster (floor 0.258 ms vs 0.137 ms per 32 MiB). The repack is a pure permutation, implemented and proven on the PC in `qwen_learning/e8_code_layout.py` (`repack_tile_major` / `unpack_tile_major` / `tile_major_flat_index`) with `tests/test_e8_coalesced_layout.py`: **bit-exact round trip on 3 real cold tensors from `Qwen4-35B-A3B-E8-IQHQ`** (layer 3 gate, 20 down, 37 up; `[192, rows·bper] uint16`), zero padding because 512 / 2,048 rows and 256 / 64 blocks are multiples of the tile (128) and group (8). Layout: `[row_tile][block_group of 8][row_in_tile][8 codes]` ⇒ each lane owns 16 contiguous bytes, a warp reads 512 contiguous bytes (sector efficiency 1.0 vs 0.5 strided). Integration notes:
+1. Do it **once at load** (or at compress time) inside the cold-pool construction that already copies codes into the slot pool; `slot_stride` is unchanged (same element count). Keep **one** copy of the codes: the old row-major copy is dropped.
+2. The tile height must equal the kernel's `BLOCK_M`; choose it together with the production tile (64 or 128); the pool records `(tile_m, group)` so kernels and the repack agree.
+3. Every consumer of the cold codes must use the new index: the cold GEMV kernels (change `offs_m*bper + v` to `((tile*n_groups + g)*T + r)*8 + c`), the fused gate-up-SiLU kernels, **the prefill/promotion dequant kernel** (`dequant_e8_2bit`), and any cold-decode cache fill. The PLE E8 rows (`ple_e8_2bit`) are a different tensor family — leave them alone.
+4. Gate: kernel-level output must be **bit-identical** to the same kernel on the row-major layout (it is a permutation; proven in the interpreter for the LUT kernels, `tm ≡ g8s`). Performance gate = G6(b): ≥ 1.3× at B = 1 (best-over-best), otherwise do not ship the repack.
+5. Risk: a half-migrated pool (some kernels reading the old layout) silently produces wrong activations — mitigate with a layout tag in the pool object and an assertion in every launcher; add a one-time self-check at load (decode 4,096 random (row, block) positions through both index formulas).
+
+**Where this leaves the plan:** ship order = (1) mode 1 (bit-exact, tile ≥ 64 retune, expect ≈ 2× on the decode kernel) → (2) G6 production-shape numbers decide whether mode 2 is worth its KL gate and which grid fix is needed → (3) layout repack only if G6(b) passes. The projection in the audit (§0c.6: +8–16 % tok/s at cold share 0.25–0.40) remains a projection until the routing histogram and the 5090 runs.

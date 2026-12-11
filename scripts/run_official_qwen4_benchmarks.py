@@ -1686,26 +1686,27 @@ def build_chat_payload(
     *,
     thinking: bool = True,
     reasoning_effort: str = "high",
-    max_tokens: int = 4096,
+    max_tokens: int = 0,
     temperature: float = 0.0,
     top_p: float | None = None,
     top_k: int | None = None,
     presence_penalty: float | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    """Construct an OpenAI-compatible payload with Qwen4 thinking-mode controls."""
+    """Construct an OpenAI-compatible payload with Qwen4 thinking-mode controls (max_tokens<=0 = unbounded)."""
     effort = reasoning_effort.strip().lower() if thinking else "off"
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": float(temperature),
-        "max_tokens": int(max_tokens),
         "chat_template_kwargs": {
             "enable_thinking": bool(thinking and effort != "off"),
             "reasoning_effort": effort,
             "preserve_thinking": bool(thinking and effort != "off"),
         },
     }
+    if max_tokens is not None and int(max_tokens) > 0:
+        payload["max_tokens"] = int(max_tokens)
     if top_p is not None:
         payload["top_p"] = float(top_p)
     if top_k is not None:
@@ -2637,7 +2638,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="high",
         help="Qwen4 `reasoning_effort` when thinking is enabled (default: high).",
     )
-    p.add_argument("--max-tokens", type=int, default=4096, help="Max generation tokens per item (default: 4096).")
+    p.add_argument("--max-tokens", type=int, default=0, help="Max generation tokens per item (0 = unbounded / no cap; default: 0).")
     p.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0 for deterministic eval).")
     p.add_argument("--top-p", type=float, default=None, help="Optional top_p sampling parameter.")
     p.add_argument("--top-k", type=int, default=None, help="Optional top_k sampling parameter.")
@@ -2648,7 +2649,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Apply official Qwen4 thinking sampling preset (temp=1.0, top_p=0.95, top_k=20).",
     )
-    p.add_argument("--timeout-s", type=float, default=300.0, help="Per-request HTTP timeout in seconds.")
+    p.add_argument("--timeout-s", type=float, default=1800.0, help="Per-request HTTP timeout in seconds (default: 1800).")
     p.add_argument("--retries", type=int, default=1, help="HTTP retry count on transient request failures.")
     p.add_argument("--humaneval-timeout-s", type=float, default=10.0, help="Subprocess timeout per HumanEval test.")
 

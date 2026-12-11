@@ -35,8 +35,8 @@
 2. **Make Wave 44A Pruned `lm_head` (`precond_lmhead_bnb`) Always-Active on Single-Token & Tree-Verify Decode:**
    - Cuts `lm_head` memory traffic from `0.51 GB/token` down to `~3 MB/token` (adds ~30–45% raw tok/s on top of MTP).
 3. **Restart PC `:8000` Once Full Benchmark Finishes** so it picks up the brand-new pinned async DMA prefix-cache restore in `qwen_learning/prefix_kv_deltanet_cache.py` (slashes repeat-turn restore latency from ~2.0s to milliseconds).
-4. **Raise Benchmark `--max-tokens` to `12288` for `--retry-errors` Pass:**
-   - Two early GPQA Diamond misses were `no_choice_extracted` due to `--max-tokens 4096` cutting off long chain-of-thought before the final letter; re-running with `--resume --retry-errors --max-tokens 12288` recovers those honestly.
+4. **Zero-Cap Unbounded Benchmarking (`--max-tokens 0`):**
+   - `scripts/run_official_qwen4_benchmarks.py` now defaults to `--max-tokens 0` (omits `max_tokens` completely — zero token cap, unbounded generation just like live HELIX chat) and the active full-suite run is already running unbounded with those earlier 4096-truncated items queued to re-run cleanly!
 
 ### P1 — Huge IQ Jump: Compress `Llama-4-Scout-17B-16E-Instruct` (`109B-A17B` MoE)
 1. Once `/home/nollspark/models/Llama-4-Scout-17B-16E-Instruct` finishes downloading on Spark:

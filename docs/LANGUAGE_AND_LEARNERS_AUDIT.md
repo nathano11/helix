@@ -5,7 +5,7 @@
 
 Every claim is tagged **[M] measured** (a command I ran, output seen), **[D] derived** (arithmetic on measured/config numbers; assumptions stated), or **[H] hypothesis** (not measured; the falsifiable experiment is given).
 
-**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes. **Update 2026-12-11 (G5):** §0c adds graph-node cost, the conditional-loop measurement, LUT v2, load widths and the linter check. **Update 2026-12-11 (G6):** §0d adds production-shape results (v2b/g8s 3.3–4.3× at B=1, 16–22× at B=8 over the runtime kernel), the falsified layout bet, the linter v2 scoring and a revised 5090 projection band (+10–18 % for g8s at cold share 0.25–0.40); §0d.5 supersedes the ranking of §0c.8.
+**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes. **Update 2026-12-11 (G5):** §0c adds graph-node cost, the conditional-loop measurement, LUT v2, load widths and the linter check. **Update 2026-12-11 (G6):** §0d adds production-shape results (v2b/g8s 3.3–4.3× at B=1, 16–22× at B=8 over the runtime kernel), the falsified layout bet, the linter v2 scoring and a revised 5090 projection band (+10–18 % for g8s at cold share 0.25–0.40); §0d.5 supersedes the ranking of §0c.8. **Update 2026-12-11 (G7):** §0e records the null result of the software-pipelined code prefetch (LUT v3), the ~40 µs per-launch floor (flat in B: the verify batch is nearly free), a new bet to amortise that floor, and the re-ranking of §0e.5 (supersedes §0d.5).
 
 ## 0. Executive summary
 
@@ -249,7 +249,7 @@ Pre-registered predictions (192, made before the run) scored out of sample: **in
 | Coalesced cold-code layout (Part C #3b / bet 13) | **FALSIFIED for now** (0.93–1.07×); revisit at ≳ 4× faster kernels |
 | Token loop / graph / WHILE (bet 7) | unchanged (G5): feasible, bounded upside |
 | Linter | classifier only; v2 term helps (101 vs 64 in band) but over-penalises fill; add an in-flight-bytes/latency term |
-| **NEW bet: software-pipelined code prefetch (LUT v3)** | issue the next 8-block group's code load (and its gather) before the current group's `dp4a` (explicit double-buffer / `cp.async`) so each SM keeps several 16 B loads in flight; the 44–60 GB/s plateau says the kernels are latency-bound at ≈ 20 % of DRAM peak. **Falsifier (G7, GB10, ~2 min):** g8s with a 2-stage software pipeline on the production shapes; success ≥ 1.3× over g8s at B = 1 (⇒ > 70 GB/s of codes); failure = the gather itself (LSU) is the ceiling. Upper bound if it reaches DRAM peak: ≈ 4× over g8s [P] |
+| **NEW bet: software-pipelined code prefetch (LUT v3)** | issue the next 8-block group's code load (and its gather) before the current group's `dp4a` (explicit double-buffer / `cp.async`) so each SM keeps several 16 B loads in flight; the 44–60 GB/s plateau says the kernels are latency-bound at ≈ 20 % of DRAM peak. **Falsifier (G7, GB10, ~2 min):** g8s with a 2-stage software pipeline on the production shapes; success ≥ 1.3× over g8s at B = 1 (⇒ > 70 GB/s of codes); failure = the gather itself (LSU) is the ceiling. Upper bound if it reaches DRAM peak: ≈ 4× over g8s [P] **[G7 2026-12-11: FALSIFIED / null — pf1/pf2 1.0–1.12× over g8s (B=1: 1.07× / 1.02×), bit-identical; see §0e]** |
 
 ### 0d.5 Re-ranked top of Part C (supersedes §0c.8)
 
@@ -272,6 +272,61 @@ Same model as §0b.6/§0c.6 (all-cold routed decode = 4.56 ms of the 9.18 ms tok
 | downside: ratio only 1.8× / 2.4× | | +5.8 % / +7.8 % | +9.7 % / +13.1 % | |
 
 **Plausible band at c = 0.25–0.40: +10–18 % with g8s (was +8–16 % in §0c.6), +5–9 % for the bit-exact v1 (was +6–11 %); verify steps (B ≥ 2 tokens per expert) are 6–22× per launch (large, gated by the tokens-per-expert overlap).** What moved: (1) the kernel ratio is now measured on production shapes (3.7–4.0× per layer) instead of an assumed 2.35× derate — **up**; (2) v1/v2a are weaker on production gate_up shapes than on the big matrix (1.7× / 2.2× vs the assumed 1.95×) — **mode 1 down**; (3) c is still unmeasured and the all-cold 4.56 ms still rests on the GB10-calibrated ALU efficiency (0.65) — unchanged; (4) **new transfer risk**: GB10 has 48 SMs and the LUT kernels sit at a ~50 GB/s bytes-in-flight plateau; the Voronoi kernel's throughput scales with SM count while latency-bound kernels scale only with in-flight bytes per SM, so the 4× ratio may not transfer unchanged to the 170-SM 5090 — hence the downside rows. The 133-second `g6_prod_shapes_bench.py` run on the 5090 (after the benchmark, ≈ 1 GiB) is the test; until then every number in this table is a projection.
+
+---
+
+## 0e. Measured on GB10: G7 (LUT v3 = software-pipelined code prefetch) — 2026-12-11
+
+Raw data re-read from `gb10_results\g7\g7.json` and `g7_check.json` (status OK, 43 s of GPU, peak 67 °C, thermal gate never waited). Same workload as G6 (K = 8 experts from a 192-expert pool, 48 cycled launches per CUDA graph, B = 1/2/4/8, tiles 32/64/128). `pf1` = 2-stage manual pipeline, `pf2` = 3-stage (codes g+2, LUT words g+1, `dp4a` g); `g8s_ns3` = g8s compiled with `num_stages = 3` (control; its PTX is byte-identical to g8s).
+
+### 0e.1 Result [M] — **null: PARTIAL by my own rule, FALSIFIED in effect for B = 1**
+
+| cell | g8s µs (tile) | pf1 µs | pf2 µs | pf1 / pf2 over g8s | ns3 control | codes GB/s g8s → pipelined |
+|---|---|---|---|---|---|---|
+| gate_up B = 1 | 39.1 (32) | 37.0 | 36.7 | **1.06× / 1.07×** | 1.00× | 54 → 57 |
+| gate_up B = 8 | 49.4 (32) | 44.3 | 44.2 | 1.12× / 1.12× | 1.03× | 42 → 47 |
+| down B = 1 | 38.0 (64) | 37.2 | 41.6 | **1.02× / 0.91×** | 1.03× | 55 → 56 |
+| down B = 8 | 43.7 (32) | 43.3 | 45.9 | 1.01× / 0.95× | 1.01× | 48 → 48 |
+
+All 8 cells: pf1 0.97–1.12×, pf2 0.88–1.12×; ns3 0.99–1.04× (noise level); same-tile ratios 0.82–1.20×. **72 / 72 bit-identity checks pass** (pf1, pf2, ns3 equal g8s exactly at every tile and cell; g8s vs the runtime kernel max rel. error 0.47 %). Only 1 of 8 cells reaches 1.1× (gate_up B = 8, 1.118×).
+
+**Prior versus outcome (recorded as pre-registered):** I wrote P(SUCCESS ≥ 1.3× on both shapes at B = 1) ≈ 45 %, P(FALSIFIED) ≈ 25 %, P(PARTIAL) ≈ 30 %, median guess 1.3× at B = 1. Outcome: B = 1 speed-ups 1.065× (gate_up) and 1.021× (down); the criterion for SUCCESS missed by 1.2–1.3×; by the rule as written the verdict is PARTIAL only because one B = 8 cell hit 1.12×. **My prior was too optimistic.** All three failure reasons I listed beforehand remain open (ptxas hoisting, a working set too small for steady state, a gather ceiling); the data now favour the last two over a serial-latency story.
+
+### 0e.2 What the data say (and what they cannot)
+
+* **A ~38–49 µs per-launch floor, nearly independent of B and of shape.** g8s best-tile time by B = 1/2/4/8: gate_up 39.1 / 41.5 / 41.9 / 49.4 µs (B = 8 ÷ B = 1 = **1.26×**), down 38.0 / 38.0 / 37.8 / 43.7 µs (**1.15×**). The runtime kernel grows 6.7× / 7.6× over the same range (145 → 975 µs, 129 → 974 µs). gate_up and down have different row counts and loop lengths (32 vs 8 groups) but the **same number of codes per launch (1,048,576 = 8 experts × 131,072)** and the same time.
+* **The prefetch did not move the plateau:** the idealised in-flight code bytes per SM went 1× → 2× → 3× (1.4 → 2.7 → 4.1 KB on gate_up) while achieved code throughput went 54 → 57 GB/s; the Little's-law in-flight estimate stays ≈ 31–34 KB total against ≈ 147 KB needed for 245 GB/s (that estimate is derived from the measured GB/s with an assumed 600 ns latency, so it cannot move unless GB/s moves — it is a restatement, not independent evidence).
+* **2 MiB at 245 GB/s is 8.6 µs;** the other ≈ 30 µs per launch is not code-streaming time.
+* **Candidate explanations (all hypotheses):**
+  1. **LUT-gather L2 throughput (sector over-fetch).** Each code triggers one 8-byte gather from a 512 KiB table (larger than an SM's L1); a 32-byte L2 sector is fetched per gather ⇒ 1,048,576 × 32 B = **33.5 MB of L2→SM sector traffic per launch ⇒ ≈ 0.86–0.88 TB/s at 38–39 µs, ≈ 74–76 % of the 1.16 TB/s L2-resident stream measured in G5c.** This single mechanism would explain: flat in B (gathers are per code, shared by all tokens), identical gate_up/down times (same code count), no gain from pipelining, no gain from layout (G6b) and the earlier "LSU-bound" classification of LUT v1. It predicts time ∝ number of codes (linear in K) and strong sensitivity to the table size.
+  2. A serial per-CTA latency chain / launch-ramp-and-tail floor: predicts a flat K-scaling (more experts per launch nearly free) and no sensitivity to table size; it should have responded to pipelining, which it did not.
+  3. ptxas already overlapping what Triton wrote (or sinking my early load back to its use). **I cannot rule this out: there is no `cuobjdump`/`nvdisasm` on the PC and no profiler on the Spark**, so the SASS order and real stall reasons are unobserved; a null result is equally consistent with "pipelining undone by ptxas".
+* Cheapest discriminating tests are in §0e.4 (G8).
+
+### 0e.3 Implications
+
+* **(a) The verify batch is nearly free per launch — this strengthens bet #1 (expert-grouped tree-verify).** With the LUT kernels, B = 8 tokens per expert cost 1.15–1.26× the time of B = 1 (g8s 43.7–49.4 µs vs 38.0–39.1 µs), whereas the runtime kernel pays 6.7–7.6×: **22× per launch** over the runtime kernel at B = 8 (22.0× gate_up, 22.5× down). Everything that increases tokens per expert per launch — grouped verify, MTP draft trees — is almost free on the LUT path. The unmeasured quantity remains the tokens-per-expert overlap (routing histogram).
+* **(b) NEW wild bet: amortise the per-launch floor by putting more work in each launch.** If the ~40 µs is a floor rather than a throughput limit, three of the cheapest ways to use it:
+  1. **Run gate and up as parallel branches of the captured graph** (they are independent; each uses only ~128 CTAs of a 48-SM part): a graph with a fork/join instead of two serial nodes costs no new kernel. Expected ≈ one floor instead of two if the GPU has room.
+  2. **Fuse gate + up into one launch** (two code pools, one grid): one floor instead of two.
+  3. **More experts per launch** — the union of the experts of all verify tokens (K up to 8 × tokens), or the cold experts of several independent sub-batches; and (hard) a persistent multi-phase kernel (gate/up → SiLU·mul → down behind a grid barrier) = one launch per layer.
+  Potential if the floor is real and additive: per layer 117 µs (gate + up + down at g8s) → ≈ 80 µs (gate ‖ up) → ≈ 40–60 µs (one launch), i.e. up to ≈ 2–3× more on top of g8s, ≈ 1.5–2.5 ms/token on an all-cold decode [P].
+* **Caveat for the 5090 projection (§0d.6):** a floor that does not depend on B or bytes need not shrink with SM count, whereas the Voronoi baseline's throughput scales with SMs. If the floor stays ≈ 40 µs on the 5090 while the baseline kernel drops to ≈ 38–50 µs per launch (ALU-throughput model), the plain B = 1 gain could collapse toward 1×, while B ≥ 2 (verify) gains stay large because the baseline is linear in B. Band for plain decode at cold share *c*, with per-layer speed-up *s* (projection): s = 1.0 → +0 %; s = 2.0 → +6.6 % (c = 0.25) / +11.0 % (c = 0.40); s = 4.0 → +10.3 % / +17.5 %. **The 133-second run of `g6_prod_shapes_bench.py` on the 5090 is now the decisive measurement for the B = 1 claim.**
+
+### 0e.4 Next experiment (G8, ≈ 1 min of GPU) — cheapest falsifiers
+
+1. **Gather-table size sweep (tests hypothesis 1):** run g8s with the codes masked to 8 / 10 / 12 / 14 / 16 bits (tables of 2 KB … 512 KiB; same instruction stream and traffic except gather locality). If time falls by ≳ 2× at ≤ 12 bits (table fits L1) the kernel is gather/L2-bound; if it stays ≈ 38 µs it is a ramp/latency floor.
+2. **K-scaling (hypotheses 1 vs 2):** K = 2, 4, 8, 16, 32, 64 experts per launch. Linear with a small intercept ⇒ throughput (gather) bound; flat up to the SM-slot limit ⇒ per-CTA latency floor, and a bigger launch is nearly free.
+3. **Two-branch graph:** gate and up as parallel graph branches vs serial; success if both together cost ≤ 1.3× one.
+4. (If 1–3 are inconclusive) a minimal "load codes only, write zeros" and "gather only" kernel to bound the pieces.
+
+### 0e.5 Re-ranked top of Part C (supersedes §0d.5)
+
+1. **E8 LUT decode on production shapes — g8s/v2b behind the KL gate, v1/v2a bit-exact first — and expert-grouped tree-verify** (verify batch ≈ free per launch: strengthened).
+2. **Routing histogram** (cold share *c* and tokens-per-expert overlap).
+3. **NEW: amortise the per-launch floor** (parallel gate/up branches → fused gate+up → more experts per launch) — replaces LUT v3; first test is G8.
+4. Token loop in a graph / WHILE; 5. re-quantise non-expert bytes; 6. cost model as pre-filter; 7. one IR; … unchanged.
+* **Struck (measured null/dead):** LUT v3 software-pipelined code prefetch (1.0–1.12×, this section), coalesced cold-code layout (§0d.2), entropy-coding cold codes, "vectorise loads for 1.5×", cross-kernel cost model, own SASS assembler.
 
 ---
 

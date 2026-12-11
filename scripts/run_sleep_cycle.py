@@ -24,6 +24,16 @@ from qwen_learning.sleep_consolidator import (
     build_qwen4_sleep_train_fn,
     is_llama_live,
 )
+from qwen_learning.model_dir_check import check_model_dir_runnable
+
+
+class BaseModelNotRunnable(ValueError):
+    """The selected base-model path exists but holds no real/complete weights."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(f"base model {path} is not runnable ({reason}); refusing to start sleep training")
+        self.path = path
+        self.reason = reason
 
 
 def _discover_base_model(cli_value: str | None) -> Path | None:
@@ -37,6 +47,9 @@ def _discover_base_model(cli_value: str | None) -> Path | None:
             continue
         p = Path(raw).expanduser()
         if p.exists():
+            ok, reason = check_model_dir_runnable(p)
+            if not ok:
+                raise BaseModelNotRunnable(p, reason)
             return p
     return None
 
@@ -72,7 +85,17 @@ def main() -> int:
         print(json.dumps(cons.ledger.rollback_to_previous(), indent=2, sort_keys=True))
         return 0
 
-    base_model = None if args.stage_only else _discover_base_model(args.base_model)
+    try:
+        base_model = None if args.stage_only else _discover_base_model(args.base_model)
+    except BaseModelNotRunnable as exc:
+        print(json.dumps({
+            "ok": False,
+            "status": "base_model_not_runnable",
+            "base_model": str(exc.path),
+            "reason": exc.reason,
+            "error": str(exc),
+        }, indent=2, sort_keys=True))
+        return 2
     outer_gate_active = os.environ.get("SLEEP_MAINTENANCE_GATE_ACTIVE", "").strip() == "1"
     if base_model is not None and not args.maintenance_gate and not outer_gate_active and not args.allow_unguarded_train:
         if is_llama_live(args.llama_url) or sys.platform.startswith("linux"):

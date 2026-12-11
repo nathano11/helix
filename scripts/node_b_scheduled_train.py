@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from qwen_learning.model_dir_check import check_model_dir_runnable
 from qwen_learning.node_b_pipeline import run_node_b_qlora_nvfp4_cycle
 
 
@@ -78,6 +79,20 @@ def main() -> int:
         spark_default = Path.home() / "models" / "Qwen4-35B-A3B-HF"
         if spark_default.exists():
             base_model = str(spark_default)
+
+    # A base-model path (CLI, FINETUNE_BASE_MODEL or the Spark default) that exists must hold real,
+    # complete weights; a config-only / partial download would only crash the job later.
+    if base_model and Path(base_model).expanduser().exists():
+        ok, reason = check_model_dir_runnable(base_model)
+        if not ok:
+            print(json.dumps({
+                "ok": False,
+                "status": "base_model_not_runnable",
+                "base_model": str(base_model),
+                "reason": reason,
+                "error": f"base model {base_model} is not runnable ({reason}); refusing to start Node B training",
+            }, indent=2, sort_keys=True))
+            return 2
 
     rep = run_node_b_qlora_nvfp4_cycle(
         src,

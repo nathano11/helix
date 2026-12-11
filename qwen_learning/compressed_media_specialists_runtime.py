@@ -1678,7 +1678,13 @@ def _dir_looks_like_checkpoint(d: Path) -> tuple[bool, bool, int]:
                             weight_bytes += int(sub.stat().st_size)
     except OSError:
         return False, False, 0
-    return (has_manifest or weight_bytes > 0 or has_marker), has_manifest, weight_bytes
+    # A HELIX compressed manifest is accepted as before. Anything else must hold real,
+    # complete weights: a config-only / partial download is NOT a checkpoint.
+    if has_manifest:
+        return True, True, weight_bytes
+    from .model_dir_check import check_model_dir_runnable
+
+    return check_model_dir_runnable(d)[0], False, weight_bytes
 
 
 def _build_remediation_commands(desc: SpecialistDescriptor, base_models_dir: Path) -> tuple[str, str, str]:
@@ -1737,6 +1743,7 @@ def discover_specialist_checkpoints(
         expected_raw, dl_cmd, comp_cmd = _build_remediation_commands(desc, primary_root)
         best_compressed: tuple[Path, int, bool, str | None] | None = None
         best_raw: tuple[Path, int] | None = None
+        rejected: tuple[Path, str] | None = None
 
         for cdir in candidate_dirs:
             match_name = cdir.name
@@ -1750,6 +1757,10 @@ def discover_specialist_checkpoints(
                 continue
             is_ckpt, has_manifest, nbytes = _dir_looks_like_checkpoint(cdir)
             if not is_ckpt:
+                if rejected is None:
+                    from .model_dir_check import check_model_dir_runnable
+
+                    rejected = (cdir, check_model_dir_runnable(cdir)[1])
                 continue
             if has_manifest:
                 v_ok = True
@@ -1823,7 +1834,7 @@ def discover_specialist_checkpoints(
                 expected_path=expected_raw,
                 download_command=dl_cmd,
                 compress_command=comp_cmd,
-                integrity_error=None,
+                integrity_error=(f"not_runnable: {rejected[1]} ({rejected[0]})" if rejected else None),
             )
 
     return discovered

@@ -41,6 +41,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .model_dir_check import check_model_dir_runnable
 from .blackwell_kv_kernel import Blackwell4MConfig, Blackwell4MHadamardCache
 from .frontier_sorcery import YaRN4MRoPE
 from .omni_brain import CORTICAL_LOBES, OMNI_ARMS_V3, build_cortical_modules
@@ -225,9 +226,24 @@ def resolve_portable_backbone_source(
         revision=cfg_raw.get("backbone_revision"),
     )
 
+    # Candidate directories that exist but hold no real/complete weights (config-only, partial
+    # download, ...) are never returned; they are reported via `skipped_candidates` instead.
+    skipped: list[dict[str, str]] = []
+
+    def _usable(cand: Path) -> bool:
+        ok, reason = check_model_dir_runnable(cand)
+        if not ok:
+            skipped.append({"path": str(cand), "reason": reason})
+        return ok
+
+    def _with_skipped(res: dict[str, Any]) -> dict[str, Any]:
+        if skipped:
+            res["skipped_candidates"] = list(skipped)
+        return res
+
     if local_override:
         ov = Path(local_override).expanduser()
-        if ov.exists():
+        if ov.exists() and (not ov.is_dir() or _usable(ov)):
             return {
                 "resolved_kind": "local_override",
                 "local_path": str(ov),
@@ -239,13 +255,13 @@ def resolve_portable_backbone_source(
     m_root = Path(models_root).expanduser() if models_root else (Path.home() / "models")
     repo_tail = model_name.rsplit("/", 1)[-1]
     for cand in (m_root / repo_tail, m_root / f"{repo_tail}-HF"):
-        if cand.is_dir():
-            return {
+        if cand.is_dir() and _usable(cand):
+            return _with_skipped({
                 "resolved_kind": "local_models_dir",
                 "local_path": str(cand),
                 "backbone_model_name": model_name,
                 "backbone_revision": revision,
-            }
+            })
 
     # Check standard HF Hub cache layout: <hub>/models--ORG--REPO/snapshots/<rev>
     hub = (
@@ -256,29 +272,30 @@ def resolve_portable_backbone_source(
     if "/" in model_name:
         org, repo = model_name.split("/", 1)
         snaps_dir = hub / f"models--{org}--{repo}" / "snapshots"
-        if revision and revision != "main" and (snaps_dir / revision).is_dir():
-            return {
+        if revision and revision != "main" and (snaps_dir / revision).is_dir() and _usable(snaps_dir / revision):
+            return _with_skipped({
                 "resolved_kind": "hf_cache_snapshot",
                 "local_path": str(snaps_dir / revision),
                 "backbone_model_name": model_name,
                 "backbone_revision": revision,
-            }
+            })
         if snaps_dir.is_dir():
-            snaps = sorted(p for p in snaps_dir.iterdir() if p.is_dir())
-            if snaps:
-                return {
-                    "resolved_kind": "hf_cache_snapshot",
-                    "local_path": str(snaps[0]),
-                    "backbone_model_name": model_name,
-                    "backbone_revision": snaps[0].name,
-                }
+            snaps = [p for p in sorted(snaps_dir.iterdir()) if p.is_dir()]
+            for snap in snaps:
+                if _usable(snap):
+                    return _with_skipped({
+                        "resolved_kind": "hf_cache_snapshot",
+                        "local_path": str(snap),
+                        "backbone_model_name": model_name,
+                        "backbone_revision": snap.name,
+                    })
 
-    return {
+    return _with_skipped({
         "resolved_kind": "huggingface_hub",
         "local_path": None,
         "backbone_model_name": model_name,
         "backbone_revision": revision,
-    }
+    })
 
 
 def migrate_unified_checkpoint_to_portable(

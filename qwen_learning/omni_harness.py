@@ -2104,6 +2104,21 @@ def create_omni_http_handler(
                     stage_only = bool(body.get("stage_only"))
                     train_fn = None
                     if base_mdl and Path(str(base_mdl)).exists() and not stage_only:
+                        from .model_dir_check import check_model_dir_runnable  # noqa: PLC0415
+
+                        runnable, why = check_model_dir_runnable(str(base_mdl))
+                        if not runnable:
+                            self._send_json(
+                                422,
+                                {
+                                    "ok": False,
+                                    "status": "base_model_not_runnable",
+                                    "base_model": str(base_mdl),
+                                    "reason": why,
+                                    "error": f"base model {base_mdl} is not runnable ({why}); refusing to start sleep training",
+                                },
+                            )
+                            return
                         if not body.get("maintenance_gate_confirmed") or is_llama_live():
                             self._send_json(
                                 409,

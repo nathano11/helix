@@ -410,6 +410,17 @@ def _manual_train(model, train_set, steps, lr, device):
 
 
 def main() -> int:
+    # A local base-model directory (FINETUNE_BASE_MODEL) must hold real, complete weights; a
+    # config-only / partial download would only crash after a huge, slow load attempt.
+    # (A Hugging Face repo id is not a local path and is left to from_pretrained.)
+    if Path(BASE_MODEL).expanduser().exists():
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from qwen_learning.model_dir_check import check_model_dir_runnable
+        runnable, why = check_model_dir_runnable(BASE_MODEL)
+        if not runnable:
+            print("fine-tune pipeline: blocked honestly - base model "
+                  f"{BASE_MODEL} is not runnable ({why}); no model was trained.", flush=True)
+            return 5
     missing = [name for name in REQUIRED if importlib.util.find_spec(name) is None]
     if missing:
         print("fine-tune pipeline: blocked honestly", flush=True)

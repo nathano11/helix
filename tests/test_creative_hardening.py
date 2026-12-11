@@ -193,6 +193,12 @@ def test_1_sleep_and_node_b_maintenance_gate_contract_and_restore(tmp_path: Path
     assert "--enable-sleep" in deploy_sh and "--enable-node-b-train" in deploy_sh
 
 
+def _fake_weight_file_bytes() -> bytes:
+    """Tiny file with a valid safetensors header (u64-LE length + JSON) so model-dir checks see real weights."""
+    hdr = json.dumps({"w": {"dtype": "F32", "shape": [16], "data_offsets": [0, 64]}}).encode("utf-8")
+    return len(hdr).to_bytes(8, "little") + hdr + b"\x01" * 64
+
+
 def test_2_portable_unified_checkpoint_and_spark_conversion_load(tmp_path: Path) -> None:
     torch.manual_seed(7)
     win_cache = r"C:\Users\natha\.cache\huggingface\hub\models--Qwen--Qwen2.5-1.5B-Instruct\snapshots\989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
@@ -251,7 +257,7 @@ def test_2_portable_unified_checkpoint_and_spark_conversion_load(tmp_path: Path)
     spark_models = tmp_path / "spark_models"
     (spark_models / "Qwen2.5-1.5B-Instruct").mkdir(parents=True)
     # A models dir only counts when it holds real weights (a bare/config-only dir is skipped).
-    (spark_models / "Qwen2.5-1.5B-Instruct" / "model.safetensors").write_bytes(b"\x01" * 64)
+    (spark_models / "Qwen2.5-1.5B-Instruct" / "model.safetensors").write_bytes(_fake_weight_file_bytes())
     res = resolve_portable_backbone_source(ckpt_dir, models_root=spark_models)
     assert res["resolved_kind"] == "local_models_dir"
     assert res["backbone_model_name"] == "Qwen/Qwen2.5-1.5B-Instruct"
@@ -415,7 +421,7 @@ def test_3_and_4_dedicated_omni_service_feature_flag_proxy_and_planner_controls(
         # Standalone Omni Gateway guards /api/omni/sleep against unguarded training (409) when base_model exists
         fake_model_dir = tmp_path / "fake-base-model"
         fake_model_dir.mkdir()
-        (fake_model_dir / "model.safetensors").write_bytes(b"\x01" * 64)  # must hold real weights to count
+        (fake_model_dir / "model.safetensors").write_bytes(_fake_weight_file_bytes())  # must hold real weights to count
         gw_sleep_req = Request(
             f"http://127.0.0.1:{gw_port}/api/omni/sleep",
             data=json.dumps({"base_model_dir": str(fake_model_dir)}).encode("utf-8"),

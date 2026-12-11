@@ -506,12 +506,12 @@ class TestDiscoveryAndCompressedCheckpointIntegrity:
         tts_dir = tmp_path / "Qwen3-TTS-1.7B-CustomVoice"
         tts_dir.mkdir()
         (tts_dir / "config.json").write_text('{"model_type": "qwen3_tts"}\n', encoding="utf-8")
-        (tts_dir / "model.safetensors").write_bytes(b"0" * 4096)
+        _write_pure_safetensors(tts_dir / "model.safetensors", {"w": ("U8", [4096], b"0" * 4096)})
 
         music_dir = tmp_path / "ACE-Step-1.5"
         music_dir.mkdir()
         (music_dir / "model_index.json").write_text('{"_class_name": "ACEStepPipeline"}\n', encoding="utf-8")
-        (music_dir / "transformer.safetensors").write_bytes(b"1" * 8192)
+        _write_pure_safetensors(music_dir / "transformer.safetensors", {"w": ("U8", [8192], b"1" * 8192)})
 
         comp_3d = _build_compressed_checkpoint_fixture(
             tmp_path / "Hunyuan3D-2.1-helix-compressed",

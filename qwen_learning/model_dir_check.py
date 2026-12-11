@@ -13,8 +13,15 @@ Reasons returned (second tuple element):
     ``config_only``             config/tokenizer files but no weights at all
     ``no_weights``              nothing recognisable as weights (and no config/tokenizer either)
     ``missing_shards: N``       an index lists N shard files that are absent
-    ``empty_weight_files: N``   N weight files exist but are zero bytes
+    ``empty_weight_files: N``   N weight files exist but are zero bytes (or git-lfs pointers)
+    ``stub_weight_files: N``    N weight files exist but are not real weights: an HTTP/HF error body
+                                ("Entry not found", an HTML page), or content that fails the cheap
+                                header check for its format (safetensors header length/``{``, GGUF
+                                magic, ``.bin``/``.pt``/``.pth`` zip ``PK``, pickle ``0x80`` or a valid
+                                safetensors header)
     ``incomplete_download``     only partial (``*.incomplete``) downloads, no complete weights
+
+Only the first ~64 KB of a weight file is ever read, and nothing is written.
 """
 from __future__ import annotations
 
@@ -63,6 +70,43 @@ def _size(p: Path) -> int:
         return -1
 
 
+_HEAD_BYTES = 64 * 1024
+_SAFETENSORS_MAX_HEADER = 100 * 1024 * 1024
+_TEXT_STUB_PREFIXES = (b"entry not found", b"<!doctype", b"<html", b"version https://git-lfs")
+
+
+def _has_safetensors_header(head: bytes, size: int) -> bool:
+    """u64-LE header length N with 2 <= N <= 100 MB, N + 8 <= file size, and the header starts with ``{``."""
+    if len(head) < 9:
+        return False
+    n = int.from_bytes(head[:8], "little")
+    return 2 <= n <= _SAFETENSORS_MAX_HEADER and n + 8 <= size and head[8:9] == b"{"
+
+
+def _is_stub_weight(p: Path, size: int) -> bool:
+    """True when a non-empty "weight" file is demonstrably not real weights (cheap, read-only).
+
+    ``size`` is the file size from :func:`_size` (> 0).  Reads at most ``_HEAD_BYTES``.
+    Unreadable files are *not* flagged (we only reject what we can positively identify as fake).
+    """
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(_HEAD_BYTES)
+    except OSError:
+        return False
+    if head.lstrip(b"\xef\xbb\xbf \t\r\n")[:32].lower().startswith(_TEXT_STUB_PREFIXES):
+        return True  # HF/HTTP error body, HTML page, or git-lfs pointer
+    suffix = p.suffix.lower()
+    if suffix == ".safetensors":
+        return not _has_safetensors_header(head, size)
+    if suffix == ".gguf":
+        return head[:4] != b"GGUF"
+    if suffix in (".bin", ".pt", ".pth"):
+        # zip / pickle checkpoints, or safetensors-format data that merely uses a .bin/.pt name
+        return not (head[:2] == b"PK" or head[:1] == b"\x80" or _has_safetensors_header(head, size))
+    return False  # e.g. .onnx: no cheap universal magic; only the text-stub test above applies
+
+
 def _has_incomplete_markers(d: Path) -> bool:
     try:
         if any(c.name.lower().endswith(".incomplete") for c in d.iterdir()):
@@ -83,7 +127,7 @@ def _check_index(d: Path, index_path: Path) -> tuple[bool, str]:
     if not isinstance(wm, dict) or not wm:
         return False, "no_weights"
     shards = {str(v) for v in wm.values()}
-    missing = empty = 0
+    missing = empty = stub = 0
     for name in shards:
         # Shard names must be relative paths that stay inside the directory.
         norm = name.replace("\\", "/")
@@ -95,20 +139,25 @@ def _check_index(d: Path, index_path: Path) -> tuple[bool, str]:
             missing += 1
         elif size == 0:
             empty += 1
+        elif _is_stub_weight(d / name, size):
+            stub += 1
     if missing:
         return False, f"missing_shards: {missing}"
     if empty:
         return False, f"empty_weight_files: {empty}"
+    if stub:
+        return False, f"stub_weight_files: {stub}"
     return True, "ok"
 
 
-def _check_loose_weights(files: list[Path]) -> tuple[bool, int, int]:
-    """Non-index weights. Returns (found_runnable, zero_byte_count, missing_gguf_parts).
+def _check_loose_weights(files: list[Path]) -> tuple[bool, int, int, int]:
+    """Non-index weights. Returns (found_runnable, zero_byte_count, missing_gguf_parts, stub_count).
 
     Split ``-0000N-of-0000M`` sets count only for ``.gguf`` (self-describing); split
-    safetensors/bin shards are only valid through their index file.
+    safetensors/bin shards are only valid through their index file.  A gguf part that is a stub
+    is recorded as -1 (neither present nor merely empty).
     """
-    empty = 0
+    empty = stub = 0
     ggufs: dict[tuple[str, int], dict[int, int]] = {}
     for f in files:
         low = f.name.lower()
@@ -128,21 +177,29 @@ def _check_loose_weights(files: list[Path]) -> tuple[bool, int, int]:
         if m:
             if f.suffix.lower() == ".gguf" and int(m["n"]) >= 1:
                 key = (m["stem"].lower(), int(m["n"]))
-                ggufs.setdefault(key, {})[int(m["idx"])] = size
+                part = size
+                if size > 0 and _is_stub_weight(f, size):
+                    part = -1
+                ggufs.setdefault(key, {})[int(m["idx"])] = part
             continue  # split safetensors/bin: need an index, never counted here
         if size == 0:
             empty += 1
             continue
-        return True, empty, 0
+        if _is_stub_weight(f, size):
+            stub += 1
+            continue
+        return True, empty, 0, stub
     missing = 0
     for (_stem, n), parts in ggufs.items():
         good = sum(1 for i in range(1, n + 1) if parts.get(i, 0) > 0)
         if good == n:
-            return True, empty, 0
+            return True, empty, 0, stub
         zero = sum(1 for i in range(1, n + 1) if parts.get(i) == 0)
+        bad = sum(1 for i in range(1, n + 1) if parts.get(i) == -1)
         empty += zero
-        missing += n - good - zero
-    return False, empty, missing
+        stub += bad
+        missing += n - good - zero - bad
+    return False, empty, missing, stub
 
 
 def check_model_dir_runnable(path: str | Path) -> tuple[bool, str]:
@@ -205,13 +262,15 @@ def _check_dir(path: str | Path) -> tuple[bool, str]:
     if index_reasons:
         return False, index_reasons[0]
 
-    ok, empty, missing_parts = _check_loose_weights(files)
+    ok, empty, missing_parts, stub = _check_loose_weights(files)
     if ok:
         return True, "ok"
     if missing_parts:
         return False, f"missing_shards: {missing_parts}"
     if empty:
         return False, f"empty_weight_files: {empty}"
+    if stub:
+        return False, f"stub_weight_files: {stub}"
     if _has_incomplete_markers(d):
         return False, "incomplete_download"
     if any(f.name.lower() in _METADATA_NAMES for f in files):

@@ -29,8 +29,23 @@ def _index(d: Path, shards: list[str], name: str = "model.safetensors.index.json
     (d / name).write_text(json.dumps({"metadata": {}, "weight_map": wm}), encoding="utf-8")
 
 
+def _safetensors_bytes(n_data: int = 64) -> bytes:
+    """Minimal valid safetensors file: u64-LE header length + JSON header + raw data."""
+    header = json.dumps({"w": {"dtype": "F32", "shape": [n_data // 4], "data_offsets": [0, n_data]}}).encode()
+    return len(header).to_bytes(8, "little") + header + b"\x00" * n_data
+
+
 def _blob(p: Path, n: int = 64) -> None:
-    p.write_bytes(b"\x01" * n)
+    """A tiny file that passes the header check for its format (content is otherwise fake)."""
+    suf = p.suffix.lower()
+    if suf == ".safetensors":
+        p.write_bytes(_safetensors_bytes(n))
+    elif suf == ".gguf":
+        p.write_bytes(b"GGUF" + b"\x03\x00\x00\x00" + b"\x00" * n)
+    elif suf in (".bin", ".pt", ".pth"):
+        p.write_bytes(b"PK\x03\x04" + b"\x01" * n)
+    else:
+        p.write_bytes(b"\x01" * n)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -467,3 +482,164 @@ def test_callsite_node_b_fails_fast_on_config_only_base_model(tmp_path: Path, mo
     _blob(good / "model.safetensors")
     monkeypatch.setattr(sys, "argv", ["x", "--state-dir", str(tmp_path / "st"), "--source", str(src), "--base-model", str(good)])
     assert mod.main() == 0 and called == [1]
+
+# ----------------------------------------------------------------------------------------------
+# stub / fake weight files (HF "Entry not found" bodies, HTML error pages, bad headers)
+# ----------------------------------------------------------------------------------------------
+_HF_STUB = b"Entry not found"
+
+
+@pytest.mark.parametrize("name", ["model.safetensors", "model-Q8_0.gguf", "pytorch_model.bin", "w.pt", "w.pth"])
+@pytest.mark.parametrize("body", [_HF_STUB, b"<!DOCTYPE html><html>404</html>", b"  <html><body>x</body></html>"])
+def test_text_stub_weight_files_are_not_runnable(tmp_path: Path, name: str, body: bytes):
+    _meta(tmp_path)
+    (tmp_path / name).write_bytes(body)
+    assert check_model_dir_runnable(tmp_path) == (False, "stub_weight_files: 1")
+
+
+def test_onnx_text_stub_is_not_runnable_but_binary_onnx_is(tmp_path: Path):
+    a = tmp_path / "a"
+    a.mkdir()
+    (a / "model.onnx").write_bytes(_HF_STUB)
+    assert check_model_dir_runnable(a) == (False, "stub_weight_files: 1")
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "model.onnx").write_bytes(b"\x08\x07\x12\x07pytorch")  # protobuf-ish: no magic to check
+    assert check_model_dir_runnable(b) == (True, "ok")
+
+
+def test_valid_minimal_safetensors_is_runnable(tmp_path: Path):
+    _meta(tmp_path)
+    (tmp_path / "model.safetensors").write_bytes(_safetensors_bytes(16))
+    assert check_model_dir_runnable(tmp_path) == (True, "ok")
+    # zero tensors: smallest legal header "{}" (N=2) with no data
+    (tmp_path / "model.safetensors").write_bytes((2).to_bytes(8, "little") + b"{}")
+    assert check_model_dir_runnable(tmp_path) == (True, "ok")
+
+
+def test_gguf_magic_file_is_runnable(tmp_path: Path):
+    (tmp_path / "model-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00")
+    assert check_model_dir_runnable(tmp_path) == (True, "ok")
+
+
+@pytest.mark.parametrize("magic", [b"PK\x03\x04", b"\x80\x02}q\x00"])
+def test_zip_or_pickle_bin_files_are_runnable(tmp_path: Path, magic: bytes):
+    for name in ("pytorch_model.bin", "w.pt", "w.pth"):
+        d = tmp_path / name
+        d.mkdir()
+        (d / name).write_bytes(magic + b"\x00" * 32)
+        assert check_model_dir_runnable(d) == (True, "ok"), name
+
+
+@pytest.mark.parametrize("name", ["model.bin", "w.pt", "w.pth"])
+def test_safetensors_format_data_under_a_bin_name_is_runnable(tmp_path: Path, name: str):
+    d = tmp_path / name
+    d.mkdir()
+    (d / name).write_bytes(_safetensors_bytes(32))
+    assert check_model_dir_runnable(d) == (True, "ok")
+    # ...but only with a *valid* header: same name, junk bytes, is still a stub
+    (d / name).write_bytes((10**9).to_bytes(8, "little") + b"{" + b"\x00" * 32)
+    assert check_model_dir_runnable(d) == (False, "stub_weight_files: 1")
+
+
+@pytest.mark.parametrize(
+    "name, body",
+    [
+        ("model.bin", b"\x01" * 64),                      # neither zip nor pickle
+        ("model.pt", b"hello world, not a checkpoint"),
+        ("model.gguf", b"GGML" + b"\x00" * 60),           # wrong magic
+        ("model.gguf", b"GGU"),                           # truncated magic
+    ],
+)
+def test_wrong_magic_is_a_stub(tmp_path: Path, name: str, body: bytes):
+    (tmp_path / name).write_bytes(body)
+    assert check_model_dir_runnable(tmp_path) == (False, "stub_weight_files: 1")
+
+
+@pytest.mark.parametrize(
+    "blob",
+    [
+        b"\x01" * 64,                                                        # no valid header at all
+        b"\x01\x02\x03",                                                     # shorter than the length prefix
+        (1).to_bytes(8, "little") + b"{" + b"\x00" * 64,                     # N < 2
+        (10**9).to_bytes(8, "little") + b"{" + b"\x00" * 64,                 # N > file size
+        (100 * 1024 * 1024 + 1).to_bytes(8, "little") + b"{" + b"\x00" * 64,  # N > 100 MB cap
+        (8).to_bytes(8, "little") + b"[1,2,3,4" + b"\x00" * 8,               # header does not start with '{'
+        (50).to_bytes(8, "little") + b"{" + b" " * 10,                       # N + 8 > file size (truncated)
+    ],
+)
+def test_bad_safetensors_headers_are_stubs(tmp_path: Path, blob: bytes):
+    _meta(tmp_path)
+    (tmp_path / "model.safetensors").write_bytes(blob)
+    assert check_model_dir_runnable(tmp_path) == (False, "stub_weight_files: 1")
+
+
+def test_stub_shards_named_by_an_index_are_counted(tmp_path: Path):
+    _meta(tmp_path)
+    shards = [f"model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)]
+    _index(tmp_path, shards)
+    _blob(tmp_path / shards[0])
+    (tmp_path / shards[1]).write_bytes(_HF_STUB)
+    (tmp_path / shards[2]).write_bytes(b"<html></html>")
+    assert check_model_dir_runnable(tmp_path) == (False, "stub_weight_files: 2")
+    # missing / empty outrank stubs (they are the more fundamental failure)
+    (tmp_path / shards[2]).unlink()
+    assert check_model_dir_runnable(tmp_path) == (False, "missing_shards: 1")
+
+
+def test_split_gguf_with_a_stub_part_is_not_runnable(tmp_path: Path):
+    d = tmp_path / "split"
+    d.mkdir()
+    _blob(d / "Qwen-00001-of-00002.gguf")
+    (d / "Qwen-00002-of-00002.gguf").write_bytes(_HF_STUB)
+    assert check_model_dir_runnable(d) == (False, "stub_weight_files: 1")
+    _blob(d / "Qwen-00002-of-00002.gguf")
+    assert check_model_dir_runnable(d) == (True, "ok")
+
+
+def test_a_real_weight_file_beats_a_stub_next_to_it(tmp_path: Path):
+    _meta(tmp_path)
+    (tmp_path / "model.safetensors").write_bytes(_HF_STUB)
+    _blob(tmp_path / "model-Q8_0.gguf")
+    assert check_model_dir_runnable(tmp_path) == (True, "ok")
+
+
+def test_stubbed_weights_do_not_hide_behind_the_subfolder_fallback(tmp_path: Path):
+    _meta(tmp_path)
+    sub = tmp_path / "UD-Q8_K_XL"
+    sub.mkdir()
+    (sub / "model.gguf").write_bytes(_HF_STUB)
+    assert check_model_dir_runnable(tmp_path)[0] is False
+    assert check_model_dir_runnable(sub) == (False, "stub_weight_files: 1")
+
+
+def test_only_the_head_of_a_weight_file_is_read(tmp_path: Path):
+    """A multi-MB file with a valid header passes without being slurped (read capped at 64 KB)."""
+    from qwen_learning import model_dir_check as mdc
+
+    big = tmp_path / "model.safetensors"
+    hdr = b'{"w":{"dtype":"U8","shape":[3000000],"data_offsets":[0,3000000]}}'
+    with big.open("wb") as fh:
+        fh.write(len(hdr).to_bytes(8, "little") + hdr)
+        fh.write(b"\x00" * 3_000_000)
+    reads: list[int] = []
+    real_open = Path.open
+
+    def spy_open(self, mode="r", *a, **k):
+        fh = real_open(self, mode, *a, **k)
+        if self == big and "b" in mode:
+            orig = fh.read
+
+            def read(n=-1):
+                reads.append(n)
+                return orig(n)
+
+            fh.read = read  # type: ignore[method-assign]
+        return fh
+
+    Path.open = spy_open  # type: ignore[method-assign]
+    try:
+        assert check_model_dir_runnable(tmp_path) == (True, "ok")
+    finally:
+        Path.open = real_open  # type: ignore[method-assign]
+    assert reads and all(0 < n <= mdc._HEAD_BYTES for n in reads), reads

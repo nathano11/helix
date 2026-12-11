@@ -461,6 +461,44 @@ def compress_snapshot_deltanet_to_e8(
     return cold_snap
 
 
+def _pin_host_tensor(t: Any, *, allow_pin: bool = True) -> Any:
+    """Move/clone a tensor to contiguous CPU RAM, using CUDA pinned memory when available
+    for zero-staging async PCIe H2D/D2H DMA restores."""
+    torch = _get_torch()
+    out = t.detach()
+    if out.device.type != "cpu":
+        if allow_pin and torch.cuda.is_available():
+            try:
+                host = torch.empty(out.shape, dtype=out.dtype, device="cpu", pin_memory=True)
+                host.copy_(out, non_blocking=True)
+                return host
+            except Exception:
+                pass
+        return out.to("cpu").contiguous()
+    out = out.clone().contiguous()
+    if allow_pin and torch.cuda.is_available() and not out.is_pinned():
+        try:
+            out = out.pin_memory()
+        except Exception:
+            pass
+    return out
+
+
+def _move_tensor_async(t: Any, *, target_device: Any = None, target_dtype: Any = None) -> Any:
+    """Clone-safe fast tensor transfer using non_blocking=True async DMA when targeting CUDA."""
+    torch = _get_torch()
+    dt = target_dtype if target_dtype is not None else t.dtype
+    if target_device is not None:
+        dev = torch.device(target_device)
+        if dev != t.device:
+            non_blk = (dev.type == "cuda") and bool(getattr(t, "is_pinned", lambda: False)())
+            return t.detach().to(device=dev, dtype=dt, non_blocking=non_blk).contiguous()
+        out = t.detach().clone()
+        return (out.to(dtype=dt) if dt != out.dtype else out).contiguous()
+    out = t.detach().clone()
+    return (out.to(dtype=dt) if dt != out.dtype else out).contiguous()
+
+
 def restore_snapshot_tensors_cloned(
     snapshot: HybridCacheSnapshot,
     spec: ModelCacheSpec,
@@ -473,11 +511,7 @@ def restore_snapshot_tensors_cloned(
     dev = torch.device(target_device) if target_device is not None else None
 
     def _clone_move(t: Any, override_dtype: Any = None) -> Any:
-        dt = override_dtype if override_dtype is not None else t.dtype
-        out = t.detach().clone()
-        if dev is not None or dt != out.dtype:
-            out = out.to(device=dev if dev is not None else out.device, dtype=dt)
-        return out.contiguous()
+        return _move_tensor_async(t, target_device=dev, target_dtype=override_dtype)
 
     kv_out: dict[int, tuple[Any, Any]] = {}
     for l_idx, (k_t, v_t) in snapshot.full_attn_kv.items():
@@ -632,12 +666,13 @@ def snapshot_from_hf_cache(
             raise ValueError(
                 f"Full-Attention layer {l_idx} seq_len={k_raw.shape[-2]} < prefix_len={prefix_len}"
             )
-        k_slice = k_raw[..., :prefix_len, :].detach().clone()
-        v_slice = v_raw[..., :prefix_len, :].detach().clone()
         if store_on_cpu:
-            k_slice = k_slice.to("cpu")
-            v_slice = v_slice.to("cpu")
-        full_kv[l_idx] = (k_slice.contiguous(), v_slice.contiguous())
+            k_slice = _pin_host_tensor(k_raw[..., :prefix_len, :])
+            v_slice = _pin_host_tensor(v_raw[..., :prefix_len, :])
+        else:
+            k_slice = k_raw[..., :prefix_len, :].detach().clone().contiguous()
+            v_slice = v_raw[..., :prefix_len, :].detach().clone().contiguous()
+        full_kv[l_idx] = (k_slice, v_slice)
 
     dn_conv: dict[int, Any] = {}
     dn_rec: dict[int, Any] = {}
@@ -649,14 +684,20 @@ def snapshot_from_hf_cache(
         c_raw, r_raw = pair
         _validate_finite_tensor(c_raw, f"hf_cache.conv[{l_idx}]")
         _validate_finite_tensor(r_raw, f"hf_cache.recurrent[{l_idx}]")
-        c_clone = c_raw.detach().clone()
-        r_clone = r_raw.detach().clone()
         if store_on_cpu:
-            c_clone = c_clone.to("cpu")
-            r_clone = r_clone.to("cpu")
-        dn_conv[l_idx] = c_clone.contiguous()
-        dn_rec[l_idx] = r_clone.contiguous()
+            c_clone = _pin_host_tensor(c_raw)
+            r_clone = _pin_host_tensor(r_raw)
+        else:
+            c_clone = c_raw.detach().clone().contiguous()
+            r_clone = r_raw.detach().clone().contiguous()
+        dn_conv[l_idx] = c_clone
+        dn_rec[l_idx] = r_clone
         dn_fp32_bytes += int(r_clone.numel()) * 4
+    if store_on_cpu and _get_torch().cuda.is_available():
+        try:
+            _get_torch().cuda.synchronize()
+        except Exception:
+            pass
 
     snap = HybridCacheSnapshot(
         prefix_token_ids=tok_tuple,
@@ -689,10 +730,7 @@ def restore_to_hf_cache(
     dev = torch.device(device) if device is not None else None
 
     def _prep(t: Any) -> Any:
-        out = t.detach().clone()
-        if dev is not None or (dtype is not None and out.dtype != dtype):
-            out = out.to(device=dev if dev is not None else out.device, dtype=dtype if dtype is not None else out.dtype)
-        return out.contiguous()
+        return _move_tensor_async(t, target_device=dev, target_dtype=dtype)
 
     if target_cache is None:
         cache = HybridModelCache(spec=restored.spec, seen_tokens=restored.prefix_len)
@@ -844,14 +882,14 @@ class HybridPrefixRadixCache:
         self.total_prefill_tokens_saved: int = 0
 
     def _clone_snapshot_for_storage(self, snap: HybridCacheSnapshot) -> HybridCacheSnapshot:
-        """Deep-clone tensors into CPU storage so external caller mutations cannot corrupt cache."""
+        """Deep-clone tensors into pinned CPU storage so external caller mutations cannot corrupt cache."""
         if snap.storage_tier == "cold_e8":
             kv_copy = {
-                l_idx: (k.detach().to("cpu").clone().contiguous(), v.detach().to("cpu").clone().contiguous())
+                l_idx: (_pin_host_tensor(k), _pin_host_tensor(v))
                 for l_idx, (k, v) in snap.full_attn_kv.items()
             }
             conv_copy = {
-                l_idx: c.detach().to("cpu").clone().contiguous()
+                l_idx: _pin_host_tensor(c)
                 for l_idx, c in snap.deltanet_conv_states.items()
             }
             cloned = HybridCacheSnapshot(
@@ -876,16 +914,16 @@ class HybridPrefixRadixCache:
             return cloned
 
         kv_copy = {
-            l_idx: (k.detach().to("cpu").clone().contiguous(), v.detach().to("cpu").clone().contiguous())
+            l_idx: (_pin_host_tensor(k), _pin_host_tensor(v))
             for l_idx, (k, v) in snap.full_attn_kv.items()
         }
         conv_copy = {
-            l_idx: c.detach().to("cpu").clone().contiguous()
+            l_idx: _pin_host_tensor(c)
             for l_idx, c in snap.deltanet_conv_states.items()
         }
         rec_copy = (
             {
-                l_idx: r.detach().to("cpu").clone().contiguous()
+                l_idx: _pin_host_tensor(r)
                 for l_idx, r in snap.deltanet_recurrent_states.items()
             }
             if snap.deltanet_recurrent_states is not None

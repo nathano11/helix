@@ -245,9 +245,11 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
               "max_deps": {"type": "integer", "minimum": 1, "maximum": 256},
               "certificate": {"type": "object"}},
              ["sub"]),
-        tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, submit or query a prompt. The agent can edit workflows here and run them when ComfyUI is configured.",
-             {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
-              "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"}},
+        tool("harness_comfyui", "ComfyUI bridge: status, list/save/load HELIX-owned workflow JSON, compile/decompile 1-char SIGIL workflow macros (saves ~95% tokens), submit or query a prompt.",
+             {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query", "sigil", "decompile"]},
+              "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"},
+              "expr": {"type": "string", "description": "Compact 1-char SIGIL workflow expression, e.g. C0>L->D768x768>K28:7.5:dpmpp_2m:karras>U1.5>K14:0.45>V>R0>S"},
+              "prompt": {"type": "string"}, "negative_prompt": {"type": "string"}, "seed": {"type": "integer"}},
              ["sub"]),
         tool("harness_generate_image", "Generate a high-resolution image via ComfyUI (with full multi-step sampler/CFG/LoRA, 2-pass Hires-Fix, ESRGAN upscale, and custom workflow editing) or HELIX's separate compressed image specialist, opening Media Inspector.",
              {"prompt": {"type": "string", "description": "Visual description of the image to generate."},
@@ -1232,6 +1234,34 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                 return comfyui.submit(arguments.get("workflow"), state_dir=state_dir)
             if sub == "query":
                 return comfyui.history(str(arguments.get("prompt_id", "")))
+            if sub == "sigil":
+                from .sigil_workflow_ir import compile_sigil_comfy
+                expr = str(arguments.get("expr", "")).strip()
+                prompt_s = str(arguments.get("prompt", "")).strip()
+                if not expr or not prompt_s:
+                    return {"error": "sigil requires both expr and prompt"}
+                wf = compile_sigil_comfy(
+                    expr,
+                    prompt=prompt_s,
+                    negative_prompt=str(arguments.get("negative_prompt", "") or ""),
+                    checkpoints=comfyui.discover_checkpoints() or None,
+                    loras=comfyui.discover_loras() or None,
+                    upscalers=comfyui.discover_upscale_models() or None,
+                    seed=int(arguments["seed"]) if arguments.get("seed") is not None else None,
+                )
+                if arguments.get("name"):
+                    comfyui.save_workflow(state_dir, str(arguments["name"]), wf)
+                return {"ok": True, "expr": expr, "node_count": len(wf), "workflow": wf}
+            if sub == "decompile":
+                from .sigil_workflow_ir import decompile_comfy_to_sigil
+                wf = arguments.get("workflow")
+                if wf is None and arguments.get("name"):
+                    loaded = comfyui.load_workflow(state_dir, str(arguments["name"]))
+                    wf = loaded.get("workflow") if isinstance(loaded, dict) else None
+                if not isinstance(wf, dict):
+                    return {"error": "decompile requires a workflow object or saved workflow name"}
+                expr = decompile_comfy_to_sigil(wf)
+                return {"ok": True, "expr": expr, "chars": len(expr)}
             return {"error": "unknown comfyui subcommand"}
 
         def _get_omni():

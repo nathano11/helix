@@ -157,3 +157,25 @@ def test_overnight_companion_toggle_prune_and_checkin(tmp_path) -> None:
     assert chk["prune_info"]["pruned"] == 1
     assert chk["prune_info"]["after"] == 2
 
+
+def test_sigil_workflow_ir_compile_decompile_and_kernel_manifest() -> None:
+    from qwen_learning import sigil_workflow_ir as sw
+
+    expr = "C0>L->D768x768>K28:7.5:dpmpp_2m:karras>U1.5>K14:0.45>V>R0>S"
+    wf = sw.compile_sigil_comfy(expr, prompt="golden ratio owl", seed=7)
+    assert "8" not in wf
+    assert wf["4"]["inputs"]["width"] == 768
+    assert wf["5"]["inputs"]["steps"] == 28
+    assert wf["9"]["class_type"] == "LatentUpscale"
+    assert wf["10"]["inputs"]["denoise"] == 0.45
+    assert wf["11"]["class_type"] == "UpscaleModelLoader"
+    decomp = sw.decompile_comfy_to_sigil(wf)
+    assert "D768x768" in decomp and "U1.5:bislerp" in decomp and "RealESRGAN_x4plus" in decomp
+    assert len(expr) * 15 < len(str(wf))  # >15x compact vs raw JSON graph
+
+    manifest = sw.seal_sigil_kernel_manifest()
+    assert set(manifest["kernels"]) == {"mtp_draft_step", "bnb_lmhead_sampler", "taurus_kv_dma_pager"}
+    for info in manifest["kernels"].values():
+        assert len(info["sha256"]) == 64
+
+

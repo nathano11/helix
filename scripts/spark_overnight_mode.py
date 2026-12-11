@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_env_customization=args.allow_env_customization,
     )
     pruned = prune_duplicate_goals(state_dir)
-    print(json.dumps({"event": "overnight_start", "companion": cfg["enabled"], "pruned_goals": pruned}, flush=True))
+    print(json.dumps({"event": "overnight_start", "companion": cfg["enabled"], "pruned_goals": pruned}), flush=True)
 
     client = LocalClient(args.base_url, args.model)
     cycle = 0
@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             summary = f"Cycle {cycle} upstream busy/skipped: {str(exc)[:160]}"
 
-        print(json.dumps({"event": "cycle_done", "cycle": cycle, "summary": summary[:280]}, flush=True))
+        print(json.dumps({"event": "cycle_done", "cycle": cycle, "summary": summary[:280]}), flush=True)
 
         cadence = max(1, int(live_cfg.get("checkin_every_cycles", args.checkin_every)))
         if live_cfg.get("enabled", True) and (cycle == 1 or cycle % cadence == 0):
@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
                 client=client,
                 auto_prune_goals=True,
             )
-            print(json.dumps({"event": "companion_checkin", "result": chk}, ensure_ascii=False, flush=True))
+            print(json.dumps({"event": "companion_checkin", "result": chk}, ensure_ascii=False), flush=True)
 
         if args.once or (args.max_cycles > 0 and cycle >= args.max_cycles):
             break

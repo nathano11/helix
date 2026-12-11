@@ -42,6 +42,7 @@ import base64
 import contextlib
 import copy
 import dataclasses
+import gc
 import hmac
 import inspect
 import json
@@ -4450,6 +4451,82 @@ def _sanitize_json_finite(obj: Any) -> Any:
     return obj
 
 
+OOM_RETRY_AFTER_SECONDS = 30
+
+
+def _is_cuda_oom(exc: BaseException | None) -> bool:
+    """True for `torch.cuda.OutOfMemoryError` or an OOM-text `RuntimeError` (also through `__cause__`/`__context__`)."""
+    oom_types: tuple[type, ...] = tuple(
+        t for t in (getattr(torch.cuda, "OutOfMemoryError", None), getattr(torch, "OutOfMemoryError", None)) if t
+    )
+    seen = 0
+    cur = exc
+    while cur is not None and seen < 6:
+        if oom_types and isinstance(cur, oom_types):
+            return True
+        if isinstance(cur, RuntimeError) and "out of memory" in str(cur).lower():
+            return True
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+    return False
+
+
+def _cuda_mem_mib() -> tuple[float, float]:
+    """Return (allocated MiB, reserved MiB) for the current CUDA device; (0, 0) if CUDA is unavailable."""
+    try:
+        if torch.cuda.is_available():
+            return (
+                round(torch.cuda.memory_allocated() / (1024.0 ** 2), 1),
+                round(torch.cuda.memory_reserved() / (1024.0 ** 2), 1),
+            )
+    except Exception:
+        pass
+    return (0.0, 0.0)
+
+
+def _drop_exception_refs(exc: BaseException | None) -> None:
+    """Break traceback -> frame -> tensor references so a failed request's KV/scratch can be freed."""
+    seen = 0
+    cur = exc
+    while cur is not None and seen < 6:
+        try:
+            cur.__traceback__ = None
+        except Exception:
+            pass
+        cur = cur.__cause__ or cur.__context__
+        seen += 1
+
+
+def _release_request_memory(rt: Any, *, evict_prefix_cache: bool = False) -> dict[str, Any]:
+    """Best-effort release of per-request memory after a failed request (never raises).
+
+    The prefix cache is a pure optimisation (exact token-ID radix restore), so evicting it cannot change outputs.
+    """
+    info: dict[str, Any] = {"prefix_cache_evicted": False}
+    if evict_prefix_cache:
+        native = getattr(rt, "_native_qwen4", None)
+        clear_fn = getattr(native, "clear_prefix_cache", None) if native is not None else None
+        if callable(clear_fn):
+            try:
+                clear_fn()
+                info["prefix_cache_evicted"] = True
+            except Exception as exc_clear:  # pragma: no cover - defensive
+                info["prefix_cache_evict_error"] = f"{type(exc_clear).__name__}: {exc_clear}"
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    alloc_mib, reserved_mib = _cuda_mem_mib()
+    info["allocated_mib"] = alloc_mib
+    info["reserved_mib"] = reserved_mib
+    return info
+
+
 def _json_bytes(obj: Any) -> bytes:
     return json.dumps(_sanitize_json_finite(obj), separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
@@ -4514,13 +4591,15 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             return origin
         return None
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status: int, payload: dict[str, Any], *, extra_headers: dict[str, str] | None = None) -> None:
         body = _json_bytes(payload)
         self.send_response(int(status))
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for hk, hv in (extra_headers or {}).items():
+            self.send_header(str(hk), str(hv))
         cors = self._cors_origin()
         if cors:
             self.send_header("Access-Control-Allow-Origin", cors)
@@ -4528,8 +4607,19 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error_json(self, status: int, message: str, *, err_type: str = "invalid_request_error") -> None:
-        self._send_json(status, {"error": {"message": message, "type": err_type, "code": int(status)}})
+    def _send_error_json(
+        self,
+        status: int,
+        message: str,
+        *,
+        err_type: str = "invalid_request_error",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._send_json(
+            status,
+            {"error": {"message": message, "type": err_type, "code": int(status)}},
+            extra_headers=extra_headers,
+        )
 
     def _check_auth(self) -> bool:
         expected = self.server.api_key
@@ -4606,23 +4696,80 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         if body is None:
             return
+        rt = self.server.runtime
+        oom_text: str | None = None
         try:
-            if path == "/v1/chat/completions":
-                self._handle_chat_completions(body)
-            elif path == "/v1/profile_decode":
-                self._handle_profile_decode(body)
-            else:
-                self._handle_completions(body)
+            self._dispatch_post(path, body)
         except Exception as exc:
             import traceback
 
             traceback.print_exc(file=sys.stderr)
-            if not getattr(self, "_sse_started", False):
-                self._send_error_json(
-                    HTTPStatus.INTERNAL_SERVER_ERROR,
-                    f"Inference error: {type(exc).__name__}: {exc}",
-                    err_type="server_error",
-                )
+            if _is_cuda_oom(exc) and not getattr(self, "_sse_started", False):
+                oom_text = f"{type(exc).__name__}: {exc}"
+            else:
+                _drop_exception_refs(exc)
+                _release_request_memory(rt, evict_prefix_cache=False)
+                if not getattr(self, "_sse_started", False):
+                    self._send_error_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        f"Inference error: {type(exc).__name__}: {exc}",
+                        err_type="server_error",
+                    )
+                return
+            _drop_exception_refs(exc)
+        if oom_text is None:
+            return
+
+        # CUDA OOM before any bytes were streamed: free the failed request's memory, evict the (optional) prefix
+        # cache, and retry the request exactly once. Still OOM -> HTTP 503 + Retry-After (client may retry later).
+        first = _release_request_memory(rt, evict_prefix_cache=True)
+        sys.stderr.write(
+            f"[HELIX-5090][oom-recover] first OOM on {path}; evicted_prefix_cache={first.get('prefix_cache_evicted')} "
+            f"allocated={first.get('allocated_mib')}MiB reserved={first.get('reserved_mib')}MiB; retrying once\n"
+        )
+        sys.stderr.flush()
+        retry_oom_text: str | None = None
+        try:
+            self._dispatch_post(path, body)
+            return
+        except Exception as exc2:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
+            if _is_cuda_oom(exc2) and not getattr(self, "_sse_started", False):
+                retry_oom_text = f"{type(exc2).__name__}: {exc2}"
+            else:
+                _drop_exception_refs(exc2)
+                _release_request_memory(rt, evict_prefix_cache=False)
+                if not getattr(self, "_sse_started", False):
+                    self._send_error_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        f"Inference error: {type(exc2).__name__}: {exc2}",
+                        err_type="server_error",
+                    )
+                return
+            _drop_exception_refs(exc2)
+        second = _release_request_memory(rt, evict_prefix_cache=True)
+        sys.stderr.write(
+            f"[HELIX-5090][oom-503] OOM persists after cache eviction on {path}: "
+            f"allocated={second.get('allocated_mib')}MiB reserved={second.get('reserved_mib')}MiB; returning 503\n"
+        )
+        sys.stderr.flush()
+        self._send_error_json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            f"CUDA out of memory after cache eviction and one retry (allocated={second.get('allocated_mib')} MiB, "
+            f"reserved={second.get('reserved_mib')} MiB); retry later. First error: {oom_text[:300]}",
+            err_type="server_overloaded_oom",
+            extra_headers={"Retry-After": str(OOM_RETRY_AFTER_SECONDS)},
+        )
+
+    def _dispatch_post(self, path: str, body: dict[str, Any]) -> None:
+        if path == "/v1/chat/completions":
+            self._handle_chat_completions(body)
+        elif path == "/v1/profile_decode":
+            self._handle_profile_decode(body)
+        else:
+            self._handle_completions(body)
 
     def _parse_sampling_args(self, body: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
         if "max_completion_tokens" in body:
@@ -4885,11 +5032,10 @@ class CompressedServerHandler(BaseHTTPRequestHandler):
             return
         except Exception as exc:
             stream_error = f"{type(exc).__name__}: {exc}"
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
+            # Headers/SSE frames were already sent, so a retry is impossible; free the failed request's memory
+            # (and, on CUDA OOM, evict the optional prefix cache) so the NEXT request is not poisoned.
+            _drop_exception_refs(exc)
+            _release_request_memory(rt, evict_prefix_cache=_is_cuda_oom(exc))
             try:
                 self._write_sse({
                     "id": req_id,

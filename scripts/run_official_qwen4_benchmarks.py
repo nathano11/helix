@@ -40,6 +40,7 @@ import argparse
 import ast
 import cmath
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -1794,6 +1795,115 @@ def call_openai_chat(
 
 
 # ---------------------------------------------------------------------------
+# Transport / 5xx robustness (retry with backoff + health gate; never graded)
+# ---------------------------------------------------------------------------
+
+EXIT_TOO_MANY_TRANSPORT_FAILURES = 75
+EXIT_INCOMPLETE_UNRECORDED_ITEMS = 3
+
+
+class TransportFailure(RuntimeError):
+    """Server/transport failure (5xx, connection error, timeout) that survived backoff. NEVER graded or checkpointed."""
+
+
+class TooManyConsecutiveFailures(RuntimeError):
+    """Raised after N consecutive items failed with `TransportFailure` (server is considered down)."""
+
+
+def _is_timeout_exc(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError,)):
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, TimeoutError) or "timed out" in str(exc).lower()
+
+
+def is_transport_error(exc: BaseException) -> bool:
+    """True for failures that say nothing about the model: HTTP 5xx, connection/URL errors, timeouts, torn responses."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return int(exc.code) >= 500
+    if isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException)):
+        return True
+    if isinstance(exc, OSError):
+        return True
+    return False
+
+
+def _read_http_error_body(exc: BaseException, limit: int = 2000) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            return exc.read().decode("utf-8", errors="replace")[:limit]
+        except Exception:
+            return ""
+    return ""
+
+
+def call_openai_chat_resilient(
+    url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    transport_retries: int = 5,
+    backoff_base_s: float = 5.0,
+    health_wait_s: float = 80.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    health_fn: Callable[[str], dict[str, Any]] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+    **kwargs: Any,
+) -> ChatReply:
+    """`call_openai_chat` + exponential backoff (5, 10, 20, 40, 80 s) and a `/health` gate on 5xx/transport errors.
+
+    * The server's response body is always logged on HTTP errors.
+    * Timeouts are NOT backed off (a 10-minute generation is not retried 5 times); they only use `retries`.
+    * After the backoff schedule is exhausted a `TransportFailure` is raised; non-transport errors (4xx,
+      malformed JSON) propagate unchanged and are graded as before.
+    """
+    log = log_fn or (lambda s: (sys.stderr.write(s + "\n"), sys.stderr.flush()))
+    probe = health_fn or (lambda u: probe_endpoint_health(u, timeout_s=3.0))
+    kwargs = dict(kwargs)
+    generic_retries = max(0, int(kwargs.pop("retries", 1)))  # old `--retries`: non-transport errors + timeouts
+    kwargs["retries"] = 0  # the generic retry is replaced by the classified loop below
+    generic_used = 0
+    transport_used = 0
+    while True:
+        try:
+            return call_openai_chat(url, model, messages, **kwargs)
+        except Exception as exc:
+            if not is_transport_error(exc):
+                if generic_used < generic_retries:
+                    generic_used += 1
+                    sleep_fn(min(2.0 * generic_used, 5.0))
+                    continue
+                raise
+            body = _read_http_error_body(exc)
+            desc = f"{type(exc).__name__}: {exc}" + (f" | body={body!r}" if body else "")
+            if _is_timeout_exc(exc):
+                if generic_used < generic_retries:
+                    generic_used += 1
+                    log(f"[runner][transport] timeout, retrying ({generic_used}/{generic_retries}): {desc}")
+                    continue
+                raise TransportFailure(f"timeout: {desc}") from exc
+            if transport_used >= max(0, int(transport_retries)):
+                log(f"[runner][transport] giving up after {transport_used} backoff retries: {desc}")
+                raise TransportFailure(desc) from exc
+            delay = float(backoff_base_s) * (2 ** transport_used)
+            transport_used += 1
+            log(f"[runner][transport] {desc}; backoff {delay:.1f}s then /health (retry {transport_used}/{transport_retries})")
+            sleep_fn(delay)
+            waited = 0.0
+            while waited < float(health_wait_s):
+                try:
+                    alive = bool(probe(url).get("alive"))
+                except Exception:
+                    alive = False
+                if alive:
+                    break
+                step = min(5.0, max(0.0, float(health_wait_s) - waited)) or 5.0
+                log(f"[runner][transport] /health not ready; waiting {step:.0f}s")
+                sleep_fn(step)
+                waited += step
+
+
+# ---------------------------------------------------------------------------
 # Resumable Item-by-Item Checkpoint Store
 # ---------------------------------------------------------------------------
 
@@ -1951,7 +2061,11 @@ def evaluate_single_item(
     reply: ChatReply | None = None
     try:
         reply = caller(messages)
+    except TransportFailure:
+        raise  # server/transport failure: never graded, never checkpointed (item stays unrecorded for --resume)
     except Exception as exc:
+        if is_transport_error(exc):
+            raise TransportFailure(f"{type(exc).__name__}: {exc}") from exc
         error_str = f"{type(exc).__name__}: {exc}"
 
     if error_str is not None or reply is None:
@@ -2096,11 +2210,21 @@ def run_suite_resumable(
     humaneval_timeout_s: float = 10.0,
     config_snapshot: dict[str, Any] | None = None,
     progress_cb: Callable[[int, int, dict[str, Any], bool], None] | None = None,
+    max_consecutive_failures: int = 8,
+    failure_state: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run a benchmark suite item-by-item, flushing each item to checkpoint immediately."""
+    """Run a benchmark suite item-by-item, flushing each item to checkpoint immediately.
+
+    Items that fail with a `TransportFailure` (5xx / connection error after backoff) are NOT recorded, so `--resume`
+    re-runs them. After `max_consecutive_failures` such items in a row `TooManyConsecutiveFailures` is raised.
+    `failure_state` (shared across suites) carries `consecutive` and the `skipped` item list.
+    """
     canon = canonicalize_suite_name(suite)
     results: list[dict[str, Any]] = []
     total = len(rows)
+    fstate = failure_state if failure_state is not None else {}
+    fstate.setdefault("consecutive", 0)
+    fstate.setdefault("skipped", [])
 
     for idx, row in enumerate(rows):
         global_idx = int(item_offset) + idx
@@ -2112,16 +2236,32 @@ def run_suite_resumable(
                 progress_cb(idx + 1, total, rec, True)
             continue
 
-        rec = evaluate_single_item(
-            track=track,
-            suite=canon,
-            row=row,
-            item_index=global_idx,
-            caller=caller,
-            judge_caller=judge_caller,
-            humaneval_timeout_s=humaneval_timeout_s,
-            config_snapshot=config_snapshot,
-        )
+        try:
+            rec = evaluate_single_item(
+                track=track,
+                suite=canon,
+                row=row,
+                item_index=global_idx,
+                caller=caller,
+                judge_caller=judge_caller,
+                humaneval_timeout_s=humaneval_timeout_s,
+                config_snapshot=config_snapshot,
+            )
+        except TransportFailure as tf:
+            fstate["consecutive"] += 1
+            fstate["skipped"].append(f"{canon}:{item_id}")
+            sys.stderr.write(
+                f"[runner][UNRECORDED] {canon} {item_id}: {tf} "
+                f"(consecutive_failures={fstate['consecutive']}/{max_consecutive_failures})\n"
+            )
+            sys.stderr.flush()
+            if int(max_consecutive_failures) > 0 and fstate["consecutive"] >= int(max_consecutive_failures):
+                raise TooManyConsecutiveFailures(
+                    f"{fstate['consecutive']} consecutive items failed with server/transport errors; stopping "
+                    f"(last: {canon} {item_id}: {tf}). Fix the server and re-run with --resume."
+                ) from tf
+            continue
+        fstate["consecutive"] = 0
         checkpoint.append_record(rec)
         results.append(rec)
         if progress_cb is not None:
@@ -2652,6 +2792,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--timeout-s", type=float, default=1800.0, help="Per-request HTTP timeout in seconds (default: 1800).")
     p.add_argument("--retries", type=int, default=1, help="HTTP retry count on transient request failures.")
     p.add_argument("--humaneval-timeout-s", type=float, default=10.0, help="Subprocess timeout per HumanEval test.")
+    p.add_argument("--transport-retries", type=int, default=5, help="Backoff retries on 5xx/connection errors (5, 10, 20, 40, 80 s).")
+    p.add_argument("--transport-backoff-base-s", type=float, default=5.0, help="First backoff delay in seconds (doubles each retry).")
+    p.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=8,
+        help=f"Stop with exit code {EXIT_TOO_MANY_TRANSPORT_FAILURES} after N consecutive items fail with 5xx/transport errors (0 = never).",
+    )
 
     # Single-track or multi-track endpoints
     p.add_argument("--track", choices=LIVE_TRACKS, default="compressed_v1", help="Track label when using `--url`.")
@@ -2808,10 +2956,11 @@ def main(argv: list[str] | None = None) -> int:
     if not endpoints and not track_summaries and not store.records_by_key:
         parser.error("Provide at least one endpoint (--url / --base-url / --v1-url / --v3-url), --merge-receipts, or --dry-run.")
 
+    failure_state: dict[str, Any] = {"consecutive": 0, "skipped": []}
     for track, ep in endpoints.items():
         def _make_caller(ep_url: str, ep_model: str, ep_key: str | None) -> Callable[[list[dict[str, str]]], ChatReply]:
             def _call(msgs: list[dict[str, str]]) -> ChatReply:
-                return call_openai_chat(
+                return call_openai_chat_resilient(
                     ep_url,
                     ep_model,
                     msgs,
@@ -2826,6 +2975,8 @@ def main(argv: list[str] | None = None) -> int:
                     api_key=ep_key,
                     timeout_s=float(args.timeout_s),
                     retries=int(args.retries),
+                    transport_retries=int(args.transport_retries),
+                    backoff_base_s=float(args.transport_backoff_base_s),
                 )
             return _call
 
@@ -2847,20 +2998,27 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 sys.stderr.flush()
 
-            records = run_suite_resumable(
-                track=track,
-                suite=suite,
-                rows=loaded_suites[suite],
-                checkpoint=store,
-                caller=caller,
-                resume=bool(args.resume),
-                retry_errors=bool(args.retry_errors),
-                item_offset=int(args.offset),
-                judge_caller=judge_caller if suite == "healthbench_pro" else None,
-                humaneval_timeout_s=float(args.humaneval_timeout_s),
-                config_snapshot=cfg_snap,
-                progress_cb=_progress,
-            )
+            try:
+                records = run_suite_resumable(
+                    track=track,
+                    suite=suite,
+                    rows=loaded_suites[suite],
+                    checkpoint=store,
+                    caller=caller,
+                    resume=bool(args.resume),
+                    retry_errors=bool(args.retry_errors),
+                    item_offset=int(args.offset),
+                    judge_caller=judge_caller if suite == "healthbench_pro" else None,
+                    humaneval_timeout_s=float(args.humaneval_timeout_s),
+                    config_snapshot=cfg_snap,
+                    progress_cb=_progress,
+                    max_consecutive_failures=int(args.max_consecutive_failures),
+                    failure_state=failure_state,
+                )
+            except TooManyConsecutiveFailures as exc_stop:
+                sys.stderr.write(f"[runner][FATAL] {exc_stop}\n")
+                sys.stderr.flush()
+                return EXIT_TOO_MANY_TRANSPORT_FAILURES
             track_summaries.setdefault(track, {})[suite] = aggregate_suite_records(track, suite, records)
 
     # Also aggregate any tracks present in checkpoint that weren't actively run in this call
@@ -2884,6 +3042,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.output_md:
         write_text_atomic(args.output_md, md)
     print(md)
+    if failure_state["skipped"]:
+        sys.stderr.write(
+            f"[runner][INCOMPLETE] {len(failure_state['skipped'])} item(s) hit server/transport errors and were left "
+            f"unrecorded (re-run with --resume): {failure_state['skipped'][:20]}\n"
+        )
+        sys.stderr.flush()
+        return EXIT_INCOMPLETE_UNRECORDED_ITEMS
     return 0
 
 

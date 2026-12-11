@@ -1,12 +1,79 @@
-# The compact arm authenticates these exact bytes before loading them.
-qwen_learning/vendor/reimann_group_compact.py -text
-qwen_learning/vendor/compact.weights.json -text
+# HELIX line-ending policy.
+#
+# The repo stores LF. Working copies are LF on every platform (this overrides
+# the Windows system-level core.autocrlf=true for everything matched below), so
+# bash/systemd on the DGX Spark never meets a stray CR and `git status` stays
+# quiet. Later lines override earlier ones: keep the exact-path overrides last.
 
-# HELIX source is strict LF on every platform.
+# Default: text auto-detected, normalised to LF.
+* text=auto eol=lf
+
+# Source and config that must be LF (explicit, so a mis-detected file is
+# still normalised).
 *.py text eol=lf
 *.c text eol=lf
 *.h text eol=lf
+*.cpp text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf
 *.html text eol=lf
 *.sgl text eol=lf
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.cjs text eol=lf
+*.ps1 text eol=lf
 Makefile text eol=lf
+Dockerfile* text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+deploy/helix-sudoers text eol=lf
 docs/MULTIMODAL_COMPRESSION_PLAN.md text eol=lf
+
+# Windows batch files need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binaries and generated blobs: never touched, never diffed as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.wav binary
+*.mp3 binary
+*.mp4 binary
+*.webm binary
+*.pdf binary
+*.safetensors binary
+*.gguf binary
+*.bin binary
+*.sgb binary
+*.cubin binary
+*.pt binary
+*.pth binary
+*.npy binary
+*.npz binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.pyd binary
+*.zip binary
+*.tgz binary
+*.gz binary
+*.tar binary
+*.7z binary
+
+# The compact arm authenticates these exact bytes before loading them, so git
+# must never rewrite them. These are exact-path rules and sit last so they beat
+# the *.py / *.json rules above (an earlier -text line was silently overridden).
+qwen_learning/vendor/reimann_group_compact.py -text
+qwen_learning/vendor/compact.weights.json -text

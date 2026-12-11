@@ -38,6 +38,7 @@ One shared working tree at `C:\code\HELIX-v0.3`. Many agents edit it at once. Pr
 ## Live services
 - Do not send traffic to the PC on `:8000` or `:8787` while the official benchmark runs.
 - No service restarts without approval.
+- The PC RTX 5090 is reserved for :8000 and the official benchmark. Run every python/pytest on the PC with CUDA_VISIBLE_DEVICES=-1 unless the coordinator assigns GPU work.
 
 ## Parity or it doesn't ship
 - Any replacement of NVIDIA or llama components must show measured parity (outputs, accuracy, speed) against the

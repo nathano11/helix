@@ -21,7 +21,7 @@
 | **Spark `:8094` / `:8095`** | Spark HELIX UIs | Both synced + running with ComfyUI hires-fix, Overnight Companion, StreamTagFilter, SearXNG |
 | **Spark `:8188`** | `helix-comfy:local` (`v0.47.0` on GB10) | `v1-5-pruned-emaonly-fp16.safetensors`, `lcm-lora-sdv1-5.safetensors`, `RealESRGAN_x4plus.safetensors` |
 | **Spark `:8888`** | SearXNG | Verified live (`16` results) + multi-engine & public JSON fallback in `qwen_learning/agent.py` |
-| **Spark Downloads** | `unsloth/Llama-4-Scout-17B-16E-Instruct` (50 shards, ungated) | Active PID on Spark → `/home/nollspark/models/Llama-4-Scout-17B-16E-Instruct` (`/tmp/llama4_scout_dl.log`); `Kimi-K3.1-Pro` (312 GB) auto-resumes at 11 PM CST via crontab |
+| **Spark Downloads** | `thinkingmachines/Inkling-2-Mini` (active, 2 shards, ungated) | Active PID on Spark → `/home/nollspark/models/Inkling-2-Mini` (`/tmp/inkling2_mini_dl.log`); `Llama-4-Scout` & `DeepSeek-V3-0324` paused/parked; `Kimi-K3.1-Pro` (312 GB) auto-resumes at 11 PM CST via crontab |
 | **Spark Overnight** | `overnight-anchor-bafeebd8` registered on Swarm Board | 9 duplicate semiprime goals already pruned (`12 -> 3`); ready for `scripts/spark_overnight_mode.py --companion on` |
 
 ---
@@ -118,5 +118,11 @@ Push our compression and efficiency engine past every known quantization and com
    - Formulate Spark's overnight self-evolution as exact reversible symplectic flows in `sigil_torch` so the model can do continuous high-rank weight/adapter updates at full context with almost zero extra VRAM.
 7. **Information-Theoretic Joint Decoding (MTP + Conformal Depth/Width Skipping):**
    - Combine native Qwen4/Llama-4 MTP speculative trees with conformal risk control so easy tokens exit early in 12–18 layers while hard PhD/math tokens get full 40+ layer depth + unlimited thinking — **higher IQ AND 3–5× higher average tok/s simultaneously!**
+8. **Intelligence-Amplifying / Epistemic Compression for Small Models (`Inkling-2-Mini` + 1B+ Context):**
+   - **Next Immediate Compression Target: `thinkingmachines/Inkling-2-Mini`** (`26B` total / `3–5.4B` active multimodal MoE **Looped Transformer** — 24 physical layers looping layers 6–17 `3×` = 48 logical layers, 1M native context, 2 shards).
+   - **Adaptive Test-Time Loop Scaling (Recursive Depth Compression):** Compress depth into recursion — let conformal uncertainty dynamically scale `Inkling-2-Mini`'s loop count $R \in \{1, 2, 3, 5, 8\}$ at runtime so a ~10–14 GiB compressed model gets 80–120-layer reasoning IQ on hard problems while sprinting at 1-loop speed on easy tokens!
+   - **Reasoning-Subspace + Random-Matrix Denoising Compression (Can *Beat* Uncompressed IQ!):** Instead of uniform MSE quantization, measure Fisher/Hessian sensitivity specifically on **multi-step reasoning + epistemic calibration ("I don't know → search/test/learn")** trajectories; lock the top ~2–4% reasoning/metacognitive singular subspace in exact BF16/FP16 low-rank residuals (`U V^T`), compress the remaining 96% bulk in $E_8$ / Leech $\Lambda_{24}$, and **denoise/truncate low-SNR Marchenko-Pastur noise singular values** (which sharpens small-model reasoning instead of degrading it!).
+   - **Epistemic Metacognition Powered by 1B+ Context:** Because 1B+ context + HELIX Context Library holds unlimited factual knowledge externally, small models no longer need to waste parameter bits memorizing trivia. Wire a **conformal logit-entropy / multi-loop disagreement trigger** directly into the runtime so whenever the model encounters something unknown, it automatically knows *what to do to learn it*: recall from 1B Context Library → live web search / sandbox experiment → verify receipt → distill the new skill back into Context Library / SIGIL / overnight LoRA!
+
 
 

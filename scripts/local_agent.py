@@ -13,6 +13,12 @@ Backend order (first success wins, failures are recorded in the receipt):
      default http://127.0.0.1:8000,http://192.168.68.63:8091,
      env HELIX_LOCAL_AGENT_BACKENDS (comma-separated) or --backends.
 
+Interns (the supported way for agents to use the local model): add ``--intern``. That
+selects no router, backends from env HELIX_INTERN_BACKENDS (default http://127.0.0.1:18091,
+the Spark tunnel), --max-tokens 2048, --timeout 300, and a cross-process lock in the temp
+dir (env HELIX_INTERN_LOCK overrides the path) so only ONE intern request runs at a time;
+others wait up to --timeout, then exit 3.
+
 Output is an UNVERIFIED local draft: the calling agent must check it before use.
 Stdout is the answer only (use --json for a full receipt). Exit codes:
 0 ok, 2 usage error, 3 every backend failed (details on stderr).
@@ -24,14 +30,13 @@ stored in receipts.
 from __future__ import annotations
 
 import argparse
-import hashlib
+import contextlib
 import json
 import os
 import re
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -39,16 +44,23 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Shape translation lives in the bridge; this script only does transport + failover.
-from qwen_learning.anthropic_bridge import (  # noqa: E402
-    anthropic_to_openai_request,
-    openai_to_anthropic_response,
+# Transport, shapes, <think> splitting, failover and receipts live in the ONE inference
+# backend contract (qwen_learning/inference_backend.py); this script is only CLI glue.
+from qwen_learning.inference_backend import (  # noqa: E402
+    AllBackendsFailed,
+    AnthropicMessagesHTTPBackend,
+    BackendPool,
+    ChatRequest,
+    OpenAICompatHTTPBackend,
+    ROUTER_MODEL,
+    sha256_text as _sha256,
+    split_csv_urls as _split_csv,
+    split_think as _split_think,
 )
 
 DEFAULT_ROUTER = "http://127.0.0.1:8787"
 DEFAULT_BACKENDS = "http://127.0.0.1:8000,http://192.168.68.63:8091"
 DEFAULT_MODEL = "qwen4-35b-a3b"
-ROUTER_MODEL = "helix-local"
 DEFAULT_TIMEOUT = 900.0
 MAX_FILE_BYTES = 400 * 1024
 
@@ -56,115 +68,87 @@ ENV_BACKENDS = "HELIX_LOCAL_AGENT_BACKENDS"
 ENV_ROUTER = "HELIX_LOCAL_AGENT_ROUTER"
 ENV_API_KEY = "HELIX_INFERENCE_API_KEY"
 
+# --intern preset: local-model interns hit ONLY the Spark tunnel, one request at a time.
+ENV_INTERN_BACKENDS = "HELIX_INTERN_BACKENDS"
+ENV_INTERN_LOCK = "HELIX_INTERN_LOCK"
+DEFAULT_INTERN_BACKENDS = "http://127.0.0.1:18091"
+INTERN_MAX_TOKENS = 2048
+INTERN_TIMEOUT = 300.0
+
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_ALL_FAILED = 3
 
 _UNSET: Any = object()  # sentinel: "use env var / built-in default"
-_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
-
-# Local backends must never go through an HTTP(S)_PROXY from the environment.
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-class LocalAgentError(RuntimeError):
+class LocalAgentError(AllBackendsFailed):
     """Raised when every backend fails. ``attempts`` lists ``{url, error}`` dicts."""
 
-    def __init__(self, message: str, attempts: list[dict[str, str]]) -> None:
-        super().__init__(message)
-        self.attempts = attempts
+
+class InternLockTimeout(RuntimeError):
+    """Another intern request held the lock for the whole wait budget."""
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _intern_lock_path() -> Path:
+    override = os.environ.get(ENV_INTERN_LOCK)
+    return Path(override) if override else Path(tempfile.gettempdir()) / "helix_intern_request.lock"
 
 
-def _split_csv(value: str | None) -> list[str]:
-    return [p.strip().rstrip("/") for p in (value or "").split(",") if p.strip()]
+@contextlib.contextmanager
+def intern_lock(timeout: float, path: Path | None = None, poll: float = 0.1):
+    """Cross-process exclusive lock (OS file lock: released automatically if the holder dies).
 
-
-def _split_think(content: str) -> tuple[str, str]:
-    """Return ``(answer, thinking)`` after removing ``<think>`` blocks from content."""
-    thoughts = [m.strip() for m in _THINK_RE.findall(content)]
-    answer = _THINK_RE.sub("", content)
-    # Qwen templates often pre-open <think> in the prompt, so only "</think>" appears.
-    if "</think>" in answer.lower():
-        idx = answer.lower().index("</think>")
-        thoughts.append(answer[:idx].strip())
-        answer = answer[idx + len("</think>"):]
-    elif "<think>" in answer.lower():
-        # Unclosed block (truncated generation): everything after it is thinking.
-        idx = answer.lower().index("<think>")
-        thoughts.append(answer[idx + len("<think>"):].strip())
-        answer = answer[:idx]
-    return answer.strip(), "\n\n".join(t for t in thoughts if t)
-
-
-def _is_loopback(url: str) -> bool:
-    return url.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] in ("127.0.0.1", "localhost", "[::1]")
-
-
-def _post_json(url: str, body: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    hdrs = {"Content-Type": "application/json", **headers}
-    req = urllib.request.Request(url, data=data, method="POST", headers=hdrs)
-    try:
-        with _OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", "replace").strip()[:200]
-        except Exception:  # pragma: no cover - best effort only
-            pass
-        raise RuntimeError(f"HTTP {exc.code}" + (f": {detail}" if detail else "")) from None
-    try:
-        obj = json.loads(raw)
-    except ValueError as exc:
-        raise RuntimeError(f"malformed JSON response: {exc}") from None
-    if not isinstance(obj, dict):
-        raise RuntimeError("malformed response: JSON body is not an object")
-    return obj
-
-
-def _call_backend(
-    mode: str, url: str, anth_req: dict[str, Any], model: str, timeout: float
-) -> tuple[str, str, int, int, str]:
-    """One attempt. Returns (text, thinking, in_tok, out_tok, stop_reason).
-
-    ``anth_req`` is an Anthropic-shaped request (the single request format). The router
-    gets it as-is; direct backends get ``anthropic_to_openai_request(anth_req)`` and the
-    reply is mapped back with ``openai_to_anthropic_response``, so one parser serves both.
-    max_tokens=0 is omitted by the bridge itself (repo convention).
+    Waits up to ``timeout`` seconds, then raises ``InternLockTimeout``.
     """
-    if mode == "router":
-        headers = {"anthropic-version": "2023-06-01"}
-        key = os.environ.get(ENV_API_KEY)
-        if key and _is_loopback(url):
-            headers["x-api-key"] = key
-        msg = _post_json(url + "/v1/messages", anth_req, headers, timeout)
-    else:
-        oa_req = anthropic_to_openai_request(anth_req, local_model=model)
-        oa_resp = _post_json(url + "/v1/chat/completions", oa_req, {}, timeout)
-        if not isinstance(oa_resp.get("choices"), list) or not oa_resp["choices"]:
-            raise RuntimeError("malformed response: missing choices")
-        msg = openai_to_anthropic_response(oa_resp, requested_model=model)
+    lock_path = path or _intern_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
 
-    blocks = msg.get("content")
-    if not isinstance(blocks, list):
-        raise RuntimeError("malformed response: missing content list")
-    texts = [str(b.get("text") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-    thoughts = [str(b.get("thinking") or "") for b in blocks if isinstance(b, dict) and b.get("type") == "thinking"]
-    answer, inline = _split_think("".join(texts))
-    thoughts.append(inline)
-    usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
-    return (
-        answer,
-        "\n\n".join(t.strip() for t in thoughts if t.strip()),
-        int(usage.get("input_tokens") or 0),
-        int(usage.get("output_tokens") or 0),
-        str(msg.get("stop_reason") or ""),
-    )
+            def _try() -> bool:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return True
+                except OSError:
+                    return False
+
+            def _release() -> None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def _try() -> bool:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return True
+                except OSError:
+                    return False
+
+            def _release() -> None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not _try():
+            if time.monotonic() >= deadline:
+                raise InternLockTimeout(
+                    f"another intern request still holds {lock_path} after {timeout:g}s"
+                )
+            time.sleep(poll)
+        locked = True
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                _release()
+            except OSError:  # pragma: no cover
+                pass
+        os.close(fd)
 
 
 def ask_local(
@@ -187,7 +171,8 @@ def ask_local(
 
     Receipt keys: text, backend, mode ("router"|"direct"), latency_s, input_tokens,
     output_tokens, prompt_sha256 (of ``prompt``), response_sha256 (of ``text``),
-    attempts ([{url, error}]), model, stop_reason, plus ``thinking`` only when
+    attempts ([{url, error}]), model, stop_reason, request_sha256, tool_calls /
+    prefill_tps / decode_tps when present, plus ``thinking`` only when
     ``show_thinking`` is true. Keys/credentials are never included.
     """
     if not isinstance(prompt, str) or not prompt.strip():
@@ -202,55 +187,19 @@ def ask_local(
     else:
         backends = [b.strip().rstrip("/") for b in backends if b and b.strip()]
 
-    plan: list[tuple[str, str]] = []
+    plan: list[Any] = []
     if router:
-        plan.append(("router", router.strip().rstrip("/")))
-    plan.extend(("direct", b) for b in backends)
+        plan.append(AnthropicMessagesHTTPBackend(router, model=ROUTER_MODEL, timeout=timeout))
+    plan.extend(OpenAICompatHTTPBackend(b, model=model, timeout=timeout) for b in backends)
     if not plan:
         raise ValueError("no backends configured (router disabled and no direct backends)")
 
-    anth_req: dict[str, Any] = {
-        "model": ROUTER_MODEL,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-    }
-    if system:
-        anth_req["system"] = system
-    if max_tokens > 0:
-        anth_req["max_tokens"] = max_tokens
-
-    attempts: list[dict[str, str]] = []
-    for mode, url in plan:
-        t0 = time.monotonic()
-        try:
-            text, thinking, tin, tout, stop = _call_backend(mode, url, anth_req, model, timeout)
-        except Exception as exc:  # connection error, timeout, HTTP error, bad JSON
-            reason = getattr(exc, "reason", None)
-            msg = str(exc) or type(exc).__name__
-            if reason is not None:
-                msg = f"{type(exc).__name__}: {reason}"
-            attempts.append({"url": url, "error": msg})
-            continue
-        receipt: dict[str, Any] = {
-            "text": text,
-            "backend": url,
-            "mode": mode,
-            "latency_s": round(time.monotonic() - t0, 3),
-            "input_tokens": tin,
-            "output_tokens": tout,
-            "prompt_sha256": _sha256(prompt),
-            "response_sha256": _sha256(text),
-            "attempts": attempts,
-            "model": ROUTER_MODEL if mode == "router" else model,
-            "stop_reason": stop,
-        }
-        if show_thinking:
-            receipt["thinking"] = thinking
-        return receipt
-
-    detail = "; ".join(f"{a['url']}: {a['error']}" for a in attempts)
-    raise LocalAgentError(f"all {len(attempts)} backend(s) failed: {detail}", attempts)
-
+    request = ChatRequest.from_prompt(prompt, system=system, max_tokens=max_tokens)
+    try:
+        receipt = BackendPool(plan).chat(request)
+    except AllBackendsFailed as exc:
+        raise LocalAgentError(str(exc), exc.attempts) from None
+    return receipt.to_dict(include_thinking=show_thinking)
 
 def _fence_for(content: str) -> str:
     longest = max((len(m) for m in re.findall(r"`+", content)), default=0)
@@ -294,14 +243,20 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--system", default=None, help="Optional system prompt.")
     ap.add_argument("--file", action="append", default=[], metavar="PATH",
                     help="Append a file's contents to the prompt (repeatable; 400 KB total cap).")
-    ap.add_argument("--max-tokens", type=int, default=0, help="Max output tokens; 0 (default) = unbounded.")
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help="Max output tokens; 0 = unbounded (default 0; 2048 with --intern).")
     grp = ap.add_mutually_exclusive_group()
     grp.add_argument("--router", default=None, metavar="URL",
                      help=f"Router URL (env {ENV_ROUTER}; default {DEFAULT_ROUTER}).")
     grp.add_argument("--no-router", action="store_true", help="Skip the router, use direct backends only.")
     ap.add_argument("--backends", default=None, metavar="CSV",
                     help=f"Direct OpenAI-compatible backends (env {ENV_BACKENDS}; default {DEFAULT_BACKENDS}).")
-    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Per-backend timeout in seconds (default 900).")
+    ap.add_argument("--timeout", type=float, default=None,
+                    help="Per-backend timeout in seconds (default 900; 300 with --intern, also the lock wait).")
+    ap.add_argument("--intern", action="store_true",
+                    help=f"Local-model intern preset: no router; backends from env {ENV_INTERN_BACKENDS} or "
+                         f"{DEFAULT_INTERN_BACKENDS}; --max-tokens {INTERN_MAX_TOKENS}; --timeout {INTERN_TIMEOUT:g}; "
+                         "one request at a time across processes (lock file in the temp dir).")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Model name for direct backends.")
     ap.add_argument("--json", action="store_true", help="Print the full receipt as JSON instead of just the answer.")
     ap.add_argument("--show-thinking", action="store_true", help="Include the model's reasoning (receipt 'thinking').")
@@ -319,6 +274,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"local_agent: error: {msg}", file=sys.stderr)
         return EXIT_USAGE
 
+    if args.intern:
+        if args.router:
+            return usage_error("--intern never uses the router")
+        args.no_router = True
+        if args.backends is None:
+            args.backends = os.environ.get(ENV_INTERN_BACKENDS) or DEFAULT_INTERN_BACKENDS
+        if args.max_tokens is None:
+            args.max_tokens = INTERN_MAX_TOKENS
+        if args.timeout is None:
+            args.timeout = INTERN_TIMEOUT
+    if args.max_tokens is None:
+        args.max_tokens = 0
+    if args.timeout is None:
+        args.timeout = DEFAULT_TIMEOUT
     if args.max_tokens < 0:
         return usage_error("--max-tokens must be >= 0")
     if args.timeout <= 0:
@@ -342,8 +311,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_router and backends is None and not _split_csv(os.environ.get(ENV_BACKENDS) or DEFAULT_BACKENDS):
         return usage_error("no backends configured")
 
-    try:
-        receipt = ask_local(
+    def _run() -> dict[str, Any]:
+        return ask_local(
             full_prompt,
             system=args.system,
             max_tokens=args.max_tokens,
@@ -353,6 +322,16 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             show_thinking=args.show_thinking,
         )
+
+    try:
+        if args.intern:
+            with intern_lock(args.timeout):
+                receipt = _run()
+        else:
+            receipt = _run()
+    except InternLockTimeout as exc:
+        print(f"local_agent: {exc}", file=sys.stderr)
+        return EXIT_ALL_FAILED
     except LocalAgentError as exc:
         print("local_agent: all backends failed:", file=sys.stderr)
         for a in exc.attempts:

@@ -6,6 +6,7 @@ One shared working tree at `C:\code\HELIX-v0.3`. Many agents edit it at once. Pr
 - Coordinator (Opus) -> Sonnet devs -> Haiku juniors -> local-model interns (`scripts/local_agent.py`).
 - Each level verifies the output of the level below before using it.
 - Intern (local model) output is an unverified draft. Never ship it unchecked.
+- Interns: `python scripts/local_agent.py --intern ...` only.
 
 ## Git (shared tree)
 - Only the designated git steward writes to git. Everyone else uses read-only git (`status`, `diff`, `log`, `show`).

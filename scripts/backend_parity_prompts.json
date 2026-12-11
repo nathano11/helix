@@ -1,0 +1,72 @@
+{
+  "_comment": "Default parity prompt set. Fields: id, category, prompt, system?, max_tokens, tools? (Anthropic tool defs), context? (generated filler: line_template with {i}, count, needle, needle_at, spliced into '{context}' in prompt). All prompts run at temperature 0.",
+  "prompts": [
+    {
+      "id": "chat_capital",
+      "category": "chat",
+      "system": "You are a concise assistant.",
+      "prompt": "In two sentences, explain why the sky is blue.",
+      "max_tokens": 96
+    },
+    {
+      "id": "chat_summary",
+      "category": "chat",
+      "prompt": "List three practical differences between TCP and UDP as short bullet points.",
+      "max_tokens": 128
+    },
+    {
+      "id": "code_python_fib",
+      "category": "code",
+      "prompt": "Write a Python function fib(n) that returns the n-th Fibonacci number iteratively (fib(0)=0). Return only the code in one fenced block.",
+      "max_tokens": 160
+    },
+    {
+      "id": "code_sql",
+      "category": "code",
+      "prompt": "Write a SQL query returning the top 3 customers by total order amount from tables customers(id, name) and orders(id, customer_id, amount). Return only the query.",
+      "max_tokens": 128
+    },
+    {
+      "id": "math_arith",
+      "category": "math",
+      "prompt": "Compute 17 * 23 + 144 / 12. Show the final number on the last line as 'Answer: <number>'.",
+      "max_tokens": 128
+    },
+    {
+      "id": "math_word",
+      "category": "math",
+      "prompt": "A train travels 180 km in 2.5 hours. At the same speed, how many minutes does it need for 54 km? End with 'Answer: <number>'.",
+      "max_tokens": 160
+    },
+    {
+      "id": "tool_weather",
+      "category": "tool_call",
+      "prompt": "What is the weather in Paris right now? Use the tool.",
+      "max_tokens": 128,
+      "tools": [
+        {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "input_schema": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}},
+            "required": ["city"]
+          }
+        }
+      ],
+      "tool_choice": {"type": "any"}
+    },
+    {
+      "id": "long_context_8k",
+      "category": "long_context",
+      "prompt": "Below is a shipment ledger. Read it carefully.\n\n{context}\n\nQuestion: what is the vault access code mentioned in the ledger? Reply with only the code.",
+      "max_tokens": 32,
+      "context": {
+        "line_template": "Ledger entry {i:04d}: shipment {i:04d} left depot {i} at {i} hours carrying {i} crates of ceramic tiles.",
+        "count": 360,
+        "needle": "NOTE: the vault access code is ZEBRA-4821.",
+        "needle_at": 0.5
+      }
+    }
+  ]
+}

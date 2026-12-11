@@ -36,11 +36,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from qwen_learning.anthropic_bridge import (  # noqa: E402
-    anthropic_response_to_sse,
-    anthropic_to_openai_request,
-    openai_to_anthropic_response,
+from qwen_learning.anthropic_bridge import anthropic_response_to_sse  # noqa: E402
+from qwen_learning.inference_backend import (  # noqa: E402
+    AllBackendsFailed,
+    BackendPool,
+    ChatRequest,
+    OpenAICompatHTTPBackend,
 )
+
+LOCAL_TIMEOUT_S = 1800.0
 
 LOCAL_MODEL_PREFIXES = ("claude-haiku", "claude-3-haiku", "claude-3-5-haiku", "helix", "local", "qwen", "llama")
 
@@ -86,31 +90,30 @@ class RouterState:
             return self.local_backends[idx:] + self.local_backends[:idx]
 
     def call_local(self, anth_req: dict[str, Any]) -> dict[str, Any]:
-        oa_req = anthropic_to_openai_request(anth_req, local_model=self.local_model)
-        body = json.dumps(oa_req).encode("utf-8")
-        last_err: Exception | None = None
-        for base in self.pick_backends():
-            url = base + "/v1/chat/completions"
-            req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(req, timeout=1800) as resp:
-                    oa_resp = json.loads(resp.read())
-                anth_resp = openai_to_anthropic_response(
-                    oa_resp,
-                    requested_model=str(anth_req.get("model") or self.local_model),
-                )
-                u = anth_resp.get("usage") or {}
-                with self._lock:
-                    self.stats["local_requests"] += 1
-                    self.stats["local_input_tokens"] += int(u.get("input_tokens") or 0)
-                    self.stats["local_output_tokens"] += int(u.get("output_tokens") or 0)
-                return anth_resp
-            except Exception as exc:
-                last_err = exc
-                continue
+        """Run one Anthropic-shaped request on the local backends (ordered failover via the
+        inference-backend contract; round-robin start comes from ``pick_backends``)."""
+        request = ChatRequest.from_anthropic(anth_req)
+        pool = BackendPool([
+            OpenAICompatHTTPBackend(base, model=self.local_model, timeout=LOCAL_TIMEOUT_S)
+            for base in self.pick_backends()
+        ])
+        try:
+            if not pool.backends:
+                raise ValueError("no local backends configured")
+            response, receipt = pool.chat_full(request)
+        except (AllBackendsFailed, ValueError) as exc:
+            with self._lock:
+                self.stats["local_errors"] += 1
+            if isinstance(exc, AllBackendsFailed):
+                last = exc.attempts[-1]["error"] if exc.attempts else exc
+                raise RuntimeError(f"All local HELIX backends failed: {last}") from None
+            raise RuntimeError(f"All local HELIX backends failed: {exc}") from None
+        anth_resp = response.message
         with self._lock:
-            self.stats["local_errors"] += 1
-        raise RuntimeError(f"All local HELIX backends failed: {last_err}")
+            self.stats["local_requests"] += 1
+            self.stats["local_input_tokens"] += receipt.input_tokens
+            self.stats["local_output_tokens"] += receipt.output_tokens
+        return anth_resp
 
 
 def make_router_handler(state: RouterState):

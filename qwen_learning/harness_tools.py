@@ -249,12 +249,25 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
              {"sub": {"type": "string", "enum": ["status", "list", "load", "save", "run", "query"]},
               "name": {"type": "string"}, "workflow": {"type": "object"}, "prompt_id": {"type": "string"}},
              ["sub"]),
-        tool("harness_generate_image", "Generate a high-resolution image from a text prompt using HELIX's separate compressed image specialist (HunyuanImage-3.0 / FLUX via LRU VRAM manager) or live ComfyUI, enforcing the anti-64x64 dummy gate and opening Media Inspector.",
+        tool("harness_generate_image", "Generate a high-resolution image via ComfyUI (with full multi-step sampler/CFG/LoRA, 2-pass Hires-Fix, ESRGAN upscale, and custom workflow editing) or HELIX's separate compressed image specialist, opening Media Inspector.",
              {"prompt": {"type": "string", "description": "Visual description of the image to generate."},
               "negative_prompt": {"type": "string", "description": "Optional elements to avoid."},
-              "width": {"type": "integer", "minimum": 512, "maximum": 1024},
-              "height": {"type": "integer", "minimum": 512, "maximum": 1024},
-              "steps": {"type": "integer", "minimum": 1, "maximum": 50},
+              "width": {"type": "integer", "minimum": 256, "maximum": 2048},
+              "height": {"type": "integer", "minimum": 256, "maximum": 2048},
+              "steps": {"type": "integer", "minimum": 1, "maximum": 80},
+              "cfg": {"type": "number", "minimum": 1.0, "maximum": 20.0, "description": "Classifier-free guidance scale (e.g. 1.8 for LCM, 6.5-8.0 for DPM++)."},
+              "sampler_name": {"type": "string", "description": "ComfyUI sampler (e.g. dpmpp_2m, dpmpp_2m_sde, euler, euler_ancestral, lcm, uni_pc)."},
+              "scheduler": {"type": "string", "description": "Noise scheduler (e.g. karras, sgm_uniform, normal, exponential, simple)."},
+              "checkpoint": {"type": "string", "description": "Optional installed checkpoint filename."},
+              "lora": {"type": "string", "description": "Optional LoRA filename, or 'none' to disable auto LCM LoRA for detailed multi-step renders."},
+              "lora_strength": {"type": "number", "minimum": 0.0, "maximum": 2.0},
+              "hires_fix": {"type": "boolean", "description": "Enable 2-pass multi-step latent upscale + refinement KSampler pass."},
+              "hires_scale": {"type": "number", "minimum": 1.1, "maximum": 2.5, "description": "2nd-pass upscale factor (default 1.5)."},
+              "hires_steps": {"type": "integer", "minimum": 4, "maximum": 60, "description": "Refinement steps for 2nd pass."},
+              "hires_denoise": {"type": "number", "minimum": 0.15, "maximum": 0.85, "description": "2nd-pass denoise strength (default 0.45)."},
+              "upscale_model": {"type": "string", "description": "Optional AI upscaler (e.g. RealESRGAN_x4plus.safetensors or 'auto')."},
+              "workflow_name": {"type": "string", "description": "Optional saved ComfyUI workflow name (from harness_comfyui save) to run."},
+              "workflow_overrides": {"type": "object", "description": "Optional {node_id: {input_key: value}} overrides applied to the ComfyUI graph."},
               "seed": {"type": "integer"},
               "prefer_native": {"type": "boolean", "description": "Skip ComfyUI HTTP bridge and dispatch directly to local compressed image specialist."},
               "allow_procedural_fallback": {"type": "boolean", "description": "Explicitly allow a labeled high-res procedural preview when real weights are not yet staged."}},
@@ -1268,16 +1281,32 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             if spec_res.get("ok") or spec_res.get("status") == "rejected_dummy_artifact":
                 return spec_res
 
-            # 2. Live ComfyUI bridge (verified against Anti-64x64-Dummy Gate!)
+            # 2. Live ComfyUI bridge (full multi-step sampler/CFG/LoRA/Hires-Fix/ESRGAN/custom workflow)
             comfy_err = None
             if not prefer_native:
+                cfg_arg = arguments.get("cfg")
+                hires_steps_arg = arguments.get("hires_steps")
                 res = comfyui.generate_image(
                     prompt_text,
                     negative_prompt=neg,
                     width=width,
                     height=height,
                     steps=steps,
+                    cfg=float(cfg_arg) if cfg_arg is not None else None,
                     seed=seed,
+                    sampler_name=str(arguments.get("sampler_name") or "").strip() or None,
+                    scheduler=str(arguments.get("scheduler") or "").strip() or None,
+                    checkpoint=str(arguments.get("checkpoint") or "").strip() or None,
+                    lora=str(arguments.get("lora") or "").strip() or None,
+                    lora_strength=float(arguments.get("lora_strength", 1.0)),
+                    hires_fix=bool(arguments.get("hires_fix", False)),
+                    hires_scale=float(arguments.get("hires_scale", 1.5)),
+                    hires_steps=int(hires_steps_arg) if hires_steps_arg is not None else None,
+                    hires_denoise=float(arguments.get("hires_denoise", 0.45)),
+                    upscale_model=str(arguments.get("upscale_model") or "").strip() or None,
+                    workflow_name=str(arguments.get("workflow_name") or "").strip() or None,
+                    workflow_overrides=arguments.get("workflow_overrides") if isinstance(arguments.get("workflow_overrides"), dict) else None,
+                    state_dir=state_dir,
                 )
                 if res.get("ok"):
                     return _verify_and_enrich_legacy_media_result(

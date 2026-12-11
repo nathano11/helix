@@ -719,12 +719,19 @@ def discover_video_models(base_url: str | None = None, timeout: float = 5.0) -> 
     return []
 
 
+def discover_upscale_models(base_url: str | None = None, timeout: float = 5.0) -> list[str]:
+    """Return available ComfyUI upscale models (e.g. RealESRGAN_x4plus.safetensors)."""
+    payload = _get_object_info("UpscaleModelLoader", base_url=base_url, timeout=timeout)
+    return _extract_object_info_choices(payload, "UpscaleModelLoader", "model_name")
+
+
 def build_txt2img_workflow(
     prompt: str,
     *,
     negative_prompt: str = "",
     checkpoint: str | None = None,
     lora: str | None = None,
+    lora_strength: float = 1.0,
     width: int = 512,
     height: int = 512,
     steps: int | None = None,
@@ -732,8 +739,15 @@ def build_txt2img_workflow(
     seed: int | None = None,
     sampler_name: str | None = None,
     scheduler: str | None = None,
+    denoise: float = 1.0,
+    hires_fix: bool = False,
+    hires_scale: float = 1.5,
+    hires_steps: int | None = None,
+    hires_denoise: float = 0.45,
+    upscale_model: str | None = None,
 ) -> dict:
-    """Build a runnable ComfyUI API txt2img graph (auto-tunes 8-step LCM when an LCM LoRA is supplied)."""
+    """Build a runnable ComfyUI API txt2img graph with full sampler/CFG/LoRA controls,
+    optional 2-pass multi-step latent Hires-Fix refinement, and optional ESRGAN upscale."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
     clean_prompt = prompt.strip()[:2000]
@@ -742,15 +756,18 @@ def build_txt2img_workflow(
         if isinstance(negative_prompt, str) and negative_prompt.strip()
         else "blurry, low quality, distorted, watermark, text artifacts"
     )
-    w = max(256, min(1024, (int(width) // 8) * 8))
-    h = max(256, min(1024, (int(height) // 8) * 8))
+    w = max(256, min(2048, (int(width) // 8) * 8))
+    h = max(256, min(2048, (int(height) // 8) * 8))
     ckpt = (checkpoint or _PREFERRED_CHECKPOINT).strip()
-    lora_name = lora.strip() if isinstance(lora, str) and lora.strip() else None
+    raw_lora = lora.strip() if isinstance(lora, str) and lora.strip() else None
+    lora_name = None if (raw_lora is None or raw_lora.lower() in {"none", "off", "false"}) else raw_lora
+    eff_lora_strength = max(0.0, min(2.0, float(lora_strength)))
     is_lcm = bool(lora_name and "lcm" in lora_name.lower())
-    eff_steps = max(1, min(50, int(steps))) if steps is not None else (8 if is_lcm else 20)
+    eff_steps = max(1, min(80, int(steps))) if steps is not None else (8 if is_lcm else 24)
     eff_cfg = max(1.0, min(20.0, float(cfg))) if cfg is not None else (1.8 if is_lcm else 7.0)
-    eff_sampler = (sampler_name or ("lcm" if is_lcm else "euler")).strip()
-    eff_scheduler = (scheduler or ("sgm_uniform" if is_lcm else "normal")).strip()
+    eff_sampler = (sampler_name or ("lcm" if is_lcm else "dpmpp_2m")).strip()
+    eff_scheduler = (scheduler or ("sgm_uniform" if is_lcm else "karras")).strip()
+    eff_denoise = max(0.05, min(1.0, float(denoise)))
     eff_seed = int(seed) & 0xFFFFFFFF if seed is not None else secrets.randbelow(2**31 - 1)
 
     model_src = "1"
@@ -767,8 +784,8 @@ def build_txt2img_workflow(
                 "model": ["1", 0],
                 "clip": ["1", 1],
                 "lora_name": lora_name,
-                "strength_model": 1.0,
-                "strength_clip": 1.0,
+                "strength_model": eff_lora_strength,
+                "strength_clip": eff_lora_strength,
             },
         }
         model_src = "8"
@@ -797,19 +814,81 @@ def build_txt2img_workflow(
                 "cfg": eff_cfg,
                 "sampler_name": eff_sampler,
                 "scheduler": eff_scheduler,
-                "denoise": 1.0,
+                "denoise": eff_denoise,
             },
         },
-        "6": {
-            "class_type": "VAEDecode",
-            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
-        },
-        "7": {
-            "class_type": "SaveImage",
-            "inputs": {"images": ["6", 0], "filename_prefix": "helix_chat"},
-        },
     })
+    latent_out = "5"
+    if hires_fix:
+        scale = max(1.1, min(2.5, float(hires_scale)))
+        hi_w = max(512, min(2048, (int(round(w * scale)) // 8) * 8))
+        hi_h = max(512, min(2048, (int(round(h * scale)) // 8) * 8))
+        hi_steps = max(4, min(60, int(hires_steps))) if hires_steps is not None else (6 if is_lcm else 16)
+        hi_denoise = max(0.15, min(0.85, float(hires_denoise)))
+        graph["9"] = {
+            "class_type": "LatentUpscale",
+            "inputs": {
+                "samples": ["5", 0],
+                "upscale_method": "bislerp",
+                "width": hi_w,
+                "height": hi_h,
+                "crop": "disabled",
+            },
+        }
+        graph["10"] = {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": [model_src, 0],
+                "positive": ["2", 0],
+                "negative": ["3", 0],
+                "latent_image": ["9", 0],
+                "seed": (eff_seed + 1) & 0xFFFFFFFF,
+                "steps": hi_steps,
+                "cfg": eff_cfg,
+                "sampler_name": eff_sampler,
+                "scheduler": eff_scheduler,
+                "denoise": hi_denoise,
+            },
+        }
+        latent_out = "10"
+
+    graph["6"] = {
+        "class_type": "VAEDecode",
+        "inputs": {"samples": [latent_out, 0], "vae": ["1", 2]},
+    }
+    image_out = "6"
+    if isinstance(upscale_model, str) and upscale_model.strip() and upscale_model.strip().lower() not in {"none", "off"}:
+        graph["11"] = {
+            "class_type": "UpscaleModelLoader",
+            "inputs": {"model_name": upscale_model.strip()},
+        }
+        graph["12"] = {
+            "class_type": "ImageUpscaleWithModel",
+            "inputs": {"upscale_model": ["11", 0], "image": ["6", 0]},
+        }
+        image_out = "12"
+    graph["7"] = {
+        "class_type": "SaveImage",
+        "inputs": {"images": [image_out, 0], "filename_prefix": "helix_chat"},
+    }
     return graph
+
+
+def _apply_workflow_overrides(workflow: dict, overrides: dict | None) -> dict:
+    """Safely patch node inputs on a ComfyUI workflow dict (in a deep copy)."""
+    import copy
+    out = copy.deepcopy(workflow)
+    if not isinstance(overrides, dict):
+        return out
+    for node_id, patch in overrides.items():
+        key = str(node_id)
+        if key in out and isinstance(out[key], dict) and isinstance(patch, dict):
+            inputs = out[key].get("inputs")
+            if isinstance(inputs, dict):
+                for k, v in patch.items():
+                    if isinstance(k, str):
+                        inputs[k] = v
+    return out
 
 
 def _extract_history_outputs(entry: dict) -> list[dict]:
@@ -1221,8 +1300,21 @@ def generate_image(
     steps: int | None = None,
     cfg: float | None = None,
     seed: int | None = None,
+    sampler_name: str | None = None,
+    scheduler: str | None = None,
+    checkpoint: str | None = None,
+    lora: str | None = None,
+    lora_strength: float = 1.0,
+    hires_fix: bool = False,
+    hires_scale: float = 1.5,
+    hires_steps: int | None = None,
+    hires_denoise: float = 0.45,
+    upscale_model: str | None = None,
+    workflow_name: str | None = None,
+    workflow_overrides: dict | None = None,
+    state_dir: str | Path | None = None,
     base_url: str | None = None,
-    timeout_s: float = 120.0,
+    timeout_s: float = 180.0,
     allow_local_fallback: bool | None = None,
     probe_timeout_s: float = 0.75,
 ) -> dict:
@@ -1290,18 +1382,68 @@ def generate_image(
         }
 
     loras = discover_loras(base_url=resolved_url, timeout=min(5.0, max(0.5, float(timeout_s))))
-    ckpt, lora = _select_checkpoint_and_lora(checkpoints, loras)
-    workflow = build_txt2img_workflow(
-        clean_prompt,
-        negative_prompt=negative_prompt,
-        checkpoint=ckpt,
-        lora=lora,
-        width=width,
-        height=height,
-        steps=steps,
-        cfg=cfg,
-        seed=seed,
-    )
+    auto_ckpt, auto_lora = _select_checkpoint_and_lora(checkpoints, loras)
+    ckpt = checkpoint.strip() if (isinstance(checkpoint, str) and checkpoint.strip() in checkpoints) else auto_ckpt
+    if isinstance(lora, str) and lora.strip().lower() in {"none", "off", "false"}:
+        chosen_lora = "none"
+    elif isinstance(lora, str) and lora.strip() in loras:
+        chosen_lora = lora.strip()
+    else:
+        chosen_lora = auto_lora
+    eff_upscale = None
+    if isinstance(upscale_model, str) and upscale_model.strip() and upscale_model.strip().lower() not in {"none", "off"}:
+        avail_up = discover_upscale_models(base_url=resolved_url, timeout=min(5.0, max(0.5, float(timeout_s))))
+        if upscale_model.strip() in avail_up:
+            eff_upscale = upscale_model.strip()
+        elif avail_up and upscale_model.strip().lower() in {"auto", "esrgan", "true"}:
+            eff_upscale = avail_up[0]
+    if isinstance(workflow_name, str) and workflow_name.strip() and state_dir is not None:
+        loaded = load_workflow(state_dir, workflow_name.strip())
+        if loaded.get("found") and isinstance(loaded.get("workflow"), dict):
+            workflow = _apply_workflow_overrides(loaded["workflow"], workflow_overrides)
+        else:
+            workflow = build_txt2img_workflow(
+                clean_prompt,
+                negative_prompt=negative_prompt,
+                checkpoint=ckpt,
+                lora=chosen_lora,
+                lora_strength=lora_strength,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg=cfg,
+                seed=seed,
+                sampler_name=sampler_name,
+                scheduler=scheduler,
+                hires_fix=hires_fix,
+                hires_scale=hires_scale,
+                hires_steps=hires_steps,
+                hires_denoise=hires_denoise,
+                upscale_model=eff_upscale,
+            )
+            workflow = _apply_workflow_overrides(workflow, workflow_overrides)
+    else:
+        workflow = build_txt2img_workflow(
+            clean_prompt,
+            negative_prompt=negative_prompt,
+            checkpoint=ckpt,
+            lora=chosen_lora,
+            lora_strength=lora_strength,
+            width=width,
+            height=height,
+            steps=steps,
+            cfg=cfg,
+            seed=seed,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            hires_fix=hires_fix,
+            hires_scale=hires_scale,
+            hires_steps=hires_steps,
+            hires_denoise=hires_denoise,
+            upscale_model=eff_upscale,
+        )
+        workflow = _apply_workflow_overrides(workflow, workflow_overrides)
+    lora = None if chosen_lora == "none" else chosen_lora
     sub = submit(workflow, base_url=resolved_url, timeout=15.0)
     if not sub.get("submitted") or not sub.get("prompt_id"):
         err_msg = f"ComfyUI prompt submission failed at {resolved_url}: {sub.get('error') or 'no prompt_id returned'}"

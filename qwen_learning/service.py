@@ -5582,10 +5582,38 @@ class ServiceApp:
         state_dir = Path(self.workflow.state_dir)
         op = payload.get("op", "status")
         if op == "status":
-            return self._autonomy_status()
+            out = self._autonomy_status()
+            try:
+                from .overnight_companion import load_companion_config
+                out["companion"] = load_companion_config(state_dir)
+            except Exception:  # noqa: BLE001
+                pass
+            return out
+        if op == "companion_status":
+            from .overnight_companion import load_companion_config
+            return {"ok": True, "companion": load_companion_config(state_dir)}
         identity = self._require_operator(headers)
+        if op == "companion_toggle":
+            from .overnight_companion import toggle_companion
+            cfg = toggle_companion(
+                state_dir,
+                enabled=bool(payload.get("enabled", True)),
+                checkin_every_cycles=payload.get("checkin_every_cycles"),
+                allow_env_customization=payload.get("allow_env_customization"),
+                companion_name=payload.get("companion_name"),
+            )
+            return {"ok": True, "companion": cfg}
+        if op == "companion_checkin":
+            from .overnight_companion import run_companion_checkin
+            return run_companion_checkin(
+                state_dir,
+                summary=str(payload.get("summary") or "")[:2000],
+                current_focus=str(payload.get("focus") or "")[:240],
+                client=self._inference_client,
+                auto_prune_goals=bool(payload.get("auto_prune_goals", True)),
+            )
         if op != "set":
-            raise ValueError("op must be status or set")
+            raise ValueError("op must be status, set, companion_status, companion_toggle, or companion_checkin")
         mapping = {"enabled": "autonomy_enabled", "mode": "autonomy_mode",
                    "cycles": "autonomy_cycles", "sleep": "autonomy_sleep"}
         updated = {}

@@ -92,3 +92,68 @@ def test_tailscale_https_x_forwarded_host_origin_accepted(tmp_path) -> None:
         remote="127.0.0.1",
     )
     assert status == 200
+
+
+def test_comfyui_multistep_hires_fix_and_esrgan_workflow() -> None:
+    from qwen_learning import comfyui
+
+    wf = comfyui.build_txt2img_workflow(
+        "cyberpunk owl cathedral",
+        width=768,
+        height=768,
+        steps=28,
+        cfg=7.5,
+        sampler_name="dpmpp_2m_sde",
+        scheduler="karras",
+        lora="none",
+        hires_fix=True,
+        hires_scale=1.5,
+        hires_steps=14,
+        hires_denoise=0.42,
+        upscale_model="RealESRGAN_x4plus.safetensors",
+        seed=42,
+    )
+    assert "8" not in wf  # lora='none' disables LCM LoRA
+    assert wf["5"]["inputs"]["sampler_name"] == "dpmpp_2m_sde"
+    assert wf["5"]["inputs"]["scheduler"] == "karras"
+    assert wf["5"]["inputs"]["steps"] == 28
+    assert wf["9"]["class_type"] == "LatentUpscale"
+    assert wf["9"]["inputs"]["width"] == 1152
+    assert wf["10"]["class_type"] == "KSampler"
+    assert wf["10"]["inputs"]["denoise"] == 0.42
+    assert wf["11"]["class_type"] == "UpscaleModelLoader"
+    assert wf["12"]["class_type"] == "ImageUpscaleWithModel"
+    assert wf["7"]["inputs"]["images"] == ["12", 0]
+
+    patched = comfyui._apply_workflow_overrides(wf, {"5": {"steps": 36}})
+    assert patched["5"]["inputs"]["steps"] == 36
+    assert wf["5"]["inputs"]["steps"] == 28
+
+
+def test_overnight_companion_toggle_prune_and_checkin(tmp_path) -> None:
+    import json
+    from qwen_learning import overnight_companion as oc
+
+    (tmp_path / "goals.json").write_text(
+        json.dumps({
+            "goals": [
+                {"id": "g1", "status": "active", "objective": "Night optimization cycle 8: Factor a new semiprime"},
+                {"id": "g2", "status": "active", "objective": "Night optimization cycle 16: Factor a new semiprime"},
+                {"id": "g3", "status": "active", "objective": "Optimize SIGIL KV compaction kernel"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    off_cfg = oc.toggle_companion(tmp_path, enabled=False)
+    assert off_cfg["enabled"] is False
+    skipped = oc.run_companion_checkin(tmp_path, summary="test")
+    assert skipped["skipped"] is True
+
+    on_cfg = oc.toggle_companion(tmp_path, enabled=True, checkin_every_cycles=2)
+    assert on_cfg["enabled"] is True
+    assert on_cfg["companion_id"]
+    chk = oc.run_companion_checkin(tmp_path, summary="Cycle 1 done", current_focus="SIGIL kernels")
+    assert chk["ok"] is True and chk["skipped"] is False
+    assert chk["prune_info"]["pruned"] == 1
+    assert chk["prune_info"]["after"] == 2
+

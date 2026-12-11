@@ -5,7 +5,7 @@
 
 Every claim is tagged **[M] measured** (a command I ran, output seen), **[D] derived** (arithmetic on measured/config numbers; assumptions stated), or **[H] hypothesis** (not measured; the falsifiable experiment is given).
 
-**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes. **Update 2026-12-11 (G5):** §0c adds graph-node cost, the conditional-loop measurement, LUT v2, load widths and the linter check. **Update 2026-12-11 (G6):** §0d adds production-shape results (v2b/g8s 3.3–4.3× at B=1, 16–22× at B=8 over the runtime kernel), the falsified layout bet, the linter v2 scoring and a revised 5090 projection band (+10–18 % for g8s at cold share 0.25–0.40); §0d.5 supersedes the ranking of §0c.8. **Update 2026-12-11 (G7):** §0e records the null result of the software-pipelined code prefetch (LUT v3), the ~40 µs per-launch floor (flat in B: the verify batch is nearly free), a new bet to amortise that floor, and the re-ranking of §0e.5 (supersedes §0d.5).
+**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes. **Update 2026-12-11 (G5):** §0c adds graph-node cost, the conditional-loop measurement, LUT v2, load widths and the linter check. **Update 2026-12-11 (G6):** §0d adds production-shape results (v2b/g8s 3.3–4.3× at B=1, 16–22× at B=8 over the runtime kernel), the falsified layout bet, the linter v2 scoring and a revised 5090 projection band (+10–18 % for g8s at cold share 0.25–0.40); §0d.5 supersedes the ranking of §0c.8. **Update 2026-12-11 (G7):** §0e records the null result of the software-pipelined code prefetch (LUT v3), the ~40 µs per-launch floor (flat in B: the verify batch is nearly free), a new bet to amortise that floor, and the re-ranking of §0e.5 (supersedes §0d.5). **Update 2026-12-11 (G8):** §0f records that the ~40 µs per-launch floor is mostly the 16-bit table gather (GATHER-BOUND on both shapes; parallel gate/up branches refuted); §0g is the CPU study of an exact SMEM-sized decode of the codebook (block-product factorisation, 42,978 B, unchanged 16-bit codes) and a G9 falsifier; the re-ranking of §0f.4 supersedes §0e.5.
 
 ## 0. Executive summary
 
@@ -324,9 +324,103 @@ All 8 cells: pf1 0.97–1.12×, pf2 0.88–1.12×; ns3 0.99–1.04× (noise leve
 
 1. **E8 LUT decode on production shapes — g8s/v2b behind the KL gate, v1/v2a bit-exact first — and expert-grouped tree-verify** (verify batch ≈ free per launch: strengthened).
 2. **Routing histogram** (cold share *c* and tokens-per-expert overlap).
-3. **NEW: amortise the per-launch floor** (parallel gate/up branches → fused gate+up → more experts per launch) — replaces LUT v3; first test is G8.
+3. **NEW: amortise the per-launch floor** (parallel gate/up branches → fused gate+up → more experts per launch) — replaces LUT v3; first test is G8. **[G8: DEMOTED — see §0f.4]**
 4. Token loop in a graph / WHILE; 5. re-quantise non-expert bytes; 6. cost model as pre-filter; 7. one IR; … unchanged.
 * **Struck (measured null/dead):** LUT v3 software-pipelined code prefetch (1.0–1.12×, this section), coalesced cold-code layout (§0d.2), entropy-coding cold codes, "vectorise loads for 1.5×", cross-kernel cost model, own SASS assembler.
+
+---
+
+## 0f. Measured on GB10: G8 (why is g8s ~40 µs per launch?) — 2026-12-11
+
+Raw data re-read from `gb10_results\g8\g8.json` and `g8_check.json` (status OK, thermal gate never waited, peak 57 °C, llama-server undisturbed). Same production shapes as G6/G7 (K = 8 experts from a 192-expert pool, 48 cycled launches per CUDA graph); parts A–D as pre-registered in `gb10_runbook_g8.md`.
+
+### 0f.1 Result [M] — **GATHER-BOUND on both shapes** (my rule: rA ≤ 0.65 and kr ≥ 1.6)
+
+| part | gate_up | down |
+|---|---|---|
+| **A** table-size sweep, B = 1 (µs: 8 / 10 / 12 / 14 / 16-bit) | 20.0 / 20.9 / 22.6 / 34.4 / **38.0** → rA(12/16) **0.60** | 13.0 / 13.0 / 14.9 / 32.7 / **36.4** → rA **0.41** |
+| A at B = 8 (8 / 12 / 16-bit) | 36.3 / 38.2 / 47.3 → 0.81 | 29.9 / 30.2 / 43.5 → 0.69 |
+| **B** K = 1 / 2 / 4 / 8 / 16 at B = 1 (µs) | 19.4 / 23.9 / 29.5 / 38.2 / 73.5 → kr **1.93**; fit 15.1 + 3.52·K | 7.2 / 10.2 / 19.5 / 37.5 / 71.0 → kr **1.89**; fit 2.4 + 4.30·K |
+| **D** SMEM LUT (hand PTX), 12-bit, best CTA size, B = 1 | gross 19.7 µs (**1.93× over g8s-16**), net of table fill 13.9 µs = **0.37×** | gross 14.1 µs (**2.58×**), net 7.0 µs = **0.19×** |
+
+* **C (two-branch graph):** gate ‖ up costs **1.56×** one gate at B = 1 (**slower** than serial: 84.1 vs 77.6 µs) and 1.98× at B = 8; the whole layer gets slower (115.7 → 125.3 µs at B = 1, 138.8 → 143.8 at B = 8). Gate and up compete for the same resource. Caveat: the "gate only" baseline inside part C is 53.8 µs, 1.4× the same kernel's 38.0 µs in part A (unexplained; ratios inside C stay valid).
+* **D numerics:** 18 / 18 configurations within 2.6e-7 … 6.5e-7 relative error of the Triton kernel on the same masked codes. The fill of a 32 KiB table costs 5.8 / 6.2 µs per CTA at 128 threads and 19.5 / 67.7 µs at 32 threads (it dominates small CTAs).
+* **Prior vs outcome (pre-registered):** I gave GATHER-BOUND 45 % (the favourite), OTHER-THROUGHPUT 20 %, FLOOR 10 %, MIXED 25 %. **Outcome: GATHER-BOUND.** Point guesses: rA median 0.6 (**0.60 / 0.41**), kr 1.85 (**1.93 / 1.89**), gate‖up 1.7× (1.56× / 1.98×; P(≤ 1.3×) = 25 % → correctly "not free"), SMEM-12/g8s-16 median 0.45 (**0.37 / 0.19**: better than I guessed, my confidence there was lowest). One miss: I expected the K-fit intercept to be ≈ 15–20 % of T(K = 8); it is **40 % on gate_up** (15.1 µs) and 6 % on down.
+
+### 0f.2 What it means, and what it does not [M / D / H]
+
+* The ~40 µs "floor" of G7 is mostly **the 16-bit table gather**: shrinking the table to ≤ 12 bits (32 KiB, L1-resident) removes 40 % (gate_up) / 59 % (down) of the time at B = 1; 14 bits (128 KiB) already loses most of it (34.4 / 32.7 µs). The knee between 12 and 14 bits is consistent with L1 capacity (hypothesis; no profiler).
+* **What the SMEM kernel proves, and what it does not.** D's gross 1.93× / 2.58× is against the 16-bit g8s. Against Triton `g8s` run on the **same 12-bit codes** (L1-resident, no SMEM management) D is only 1.15× (gate_up 22.6 → 19.7 µs) and 0.99× (down 13.9 → 14.1). The win comes from the small table, not from shared memory per se: **a plain Triton kernel with a ≤ 12-bit (≤ 32 KiB) L1-resident table already gets 1.68× / 2.44×** over g8s-16 (38.0 → 22.6, 36.4 → 14.9 µs). D adds the information that a hand-written SMEM kernel can reach net 13.9 / 7.0 µs once the fill is amortised.
+* **A residual floor remains after the gather is shrunk:** at 8-bit (2 KB table) the kernels still need 20.0 µs (gate_up) / 13.0 µs (down) at B = 1, and gate_up's fit intercept is 15.1 µs. The cause is unmeasured (loop length 32 vs 8 iterations per CTA is the obvious difference; no profiler).
+* **B = 8 gains less from shrinking:** rA = 0.81 / 0.69 (8-bit: 36.3 / 29.9 µs). At B = 8 the `dp4a` + scale work for eight tokens becomes a co-limiter (as it must: g8s B = 8 costs 1.15–1.26× B = 1, not 1×).
+* **Ideal-12-bit bound for a layer [D]:** gate + up + down at B = 1: 38.0 + 38.0 + 36.4 = 112.4 µs (g8s-16) → 22.6 + 22.6 + 14.9 = 60.1 µs, **1.87×** on top of g8s, i.e. ≈ 7.6× over the runtime kernel per layer (473.9 µs) instead of 4.0×. On the 5090 token-level model of §0d.6 (PROJECTION, if the per-layer ratio transfers): **+12 % / +21 % tok/s at cold share 0.25 / 0.40** (g8s-16: +10 % / +18 %) — a 2-3 point gain at token level, because cold decode is only part of a token.
+* **Not ruled out:** that 8-bit/12-bit kernels get their speed-up from L1 hits rather than fewer L2 sectors (same conclusion for design), and the 5090's different L1/SMEM/L2 sizes (transfer unmeasured).
+
+### 0f.3 Bet statuses after G8
+
+* **Per-launch floor amortisation (§0e.3b / 0e.5 #3): DEMOTED.** Parallel gate ‖ up branches are refuted (C); K-scaling is linear (kr 1.9); fusion can only recover the non-gather residual (≈ 13–20 µs per launch at 8-bit) and should be re-tested **after** the gather is shrunk.
+* **LUT decode inside tree-verify (#1): unchanged / still strengthened** (B = 8 per launch is cheap), but the kernel design direction is now **shrink the gather**.
+* **NEW (from the "shrink the gather" direction): exact decode of the 65,536-entry codebook from SMEM-sized tables — §0g** (a factorisation that works, proven exact), and a G9 falsifier.
+
+### 0f.4 Re-ranked top of Part C (supersedes §0e.5)
+
+1. **E8 LUT decode on production shapes + expert-grouped tree-verify** (g8s/v2b behind the KL gate, v1/v2a bit-exact first), kernel direction = **smaller gather**.
+2. **Routing histogram** (cold share *c*, tokens-per-expert overlap).
+3. **NEW: exact SMEM/L1-resident decode of the 16-bit codebook (§0g, G9)** — replaces "amortise the floor" as #3; also unlocks fusion re-tests.
+4. Token loop in a graph / WHILE; 5. re-quantise non-expert bytes; 6. cost model as pre-filter; 7. one IR; … unchanged. Floor amortisation (fusion) moves behind #3.
+* **Struck (measured null/dead):** LUT v3 prefetch, coalesced layout, entropy-coding cold codes, "vectorise loads for 1.5×", cross-kernel cost model, own SASS assembler, **parallel gate ‖ up graph branches (G8-C)**.
+
+---
+
+## 0g. E8 factored decode study — can the 65,536-entry codebook be decoded EXACTLY from SMEM-sized tables? (CPU only, 2026-12-11)
+
+**Question (coordinator):** G8 says a ≤ 12-bit table is 1.9–2.6× faster than the 16-bit gather. Codes are just indices, so the stored codes may be renumbered by a bijection (applied once offline). Is there an exact scheme with ≤ ~48 KiB of tables plus cheap ALU? **Answer: yes.** New module `qwen_learning/e8_factored_decode.py` (numpy only, not wired) + `tests/test_e8_factored_decode.py` (14 tests incl. repo-reference parity and real codes). Tags: [M] = proven/measured on CPU by exhaustion, [D] derived, [H] hypothesis.
+
+### 0g.1 Structure of the codebook [M]
+
+* Decode = `c = z − 4·Φ_E8((z+ε)/4)`, `z = k·G`, `k` = eight 2-bit digits, ε the prime-spaced tie-break; the float64 transcription (`reference_half_units`) equals the kernel-derived table, the repo's NumPy reference, and a pinned SHA-256.
+* The coset bit (integer vs half-integer coordinates) **is the least significant bit of digit k7** (exact, all 65,536 codes).
+* The decoded set is *E8 inside the Voronoi cell of 4·E8 shifted by −ε*: all codes satisfy the 2,400 facet inequalities of the cell, and **39,135 of 65,536 codes (60 %) lie ON a facet**, kept iff ⟨ε, p⟩ < 0 for all active facets (verified, `eps_rule_holds`). Interior 26,401. Consequence: the tie-break destroys almost all of the Weyl-group symmetry, so "fold by symmetry" schemes need explicit exception lists.
+* Real data [M]: **226,492,416 cold codes** (layers 0–2, gate/up/down, all 192 experts) use all 65,536 values, empirical entropy 15.15 bits/code (as §0b.4).
+
+### 0g.2 Schemes evaluated
+
+| scheme | exact? (all 65,536) | tables | ALU / loads per code (8 weights) [D] | stored bits |
+|---|---|---|---|---|
+| S0 plain LUT (today) | yes | 512 KiB (L2-resident gather) | ≈ 1 gather | 16 |
+| **S1 sign folding** (a): 3,443 `\|v\|` classes (sizes 1–192; 32 sorted-magnitude classes) + sign-pattern sets (1,402 distinct, 17,788 entries) | exact by construction (counts only, decoder not built), but **not at 16 bits** | **89 KB** with window-8 class-major layout (class mags 13.8 KB + sign sets 17.8 KB + window/remainder tables); 68,532 padded slots at chunk 4 | ≈ 25–30 ALU + 4 loads | **17** (+0.125 b/weight) with chunk-4 padding; **20** (+0.5 b/w) for 12-bit class + 8-bit sign |
+| S2 coset / parity arithmetic (c) | the coset bit is free (k7's LSB), but the remaining nonlinear part is the Voronoi snap itself | none | ≈ 150 PTX/weight today; an integer-SIMD snap ≥ 40–60 per code [H, not implemented] | 16 |
+| S3 additive + carry table (b/c): `z` is exactly `Z_lo[byte0] + Z_hi[byte1]` but `c = z − 4q` | exact but pointless | q has **600 distinct values** (only 2.6 % zero) and the 256×256 carry matrix has **255 / 254 distinct rows / cols** (even/odd split: 256 / 256) — no low-rank structure | — | 16 |
+| **S4 block-product factorisation (new)** | **YES — all 65,536 codes bit-exact + 226 M real codes** | **42,978 B** (32,243 B with 10-bit partner lists) | **≈ 32 ALU + 5 SMEM loads** (4-deep dependent chain) | **16 (unchanged)** |
+
+**Why S4 works [M].** Split the 8 coordinates into halves (c0..c3 | c4..c7). Only **1,004** distinct 4-vectors occur in each half, and the left halves fall into **158 groups with identical sets of admissible right halves** (162 groups on the right), so the codebook is *exactly a disjoint union of 158 product blocks* `A_g × P_g` (block sizes 1 … 1,956, total 65,536; 2,993 non-empty group pairs). The contiguous split is special: of the 35 4+4 splits it has by far the fewest group pairs (2,993; the next best 8,162; the worst 51,919) — the reason is not established (hypothesis: the difference structure of the generator G). Binary-splitting each left run into power-of-two pieces (208 blocks) removes the division. Decode of a renumbered code:
+
+```
+w   = win[code>>5 or tail]            blk = (w & 511) + ((code & 31) >= (w >> 9))          # window table, <=1 boundary per window
+d   = desc[blk]  (64-bit: start 16 | a0 10 | lg 3 | poff 15)
+r   = code - start;  i = r & (2^lg - 1);  j = r >> lg
+lo  = Ha[a0 + i];   hi = Hb[ Plist[poff + j] ]            # two int8x4 words = the two dp4a operands, no combining ALU
+```
+
+Tables (window 32): `Ha` 4,016 B + `Hb` 4,016 B + `Plist` 14,314 × u16 = 28,628 B + descriptors 1,664 B + window table 4,654 B = **42,978 B (41.97 KiB)**; 10-bit-packed lists **32,243 B**; a "fat" list that stores the vectors directly (3 dependent loads) would be ≈ 67.6 KB. The same codebook serves **every expert and every layer**, so one table per SM.
+The renumbering is a permutation of the uint16 code values (`perm`, 128 KB host-side): **no extra bits per weight**, the byte count of the checkpoint is unchanged.
+
+### 0g.3 Cost model for a kernel [D] (not measured — G9 does that)
+
+* ALU: ≈ 32 lane-instructions + 5 SMEM loads per code ≈ **4 ALU + 0.6 loads per weight**; g8s's loop is ≈ 3.6 instr/weight (58 instructions per iteration, 2 codes/thread, tile 32, B = 1), so the total is ≈ 8 instr/weight vs a ≈ 7.3 roofline budget on the 5090 and ≪ the GB10 issue ceiling (≈ 4.5 µs per launch at 8 instr/weight).
+* SMEM traffic: 5 loads per code, random 4-byte words ⇒ ≈ 3 wavefronts per warp load ⇒ ≈ 6 µs per launch on 48 SMs if bank-conflict-bound.
+* **Table fill:** 43 KB per CTA from L2; G8 measured 5.8–6.2 µs for 32 KiB at 128 threads per CTA, which is the same size as the whole kernel (net 7–14 µs). The kernel must be **persistent** (one CTA per SM looping over rows/experts) or use bulk copies; a per-tile fill erases the gain.
+* **Costs / risks of renumbering:** every consumer that treats a code as eight 2-bit digits (turbo-Voronoi healer, flip proposals, KL healer, SIGIL emitters) must keep the old numbering and apply `perm` at the load boundary (or work on a derived tensor); the tANS/entropy tables are permuted but their statistics unchanged. A new checkpoint tensor (or an `fd1` flag) is needed; bytes unchanged.
+* Near-misses: S1 fits only with extra bits or ≈ 89 KB; S4 with u16 lists is 42,978 B (inside the 48 KiB goal but not by much: two CTAs per SM would need ≤ 50 KiB each if an SM offers ≈ 100 KiB of SMEM — assumed, unchecked on both GB10 and the 5090).
+
+### 0g.4 G9 falsifier (outline; runbook not written yet)
+
+* **Variants (production shapes, K = 8, B = 1/2/4/8, tiles as G6):** V0 `g8s` (16-bit global gather); V1 `g8s` with 12-bit masked codes (the *ideal* control: 22.6 / 14.9 µs at B = 1); **V2a Triton `g8s` with the S4 tables in global memory (L1-resident)**; **V2b hand-PTX persistent kernel with S4 tables in SMEM** (fill once per CTA); V2c 10-bit-packed lists.
+* **Exactness on the GPU:** a debug kernel decodes all 65,536 renumbered codes and must equal the LUT bit for bit; end-to-end outputs equal V0's outputs on the same (renumbered) codes (integer `dp4a` sums identical; float order the same loop ⇒ expect bit-identical, tolerance 1e-6 otherwise).
+* **Pre-registered prior [H]:** the decode adds ≈ 4.6 instr/weight and 5 SMEM/L1 loads per code, and the L1 working set (43 KB) is above the 32 KB that G8 measured at 22.6 µs. **P(V2a or V2b ≥ 1.3× over g8s at B = 1 on both shapes) ≈ 45 %**, P(best < 1.05×) ≈ 30 %. Expected best ≈ 25–30 µs (gate_up) and ≈ 20–25 µs (down) between V0 (38.0 / 36.4) and V1 (22.6 / 14.9).
+* **Rules:** SUCCESS ≥ 1.3× over V0 at B = 1 on both shapes (and bit-exact decode); FALSIFIED < 1.05× everywhere (then the ≤ 12-bit gain was an L1 effect not reachable by decode tables); a ceiling check: V2 ≥ 0.8× of V1's speed-up would make an inexact 12-bit codebook (a different, lossy bet) unnecessary.
+* **Cheap precursor (≈ 10 s):** decode-only micro-kernel (each thread decodes N codes from the tables, XOR-folds the words): codes/s for S4 vs the 12-bit lookup and vs the 16-bit gather, plus the all-65,536 exactness check.
+* **Not covered by G9:** transfer to the 5090 (SMEM 100 KB/SM, 170 SMs, different L1/L2); the quality gates (S4 is exact, so the KL gate is unchanged from g8s's v2b numerics).
 
 ---
 
@@ -536,6 +630,7 @@ Ranking = (expected gain × confidence) / (effort × risk). Tags: **M** measured
 | 2 | **Measure the routing histogram** (per-layer expert ids for the official-benchmark transcript; cold share *c*, hot-set coverage, tokens-per-expert overlap in verify) | gates the size of #1 and the tier sizes (`top_m_hero 16 / warm 48`); currently unmeasured | decides between "+6 %" and "+30 %" | 0.5 day (hook the router, count) | none | log top-8 ids per layer for 2,000 tokens; compute c and overlap |
 | 3 | **LUT v2: wide gather + int8 dot** — GB10 shows LUT v1 at only 19 % of its static ALU ceiling and 12 % of DRAM peak (byte gathers); load each code's 8 coefficient bytes as one 64-bit word (or 4 bit-packed in 32), `dp4a`/IMMA against int8-quantised activations, fp32 scale | **M:** headroom measured (LUT v1 gather-bound) | **H:** another 2–4× on the cold GEMV (P: LUT v2 4× ⇒ +10–17 % at c = 0.25–0.4) | 1 week | medium (activation int8 quantisation changes numerics ⇒ not bit-exact; gate by KL) | GB10 micro-kernel in PTX/Triton: ≥ 1.5× over LUT v1 at B = 1 (compile-only first: instr/weight) **[G5 2026-12-11: PASS at tile 128 — v2b 1.64× over v1 (B=1), 1.94× (B=8), 3.26× / 12.3× over the Voronoi baseline; 3.88 instr/weight; max rel. error 0.35–0.63 %; KL gate still required; production-shape derating = G6; see §0c.3]** **[G6: PASS on production shapes — v2b 3.82× / 3.29× (gate_up / down) at B=1 and 18.1× / 16.3× at B=8 over the runtime kernel; g8s 4.32× / 3.46× and 20.7× / 22.5×; see §0d.1]** |
 | 3b | **Coalesced cold-code layout** (tile-major repack of `cold_e8_codes` so each lane reads 16 B and a warp 512 contiguous bytes) | **M (G5c):** row-strided code reads cap at 123–132 GB/s = 0.53 of the 245 GB/s coalesced peak, width-independent | **P:** cold-GEMV floor 0.258 → 0.137 ms per 32 MiB, up to 1.9× once decode is cheap; bit-exact (permutation only) | 2–3 days | low | CPU permutation round-trip + interpreter equality now; **G6** on GB10: v2b with the new layout ≥ 1.3× over strided at B = 1 (see §0c.7) **[G6 2026-12-11: FALSIFIED for now — tile-major vs strided 0.93–1.07× in all 12 cells, outputs identical; the kernels are latency-bound at 44–60 GB/s of codes, far below the 130 GB/s strided cap; revisit at ≳ 4× faster kernels; see §0d.2]** |
+| 3c | **Exact SMEM/L1-resident decode of the 16-bit codebook** (block-product factorisation, renumbered codes, 42,978 B) | **M (G8):** the gather is the limiter (12-bit table 1.68× / 2.44× over 16-bit g8s in plain Triton; SMEM net 0.37× / 0.19×); **M (CPU, §0g):** exact decode proven on all 65,536 codes and 226 M real codes, no extra bits | ideal ≤ 1.87× per layer on top of g8s (≈ +2-3 points tok/s on the 5090 model, if the ratio transfers) | 1-2 weeks (persistent SMEM kernel + load-boundary permutation) | decode adds ≈ 4.6 instr/weight and 5 SMEM loads per code; table fill; renumbering touches digit-based consumers | **G9 (§0g.4):** ≥ 1.3× over g8s at B = 1 on both shapes with bit-exact decode; falsified < 1.05× |
 | 4 | **Re-quantise the non-expert 66–88 % of bytes** (attention, shared expert, lm_head) with a LUT-decoded 2–3-bit lattice code; MCKP bit budget from measured Fisher | **M:** G1 shows 0.91 of DRAM peak is reachable ⇒ bytes are the real floor once decode is cheap; 8-bit assumption unverified; cold codes are incompressible (15.15/16 b) so *bytes can only fall by lower-rate codes, not entropy coding* | bytes/token 2.5 → 1.0–1.3 GB ⇒ up to 1.9–2.4× on the roofline | 1–2 weeks | **IQ risk, high** (manifest: synthetic Gaussian calibration, cold-swiglu cosine 0.85) | P3: per-tensor output cosine + held-out KL on real text |
 | 5 | **Token loop inside the CUDA graph** (conditional WHILE node, device-side sampling, zero D2H for K tokens) + persistent layer megakernel | G1: host submit 3.19 µs/launch (host-bound); graph-node cost **not measured** | **H:** 5–25 % | 2–4 weeks | medium | **G5** on the Spark: graph of 1,000 empty kernel nodes with/without a 100-iteration conditional loop; compare µs/node to 3.19 µs **[G5: PROMOTED to #4 — node 0.408 µs vs 3.22 µs stream launch (7.9×), dependent-kernel gap 0.4 µs, conditional WHILE works (2.81 µs + 0.406 µs/node); upside bounded ≈ 4 % node floor + host round-trip because decode is already graph-captured; see §0c.1–0c.2, 0c.8]** |
 | 6 | **Cost model as pre-filter, not decider** — per-kernel/per-arch ridge+GBDT replace the hand tables (§0b.5) | **M:** ρ 0.61–0.91 vs analytic −0.28–0.43; 80–160 samples/kernel; no cross-kernel transfer; pick-quality gain ≤ 1–10 % | small absolute | 1–2 days | low | nightly: model prunes 10,800 → 20, live-confirm top 5; success = same winner as exhaustive live in ≥ 90 % of kernel×arch cells |

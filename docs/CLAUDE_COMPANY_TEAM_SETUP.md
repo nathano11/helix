@@ -52,3 +52,48 @@ Invoke-RestMethod http://127.0.0.1:8787/router/stats
 3. **Self-Funding Token Arbitrage:** Once `Llama-4-Scout-17B-16E-Instruct` is compressed into `~28 GiB` VRAM-resident on RTX 5090, promote it to handle **both Haiku AND Sonnet tiers locally** — leaving Opus exclusively for 1% frontier breakthroughs!
 4. **Latent-Space Company Comms (Zero English Overhead):** Instead of subagents sending 2,000-token Markdown memos to each other, have local-to-local Haiku workers exchange compact 1-char SIGIL IR (`sigil_workflow_ir.py`) + SHA-256 receipts, reserving prose only for the human dashboard and Opus reviews.
 5. **Evolutionary Compression Search ("Black Hex Auto-Quant"):** Run an overnight Spark evolutionary search over per-layer quantization geometry ($E_8$ vs. Leech $\Lambda_{24}$ vs. FP4 vs. mixed-gauge Hadamard rotations) guided by live KL divergence on GPQA/MATH prompts — discovering non-uniform bit allocations no human paper has published yet!
+
+---
+
+## Letting Haiku Subagents Call the Local Agent
+
+Haiku subagents only have shell/file tools, so they cannot speak `/v1/messages` themselves. `scripts/local_agent.py` is a stdlib-only command that sends a prompt to your local Qwen4-35B-A3B and prints the answer on stdout. The same code is importable as `ask_local(prompt, ...)`, which returns a receipt dict.
+
+**Backend order** (first success wins; failures fall through on connection error, timeout, HTTP error, or bad JSON):
+1. The router, `POST {router}/v1/messages` with model `helix-local`. Default `http://127.0.0.1:8787`; override with `--router URL` or `HELIX_LOCAL_AGENT_ROUTER`; skip with `--no-router`.
+2. Direct OpenAI-compatible backends, `POST {base}/v1/chat/completions`. Default `http://127.0.0.1:8000,http://192.168.68.63:8091` (the Spark is a LAN host, so prompts to it travel unencrypted); override with `--backends CSV` or `HELIX_LOCAL_AGENT_BACKENDS`.
+
+Other behaviour: `--max-tokens 0` (default) means unbounded and omits the field. Only the final answer is printed; `<think>` blocks and reasoning are dropped unless you pass `--show-thinking`. The default timeout is 900 s (`--timeout`). Exit codes: `0` ok, `2` usage error, `3` all backends failed (details on stderr). If `HELIX_INFERENCE_API_KEY` is set it is sent to a loopback router only and is never printed or put in receipts.
+
+**Examples**
+```powershell
+# PowerShell: short prompt
+python scripts/local_agent.py "List 5 edge cases for a CSV parser" --max-tokens 512
+
+# PowerShell: long prompt from a file via stdin, plus a source file as context
+Get-Content prompt.txt -Raw | python scripts/local_agent.py - --file src/parser.py
+
+# PowerShell: full receipt (backend, mode, latency, tokens, sha256 of prompt/response)
+python scripts/local_agent.py "Summarise README.md" --file README.md --json
+```
+```bash
+# bash: pipe a prompt, bypass the router, pin one backend
+python scripts/local_agent.py - --no-router --backends http://192.168.68.63:8091 < prompt.txt
+
+# bash: JSON receipt, extract the answer
+python scripts/local_agent.py "Draft a docstring for foo()" --file foo.py --json | python -c "import json,sys; print(json.load(sys.stdin)['text'])"
+```
+`--file` may be repeated; each file is appended under a `### File: <path>` header in a fenced block (400 KB total cap).
+
+**Paste into a Haiku worker's prompt (Opus/Sonnet leads):**
+```text
+For bulk drafting, summarising or first-pass analysis you may call the local model from the shell:
+  python scripts/local_agent.py - < prompt.txt        (bash)
+  Get-Content prompt.txt -Raw | python scripts/local_agent.py -   (PowerShell)
+Add --file PATH to include a file, --max-tokens N to cap length. Exit code 3 means every local
+backend failed: report that and stop, do not retry in a loop. The output is an UNVERIFIED draft
+from a local 35B model. Check every claim, command, path and code snippet against the repo
+before using it or reporting it as fact, and say in your report which parts came from the local model.
+```
+
+Local outputs are drafts, not evidence: the calling agent (or its lead) must verify them before acting on them.

@@ -88,7 +88,7 @@ def harness_tools_schema(state_dir=None) -> list[dict]:
     schemas = [
         tool("harness_search", "Search the web through the local SearXNG instance.",
              {"query": {"type": "string", "description": "The search query."}}, ["query"]),
-        tool("harness_observe", "Grab a camera frame (the Spark's attention server) and view it.",
+        tool("harness_observe", "Grab a camera frame ONLY if a live camera server is configured via HELIX_VISION_SOURCE_URL (if unconfigured, no camera is attached — never claim to see through a camera unless this tool returns an actual frame).",
              {"source": {"type": "string", "description": "Optional frame URL; default HELIX_VISION_SOURCE_URL."}}, []),
         tool("harness_memory_search", "Search the organism memory (lexical/neural retrieval).",
              {"query": {"type": "string"}, "k": {"type": "integer", "minimum": 1, "maximum": 20}}, ["query"]),
@@ -633,7 +633,14 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
             return search(str(arguments.get("query", "")))
         if short == "observe":
             from .agent import observe
-            return observe(arguments.get("source"))
+            explicit_src = arguments.get("source")
+            if not explicit_src and not (os.environ.get("HELIX_VISION_SOURCE_URL") or "").strip():
+                return {
+                    "ok": False,
+                    "camera_attached": False,
+                    "error": "No camera feed is configured on this HELIX instance (HELIX_VISION_SOURCE_URL is not set). Do not claim you have a live camera feed.",
+                }
+            return observe(explicit_src)
         if short == "memory_search":
             if memory is None:
                 return {"error": "memory unavailable"}
@@ -1668,7 +1675,7 @@ def execute_harness_tool(name, arguments, *, state_dir, memory, workflow=None,
                     elapsed_ms=elapsed_ms,
                     detail={"text_chars": len(text), "audio_bytes": 0, "format": "wav", "source": "chat_tool", "error": str(exc)[:160]},
                 )
-                if callable(omni_factory):
+                if allow_proc and callable(omni_factory):
                     try:
                         orch = _get_omni()
                         gen = orch.generate_media(text, modalities=("voice",))

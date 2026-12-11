@@ -251,37 +251,124 @@ def env_command(command: str, shell: str = "wsl") -> dict:
                 "elapsed_seconds": round(time.perf_counter() - started, 2)}
 
 
+def _public_web_search_fallback(query: str, timeout: int = 15) -> list[dict]:
+    """Non-CAPTCHA public JSON search fallback (Wikipedia API + DuckDuckGo Instant Answer)."""
+    import urllib.parse
+    out: list[dict] = []
+    seen_urls: set[str] = set()
+    # 1. DuckDuckGo Instant Answer JSON API (no CAPTCHA, public structured JSON)
+    try:
+        ddg_url = (
+            "https://api.duckduckgo.com/?q="
+            + urllib.parse.quote(query[:300])
+            + "&format=json&no_html=1&skip_disambig=1"
+        )
+        res = http_request(ddg_url, timeout=min(timeout, 12))
+        if res.get("status") == 200 and res.get("body"):
+            data = json.loads(res["body"])
+            if isinstance(data, dict):
+                if data.get("AbstractText") and data.get("AbstractURL"):
+                    u = str(data["AbstractURL"])[:500]
+                    seen_urls.add(u)
+                    out.append({
+                        "title": str(data.get("Heading") or query)[:200],
+                        "url": u,
+                        "snippet": str(data["AbstractText"])[:300],
+                    })
+                for topic in (data.get("RelatedTopics") or [])[:8]:
+                    if isinstance(topic, dict) and topic.get("FirstURL") and topic.get("Text"):
+                        u = str(topic["FirstURL"])[:500]
+                        if u not in seen_urls:
+                            seen_urls.add(u)
+                            out.append({
+                                "title": str(topic["Text"]).split(" - ", 1)[0][:200],
+                                "url": u,
+                                "snippet": str(topic["Text"])[:300],
+                            })
+    except Exception:
+        pass
+    # 2. Wikipedia Search JSON API (reliable, zero CAPTCHA)
+    try:
+        wiki_url = (
+            "https://en.wikipedia.org/w/api.php?action=query&list=search&srlimit=8"
+            "&utf8=1&format=json&srsearch="
+            + urllib.parse.quote(query[:300])
+        )
+        res = http_request(wiki_url, timeout=min(timeout, 12))
+        if res.get("status") == 200 and res.get("body"):
+            data = json.loads(res["body"])
+            hits = ((data.get("query") or {}).get("search") or []) if isinstance(data, dict) else []
+            import re as _re_w
+            for item in hits[:8]:
+                if not isinstance(item, dict) or not item.get("title"):
+                    continue
+                title = str(item["title"])[:200]
+                u = "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"))
+                if u in seen_urls:
+                    continue
+                seen_urls.add(u)
+                snip = _re_w.sub(r"<[^>]+>", "", str(item.get("snippet") or ""))[:300]
+                out.append({"title": title, "url": u, "snippet": snip})
+    except Exception:
+        pass
+    return out[:12]
+
+
 def search(query: str, searxng_url: str | None = None,
            timeout: int = 20) -> dict:
     """Search through a SearXNG instance (the Spark runs one locally);
-    the JSON results fold into a compact title/url/snippet summary.
-    Degrades honestly: an unreachable or non-JSON endpoint reports the
-    error in the result, never crashes the caller."""
+    if SearXNG engines return empty (e.g. rate-limit/CAPTCHA), retries with
+    non-CAPTCHA SearXNG engines and falls back cleanly to public JSON APIs.
+    Degrades honestly: never fakes results and never crashes the caller."""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("search needs a non-empty query")
     import os
+    import urllib.parse
     base = (searxng_url or os.environ.get("HELIX_SEARXNG_URL")
             or "http://192.168.68.68:8080")
     base = base.rstrip("/")
-    import urllib.parse
-    url = base + "/search?q=" + urllib.parse.quote(query[:500]) + "&format=json"
-    result = http_request(url, timeout=timeout)
+    q_enc = urllib.parse.quote(query[:500])
+
+    def _query_searx(extra: str = "") -> tuple[dict, list[dict]]:
+        url = base + "/search?q=" + q_enc + "&format=json" + extra
+        res = http_request(url, timeout=timeout)
+        if res.get("status") != 200:
+            return res, []
+        try:
+            payload = json.loads(res["body"])
+        except ValueError:
+            return {"status": res.get("status"), "error": "non-JSON SearXNG response"}, []
+        results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(results, list):
+            return res, []
+        summary = [{"title": (item.get("title") or "")[:200],
+                    "url": (item.get("url") or "")[:500],
+                    "snippet": (item.get("content") or item.get("snippet") or "")[:300]}
+                   for item in results[:16] if isinstance(item, dict)]
+        return res, summary
+
+    result, summary = _query_searx()
+    if result.get("status") == 200 and summary:
+        return {"status": 200, "results": summary, "count": len(summary), "engine": base}
+    # Retry SearXNG with reliable non-CAPTCHA engines if default engines returned 0 results
+    if result.get("status") == 200 and not summary:
+        retry_res, retry_summary = _query_searx("&engines=wikipedia,bing,brave,qwant,mojeek,arxiv,github")
+        if retry_summary:
+            return {"status": 200, "results": retry_summary, "count": len(retry_summary),
+                    "engine": base + " (multi-engine)"}
+    # Public JSON fallback ONLY when no explicit test URL was forced or SearXNG returned 0 hits
+    if searxng_url is None:
+        fallback = _public_web_search_fallback(query, timeout=min(timeout, 15))
+        if fallback:
+            return {"status": 200, "results": fallback, "count": len(fallback),
+                    "engine": "public_json_fallback (wikipedia+ddg_api)",
+                    "note": "SearXNG returned 0 results; fulfilled via public JSON search APIs"}
     if result.get("status") != 200:
         return {"status": result.get("status"), "error": result.get("error"),
                 "note": "SearXNG unreachable; the search action stays configurable"}
-    try:
-        payload = json.loads(result["body"])
-    except ValueError:
-        return {"status": result.get("status"), "error": "non-JSON SearXNG response"}
-    results = payload.get("results") if isinstance(payload, dict) else None
-    if not isinstance(results, list):
-        return {"status": result.get("status"), "results": [], "note": "no results field"}
-    summary = [{"title": (item.get("title") or "")[:200],
-                "url": (item.get("url") or "")[:500],
-                "snippet": (item.get("content") or item.get("snippet") or "")[:300]}
-               for item in results[:16] if isinstance(item, dict)]
-    return {"status": result.get("status"), "results": summary,
-            "count": len(summary), "engine": base}
+    if result.get("error"):
+        return {"status": result.get("status"), "error": result["error"]}
+    return {"status": result.get("status"), "results": [], "count": 0, "engine": base}
 
 
 VISION_PROMPT = "What do you see in this frame?"

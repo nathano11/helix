@@ -729,6 +729,53 @@ input[type=checkbox].lib-book-chk:checked::before{transform:scale(1)}
 .os-plot-bar input{flex:1 0 150px;min-width:130px;min-height:30px;height:30px;padding:2px 8px;font:400 12px/1.2 var(--f-mono);border:1px solid var(--line-2);background:var(--field);color:var(--ink)}
 .os-plot-canvas{flex:1;width:100%;min-height:200px;display:block;cursor:crosshair;touch-action:none}
 .os-plot-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 10px;border-top:1px solid var(--line);background:var(--panel);font:400 10.5px/1.2 var(--f-mono);color:var(--muted);font-variant-numeric:tabular-nums}
+/* Agent Hierarchy window + per-agent chat */
+.os-agents,.os-achat{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--bg-deep)}
+.os-agents-bar{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid var(--line);background:var(--bg-2);font:400 10.5px/1.2 var(--f-mono);color:var(--faint)}
+.os-agents-bar::-webkit-scrollbar{display:none}
+.os-agents-bar button{flex-shrink:0;min-height:28px;height:28px;padding:0 9px;font:500 11px/26px var(--f-mono);border-color:var(--line-2);color:var(--muted)}
+.os-agents-bar button:hover:not(:disabled){color:var(--ink);border-color:var(--accent-ink)}
+.os-agents-bar button[aria-selected=true]{border-color:var(--accent-ink);color:var(--accent-ink);background:var(--field)}
+.os-agents-bar .os-agents-sum{margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
+.os-agents-bar .os-agents-gap{flex:1}
+.os-agents-tabs{display:flex;gap:6px;flex:none}
+.os-agents-board{flex:1;min-height:0;display:flex;flex-direction:column}
+.os-agents-pane{flex:1;min-height:0;overflow-y:auto;padding:6px}
+.os-agents-goal{margin:0 0 6px;padding:4px 8px;border-left:2px solid var(--accent-ink);font:400 11px/1.4 var(--f-mono);color:var(--muted)}
+.os-agents-node{display:flex;align-items:center;gap:2px;min-width:0}
+.os-agents-twisty{flex:none;width:22px;min-width:22px;height:26px;min-height:26px;padding:0;border:0;background:transparent;color:var(--faint)}
+.os-agents-twisty .ic{width:11px;height:11px;transform:rotate(90deg);transition:transform .16s var(--ease)}
+.os-agents-twisty[aria-expanded=false] .ic{transform:none}
+.os-agents-twisty:disabled{visibility:hidden}
+.os-agents-row{flex:1;display:flex;align-items:center;gap:7px;min-width:0;min-height:28px;padding:2px 8px;border:0;text-align:left;font:400 11.5px/1.25 var(--f-mono);color:var(--muted);overflow:hidden}
+.os-agents-row:hover{background:var(--hover);color:var(--ink)}
+.os-agents-row b{font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.os-agents-row small{flex:none;font-size:10px;color:var(--faint)}
+.os-agents-row em{margin-left:auto;flex:none;font-style:normal;font-size:10px;color:var(--faint);text-transform:uppercase;letter-spacing:.06em}
+.os-agents-kids{padding-left:14px;border-left:1px solid var(--line);margin-left:10px}
+.os-agents-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--faint)}
+.os-agents-dot[data-status=running]{background:var(--green)}
+.os-agents-dot[data-status=paused]{background:transparent;box-shadow:inset 0 0 0 1.5px var(--muted)}
+.os-agents-dot[data-status=stopped]{background:var(--red)}
+.os-agents-dot[data-status=completed]{background:var(--accent-ink)}
+.os-agents-msg{margin:0;padding:4px 6px;font:400 11.5px/1.45 var(--f-mono);color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.os-agents-msg b{font-weight:500;color:var(--ink)}
+.os-agents-msg i{font-style:normal;color:var(--faint)}
+.os-agents-mention{color:var(--accent-ink)}
+.os-agents-post{display:flex;align-items:center;gap:6px;padding:6px 8px;border-top:1px solid var(--line);background:var(--bg-2)}
+.os-agents-post input{flex:1;min-width:0;min-height:32px;height:32px;padding:2px 8px;border:1px solid var(--line);background:var(--field);font:400 12px/1.2 var(--f-mono);color:var(--ink)}
+.os-agents-post button{flex-shrink:0;min-height:32px;height:32px;padding:0 11px;font-size:11.5px}
+.os-achat-log{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding:8px 10px}
+.os-achat-msg{align-self:flex-start;max-width:92%;margin:0;padding:6px 9px;border:1px solid var(--line);background:var(--panel);font:400 12.5px/1.5 var(--f-body);color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.os-achat-msg.me{align-self:flex-end;border-color:var(--line-2);background:var(--field)}
+.os-achat-msg.warn{border-color:var(--red);color:var(--red-ink)}
+.os-achat-msg.pending{color:var(--faint)}
+.os-achat-msg small{display:block;margin-bottom:3px;font:500 9.5px/1.2 var(--f-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--faint)}
+.checker-badge{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:8px 0 0;padding:5px 9px;border:1px solid var(--line-2);border-left:2px solid var(--accent-ink);font:400 11.5px/1.45 var(--f-mono);color:var(--muted)}
+.checker-badge b{font:600 10px/1.3 var(--f-display);letter-spacing:.12em;text-transform:uppercase;color:var(--accent-ink)}
+.checker-badge small{flex-basis:100%;font-size:11px;color:var(--ink)}
+.checker-badge.warn{border-left-color:var(--red)}
+.checker-badge.warn b{color:var(--red-ink)}
 .wm-native.panel-body{overflow-y:auto;-webkit-overflow-scrolling:touch}
 .wm-drag-shield{position:absolute;inset:0;z-index:5;display:none}
 body.wm-dragging .wm-drag-shield{display:block}
@@ -1129,7 +1176,7 @@ dl.data>dt:first-of-type,dl.data>dt:first-of-type+dd{border-top:0}
     <button type="button" id="paletteBtn" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span class="lbl">Search</span><kbd id="paletteKey">Ctrl K</kbd></button>
     <button type="button" id="accountBtn"><svg class="ic" aria-hidden="true"><use href="#i-user"/></svg><span class="lbl" id="accountLabel">Sign in</span></button>
     <button type="button" id="menuBtn" aria-controls="menu" aria-expanded="false"><svg class="ic" aria-hidden="true"><use href="#i-menu"/></svg><span class="lbl">Menu</span></button>
-    <nav class="menu" id="menu" aria-label="Workspace" hidden><div id="menuItems"></div><div class="menu-head">Actions</div><button type="button" id="open3DStudioBtn" title="Open interactive 3D Model Studio"><svg class="ic" aria-hidden="true"><use href="#i-cube"/></svg><span>3D Studio</span></button><button type="button" id="openTerminalBtn" title="Open live command &amp; tool Terminal"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg><span>Terminal</span></button><button type="button" id="openAudioDeckBtn" title="Open Audio / Music / Voice Deck"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Audio Deck</span></button><button type="button" id="openMediaInspectorBtn" title="Open Image / Video / Diff Inspector"><svg class="ic" aria-hidden="true"><use href="#i-image"/></svg><span>Media Inspector</span></button><button type="button" id="openGpuHudBtn" title="Open pin-able GPU &amp; tok/s Mini-HUD"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>GPU HUD</span></button><button type="button" id="openFileExplorerBtn" title="Open Workspace File Explorer"><svg class="ic" aria-hidden="true"><use href="#i-tree"/></svg><span>File Explorer</span></button><button type="button" id="openDataPlotterBtn" title="Open Live Data &amp; Function Plotter"><svg class="ic" aria-hidden="true"><use href="#i-pulse"/></svg><span>Data Plotter</span></button><button type="button" id="newChatWinBtn" data-desktop-only="1" title="Open an independent floating chat window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span>New chat window</span></button><button type="button" id="exportChatBtn" title="Download this conversation as Markdown"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span>Export chat</span></button><button type="button" id="mobilePaletteBtn" data-mobile-only="1" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search everything</span></button></nav>
+    <nav class="menu" id="menu" aria-label="Workspace" hidden><div id="menuItems"></div><div class="menu-head">Actions</div><button type="button" id="open3DStudioBtn" title="Open interactive 3D Model Studio"><svg class="ic" aria-hidden="true"><use href="#i-cube"/></svg><span>3D Studio</span></button><button type="button" id="openTerminalBtn" title="Open live command &amp; tool Terminal"><svg class="ic" aria-hidden="true"><use href="#i-terminal"/></svg><span>Terminal</span></button><button type="button" id="openAudioDeckBtn" title="Open Audio / Music / Voice Deck"><svg class="ic" aria-hidden="true"><use href="#i-music"/></svg><span>Audio Deck</span></button><button type="button" id="openMediaInspectorBtn" title="Open Image / Video / Diff Inspector"><svg class="ic" aria-hidden="true"><use href="#i-image"/></svg><span>Media Inspector</span></button><button type="button" id="openGpuHudBtn" title="Open pin-able GPU &amp; tok/s Mini-HUD"><svg class="ic" aria-hidden="true"><use href="#i-cpu"/></svg><span>GPU HUD</span></button><button type="button" id="openFileExplorerBtn" title="Open Workspace File Explorer"><svg class="ic" aria-hidden="true"><use href="#i-tree"/></svg><span>File Explorer</span></button><button type="button" id="openDataPlotterBtn" title="Open Live Data &amp; Function Plotter"><svg class="ic" aria-hidden="true"><use href="#i-pulse"/></svg><span>Data Plotter</span></button><button type="button" id="openAgentsBtn" title="Open Agent Hierarchy &amp; shared board"><svg class="ic" aria-hidden="true"><use href="#i-users"/></svg><span>Agents</span></button><button type="button" id="newChatWinBtn" data-desktop-only="1" title="Open an independent floating chat window"><svg class="ic" aria-hidden="true"><use href="#i-win"/></svg><span>New chat window</span></button><button type="button" id="exportChatBtn" title="Download this conversation as Markdown"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span>Export chat</span></button><button type="button" id="mobilePaletteBtn" data-mobile-only="1" title="Search commands, panels and chats"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><span>Search everything</span></button></nav>
   </header>
   <div id="body">
     <aside id="sidebar" aria-label="Chat history">
@@ -4224,6 +4271,32 @@ function addNote(shell, text, warn) {
   shell.foot.prepend(note);
   return note;
 }
+// What the lagged live checker said about a reply, as a short label, the
+// flagged excerpt and the suggested correction.
+function checkerBadgeText(info) {
+  const o = info && typeof info === 'object' ? info : {};
+  const kind = String(o.kind || '').toLowerCase();
+  const clip = (v, n) => String(v ?? '').replace(/\s+/g,' ').trim().slice(0,n);
+  const excerpt = clip(o.excerpt,180);
+  const fix = clip(o.correction || o.suggested_steering,400);
+  const high = /^(high|critical|error)$/i.test(String(o.severity || ''));
+  if (kind === 'loop_stop') return {label:'Loop stopped',detail:excerpt,correction:fix,warn:true};
+  if (kind === 'mistake_flag') return {label:'Possible mistake',detail:excerpt,correction:fix,warn:high};
+  if (kind === 'correction') return {label:'Correction',detail:fix || excerpt,correction:'',warn:false};
+  return {label:'Checker',detail:excerpt || fix,correction:excerpt ? fix : '',warn:high};
+}
+function showCheckerBadge(shell, info) {
+  if (!shell || !shell.body || !info || typeof info !== 'object') return null;
+  const t = checkerBadgeText(info);
+  const box = node(document,'div',null,'checker-badge' + (t.warn ? ' warn' : ''));
+  box.setAttribute('role','status');
+  box.dataset.kind = String(info.kind || '');
+  box.append(node(document,'b',t.label));
+  if (t.detail) box.append(node(document,'span',t.detail));
+  if (t.correction) box.append(node(document,'small',t.correction));
+  shell.body.append(box);
+  return box;
+}
 // Copy and Speak under a reply. `quiet` leaves Speak out (command results are
 // tables and lists, not something to read aloud).
 function finishActions(shell, read, quiet) {
@@ -4244,8 +4317,8 @@ function canReplay() {
   return true;
 }
 // Second chances, on the newest reply only (a new message removes them from
-// older turns): Retry after a failure, Continue after a stop or the length
-// limit, Regenerate for a finished answer. `pair` is the question and answer
+// older turns): Retry after a failure, Continue after a Stop, Regenerate for
+// a finished answer. `pair` is the question and answer
 // this reply put into the model's context, taken out again before asking anew.
 function offerAgain(shell, mode, job, pair, withoutThinking) {
   const acts = shell.foot.querySelector('.acts') || shell.foot.appendChild(node(document,'div',null,'acts'));
@@ -4722,6 +4795,20 @@ function liveView() {
     setPhase('wait','Reading the result');
     follow();
   };
+  view.checker = info => {
+    if (showCheckerBadge(shell,info)) follow();
+  };
+  view.rewind = info => {
+    const clean = String((info && info.text) || '');
+    view.text = clean;
+    view.segmentText = clean;
+    if (view.md) {
+      view.md.set(clean,true);
+      view.md.tail().append(caret);
+    }
+    view.dirty = false;
+    follow();
+  };
   view.tick = () => {
     const now = performance.now();
     if (!view.firstToken) waitTime.textContent = duration(now - view.started);
@@ -4936,7 +5023,13 @@ async function send(event, replay) {
         split = thinkSplitter(view.think,view.write);
         view.toolCall(info);
       } else if (name === 'tool_result') view.toolResult(info);
-      else if (name === 'window' || name === 'window_app' || name === 'script_popup' || name === 'terminal_popup' || name === 'studio_3d' || name === 'audio_deck' || name === 'media_inspector' || name === 'gpu_hud' || name === 'file_explorer' || name === 'data_plotter' || name === 'artifact') {
+      else if (name === 'checker') view.checker(info);
+      else if (name === 'rewind') {
+        split.end();
+        split = thinkSplitter(view.think,view.write);
+        view.rewind(info);
+      }
+      else if (name === 'window' || name === 'window_app' || name === 'script_popup' || name === 'terminal_popup' || name === 'studio_3d' || name === 'audio_deck' || name === 'media_inspector' || name === 'gpu_hud' || name === 'file_explorer' || name === 'data_plotter' || name === 'agent_hierarchy' || name === 'artifact') {
         handleWindowArtifactEvent(Object.assign({kind:name},info));
       } else if (name === 'error') throw new Error(info.error || 'The model stopped with an error.');
       else if (name === 'stats') {finished = true; stats = info;}
@@ -4982,7 +5075,7 @@ async function send(event, replay) {
       else if (stopped) note = answer ? 'Stopped.' : 'Stopped before any text arrived.';
       else if (failure) note = failureText(failure);
       else if (!answer) note = view.reasoningChars ? 'HELIX spent the whole reply thinking and wrote no answer.' : 'The model returned an empty reply.';
-      else if (stats && stats.finish_reason === 'length') note = 'Reply reached the length limit.';
+      else if (stats && stats.finish_reason === 'loop') note = 'Stopped: repetition loop detected.';
       else if (stats && stats.finish_reason === 'tool_limit') note = 'Stopped after the maximum number of tool steps.';
       if (note) addNote(view.shell,note,!stopped);
       view.shell.turn.record = {role:'assistant',read:() => answer,note};
@@ -5002,7 +5095,7 @@ async function send(event, replay) {
       }
       const failed = Boolean(failure) && !stopped;
       if (failed || !answer) offerAgain(view.shell,'retry',job,pair,features.thinking && !answer && !stopped && view.reasoningChars > 0);
-      else if (stopped || (stats && stats.finish_reason === 'length')) offerAgain(view.shell,'continue',job,pair);
+      else if (stopped) offerAgain(view.shell,'continue',job,pair);
       else offerAgain(view.shell,'regenerate',job,pair);
       if (failed || stopped || !answer) speak = null;
     }
@@ -9192,6 +9285,454 @@ function openDataPlotterWindow(opts) {
   return handle;
 }
 
+/* ---------- Agent Hierarchy window: live tree, shared board, per-agent chat ---------- */
+const AGENT_STATUS_WORDS = {idle:'Idle',running:'Running',paused:'Paused',completed:'Done',stopped:'Stopped'};
+// The open Agents window (apply/refresh) and every open per-agent chat (update), by agent id.
+const agentUI = {hier:null,chats:new Map()};
+function agentText(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && typeof value.text === 'string') return value.text;
+  try {return JSON.stringify(value,null,2);} catch {return String(value);}
+}
+// GET /api/agents, a tool `window_event` (kind agent_hierarchy) and POST results all
+// carry the same pieces in slightly different envelopes: one shape for the window.
+function normalizeAgentOverview(data) {
+  const d = data && typeof data === 'object' ? data : {};
+  const we = d.window_event && typeof d.window_event === 'object' ? d.window_event : {};
+  const list = Array.isArray(d.agents) ? d.agents : (Array.isArray(d.roster) ? d.roster : (Array.isArray(we.agents) ? we.agents : []));
+  const agents = [], seen = new Set();
+  for (const a of list) {
+    if (!a || typeof a !== 'object' || a.id == null) continue;
+    const id = String(a.id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const pid = a.parent_id == null ? '' : String(a.parent_id).trim();
+    agents.push(Object.assign({},a,{id,name:String(a.name || id),role:String(a.role || 'worker'),
+      status:String(a.status || 'idle').toLowerCase(),parent_id:pid || null}));
+  }
+  const rawBoard = d.board !== undefined ? d.board : we.board;
+  let board = [], head = 0;
+  if (Array.isArray(rawBoard)) {board = rawBoard; head = Number(d.board_head ?? we.board_head) || 0;}
+  else if (rawBoard && typeof rawBoard === 'object') {board = Array.isArray(rawBoard.messages) ? rawBoard.messages : []; head = Number(rawBoard.head) || 0;}
+  board = board.filter(p => p && typeof p === 'object').sort((x,y) => (Number(x.seq) || 0) - (Number(y.seq) || 0));
+  for (const p of board) head = Math.max(head,Number(p.seq) || 0);
+  const plan = d.plan && typeof d.plan === 'object' ? d.plan : (we.plan && typeof we.plan === 'object' ? we.plan : null);
+  return {agents,board,head,plan};
+}
+// Flat roster -> nested forest by parent_id. Agents whose parent is missing (or
+// caught in a cycle) are shown as roots so nobody is ever hidden.
+function buildAgentForest(agents) {
+  const byId = new Map();
+  for (const a of agents || []) if (a && a.id) byId.set(a.id,{agent:a,children:[]});
+  const roots = [];
+  for (const item of byId.values()) {
+    const pid = item.agent.parent_id;
+    if (pid && pid !== item.agent.id && byId.has(pid)) byId.get(pid).children.push(item);
+    else roots.push(item);
+  }
+  const reached = new Set();
+  const walk = item => {
+    if (reached.has(item.agent.id)) return;
+    reached.add(item.agent.id);
+    item.children.forEach(walk);
+  };
+  roots.forEach(walk);
+  for (const item of byId.values()) {
+    if (!reached.has(item.agent.id)) {roots.push(item); walk(item);}
+  }
+  return roots;
+}
+// Board text with @mentions picked out (same token shape as agent_hierarchy._MENTION_RE).
+function appendMentionText(doc, parent, text) {
+  const s = String(text ?? '');
+  const re = /(^|[^A-Za-z0-9_.-])(@[A-Za-z0-9](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){0,63})/g;
+  let last = 0, m;
+  while ((m = re.exec(s))) {
+    const start = m.index + m[1].length;
+    if (start > last) parent.append(doc.createTextNode(s.slice(last,start)));
+    parent.append(node(doc,'span',m[2],'os-agents-mention'));
+    last = start + m[2].length;
+  }
+  if (last < s.length) parent.append(doc.createTextNode(s.slice(last)));
+  return parent;
+}
+function openAgentHierarchyWindow(env) {
+  const o = env && typeof env === 'object' ? env : {};
+  const seeded = Array.isArray(o.agents) || Array.isArray(o.roster) || Boolean(o.tree) || o.board !== undefined;
+  const seed = seeded ? normalizeAgentOverview(o) : null;
+  const handle = openOSWindow({
+    singletonKey:'os:agents',
+    preserveOnReuse:true,
+    kind:'agent_hierarchy',
+    title:'Agents',
+    icon:'users',
+    native:true,
+    focus:!seed,
+    w:460,
+    h:560
+  });
+  if (handle.reused && agentUI.hier) {
+    if (seed) agentUI.hier.apply(seed);
+    return handle;
+  }
+  const host = handle.host;
+  if (!host) return handle;
+  host.replaceChildren();
+  const root = node(document,'div',null,'os-agents');
+  const bar = node(document,'div',null,'os-agents-bar');
+  const tabs = node(document,'span',null,'os-agents-tabs');
+  tabs.setAttribute('role','tablist');
+  const tabTree = node(document,'button','Agents'); tabTree.type = 'button'; tabTree.setAttribute('role','tab');
+  const tabBoard = node(document,'button','Board'); tabBoard.type = 'button'; tabBoard.setAttribute('role','tab');
+  tabs.append(tabTree,tabBoard);
+  const sum = node(document,'span','Loading','os-agents-sum');
+  const refBtn = node(document,'button','Refresh'); refBtn.type = 'button';
+  bar.append(tabs,sum,refBtn);
+  const treePane = node(document,'div',null,'os-agents-pane');
+  const boardWrap = node(document,'div',null,'os-agents-board');
+  const boardLog = node(document,'div',null,'os-agents-pane');
+  boardLog.setAttribute('aria-live','polite');
+  const form = node(document,'form',null,'os-agents-post');
+  const input = node(document,'input');
+  input.type = 'text'; input.maxLength = 4000; input.placeholder = 'Post to the board';
+  input.setAttribute('aria-label','Board message');
+  const postBtn = node(document,'button','Post','primary'); postBtn.type = 'submit';
+  form.append(input,postBtn);
+  boardWrap.append(boardLog,form);
+  root.append(bar,treePane,boardWrap);
+  host.append(root);
+
+  const collapsed = new Set();
+  let data = {agents:[],board:[],head:0,plan:null};
+  let tab = o.tab === 'board' ? 'board' : 'tree';
+  let alive = true, busy = false, timer = 0, treeKey = '', boardKey = '';
+  const pollMs = Math.max(1000,Math.min(30000,Number(o.poll_ms) || 3000));
+  const stop = () => {
+    alive = false;
+    clearInterval(timer);
+    if (agentUI.hier && agentUI.hier.root === root) agentUI.hier = null;
+  };
+  const setTab = next => {
+    tab = next;
+    tabTree.setAttribute('aria-selected',String(tab === 'tree'));
+    tabBoard.setAttribute('aria-selected',String(tab === 'board'));
+    treePane.hidden = tab !== 'tree';
+    boardWrap.hidden = tab !== 'board';
+    if (tab === 'board') boardLog.scrollTop = boardLog.scrollHeight;
+  };
+  tabTree.onclick = () => setTab('tree');
+  tabBoard.onclick = () => setTab('board');
+  const renderTree = force => {
+    const goal = data.plan && typeof data.plan.goal === 'string' ? data.plan.goal.trim() : '';
+    const key = JSON.stringify([goal,[...collapsed],data.agents.map(a => [a.id,a.name,a.role,a.status,a.parent_id])]);
+    if (!force && key === treeKey) return;
+    treeKey = key;
+    treePane.replaceChildren();
+    if (goal) treePane.append(node(document,'p',goal,'os-agents-goal'));
+    const roots = buildAgentForest(data.agents);
+    if (!roots.length) {treePane.append(node(document,'p','No agents yet.','hint')); return;}
+    const drawn = new Set();
+    const draw = (item, parent, depth) => {
+      const a = item.agent;
+      if (drawn.has(a.id) || depth > 32) return;
+      drawn.add(a.id);
+      const row = node(document,'div',null,'os-agents-node');
+      const tw = node(document,'button',null,'os-agents-twisty');
+      tw.type = 'button';
+      const kids = item.children.length ? node(document,'div',null,'os-agents-kids') : null;
+      if (kids) {
+        const open = !collapsed.has(a.id);
+        tw.setAttribute('aria-expanded',String(open));
+        tw.setAttribute('aria-label',(open ? 'Collapse ' : 'Expand ') + a.name);
+        tw.title = open ? 'Collapse' : 'Expand';
+        tw.append(icon('chev'));
+        kids.hidden = !open;
+        tw.onclick = () => {
+          if (collapsed.has(a.id)) collapsed.delete(a.id); else collapsed.add(a.id);
+          renderTree(true);
+        };
+      } else {tw.disabled = true; tw.tabIndex = -1; tw.setAttribute('aria-hidden','true');}
+      const btn = node(document,'button',null,'os-agents-row');
+      btn.type = 'button';
+      btn.title = 'Chat with ' + a.name;
+      const dot = node(document,'i',null,'os-agents-dot');
+      dot.dataset.status = a.status;
+      btn.append(dot,node(document,'b',a.name),node(document,'small',a.role),node(document,'em',AGENT_STATUS_WORDS[a.status] || a.status));
+      btn.onclick = () => openAgentChatWindow(a);
+      row.append(tw,btn);
+      parent.append(row);
+      if (kids) {
+        parent.append(kids);
+        for (const child of item.children) draw(child,kids,depth + 1);
+      }
+    };
+    for (const r of roots) draw(r,treePane,0);
+  };
+  const renderBoard = () => {
+    const key = data.head + ':' + data.board.length;
+    if (key === boardKey) return;
+    boardKey = key;
+    const nearBottom = boardLog.scrollHeight - boardLog.scrollTop - boardLog.clientHeight < 48;
+    boardLog.replaceChildren();
+    if (!data.board.length) boardLog.append(node(document,'p','No board posts yet.','hint'));
+    for (const p of data.board) {
+      const line = node(document,'p',null,'os-agents-msg');
+      line.append(node(document,'i','#' + (Number(p.seq) || 0) + ' '),node(document,'b',String(p.agent_name || p.agent_id || '?')),document.createTextNode(': '));
+      appendMentionText(document,line,p.text);
+      if (Number(p.timestamp) > 0) line.title = new Date(Number(p.timestamp) * 1000).toLocaleString();
+      boardLog.append(line);
+    }
+    if (nearBottom || tab !== 'board') boardLog.scrollTop = boardLog.scrollHeight;
+  };
+  const renderSummary = () => {
+    const n = data.agents.length, running = data.agents.filter(a => a.status === 'running').length;
+    sum.textContent = n + (n === 1 ? ' agent' : ' agents') + (running ? ' · ' + running + ' running' : '') + (data.head ? ' · #' + data.head : '');
+  };
+  const apply = next => {
+    if (!alive || !next) return;
+    if (!root.isConnected) {stop(); return;}
+    data = next;
+    renderTree(false);
+    renderBoard();
+    renderSummary();
+    for (const a of data.agents) {
+      const chat = agentUI.chats.get(a.id);
+      if (chat) chat.update(a);
+    }
+  };
+  const poll = async () => {
+    if (!alive || busy) return;
+    // Mobile modal sheets are replaced without a close callback: stop once detached.
+    if (!root.isConnected) {stop(); return;}
+    if (document.hidden) return;
+    busy = true;
+    try {
+      const res = await api('/api/agents');
+      if (!alive) return;
+      if (res && res.ok === false) {sum.textContent = String(res.error || 'Agents unavailable'); return;}
+      apply(normalizeAgentOverview(res));
+    } catch (error) {
+      if (alive) sum.textContent = (error && error.message) || 'Agents unavailable';
+    } finally {busy = false;}
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    postBtn.disabled = true;
+    try {
+      const res = await api('/api/agents',{op:'board_post',text});
+      if (res && res.ok === false) throw new Error(res.error || 'Could not post to the board.');
+      input.value = '';
+      if (res && res.window_event) apply(normalizeAgentOverview(res.window_event));
+      await poll();
+    } catch (error) {
+      feedback((error && error.message) || 'Could not post to the board.');
+    } finally {
+      postBtn.disabled = false;
+      if (alive) input.focus();
+    }
+  };
+  refBtn.onclick = () => poll();
+  agentUI.hier = {root,apply,refresh:poll};
+  handle.setOnClose(stop);
+  setTab(tab);
+  if (seed) apply(seed);
+  else {renderTree(true); renderBoard();}
+  poll();
+  timer = setInterval(poll,pollMs);
+  return handle;
+}
+function openAgentChatWindow(agent) {
+  const a = agent && typeof agent === 'object' ? agent : {id:String(agent ?? '')};
+  const id = String(a.id || '').trim();
+  if (!id) return null;
+  const name = String(a.name || id);
+  const handle = openOSWindow({
+    singletonKey:'os:agent-chat:' + id,
+    preserveOnReuse:true,
+    kind:'agent_chat',
+    title:name,
+    icon:'chat',
+    native:true,
+    w:400,
+    h:480
+  });
+  if (handle.reused && agentUI.chats.has(id)) return handle;
+  const host = handle.host;
+  if (!host) return handle;
+  host.replaceChildren();
+  const root = node(document,'div',null,'os-achat');
+  const bar = node(document,'div',null,'os-agents-bar');
+  const dot = node(document,'i',null,'os-agents-dot');
+  const stLbl = node(document,'span','');
+  const pauseBtn = node(document,'button','Pause'); pauseBtn.type = 'button';
+  const stopBtn = node(document,'button','Stop'); stopBtn.type = 'button';
+  const refBtn = node(document,'button','Refresh'); refBtn.type = 'button';
+  bar.append(dot,stLbl,node(document,'span',null,'os-agents-gap'),pauseBtn,stopBtn,refBtn);
+  const log = node(document,'div',null,'os-achat-log');
+  log.setAttribute('aria-live','polite');
+  const form = node(document,'form',null,'os-agents-post');
+  const input = node(document,'input');
+  input.type = 'text'; input.maxLength = 8000;
+  input.setAttribute('aria-label','Message ' + name);
+  const sendBtn = node(document,'button','Send','primary'); sendBtn.type = 'submit';
+  form.append(input,sendBtn);
+  root.append(bar,log,form);
+  host.append(root);
+
+  let current = Object.assign({},a,{id,name});
+  let alive = true, sending = false, controlling = false, lastRuns = Number(a.run_count) || 0;
+  const live = () => {
+    if (alive && !root.isConnected) close();
+    return alive;
+  };
+  const syncStatus = () => {
+    const st = String(current.status || 'idle').toLowerCase();
+    const runs = Number(current.run_count) || 0;
+    dot.dataset.status = st;
+    stLbl.textContent = [AGENT_STATUS_WORDS[st] || st,current.role || '',runs ? runs + (runs === 1 ? ' run' : ' runs') : ''].filter(Boolean).join(' · ');
+    const paused = st === 'paused', stopped = st === 'stopped';
+    pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    pauseBtn.disabled = controlling || stopped;
+    stopBtn.disabled = controlling || stopped;
+    input.disabled = paused || stopped;
+    sendBtn.disabled = sending || paused || stopped;
+    input.placeholder = stopped ? 'Stopped' : (paused ? 'Paused · resume to chat' : 'Message ' + name);
+  };
+  const bubble = (text, who, cls) => {
+    const b = node(document,'p',null,'os-achat-msg' + (cls ? ' ' + cls : ''));
+    if (who) b.append(node(document,'small',who));
+    b.append(document.createTextNode(agentText(text)));
+    log.append(b);
+    return b;
+  };
+  const renderTranscript = msgs => {
+    log.replaceChildren();
+    const list = Array.isArray(msgs) ? msgs.filter(m => m && typeof m === 'object') : [];
+    if (!list.length) log.append(node(document,'p','No messages yet.','hint'));
+    for (const m of list) {
+      const fromId = String(m.from_agent_id || '');
+      const toId = String(m.to_agent_id || '');
+      const mine = fromId !== id && (fromId === 'user' || fromId === 'operator' || m.kind === 'user_chat');
+      let who;
+      if (mine) who = 'You';
+      else if (fromId === id) who = toId && toId !== 'user' && toId !== 'operator' ? name + ' → ' + String(m.to_agent_name || toId) : name;
+      else who = String(m.from_agent_name || fromId || 'Agent');
+      const kind = String(m.kind || '');
+      if (kind && !['user_chat','chat_reply','chat','message','reply'].includes(kind)) who += ' · ' + humanKey(kind);
+      bubble(m.content,who,mine ? 'me' : '');
+    }
+    log.scrollTop = log.scrollHeight;
+  };
+  const loadTranscript = async () => {
+    try {
+      const res = await api('/api/agents',{op:'transcript',agent_id:id});
+      if (!live() || sending) return;
+      if (res && res.ok === false) throw new Error(res.error || 'Could not load the messages.');
+      renderTranscript(res && res.messages);
+    } catch (error) {
+      if (!live() || sending) return;
+      log.replaceChildren();
+      bubble((error && error.message) || 'Could not load the messages.','','warn');
+    }
+  };
+  const update = next => {
+    if (!live() || !next) return;
+    current = Object.assign(current,next);
+    syncStatus();
+    const runs = Number(current.run_count) || 0;
+    if (runs !== lastRuns) {
+      lastRuns = runs;
+      if (!sending) loadTranscript();
+    }
+  };
+  const refreshStatus = async () => {
+    if (agentUI.hier) {agentUI.hier.refresh(); return;}
+    try {
+      const me = normalizeAgentOverview(await api('/api/agents')).agents.find(x => x.id === id);
+      if (me) update(me);
+    } catch {}
+  };
+  const afterResult = res => {
+    if (!res || typeof res !== 'object') return;
+    if (res.agent && typeof res.agent === 'object') {
+      current = Object.assign(current,res.agent);
+      lastRuns = Number(current.run_count) || lastRuns;
+    }
+    if (res.window_event && agentUI.hier) agentUI.hier.apply(normalizeAgentOverview(res.window_event));
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const text = input.value.trim();
+    if (!text || sending) return;
+    sending = true;
+    syncStatus();
+    input.value = '';
+    const empty = log.querySelector('.hint');
+    if (empty) empty.remove();
+    bubble(text,'You','me');
+    const wait = bubble('Waiting for ' + name,'','pending');
+    log.scrollTop = log.scrollHeight;
+    try {
+      const res = await api('/api/agents',{op:'chat',agent_id:id,message:text});
+      if (!live()) return;
+      afterResult(res);
+      if (res && Array.isArray(res.messages) && res.messages.length) renderTranscript(res.messages);
+      else {
+        wait.remove();
+        if (res && res.reply != null) bubble(res.reply,name,'');
+      }
+      if (res && res.ok === false) bubble(String(res.error || 'The agent could not answer.'),'','warn');
+    } catch (error) {
+      if (!live()) return;
+      wait.remove();
+      bubble((error && error.message) || 'The agent could not answer.','','warn');
+      if (!input.value) input.value = text;
+    } finally {
+      sending = false;
+      if (alive) {
+        syncStatus();
+        log.scrollTop = log.scrollHeight;
+        if (!input.disabled) input.focus();
+      }
+    }
+  };
+  const control = async act => {
+    controlling = true;
+    syncStatus();
+    try {
+      const res = await api('/api/agents',{op:'control',agent_id:id,action:act});
+      if (!live()) return;
+      if (res && res.ok === false) throw new Error(res.error || 'The agent could not ' + act + '.');
+      afterResult(res);
+      if (!(res && res.agent)) current.status = {pause:'paused',resume:'idle',stop:'stopped'}[act] || current.status;
+      if (!(res && res.window_event)) refreshStatus();
+    } catch (error) {
+      feedback((error && error.message) || 'The agent could not ' + act + '.');
+    } finally {
+      controlling = false;
+      if (alive) syncStatus();
+    }
+  };
+  pauseBtn.onclick = () => control(String(current.status || '').toLowerCase() === 'paused' ? 'resume' : 'pause');
+  stopBtn.onclick = () => control('stop');
+  refBtn.onclick = () => {loadTranscript(); refreshStatus();};
+  const entry = {update};
+  function close() {
+    alive = false;
+    if (agentUI.chats.get(id) === entry) agentUI.chats.delete(id);
+  }
+  agentUI.chats.set(id,entry);
+  handle.setOnClose(close);
+  syncStatus();
+  if (Array.isArray(a.messages) && a.messages.length) renderTranscript(a.messages);
+  loadTranscript();
+  if (!input.disabled && handle.mode === 'desktop') input.focus();
+  return handle;
+}
+
 /* ---------- Unified window artifact envelope router (aligned with agent_app_builder.py) ---------- */
 function handleWindowArtifactEvent(env) {
   if (!env || typeof env !== 'object') return null;
@@ -9226,6 +9767,9 @@ function handleWindowArtifactEvent(env) {
   if (kind === 'data_plotter' || type === 'helix.data_plotter.open' || action === 'open_data_plotter') {
     return openDataPlotterWindow(env);
   }
+  if (kind === 'agent_hierarchy' || type === 'helix.agent_hierarchy.open' || action === 'open_agent_hierarchy') {
+    return openAgentHierarchyWindow(env);
+  }
   if (kind === 'window_app' || type === 'helix.window_app.launch' || action === 'open_window_app' || env.srcdoc) {
     return openCustomAppWindow(env);
   }
@@ -9249,7 +9793,7 @@ function maybeOpenWindowFromToolPayload(info) {
       const target = parsed.window_event || parsed.window || parsed;
       const k = String(target.kind || '').toLowerCase();
       const t = String(target.type || '').toLowerCase();
-      if (['studio_3d','script_popup','terminal_popup','window_app','audio_deck','media_inspector','gpu_hud','file_explorer','data_plotter'].includes(k) || t.startsWith('helix.')) {
+      if (['studio_3d','script_popup','terminal_popup','window_app','audio_deck','media_inspector','gpu_hud','file_explorer','data_plotter','agent_hierarchy'].includes(k) || t.startsWith('helix.')) {
         handleWindowArtifactEvent(target);
       }
     }
@@ -9266,6 +9810,8 @@ window.helixOS = {
   openGpuHudWindow,
   openFileExplorerWindow,
   openDataPlotterWindow,
+  openAgentHierarchyWindow,
+  openAgentChatWindow,
   evalMathExpr,
   handleWindowArtifactEvent,
   describe3DMesh,
@@ -11337,6 +11883,7 @@ function paletteItems() {
   add('GPU HUD','Action',() => openGpuHudWindow({}),'vram temp tok/s speed spark 5090','cpu');
   add('File Explorer','Action',() => openFileExplorerWindow({}),'workspace tree folder read edit save','tree');
   add('Data Plotter','Action',() => openDataPlotterWindow({}),'graph chart csv json function math plot','pulse');
+  add('Agents','Action',() => openAgentHierarchyWindow({}),'subagents swarm hierarchy board delegate pause stop','users');
   add(state.project.room ? 'Joint project (#' + state.project.room + ')' : 'Join a joint project room','Action',promptJoinProject,'collaborate communicate sibling chat windows','users');
   add('API & connections','Action',() => openSettingsTab('api'),'openai endpoint base url key benchmark','key');
   if (state.busy) add('Stop generating','Action',stopStream,'','stop');
@@ -11504,11 +12051,34 @@ function stopSpeaking() {
     try {audio.pause();} catch {}
   }
   if (url) URL.revokeObjectURL(url);
+  if (typeof window !== 'undefined' && window.speechSynthesis) { try { window.speechSynthesis.cancel(); } catch {} }
   speakLabel(button,false);
 }
 // Reads text aloud. `button` is the Speak control that asked: pressing it
 // again stops. `notify` is where a problem is reported: the chat's message
 // line, unless a panel passes its own (for example p.notice).
+function speakWithBrowserFallback(text, run, button) {
+  if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+    return false;
+  }
+  try {
+    window.speechSynthesis.cancel();
+    const utt = new SpeechSynthesisUtterance(String(text || '').slice(0, 1800));
+    const rateWpm = Number(prefs.rate || 0) || 170;
+    utt.rate = Math.max(0.6, Math.min(1.8, rateWpm / 170));
+    const wanted = (prefs.voice || '').trim().toLowerCase();
+    const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+    if (wanted && voices.length) {
+      const hit = voices.find(v => (v.name || '').toLowerCase().includes(wanted));
+      if (hit) utt.voice = hit;
+    }
+    utt.onend = utt.onerror = () => { if (run === speech.run) stopSpeaking(); };
+    window.speechSynthesis.speak(utt);
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function speakReply(text, button, notify) {
   const tell = notify || feedback;
   const again = Boolean(button) && speech.button === button;
@@ -11517,8 +12087,8 @@ async function speakReply(text, button, notify) {
   const run = speech.run;
   speech.button = button || null;
   speakLabel(button,true);
+  const full = String(text);
   try {
-    const full = String(text);
     const voice = (prefs.voice || '').trim();
     const payload = {text:full.slice(0,1800),rate:Number(prefs.rate || 0) || 170};
     if (voice) payload.voice = voice;
@@ -11535,14 +12105,20 @@ async function speakReply(text, button, notify) {
   } catch (error) {
     // Stopped or replaced while the audio was on its way: nothing to report.
     if (run !== speech.run) return;
-    stopSpeaking();
     const message = String(error.message || '');
     if (/TTS unavailable|TTS command failed|not installed|not set up|cannot find the file|WinError|no voice/i.test(message)) {
-      // The server has no voice engine: say it plainly, once, and stop offering Speak.
+      if (speakWithBrowserFallback(full, run, button)) {
+        if (full.length > 1800) tell('Using browser voice for the first part.');
+        return;
+      }
+      stopSpeaking();
       state.voiceOff = true;
-      for (const button of document.querySelectorAll('.turn-foot .acts button[aria-pressed]')) button.remove();
+      for (const btn of document.querySelectorAll('.turn-foot .acts button[aria-pressed]')) btn.remove();
       tell('Voice is not set up on this server yet.');
-    } else tell('Could not play the reply: ' + message);
+    } else {
+      stopSpeaking();
+      tell('Could not play the reply: ' + message);
+    }
   }
 }
 // Voice messages are sent as 16-bit mono sound at 16 kHz, which is what
@@ -11861,6 +12437,7 @@ async function boot() {
   if ($('openGpuHudBtn')) $('openGpuHudBtn').onclick = () => {setPopup('menu','menuBtn',false); openGpuHudWindow({});};
   if ($('openFileExplorerBtn')) $('openFileExplorerBtn').onclick = () => {setPopup('menu','menuBtn',false); openFileExplorerWindow({});};
   if ($('openDataPlotterBtn')) $('openDataPlotterBtn').onclick = () => {setPopup('menu','menuBtn',false); openDataPlotterWindow({});};
+  if ($('openAgentsBtn')) $('openAgentsBtn').onclick = () => {setPopup('menu','menuBtn',false); openAgentHierarchyWindow({});};
   if ($('newChatWinBtn')) $('newChatWinBtn').onclick = () => {setPopup('menu','menuBtn',false); openChatWindow('','');};
   window.addEventListener('message',event => {
     const msg = event && event.data;

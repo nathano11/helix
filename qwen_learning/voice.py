@@ -87,15 +87,71 @@ def _try_neural_tts_cascade(
     return None
 
 
+def _windows_sapi_speak(
+    text: str,
+    *,
+    voice: str | None = None,
+    rate: int | None = None,
+) -> bytes | None:
+    """Clean native Windows SAPI5 WAV synthesis via System.Speech (zero dependencies)."""
+    import sys
+    import tempfile
+    from pathlib import Path
+    if sys.platform != "win32":
+        return None
+    # Map WPM rate (50..300, default 175) to SAPI Rate (-10..10, 0 = normal)
+    sapi_rate = 0
+    if rate is not None:
+        sapi_rate = max(-6, min(6, int(round((float(rate) - 175.0) / 25.0))))
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="helix_sapi_", suffix=".wav", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$s.Rate = [int]$env:HELIX_SAPI_RATE; "
+            "if ($env:HELIX_SAPI_VOICE) { "
+            "  $match = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Name -like ('*' + $env:HELIX_SAPI_VOICE + '*') } | Select-Object -First 1; "
+            "  if ($match) { $s.SelectVoice($match.VoiceInfo.Name) } "
+            "}; "
+            "$s.SetOutputToWaveFile($env:HELIX_SAPI_OUT); "
+            "$txt = [Console]::In.ReadToEnd(); "
+            "$s.Speak($txt); "
+            "$s.Dispose()"
+        )
+        env = dict(os.environ)
+        env["HELIX_SAPI_RATE"] = str(sapi_rate)
+        env["HELIX_SAPI_VOICE"] = (voice or "")[:64]
+        env["HELIX_SAPI_OUT"] = str(tmp_path)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            input=text[:2000].encode("utf-8"),
+            env=env,
+            capture_output=True,
+            timeout=45,
+        )
+        if res.returncode == 0 and tmp_path.is_file():
+            wav_bytes = tmp_path.read_bytes()
+            if len(wav_bytes) >= 44 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE":
+                return wav_bytes
+    except Exception:
+        return None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return None
+
+
 def speak(text: str, tts_cmd: str | None = None, *,
           voice: str | None = None, rate: int | None = None) -> bytes:
-    """Text-to-speech via upgraded neural TTS (Kokoro-82M / Piper High) or configured command.
+    """Text-to-speech via upgraded neural TTS (Kokoro-82M / Piper High), native
+    Windows SAPI5 speech, or configured command (HELIX_VOICE_TTS_CMD / espeak-ng).
 
-    When `tts_cmd` is omitted and a zero-torch neural TTS backend is configured
-    (`KOKORO_TTS_URL`, `HELIX_PIPER_URL`, or installed `kokoro` package), cascades
-    through `NeuralVoiceEngine` using HELIX's active `VoiceIdentityProfile` before
-    falling back to `HELIX_VOICE_TTS_CMD` / `espeak-ng`. Passing `tts_cmd` explicitly
-    runs that exact command directly with `HELIX_TTS_VOICE` and `HELIX_TTS_RATE`.
+    Never synthesizes creepy synthetic formant buzz as a fake voice.
     """
     if not isinstance(text, str) or not text.strip():
         raise ValueError("speak needs non-empty text")
@@ -103,26 +159,16 @@ def speak(text: str, tts_cmd: str | None = None, *,
         neural_wav = _try_neural_tts_cascade(text, voice=voice, rate=rate)
         if neural_wav is not None:
             return neural_wav
+    configured_cmd = tts_cmd or os.environ.get("HELIX_VOICE_TTS_CMD")
+    if not configured_cmd:
+        sapi_wav = _windows_sapi_speak(text, voice=voice, rate=rate)
+        if sapi_wav is not None:
+            return sapi_wav
     import shlex
-    command = shlex.split(tts_cmd or os.environ.get("HELIX_VOICE_TTS_CMD")
-                          or " ".join(DEFAULT_TTS_CMD))
+    command = shlex.split(configured_cmd or " ".join(DEFAULT_TTS_CMD))
     env = dict(os.environ)
     eff_voice = voice
     eff_rate = rate
-    active_prof = None
-    if tts_cmd is None and (os.environ.get("HELIX_STATE_DIR") or "").strip():
-        try:
-            from .omni_voice_identity import VoiceIdentityStore  # noqa: PLC0415
-
-            store = VoiceIdentityStore(os.environ["HELIX_STATE_DIR"])
-            if store.active_path.is_file():
-                active_prof = store.load_profile()
-                if eff_voice is None:
-                    eff_voice = active_prof.piper_voice
-                if eff_rate is None and abs(float(active_prof.prosody.speed) - 1.0) > 0.02:
-                    eff_rate = max(50, min(300, int(round(175.0 * float(active_prof.prosody.speed)))))
-        except Exception:
-            active_prof = None
     if eff_voice:
         env["HELIX_TTS_VOICE"] = eff_voice[:64]
     if eff_rate:
@@ -135,18 +181,4 @@ def speak(text: str, tts_cmd: str | None = None, *,
     if result.returncode != 0:
         raise RuntimeError("TTS command exited " + str(result.returncode)
                            + ": " + result.stderr.decode("utf-8", "replace")[:200])
-    wav_out = result.stdout
-    if (
-        tts_cmd is None
-        and active_prof is not None
-        and len(wav_out) >= 44
-        and wav_out[:4] == b"RIFF"
-        and wav_out[8:12] == b"WAVE"
-    ):
-        try:
-            from .omni_voice_identity import apply_voice_identity_postprocess  # noqa: PLC0415
-
-            wav_out = apply_voice_identity_postprocess(wav_out, active_prof)
-        except Exception:
-            pass
-    return wav_out
+    return result.stdout

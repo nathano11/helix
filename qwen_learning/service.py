@@ -176,37 +176,54 @@ def _extract_docx_text(raw_bytes, name):
 
 
 def _extract_pdf_text(raw_bytes, name):
-    """Extract text from PDF bytes using pypdf when installed, with a pure-stdlib fallback."""
+    """Extract text from PDF bytes using pypdf (strict=False + EOF repair + per-page
+    resilience) with a pure-stdlib FlateDecode + BT/ET + UTF-16BE fallback."""
+    pypdf_err = None
     try:
         from pypdf import PdfReader  # type: ignore[import-not-found]
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = []
-        for idx, page in enumerate(reader.pages[:200]):
-            txt = (page.extract_text() or "").strip()
-            if txt:
-                pages.append(f"[Page {idx + 1}]\n{txt}")
-        if pages:
-            body = "\n\n".join(pages)
-            if len(reader.pages) > 200:
-                body += f"\n\n[Showing first 200 of {len(reader.pages)} pages]"
-            return body
-        return f"[PDF document: {name} | {len(reader.pages)} page(s) | {len(raw_bytes):,} bytes | no embedded text layer]"
     except ImportError:
-        pass
-    except Exception as exc:  # noqa: BLE001
-        return f"[PDF extraction failed for {name}: {str(exc)[:160]}]"
+        PdfReader = None  # type: ignore[assignment]
+    if PdfReader is not None:
+        for candidate in (raw_bytes, raw_bytes + b"\n%%EOF\n"):
+            try:
+                reader = PdfReader(io.BytesIO(candidate), strict=False)
+                pages = []
+                total_pages = len(reader.pages)
+                for idx, page in enumerate(reader.pages[:200]):
+                    try:
+                        txt = (page.extract_text() or "").strip()
+                    except Exception:  # noqa: BLE001
+                        txt = ""
+                    if txt:
+                        pages.append(f"[Page {idx + 1}]\n{txt}")
+                if pages:
+                    body = "\n\n".join(pages)
+                    if total_pages > 200:
+                        body += f"\n\n[Showing first 200 of {total_pages} pages]"
+                    return body
+                if candidate is raw_bytes and total_pages > 0:
+                    break
+            except Exception as exc:  # noqa: BLE001 - fall through to EOF repair / stdlib extractor
+                pypdf_err = exc
 
     # Pure-stdlib fallback: scan PDF text operators in plain and FlateDecode streams
     chunks = []
     streams = [raw_bytes]
-    for match in _re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes, flags=_re.S):
+    for match in _re.finditer(rb"stream\r?\n(.*?)(?:\r?\nendstream|$)", raw_bytes, flags=_re.S):
         blob = match.group(1)
-        try:
-            streams.append(zlib.decompress(blob))
-        except zlib.error:
-            streams.append(blob)
+        if not blob:
+            continue
+        decompressed = None
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS, zlib.MAX_WBITS | 32):
+            try:
+                decompressed = zlib.decompressobj(wbits).decompress(blob)
+                if decompressed:
+                    break
+            except zlib.error:
+                continue
+        streams.append(decompressed if decompressed else blob)
     for stream_data in streams:
-        for bt_match in _re.finditer(rb"(?:^|[\s\r\n])BT\b(.*?)\bET(?=$|[\s\r\n])", stream_data, flags=_re.S):
+        for bt_match in _re.finditer(rb"(?:^|[\s\r\n])BT\b(.*?)(?:\bET(?=$|[\s\r\n])|$)", stream_data, flags=_re.S):
             seg = bt_match.group(1)
             for lit in _re.finditer(rb"\(((?:\\.|[^\\()])*)\)", seg):
                 raw_s = lit.group(1)
@@ -215,10 +232,28 @@ def _extract_pdf_text(raw_bytes, name):
                 txt = raw_s.decode("latin-1", errors="ignore").strip()
                 if txt and sum(ch.isprintable() for ch in txt) >= max(1, len(txt) // 2):
                     chunks.append(txt)
+            for hx in _re.finditer(rb"<([0-9A-Fa-f]{4,})>\s*(?:Tj|TJ|\')", seg):
+                hx_bytes = hx.group(1)
+                if len(hx_bytes) % 2 == 1:
+                    hx_bytes += b"0"
+                try:
+                    raw_h = bytes.fromhex(hx_bytes.decode("ascii"))
+                    if raw_h.startswith(b"\xfe\xff"):
+                        txt = raw_h[2:].decode("utf-16-be", errors="ignore").strip()
+                    elif len(raw_h) >= 4 and raw_h[0::2].count(0) > len(raw_h) // 4:
+                        txt = raw_h.decode("utf-16-be", errors="ignore").strip()
+                    else:
+                        txt = raw_h.decode("latin-1", errors="ignore").strip()
+                    if txt and sum(ch.isprintable() for ch in txt) >= max(1, len(txt) // 2):
+                        chunks.append(txt)
+                except ValueError:
+                    continue
     page_count = len(_re.findall(rb"/Type\s*/Page\b", raw_bytes))
     if chunks:
         return " ".join(chunks)[:200_000]
     page_note = f"{page_count} page(s)" if page_count else "PDF"
+    if pypdf_err is not None:
+        return f"[PDF document: {name} | {page_note} | {len(raw_bytes):,} bytes | no extractable text ({str(pypdf_err)[:120]})]"
     return f"[PDF document: {name} | {page_note} | {len(raw_bytes):,} bytes | binary/scanned content]"
 
 
@@ -772,6 +807,10 @@ class ServiceApp:
         allowed_origins = {None, f"http://{host}"}
         if self.remote_ok:
             allowed_origins.add(f"https://{host}")
+            xfh = (headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+            if xfh and "/" not in xfh and " " not in xfh:
+                allowed_origins.add(f"https://{xfh}")
+                allowed_origins.add(f"http://{xfh}")
         if headers.get("origin") not in allowed_origins:
             return self._json(403, {"error": "Cross-origin requests are disabled"})
         if headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
@@ -2879,12 +2918,25 @@ class ServiceApp:
                              or timed_out)
                     events.put(("round", rounds))
                     text, round_reasoning, pending, finish = [], [], None, None
+                    tag_filter = chat_tools.StreamTagFilter()
                     for event in model_round(transcript, max_tokens, final):
                         if not isinstance(event, dict):
                             continue
-                        events.put(("model", event))
-                        if isinstance(event.get("delta"), str):
-                            text.append(event["delta"])
+                        raw_delta = event.get("delta") if isinstance(event.get("delta"), str) else ""
+                        if raw_delta:
+                            vis_chunk, reas_chunk = tag_filter.feed(raw_delta)
+                            if vis_chunk or reas_chunk or event.get("reasoning") or event.get("tool_calls") or event.get("finish_reason") or event.get("usage") or event.get("context_budget") or event.get("timings") or event.get("tool_call_delta"):
+                                fwd = dict(event)
+                                fwd["delta"] = vis_chunk
+                                if reas_chunk:
+                                    prev_r = fwd.get("reasoning") if isinstance(fwd.get("reasoning"), str) else ""
+                                    fwd["reasoning"] = prev_r + reas_chunk
+                                    round_reasoning.append(reas_chunk)
+                                if vis_chunk:
+                                    text.append(vis_chunk)
+                                events.put(("model", fwd))
+                        else:
+                            events.put(("model", event))
                         if isinstance(event.get("reasoning"), str):
                             round_reasoning.append(event["reasoning"])
                         if isinstance(event.get("tool_calls"), list) and event["tool_calls"]:
@@ -2893,13 +2945,69 @@ class ServiceApp:
                         budget = event.get("context_budget")
                         if isinstance(budget, dict) and type(budget.get("max_output_tokens")) is int:
                             room = budget.get("max_tokens") or budget["max_output_tokens"]
+                    tail_vis, tail_reas = tag_filter.flush()
+                    if tail_vis or tail_reas:
+                        if tail_vis:
+                            text.append(tail_vis)
+                        if tail_reas:
+                            round_reasoning.append(tail_reas)
+                        events.put(("model", {"delta": tail_vis, **({"reasoning": tail_reas} if tail_reas else {})}))
                     # A server that streamed Qwen4 `<tool_call>` markup as prose would otherwise stall the turn:
-                    # recover the calls from the text and run them like structured ones.
-                    if not cancel.cancelled and tools and not pending and not final:
-                        recovered = chat_tools.parse_inline_tool_calls("".join(text))
+                    # recover the calls from the held-back tool capture and run them like structured ones.
+                    captured_tool_raw = tag_filter.captured_tool_text
+                    if not cancel.cancelled and tools and not pending and not final and captured_tool_raw:
+                        recovered = chat_tools.parse_inline_tool_calls(captured_tool_raw)
                         if recovered:
                             pending = recovered
-                            text = [_re.sub(r"<tool_call>.*", "", "".join(text), flags=_re.S).rstrip()]
+                    # Helper/Checker Rewind-and-Retry Guard: if malformed `<tool_call>` / `<function=` /
+                    # `<thinking>` tags leaked into main prose without producing a valid tool call
+                    # (or after tools are disabled), rewind cleanly to right before the leaked tag and
+                    # continue cleanly instead of stalling or leaving broken markup!
+                    leaked_unrecovered = (
+                        (tag_filter.had_tool_markup and not pending)
+                        or (tag_filter.had_stray_tag and not pending and not "".join(text).strip())
+                    )
+                    if (
+                        not cancel.cancelled
+                        and leaked_unrecovered
+                        and rounds <= plan.get("rounds", 1) + 2
+                    ):
+                        clean_prefix = (tag_filter.clean_before_leak or "".join(text)).rstrip()
+                        events.put(("checker", {
+                            "kind": "rewind_retry",
+                            "severity": "warn",
+                            "message": "Rewound leaked markup before tag and retrying cleanly.",
+                        }))
+                        events.put(("rewind", {"clean_text": clean_prefix, "reason": "leaked_tag"}))
+                        retry_msgs = list(transcript)
+                        if clean_prefix:
+                            retry_msgs.append({"role": "assistant", "content": clean_prefix})
+                        retry_msgs.append({
+                            "role": "user",
+                            "content": (
+                                "Continue your answer cleanly from right before the interrupted tag. "
+                                "Output plain user-facing prose only — never emit raw <tool_call>, "
+                                "<function=...>, or <thinking> tags in your message."
+                            ),
+                        })
+                        retry_filter = chat_tools.StreamTagFilter()
+                        for rec_ev in completion(retry_msgs, max_tokens, None):
+                            if not isinstance(rec_ev, dict):
+                                continue
+                            rd = rec_ev.get("delta") if isinstance(rec_ev.get("delta"), str) else ""
+                            if rd:
+                                vc, rc = retry_filter.feed(rd)
+                                fwd = dict(rec_ev)
+                                fwd["delta"] = vc
+                                if rc:
+                                    fwd["reasoning"] = (fwd.get("reasoning") or "") + rc
+                                events.put(("model", fwd))
+                            else:
+                                events.put(("model", rec_ev))
+                        tv, tr = retry_filter.flush()
+                        if tv or tr:
+                            events.put(("model", {"delta": tv, **({"reasoning": tr} if tr else {})}))
+                        return
                     # Never let the model finish with thinking-only and zero visible answer!
                     if (
                         not cancel.cancelled
@@ -3082,6 +3190,12 @@ class ServiceApp:
                     finish = value
                 elif kind == "checker":
                     yield format_sse(event="checker", data=json.dumps(value, default=str))
+                elif kind == "rewind":
+                    clean_txt = str((value or {}).get("clean_text") or "")
+                    reply_parts = [clean_txt] if clean_txt else []
+                    total_chars = len(clean_txt)
+                    spoke = bool(clean_txt.strip())
+                    yield format_sse(event="rewind", data=json.dumps({"text": clean_txt, "reason": (value or {}).get("reason", "rewind")}))
                 elif kind == "tool_call":
                     close_round()
                     phase = "tool"

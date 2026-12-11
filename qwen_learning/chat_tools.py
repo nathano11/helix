@@ -161,46 +161,222 @@ def admit(name, arguments, role):
 _INLINE_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
 _INLINE_FUNCTION_RE = re.compile(r"<function=([^>\s]+)>\s*(.*?)\s*(?:</function>|$)", re.S)
 _INLINE_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.S)
+_LEAKED_TAG_RE = re.compile(
+    r"</?(?:tool_call|think|thinking|function|parameter)(?:=[^>\s]*)?\s*>?",
+    re.I,
+)
 
 
 def parse_inline_tool_calls(text):
-    """OpenAI-style tool calls recovered from Qwen4 `<tool_call>` markup that
-    leaked into the reply text (XML `<function=..><parameter=..>` or JSON body).
+    """OpenAI-style tool calls recovered from Qwen4 `<tool_call>` (or bare `<function=..>`)
+    markup that leaked into the reply text (XML `<function=..><parameter=..>` or JSON body).
 
     Returns [] when the text holds no parseable call. Used as a fallback when an
     upstream server streamed the markup as prose instead of structured calls,
     so a turn never stalls on a call it printed but never ran."""
-    if not isinstance(text, str) or "<tool_call>" not in text:
+    if not isinstance(text, str) or ("<tool_call>" not in text and "<function=" not in text):
         return []
     calls = []
-    for block in _INLINE_TOOL_CALL_RE.finditer(text):
-        inner = block.group(1).strip()
-        fn = _INLINE_FUNCTION_RE.search(inner)
-        if fn:
-            args = {}
-            for param in _INLINE_PARAM_RE.finditer(fn.group(2)):
-                raw = param.group(2).strip()
-                try:
-                    args[param.group(1).strip()] = json.loads(raw)
-                except ValueError:
-                    args[param.group(1).strip()] = raw
-            calls.append({"id": f"call_xml_{len(calls)}_{int(time.time() * 1000) % 100000}",
-                          "type": "function",
-                          "function": {"name": fn.group(1).strip(),
-                                       "arguments": json.dumps(args, ensure_ascii=False)}})
-        elif inner.startswith("{"):
+
+    def _parse_fn_body(fn_name: str, body: str) -> None:
+        args = {}
+        for param in _INLINE_PARAM_RE.finditer(body):
+            raw = param.group(2).strip()
             try:
-                obj = json.loads(inner)
+                args[param.group(1).strip()] = json.loads(raw)
             except ValueError:
-                continue
-            if isinstance(obj, dict) and isinstance(obj.get("name"), str):
-                raw_args = obj.get("arguments", {})
-                calls.append({"id": f"call_json_{len(calls)}_{int(time.time() * 1000) % 100000}",
-                              "type": "function",
-                              "function": {"name": obj["name"],
-                                           "arguments": raw_args if isinstance(raw_args, str)
-                                           else json.dumps(raw_args, ensure_ascii=False)}})
+                args[param.group(1).strip()] = raw
+        calls.append({
+            "id": f"call_xml_{len(calls)}_{int(time.time() * 1000) % 100000}",
+            "type": "function",
+            "function": {
+                "name": fn_name.strip(),
+                "arguments": json.dumps(args, ensure_ascii=False),
+            },
+        })
+
+    if "<tool_call>" in text:
+        for block in _INLINE_TOOL_CALL_RE.finditer(text):
+            inner = block.group(1).strip()
+            fns = list(_INLINE_FUNCTION_RE.finditer(inner))
+            if fns:
+                for fn in fns:
+                    _parse_fn_body(fn.group(1), fn.group(2))
+            elif inner.startswith("{"):
+                try:
+                    obj = json.loads(inner)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    raw_args = obj.get("arguments", {})
+                    calls.append({
+                        "id": f"call_json_{len(calls)}_{int(time.time() * 1000) % 100000}",
+                        "type": "function",
+                        "function": {
+                            "name": obj["name"],
+                            "arguments": raw_args if isinstance(raw_args, str)
+                            else json.dumps(raw_args, ensure_ascii=False),
+                        },
+                    })
+    else:
+        for fn in _INLINE_FUNCTION_RE.finditer(text):
+            _parse_fn_body(fn.group(1), fn.group(2))
     return calls
+
+
+class StreamTagFilter:
+    """Streaming holdback filter for `_chat_stream` that prevents raw `<tool_call>`,
+    `<function=...>`, `<think>`, and `<thinking>` markup from leaking into chat prose.
+
+    - `<think>...</think>` and `<thinking>...</thinking>` inside `delta` are rerouted
+      cleanly into the `reasoning` channel instead of polluting the main reply.
+    - `<tool_call>...</tool_call>` (or bare `<function=...>`) blocks are held back
+      silently and accumulated in `raw_captured` so `parse_inline_tool_calls()` can
+      execute them cleanly at the end of the round.
+    - Stray closing tags (`</tool_call>`, `</think>`, `</thinking>`, `</function>`)
+      are stripped and flagged via `had_stray_tag` so the checker rewind-and-retry
+      guard can clean up or continue cleanly without stalling.
+    """
+
+    _OPEN_TAGS = ("<tool_call>", "<function=", "<thinking>", "<think>")
+    _CLOSE_STRAY = ("</tool_call>", "</thinking>", "</think>", "</function>", "</parameter>")
+    _ALL_PREFIXES = _OPEN_TAGS + _CLOSE_STRAY
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._mode = "text"  # "text" | "think" | "tool"
+        self._think_close = "</think>"
+        self.clean_text_parts: list[str] = []
+        self.tool_captured: list[str] = []
+        self.had_tool_markup = False
+        self.had_stray_tag = False
+        self.clean_before_leak: str | None = None
+
+    def _mark_leak_checkpoint(self) -> None:
+        if self.clean_before_leak is None:
+            self.clean_before_leak = "".join(self.clean_text_parts).rstrip()
+
+    def _pending_prefix_len(self, s: str) -> int:
+        """How many trailing chars of `s` could be the start of a watched tag."""
+        lt = s.rfind("<")
+        if lt < 0:
+            return 0
+        tail = s[lt:]
+        if len(tail) >= 16:
+            return 0
+        low = tail.lower()
+        for tag in self._ALL_PREFIXES:
+            if tag.startswith(low):
+                return len(tail)
+        return 0
+
+    def feed(self, chunk: str) -> tuple[str, str]:
+        """Consume a delta chunk; return `(visible_text, rerouted_reasoning)`."""
+        if not chunk:
+            return "", ""
+        self._buf += chunk
+        vis: list[str] = []
+        reas: list[str] = []
+        while self._buf:
+            if self._mode == "tool":
+                self.tool_captured.append(self._buf)
+                self._buf = ""
+                break
+            if self._mode == "think":
+                low = self._buf.lower()
+                idx = low.find(self._think_close)
+                if idx >= 0:
+                    if idx > 0:
+                        reas.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._think_close):]
+                    self._mode = "text"
+                    continue
+                hold = self._pending_prefix_len(self._buf)
+                emit = self._buf[:-hold] if hold else self._buf
+                if emit:
+                    reas.append(emit)
+                self._buf = self._buf[-hold:] if hold else ""
+                break
+            # mode == "text"
+            low = self._buf.lower()
+            best_idx = -1
+            best_tag = ""
+            for tag in self._ALL_PREFIXES:
+                pos = low.find(tag)
+                if pos >= 0 and (best_idx < 0 or pos < best_idx):
+                    best_idx = pos
+                    best_tag = tag
+            if best_idx >= 0:
+                if best_idx > 0:
+                    pre = self._buf[:best_idx]
+                    vis.append(pre)
+                    self.clean_text_parts.append(pre)
+                if best_tag in ("<tool_call>", "<function="):
+                    self._mark_leak_checkpoint()
+                    self.had_tool_markup = True
+                    self._mode = "tool"
+                    self.tool_captured.append(self._buf[best_idx:])
+                    self._buf = ""
+                    break
+                if best_tag in ("<think>", "<thinking>"):
+                    self._think_close = "</thinking>" if best_tag == "<thinking>" else "</think>"
+                    self._buf = self._buf[best_idx + len(best_tag):]
+                    self._mode = "think"
+                    continue
+                # Stray closing tag (e.g. `</tool_call>`, `</thinking>`, `</think>`)
+                self._mark_leak_checkpoint()
+                self.had_stray_tag = True
+                self._buf = self._buf[best_idx + len(best_tag):]
+                continue
+            hold = self._pending_prefix_len(self._buf)
+            emit = self._buf[:-hold] if hold else self._buf
+            if emit:
+                vis.append(emit)
+                self.clean_text_parts.append(emit)
+            self._buf = self._buf[-hold:] if hold else ""
+            break
+        return "".join(vis), "".join(reas)
+
+    def flush(self) -> tuple[str, str]:
+        """Flush buffered tail at end of round."""
+        if not self._buf:
+            return "", ""
+        tail = self._buf
+        self._buf = ""
+        if self._mode == "tool":
+            self.tool_captured.append(tail)
+            return "", ""
+        if self._mode == "think":
+            self._mark_leak_checkpoint()
+            self.had_stray_tag = True
+            return "", tail
+        # If tail is an incomplete tag like `<tool_call` or `<think`, strip & mark leak
+        low = tail.lower()
+        if any(tag.startswith(low) for tag in self._ALL_PREFIXES):
+            self._mark_leak_checkpoint()
+            self.had_stray_tag = True
+            return "", ""
+        self.clean_text_parts.append(tail)
+        return tail, ""
+
+    @property
+    def captured_tool_text(self) -> str:
+        return "".join(self.tool_captured)
+
+    @property
+    def visible_text(self) -> str:
+        return "".join(self.clean_text_parts)
+
+
+def strip_leaked_tags(text: str) -> str:
+    """Remove any residual `<tool_call>` / `<think>` / `<function=...>` tags from text."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"<tool_call>.*?(?:</tool_call>|$)", "", text, flags=re.S | re.I)
+    cleaned = re.sub(r"<function=[^>]+>.*?(?:</function>|$)", "", cleaned, flags=re.S | re.I)
+    cleaned = re.sub(r"<thinking?>.*?(?:</thinking?>|$)", "", cleaned, flags=re.S | re.I)
+    cleaned = _LEAKED_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def bounded_json(value, limit=MAX_RESULT_CHARS):

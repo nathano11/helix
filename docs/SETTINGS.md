@@ -110,7 +110,7 @@ docs/USERS.md for the sign-in flow.
 
 ## 2. The complete registry
 
-Generated from qwen_learning/settings.py at doc time (94 entries) and
+Generated from qwen_learning/settings.py at doc time (101 entries) and
 hand-checked. "persistable" is whether an operator override may be stored in
 <state_dir>/settings.json; secrets are deliberately not persistable.
 
@@ -173,6 +173,9 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | whisper_url | HELIX_WHISPER_URL | str | (empty) | endpoint | yes | Optional local Whisper STT server URL (omni_harness). |
 | voice_stt_url | HELIX_VOICE_STT_URL | str | http://192.168.68.68:18030/transcribe | endpoint | yes | speech-to-text endpoint: raw audio in, JSON text out |
 | voice_tts_cmd | HELIX_VOICE_TTS_CMD | str | espeak-ng --stdin --stdout -w - | feature | yes | text-to-speech command: text on stdin, wav bytes on stdout |
+| sapi_rate | HELIX_SAPI_RATE | int | 0 | feature | yes | Windows SAPI rate -10..10 (0 = normal); voice.py sets it for its PowerShell child, internal |
+| sapi_voice | HELIX_SAPI_VOICE | str | (empty) | feature | yes | Windows SAPI voice-name substring; voice.py sets it for its PowerShell child, internal |
+| sapi_out | HELIX_SAPI_OUT | str | (empty) | feature | yes | Windows SAPI output .wav path; voice.py sets a temp file for its PowerShell child, internal |
 | webhook_urls | HELIX_WEBHOOK_URLS | str | (empty) | endpoint | yes | comma-separated http(s) URLs notified on receipts, goals and startup |
 | wallet_enabled | HELIX_WALLET_ENABLED | bool | off | feature | yes | operator wallet armed (off = every wallet surface is inert) |
 | wallet_network | HELIX_WALLET_NETWORK | str | testnet | feature | yes | wallet network: testnet (default) or mainnet (must be explicit) |
@@ -210,6 +213,10 @@ hand-checked. "persistable" is whether an operator override may be stored in
 | spark_learner_url | HELIX_SPARK_LEARNER_URL | str | (empty) | endpoint | yes | Node B split-brain learner base URL. |
 | spark_token | HELIX_SPARK_TOKEN | str | (empty) | secret | no | Bearer token for the Node B learner; never persisted or echoed. |
 | sudo_pass | HELIX_SUDO_PASS | str | (empty) | secret | no | Spark sudo password for the deploy scripts; never persisted or echoed |
+| local_agent_backends | HELIX_LOCAL_AGENT_BACKENDS | str | http://127.0.0.1:8000,http://192.168.68.63:8091 | endpoint | yes | scripts/local_agent.py direct OpenAI-compatible backends, comma-separated, tried in order |
+| local_agent_router | HELIX_LOCAL_AGENT_ROUTER | str | http://127.0.0.1:8787 | endpoint | yes | scripts/local_agent.py HELIX router URL tried first (--no-router skips it) |
+| intern_backends | HELIX_INTERN_BACKENDS | str | http://127.0.0.1:18091 | endpoint | yes | local_agent.py --intern backends, comma-separated (the Spark tunnel by default) |
+| intern_lock | HELIX_INTERN_LOCK | str | (empty) | feature | yes | local_agent.py --intern lock-file path; empty = helix_intern_request.lock in the temp dir |
 
 (<empty> means the empty string, which the consuming module reads as "unset".)
 
@@ -254,6 +261,7 @@ Out-of-bound numbers and unknown enumerated values are refused:
 | company_worker_max_cycles | 0 .. 10000 |
 | llama_port | 1 .. 65535 |
 | smtp_port | 1 .. 65535 |
+| sapi_rate | -10 .. 10 |
 | autonomy_mode | full, menu |
 | wallet_network | mainnet, testnet |
 | smtp_security | starttls, ssl, none |

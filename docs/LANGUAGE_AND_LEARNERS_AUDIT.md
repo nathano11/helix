@@ -5,7 +5,7 @@
 
 Every claim is tagged **[M] measured** (a command I ran, output seen), **[D] derived** (arithmetic on measured/config numbers; assumptions stated), or **[H] hypothesis** (not measured; the falsifiable experiment is given).
 
-**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes.
+**Update 2026-12-11:** the GB10 overnight run (G1-G4) is folded in as **§0b**; statuses of earlier hypotheses are updated there, Part C is re-ranked, §B.3 shows run results, and the E8 LUT integration plan is in `docs/E8_LUT_DECODE_PLAN.md`. Where §0-§A below still say "H"/"pending G3", §0b supersedes. **Update 2026-12-11 (G5):** §0c adds graph-node cost, the conditional-loop measurement, LUT v2, load widths and the linter check.
 
 ## 0. Executive summary
 
@@ -103,9 +103,107 @@ Model: routed-expert weights per token = 8 × 3 × 2048 × 512 × 40 = 1.007 G. 
 
 Caveats: efficiency transferred from GB10; the 154-register kernel's real occupancy/IPC may be worse; *c* depends on the routing histogram (Part C #2); the remaining ~7 ms/token is not touched by this. On GB10 itself an all-cold E8 token at the measured baseline rate (252 MB of codes at 16.4 GB/s) would take 15.4 ms; LUT v1 only halves that — GB10 needs LUT v2 or NVFP4 for the cold tier.
 
-**5090-specific hypothesis:** the 5090 has 1.9× more memory bandwidth per ALU op than GB10 (0.034 vs 0.018 B/instr) ⇒ the Voronoi decode is *relatively more* ALU-bound there (projected ≈ 32× below the roofline on the 5090 vs 16.6× measured on GB10), so the LUT gain should be ≥ GB10's (≥ 2× at B = 1, ≥ 5× at B = 8); but a gather-bound LUT scales with L2/LSU throughput, not ALU, so it could be capped lower. The 30-second test is `g3_e8_decode_bench.py` unchanged on the 5090 once the benchmark ends (see `docs/E8_LUT_DECODE_PLAN.md`).
+**5090-specific hypothesis:** the 5090 has 1.9× more memory bandwidth per ALU op than GB10 (0.034 vs 0.018 B/instr) ⇒ the Voronoi decode is *relatively more* ALU-bound there (projected ≈ 32× below the roofline on the 5090 vs 16.6× measured on GB10), so the LUT gain should be ≥ GB10's (≥ 2× at B = 1, ≥ 5× at B = 8); but a gather-bound LUT scales with L2/LSU throughput, not ALU, so it could be capped lower. The 30-second test is `g3_e8_decode_bench.py` unchanged on the 5090 once the benchmark ends (see `docs/E8_LUT_DECODE_PLAN.md`). *(Update: the LUT rows of the table above are superseded by §0c.6, which uses the measured v2b speed-ups.)*
 
 ---
+
+---
+
+## 0c. Measured on GB10: G5 (2026-12-11 09:05Z) — graph-node cost, conditional loop, LUT v2, load widths, linter
+
+Raw data: `C:\Users\natha\AppData\Local\Temp\opencode\gb10_results\g5a\ … g5c\` (re-read from the JSONs, not from the summary). GB10, driver 13.0, llama-server undisturbed, ≈ 22 s of GPU. Run recipe: `gb10_runbook_g5.md`, pack `gb10_pack_g5\`. Tags: **[M]** measured on GB10, **[P]** projection, **[H]** hypothesis.
+
+### 0c.1 G5a — CUDA-graph node cost [M] — **PASS (criterion ≤ 1.0 µs/node)**
+
+| kernel | stream launch (pipelined) | graph, per node (slope N = 100 → 1000) | graph, T(1) (fixed cost per graph launch) | dependent-kernel gap: graph / stream |
+|---|---|---|---|---|
+| empty | 3.224 µs | **0.408 µs** | 2.06 µs | — |
+| spin 5 µs | 8.187 µs | 5.409 µs | 8.18 µs | **0.41 µs / 3.19 µs** |
+| spin 20 µs | 22.535 µs | 20.385 µs | 22.54 µs | **0.39 µs / 2.53 µs** |
+
+* A captured-graph node costs **0.408 µs vs 3.224 µs for a stream launch (7.9×)**, and the *GPU-side* gap between dependent kernels is **0.4 µs in a graph vs 2.5–3.2 µs on a stream** (the long-kernel stream gap is not host-bound, so it is a real device-side serialisation cost, ≈ 6–8× larger than in a graph). My prior (0.8–2 µs) was too pessimistic.
+* Fixed cost per `cuGraphLaunch`: 2.06 µs.
+* **Projection [P] for ~1,000 nodes/token** (the node count is an assumption — never statically counted, §A.5): stream launches would cost **3.22 ms/token (35 % of the 9.18 ms token)**; the same nodes in one graph cost **0.41 ms (4.4 %)**; 500 nodes → 0.20 ms (2.2 %), 1,500 → 0.61 ms (6.7 %). **Important:** the live runtime already captures decode in CUDA graphs for its buckets (profile flags `cuda_graph`, `whole_model_cuda_graph`), so most of the 3.2 → 0.4 ms is *already banked*; what a persistent megakernel could still remove is the 0.41 ms node floor + dependent gaps (≤ ~4 % of the token) and any launches that currently fall *outside* a graph (tree-verify, non-captured buckets, per-step host work) [H — needs the P2 graph-node census].
+
+### 0c.2 G5a2 — conditional WHILE node [M] — **MEASURED, worked first try**
+
+CUDA 13 driver, PTX linked against `libcudadevrt.a` (217 KB cubin), hand-packed `CUgraphNodeParams`, `cudaGraphSetConditional` from the loop-body kernel; device counter exactly equals the limit (100 / 1000) in all 6 runs.
+
+| extra empty nodes in body (W) | µs per loop iteration | marginal cost per extra node |
+|---|---|---|
+| 0 (body = the condition kernel only) | 3.218 | — |
+| 3 | 4.381 | 0.388 |
+| 9 | 6.876 | 0.406 (fit over W = 0–9) |
+
+* **Loop fixed cost ≈ 2.81 µs per iteration + 0.406 µs per body node** (the same 0.41 µs as a plain graph node). For a decode step of 1,000 body nodes the loop overhead is 0.69 % of the iteration (2.8 µs of ≈ 409 µs): a device-side `while` is essentially free relative to the work it replaces. [P]
+* What it buys is not launch cost (graphs already give 0.41 µs/node) but **removing the host from the token loop**: no D2H sync per token (≥ 5.2 µs launch+sync measured in G1 plus the Python decode loop, ~0.1–0.5 ms/token [H], §A.5), and device-side sampling / stop-token / accept-length decisions for K tokens per graph launch. Alternative without conditional nodes: an unrolled K-token graph (cost K × N × 0.41 µs + 2.06 µs, no per-iteration 2.8 µs, but fixed K and no early exit).
+
+### 0c.3 G5b — LUT v2 [M] — **PASS at tile 128 (numerics: KL gate still required)**
+
+Same 32 MiB code set as G3 (65,536 rows × 256 blocks), best tile per kernel, B = 1/2/4/8:
+
+| B | baseline ms | v1 (best tile) | v2a (best) | **v2b dp4a (best tile; 128 at B = 1 and 8)** | v2b ÷ v1 (best) | v2b ÷ v1 (tile 32, G3-comparable) | **v2b ÷ baseline** | v2b max / RMS rel. error |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 2.038 | 1.029 | 0.744 | **0.626** | **1.64×** | 0.86× | **3.26×** | 0.35 % / 0.38 % |
+| 2 | 4.073 | 1.087 | 0.972 | 0.668 | 1.63× | 1.25× | 6.10× | 0.49 % / 0.44 % |
+| 4 | 8.058 | 1.480 | 1.418 | 0.795 | 1.86× | 2.13× | 10.14× | 0.38 % / 0.39 % |
+| 8 | 16.088 | 2.539 | 2.676 | **1.307** | **1.94×** | 1.52× | **12.31×** | 0.45 % / 0.40 % |
+
+* **Criterion (≥ 1.5× over v1 at B = 1 and < 8 instr/weight): met** at tile 128 (1.64×; **3.88 instr/weight**; tile 64: 7.75, also < 8). At **tile 32 v2b is slower than v1 (0.86×)** and 15.5 instr/weight: the static analysis was right that small tiles replicate work across the 128 threads. Spark-side static counts differ slightly from the PC's (baseline 156.5 vs 152, v1 29.5 vs 27.5): a Triton-version effect (≈ 3–7 %).
+* **Error [M]:** v2b vs the fp32 Voronoi baseline over all 10 error rows (B = 1/8, shift 0 and 0.37, Gaussian and log-normal-mixture "heavy" activations): **max relative 0.35–0.63 %, RMS 0.38–0.53 %** — inside the PC-interpreter prediction (0.32–0.70 % / 0.33–0.69 %). v2a is **exactly** 0.0 in all rows (bit-identical to the baseline); v1 with the `shift·Σx` fold is ≤ 5.5e-5 absolute (fp32 reassociation). This activation-quantisation noise is ≈ 0.4 %, two orders of magnitude below the weight-quantisation error of the cold tier itself (cold-tier layer-output cosine 0.85–0.94, §0b.4), so I *expect* negligible KL impact [H] — but v2b is **not bit-exact**, so the L4 gate of `docs/E8_LUT_DECODE_PLAN.md` (KL top-20 < 1e-4, top-1 ≥ 99.9 %, then the official-suite subset) is mandatory before it can be enabled; v1/v2a remain the bit-exact options.
+* **Quantiser cost:** unfused torch quantiser 0.059–0.064 ms (≈ 10 % of v2b at B = 1); in the runtime it folds into the existing FWHT-rotation kernel, so ≈ 0 extra launches [P].
+* v2b at B = 1 reads codes at **53.6 GB/s (22 % of the 245 GB/s coalesced peak)**; at B = 8, 25.7 GB/s of codes feeds 8 tokens. v2b is still not DRAM-bound.
+* **Production-shape caveat (not measured):** the benchmark is one 65,536-row matrix (512 CTAs at tile 128). Real expert matrices are 512 rows (gate/up) or 2,048 rows (down), run for K = 8 experts on grid axis 1: tile 128 ⇒ only 32–128 CTAs per launch (GB10 has 48 SMs, the 5090 170) — the 3.26× will be derated unless the kernel is redesigned (split the K-blocks across CTAs, or more rows per thread). Falsifier = **G6**: rerun G5b with `--rows 512 --bper 256` (and `--rows 2048 --bper 64`) and 8 experts on the grid; success = v2b still ≥ 2× v1-at-tile-32.
+
+### 0c.4 G5c — load widths and the code-read pattern [M]; linter check [M]
+
+| GB/s | 1 B | 2 B | 4 B | 8 B | 16 B | strided-row 2 B | 4 B | 8 B | 16 B |
+|---|---|---|---|---|---|---|---|---|---|
+| 512 MiB (DRAM) | 105.0 | **185.8** | 227.4 | 241.9 | 244.8 | 130.0 | 132.1 | 131.1 | 123.3 |
+| 8 MiB (L2-resident) | 314.5 | 582.1 | 918.0 | 1,021.8 | 1,155.2 | 155.0 | 280.1 | 512.1 | 656.6 |
+
+* **2 B loads reach 0.76 of the 16 B peak (185.8 / 244.8; 0.82 of 4 B)** — closes the G1 gap: 1 B 0.43, **2 B 0.76**, 4 B 0.93, 8 B 0.99, 16 B 1.00. So the ≤ 2 B loads (21 % of static emitter loads, §A.4; 1.5 % are 1 B) would cost up to ≈ 24 % of bandwidth *if they dominated* a coalesced stream (2 B: INCONCLUSIVE → CONFIRMED, modest). The analytic model's `vec_eff {2: 0.80}` is also validated.
+* **A row-strided code read (lanes 512 B apart, as in `codes + offs_m*stride_cm + v`) is flat at 123–132 GB/s regardless of load width — 0.53 of the coalesced peak** (0.50 for 16 B, 0.70 for 2 B at the matching width). At L2 size it is 0.27 (2 B) … 0.57 (16 B) of the same-width coalesced rate. So **even with free decode, a row-major code layout caps the cold GEMV at ≈ 130 GB/s** (32 MiB floor 0.258 ms vs 0.137 ms coalesced; v2b B = 1 is at 0.626 ms, 2.4× above the strided floor).
+* **Linter (static PTX → bound class + ceiling), pre-registered before the run:** class match **15 / 17** out-of-sample cases; rate within [0.6, 1.67]× only **8 / 17**. The brief's three-kernel test (baseline, v1, v2b best tile, B = 1) technically passes (3/3 class, 2/3 rate), **but two of the three rate hits are the calibration points** (baseline 1.01×, v1 1.01×); the one honest out-of-sample test — v2b at its best tile — has the right class (LSU) and the wrong rate (214 vs 516 Gw/s predicted = **0.42×**). The error is systematic: the model is good at tile 32 for B = 1 and for v2b (ratios 0.75–1.17; v2a at B = 8 is the exception, 1.6–1.7×) and over-optimistic at tile 128 (v1 0.41–0.46, v2b 0.20–0.42, B = 8 tile 128 v2b 0.20); the two class misses are v2a at B = 8 (predicted LSU, measured nearer the ALU ceiling, rate 1.6–1.7× *above* prediction). Verdict: the linter reliably says "ALU-bound vs gather/LSU-bound vs DRAM-bound" but not "how fast"; it needs an **occupancy / CTA-fill / registers** term (large tiles shrink the grid and per-SM parallelism) before its ceilings are trusted — wild bet W3 stays "classify, don't forecast".
+
+### 0c.5 Bet statuses after G5
+
+| bet | before | now | evidence |
+|---|---|---|---|
+| E8 LUT decode (Part C #1) | v1 measured 1.9–5.7× | v1 → **v2b measured 3.26× (B = 1) … 12.3× (B = 8) vs the Voronoi baseline** at tile 128; v2a exact; v2b needs the KL gate; production-shape derating unverified | 0c.3 |
+| LUT v2 (Part C #3, wild W1) | hypothesis | **PASS** (1.64× over v1, 3.88 instr/weight) — numerics 0.35–0.63 % max rel | 0c.3 |
+| Token loop / megakernel in a graph (Part C #5, bet 7) | H, launch cost unmeasured | **PROMOTED, feasible**: node 0.41 µs, gap 0.4 µs, conditional WHILE works (2.8 µs + 0.41 µs/node); upside is bounded (≈ 0.4 ms/token node floor ≈ 4 % + host round-trip ≈ 1–5 % [H]) because decode is already graph-captured | 0c.1–0c.2 |
+| "Vectorise loads" (struck in §0b) | falsified for ≥ 4 B | refined: 2 B = 0.76 (real, modest); **strided code reads cap at 0.53 of peak** | 0c.4 |
+| Static linter (W3) | validated ±35 % for ALU-bound | class 15/17, rate 8/17; over-optimistic at big tiles | 0c.4 |
+| **NEW: coalesced cold-code layout** | — | see 0c.7 | 0c.4 |
+
+### 0c.6 Revised projection for the 5090 (labelled PROJECTION; replaces the LUT rows of §0b.6)
+
+Same model as §0b.6 (all-cold routed decode = 4.56 ms of the 9.18 ms token; cold share *c* unmeasured), with the measured GB10 B = 1 speed-ups of the *decode kernel* applied to the cold fraction:
+
+| decode kernel (measured GB10 speed-up vs Voronoi, B = 1) | c = 0.25 | c = 0.40 | c = 1.0 (bound) |
+|---|---|---|---|
+| LUT v1, tile 32 (1.95×) | 116.0 tok/s (+6.4 %) | 120.6 (+10.7 %) | 143.7 (+31.9 %) |
+| v2b, tile 64 (2.35×, derated for production shapes) | 117.3 (+7.7 %) | 123.0 (+12.9 %) | 152.5 (+40.0 %) |
+| v2b, tile 128 (3.26×, big-matrix best case) | 119.2 (+9.4 %) | 126.3 (+16.0 %) | 166.1 (+52.5 %) |
+
+So v2 moves the plausible band (c = 0.25–0.40) from **+6–11 % to +8–16 %**; speculative verification (B ≈ 2–4 tokens per expert, measured 6.1–10.1× vs baseline) adds on top for the decode part. Not included: quantiser (≈ 0), the strided-read cap (0.258 ms per 32 MiB ≈ the floor v2b is already within 2.4× of), production-shape under-fill, and the possibility that cold share *c* is smaller. **Everything above stays a projection until the routing histogram (Part C #2) and the 5090 run of `g5b_lut_v2_bench.py`.** Graph/megakernel adds a separate ≤ ~4–5 % (0c.1).
+
+### 0c.7 New bet: coalesced cold-code layout
+
+* **Why:** G5c shows a row-strided code read is capped at ≈ 130 GB/s (0.53 of the 245 GB/s coalesced peak), width-independent; the E8 code tensors are row-major `[192 experts, rows × blocks] uint16` read one 2 B code per lane with lanes a row apart. Once decode is cheap (v2b, 0.626 ms for 32 MiB) the next wall is this pattern: floor 0.258 ms strided vs 0.137 ms coalesced, i.e. up to **1.9×** on the cold GEMV (and up to 4.6× over today's v2b if the gather also keeps up) [P].
+* **What:** repack once (at load, or at compress time) into a tile-major layout `[row-tile of BLOCK_M rows][block-group of 8 blocks][row in tile][8 codes]` (16 B per row per step): each lane then issues one 16 B load for 8 consecutive codes, a warp reads 512 contiguous bytes, load instructions per weight drop 8×. Zero extra bytes; pure permutation; the LUT/dp4a math is unchanged, so **bit-exact vs the same kernel on the old layout** (only the index arithmetic changes). Interacts with the cold-pool slot strides and the PLE E8 rows (leave PLE alone).
+* **Falsifier (cheap, in this order):** (1) CPU now: permutation + inverse round-trip on a real `[192, 131072]` cold tensor, and the v2a kernel with the new indexing vs old indexing under the Triton interpreter — outputs must be identical (no GPU); (2) **G6 on GB10:** v2b with tile-major codes on the G5b set (`--rows 65536`, then the production shapes of 0c.3); success = ≥ 1.3× over v2b-strided at B = 1 and ≥ 150 GB/s of codes at B = 8 (strided cap 130); failure = the gather, not the code read, is the limiter (then LUT v3 first).
+* **Rank:** #3 below (after LUT v2b integration and the routing histogram), because the benefit only shows once decode is no longer the wall.
+
+### 0c.8 Re-ranked top of Part C after G5 (full table below keeps the older rows; this ordering supersedes the `rank` column)
+
+1. **E8 LUT decode: v1 now (bit-exact), v2b behind a KL gate** — measured 1.95× → 3.26× (B = 1), 12.3× (B = 8) on GB10; projection +8–16 % tok/s at c = 0.25–0.40 (§0c.6).
+2. **Routing histogram** (sizes *c* and the verify overlap; gates #1's real value).
+3. **Coalesced cold-code layout** (new; free once decode is cheap; falsifier above).
+4. **Token loop in a graph / persistent megakernel** — promoted from #5: feasible and cheap per node, bounded upside (≈ 4 % node floor + host round-trip), best done together with device-side speculation (WHILE node).
+5. Re-quantise non-expert bytes; 6. cost model as pre-filter; 7. one IR; … (unchanged).
+* **Next GB10 jobs (if more budget):** G6 = production-shape v2b + tile-major layout; linter occupancy term refit from the 17 out-of-sample rows; G7 = unrolled-K-token graph vs WHILE loop on a realistic 40-layer node mix.
 
 ---
 
@@ -313,9 +411,10 @@ Ranking = (expected gain × confidence) / (effort × risk). Tags: **M** measured
 |---|---|---|---|---|---|---|
 | 1 | **E8 LUT decode** — replace the Voronoi snap in the six runtime E8-2bit kernels by a 65,536×8 int8 table (4-line, bit-exact diff per kernel, behind an opt-in flag); then regroup verify tokens by expert | **M:** exact parity (0.0, GB10 ×3, + CPU interpreter + new unit test); 1.91–1.98× (B=1) … 5.7× (B=8); baseline 6 % of BW peak | **P:** +6–11 % tok/s for c = 0.25–0.4 at ≈ 2× (cold share unknown); up to +32 % if all routed weights were cold; verify step ×3.5–4.8 on the decode part | 2–4 days to flag-gated integration (`docs/E8_LUT_DECODE_PLAN.md`) | low (exact; 512 KiB table) | run `g3_e8_decode_bench.py` on the 5090 after the benchmark (30 s); then bit-exact A/B on 3 real layers |
 | 2 | **Measure the routing histogram** (per-layer expert ids for the official-benchmark transcript; cold share *c*, hot-set coverage, tokens-per-expert overlap in verify) | gates the size of #1 and the tier sizes (`top_m_hero 16 / warm 48`); currently unmeasured | decides between "+6 %" and "+30 %" | 0.5 day (hook the router, count) | none | log top-8 ids per layer for 2,000 tokens; compute c and overlap |
-| 3 | **LUT v2: wide gather + int8 dot** — GB10 shows LUT v1 at only 19 % of its static ALU ceiling and 12 % of DRAM peak (byte gathers); load each code's 8 coefficient bytes as one 64-bit word (or 4 bit-packed in 32), `dp4a`/IMMA against int8-quantised activations, fp32 scale | **M:** headroom measured (LUT v1 gather-bound) | **H:** another 2–4× on the cold GEMV (P: LUT v2 4× ⇒ +10–17 % at c = 0.25–0.4) | 1 week | medium (activation int8 quantisation changes numerics ⇒ not bit-exact; gate by KL) | GB10 micro-kernel in PTX/Triton: ≥ 1.5× over LUT v1 at B = 1 (compile-only first: instr/weight) |
+| 3 | **LUT v2: wide gather + int8 dot** — GB10 shows LUT v1 at only 19 % of its static ALU ceiling and 12 % of DRAM peak (byte gathers); load each code's 8 coefficient bytes as one 64-bit word (or 4 bit-packed in 32), `dp4a`/IMMA against int8-quantised activations, fp32 scale | **M:** headroom measured (LUT v1 gather-bound) | **H:** another 2–4× on the cold GEMV (P: LUT v2 4× ⇒ +10–17 % at c = 0.25–0.4) | 1 week | medium (activation int8 quantisation changes numerics ⇒ not bit-exact; gate by KL) | GB10 micro-kernel in PTX/Triton: ≥ 1.5× over LUT v1 at B = 1 (compile-only first: instr/weight) **[G5 2026-12-11: PASS at tile 128 — v2b 1.64× over v1 (B=1), 1.94× (B=8), 3.26× / 12.3× over the Voronoi baseline; 3.88 instr/weight; max rel. error 0.35–0.63 %; KL gate still required; production-shape derating = G6; see §0c.3]** |
+| 3b | **Coalesced cold-code layout** (tile-major repack of `cold_e8_codes` so each lane reads 16 B and a warp 512 contiguous bytes) | **M (G5c):** row-strided code reads cap at 123–132 GB/s = 0.53 of the 245 GB/s coalesced peak, width-independent | **P:** cold-GEMV floor 0.258 → 0.137 ms per 32 MiB, up to 1.9× once decode is cheap; bit-exact (permutation only) | 2–3 days | low | CPU permutation round-trip + interpreter equality now; **G6** on GB10: v2b with the new layout ≥ 1.3× over strided at B = 1 (see §0c.7) |
 | 4 | **Re-quantise the non-expert 66–88 % of bytes** (attention, shared expert, lm_head) with a LUT-decoded 2–3-bit lattice code; MCKP bit budget from measured Fisher | **M:** G1 shows 0.91 of DRAM peak is reachable ⇒ bytes are the real floor once decode is cheap; 8-bit assumption unverified; cold codes are incompressible (15.15/16 b) so *bytes can only fall by lower-rate codes, not entropy coding* | bytes/token 2.5 → 1.0–1.3 GB ⇒ up to 1.9–2.4× on the roofline | 1–2 weeks | **IQ risk, high** (manifest: synthetic Gaussian calibration, cold-swiglu cosine 0.85) | P3: per-tensor output cosine + held-out KL on real text |
-| 5 | **Token loop inside the CUDA graph** (conditional WHILE node, device-side sampling, zero D2H for K tokens) + persistent layer megakernel | G1: host submit 3.19 µs/launch (host-bound); graph-node cost **not measured** | **H:** 5–25 % | 2–4 weeks | medium | **G5** on the Spark: graph of 1,000 empty kernel nodes with/without a 100-iteration conditional loop; compare µs/node to 3.19 µs |
+| 5 | **Token loop inside the CUDA graph** (conditional WHILE node, device-side sampling, zero D2H for K tokens) + persistent layer megakernel | G1: host submit 3.19 µs/launch (host-bound); graph-node cost **not measured** | **H:** 5–25 % | 2–4 weeks | medium | **G5** on the Spark: graph of 1,000 empty kernel nodes with/without a 100-iteration conditional loop; compare µs/node to 3.19 µs **[G5: PROMOTED to #4 — node 0.408 µs vs 3.22 µs stream launch (7.9×), dependent-kernel gap 0.4 µs, conditional WHILE works (2.81 µs + 0.406 µs/node); upside bounded ≈ 4 % node floor + host round-trip because decode is already graph-captured; see §0c.1–0c.2, 0c.8]** |
 | 6 | **Cost model as pre-filter, not decider** — per-kernel/per-arch ridge+GBDT replace the hand tables (§0b.5) | **M:** ρ 0.61–0.91 vs analytic −0.28–0.43; 80–160 samples/kernel; no cross-kernel transfer; pick-quality gain ≤ 1–10 % | small absolute | 1–2 days | low | nightly: model prunes 10,800 → 20, live-confirm top 5; success = same winner as exhaustive live in ≥ 90 % of kernel×arch cells |
 | 7 | **One IR** (SIGIL as surface/container over HLX v5; typed PTX builder) | unchanged | maintainability; makes #1/#3 kernels single definitions | 4–8 weeks | medium | port `resid_rmsnorm`, `fp8_gemv`, `swiglu_lut2`; require ≤ ptxas stats and parity |
 | 8 | **Capacity bet: demote the VRAM promotions once cold decode is cheap** (`promote_hero_fp8`, `promote_warm_fp8`, `cold_decode_cache_slots` exist to dodge exactly this ALU cost; 26.6 GiB reserved) | new from the data: if LUT-decoded E8 is near NVFP4 speed, the promotions are paying VRAM for nothing | free several GiB for 1M-token KV / bigger models (Inkling, DeepSeek-V4.1-Flash residents) at equal tok/s | 1 day after #1 | low | with LUT on: tok/s with promotions off ≥ 0.9× of promotions on |
@@ -327,7 +426,7 @@ Ranking = (expected gain × confidence) / (effort × risk). Tags: **M** measured
 
 ### Wild bets suggested by the data (new)
 
-* **W1 — "Decode in the integer domain": LUT v2 + int8 tensor-core dot.** G3's LUT kernel sits at 19 % of its ALU ceiling and 12 % of DRAM peak: it is limited by byte-granular gathers, not math. E8 half-unit coordinates fit in int4 (`2·v ∈ [−8, 7]`), so a code's 8 coefficients are one 32-bit word. Gather that word (one load per 8 weights), quantise the rotated activations to int8 per 8-block (the FWHT-rotated x is already near-Gaussian), and do the block dot with `dp4a`/IMMA, applying fp32 scales per row. Static instr/weight could drop from 23 to < 6 and the kernel could finally become DRAM-bound (≈ 8× over the baseline). *Cheapest falsifier (GB10, 1 h):* PTX micro-kernel on G3's 32 MiB code set; success = ≥ 1.5× over LUT v1 at B = 1 and ≥ 60 % of DRAM peak at B = 8; first gate is compile-only (`sigil_codegen_audit.py` instr/weight < 8). The numerical gate is the KL of int8-quantised activations, not bit-exactness.
+* **W1 — "Decode in the integer domain": LUT v2 + int8 tensor-core dot.** G3's LUT kernel sits at 19 % of its ALU ceiling and 12 % of DRAM peak: it is limited by byte-granular gathers, not math. E8 half-unit coordinates fit in int4 (`2·v ∈ [−8, 7]`), so a code's 8 coefficients are one 32-bit word. Gather that word (one load per 8 weights), quantise the rotated activations to int8 per 8-block (the FWHT-rotated x is already near-Gaussian), and do the block dot with `dp4a`/IMMA, applying fp32 scales per row. Static instr/weight could drop from 23 to < 6 and the kernel could finally become DRAM-bound (≈ 8× over the baseline). *Cheapest falsifier (GB10, 1 h):* PTX micro-kernel on G3's 32 MiB code set; success = ≥ 1.5× over LUT v1 at B = 1 and ≥ 60 % of DRAM peak at B = 8; first gate is compile-only (`sigil_codegen_audit.py` instr/weight < 8). The numerical gate is the KL of int8-quantised activations, not bit-exactness. **[G5: PASS — see §0c.3]**
 * **W2 — "Spend the freed VRAM": cold-only serving.** 75 % of experts are E8 and promoted copies in VRAM (26.6 GiB reserved) exist only because decoding them is slow. If LUT decode brings cold experts to NVFP4-class speed, the 5090 could serve the same model with materially less reserved VRAM (the packed checkpoint is 31.5 GB; the amount actually freed is what the A/B measures) and spend it on **long-context KV or a second resident specialist model**, or host Inkling-2-Mini / DeepSeek-V4.1-Flash fully VRAM-resident. *Cheapest falsifier (5090, after the benchmark, 20 min):* A/B with `promote_hero_fp8=False, promote_warm_fp8=False, cold_decode_cache_slots=0` with LUT on vs the current config; success = ≥ 0.9× tok/s with ≥ 6 GiB lower reserved VRAM.
 * **W3 — "Self-calibrating static linter": a compile-time roofline gate, validated on silicon.** The static PTX-instruction model predicted the baseline's ALU ceiling within 35 % (G3) and flagged ALU-bound correctly (16.4 GB/s vs 273); it also *failed* correctly informatively on the LUT kernel (5× over-optimistic ⇒ gather-bound). Turn it into a CI gate: every decode/GEMV kernel emits `instr/weight`, `bytes/weight`, a predicted bound (ALU vs BW vs gather) and its ceiling; a kernel whose predicted ALU ceiling is < 50 % of the DRAM roofline fails the build unless waived. It would have caught the Voronoi kernel on day one and costs no GPU. *Cheapest falsifier (no GPU, 1 day):* apply it to the NVFP4, FP8 and 1.6-bit kernels already in the repo; success = the predicted bound class matches the measured one on 3 of 3 kernels in one GB10 run (add to G5), failure = any mismatch ⇒ refine the gather/occupancy terms.
 

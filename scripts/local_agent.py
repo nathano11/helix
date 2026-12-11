@@ -17,7 +17,9 @@ Interns (the supported way for agents to use the local model): add ``--intern``.
 selects no router, backends from env HELIX_INTERN_BACKENDS (default http://127.0.0.1:18091,
 the Spark tunnel), --max-tokens 2048, --timeout 300, and a cross-process lock in the temp
 dir (env HELIX_INTERN_LOCK overrides the path) so only ONE intern request runs at a time;
-others wait up to --timeout, then exit 3.
+others wait up to --timeout, then exit 3. Thinking is OFF by default for interns
+(chat_template_kwargs.enable_thinking=false; override with --intern-thinking on); an empty answer
+that stopped on the token limit is retried once with max_tokens doubled (cap 8192).
 
 Output is an UNVERIFIED local draft: the calling agent must check it before use.
 Stdout is the answer only (use --json for a full receipt). Exit codes:
@@ -74,6 +76,7 @@ ENV_INTERN_LOCK = "HELIX_INTERN_LOCK"
 DEFAULT_INTERN_BACKENDS = "http://127.0.0.1:18091"
 INTERN_MAX_TOKENS = 2048
 INTERN_TIMEOUT = 300.0
+RETRY_MAX_TOKENS_CAP = 8192  # empty-and-truncated answers are retried once, doubling max_tokens up to this
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -161,6 +164,8 @@ def ask_local(
     timeout: float = DEFAULT_TIMEOUT,
     model: str = DEFAULT_MODEL,
     show_thinking: bool = False,
+    thinking: bool | None = None,
+    retry_empty_length: bool = False,
 ) -> dict[str, Any]:
     """Send ``prompt`` to the local model and return a receipt dict.
 
@@ -172,8 +177,13 @@ def ask_local(
     Receipt keys: text, backend, mode ("router"|"direct"), latency_s, input_tokens,
     output_tokens, prompt_sha256 (of ``prompt``), response_sha256 (of ``text``),
     attempts ([{url, error}]), model, stop_reason, request_sha256, tool_calls /
-    prefill_tps / decode_tps when present, plus ``thinking`` only when
+    prefill_tps / decode_tps when present, ``max_tokens_retry`` ({from, to}) when the
+    empty-answer retry fired, plus ``thinking`` only when
     ``show_thinking`` is true. Keys/credentials are never included.
+
+    ``thinking``: None -> server default; False/True -> ``chat_template_kwargs.enable_thinking``.
+    ``retry_empty_length``: if the answer is empty and the model stopped on the token limit,
+    retry ONCE with ``max_tokens`` doubled (capped at ``RETRY_MAX_TOKENS_CAP``), noting it on stderr.
     """
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be a non-empty string")
@@ -194,12 +204,35 @@ def ask_local(
     if not plan:
         raise ValueError("no backends configured (router disabled and no direct backends)")
 
-    request = ChatRequest.from_prompt(prompt, system=system, max_tokens=max_tokens)
-    try:
-        receipt = BackendPool(plan).chat(request)
-    except AllBackendsFailed as exc:
-        raise LocalAgentError(str(exc), exc.attempts) from None
-    return receipt.to_dict(include_thinking=show_thinking)
+    pool = BackendPool(plan)
+
+    def _chat(limit: int):
+        request = ChatRequest.from_prompt(prompt, system=system, max_tokens=limit, thinking=thinking)
+        try:
+            return pool.chat(request)
+        except AllBackendsFailed as exc:
+            raise LocalAgentError(str(exc), exc.attempts) from None
+
+    receipt = _chat(max_tokens)
+    retry: dict[str, int] | None = None
+    if (
+        retry_empty_length
+        and not receipt.text.strip()
+        and receipt.stop_reason in ("max_tokens", "length")
+        and 0 < max_tokens < RETRY_MAX_TOKENS_CAP
+    ):
+        bigger = min(max_tokens * 2, RETRY_MAX_TOKENS_CAP)
+        print(
+            f"local_agent: empty answer at max_tokens={max_tokens} (stop_reason={receipt.stop_reason}); "
+            f"retrying once with max_tokens={bigger}",
+            file=sys.stderr,
+        )
+        retry = {"from": max_tokens, "to": bigger}
+        receipt = _chat(bigger)
+    out = receipt.to_dict(include_thinking=show_thinking)
+    if retry:
+        out["max_tokens_retry"] = retry
+    return out
 
 def _fence_for(content: str) -> str:
     longest = max((len(m) for m in re.findall(r"`+", content)), default=0)
@@ -253,6 +286,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     help=f"Direct OpenAI-compatible backends (env {ENV_BACKENDS}; default {DEFAULT_BACKENDS}).")
     ap.add_argument("--timeout", type=float, default=None,
                     help="Per-backend timeout in seconds (default 900; 300 with --intern, also the lock wait).")
+    ap.add_argument("--intern-thinking", choices=["on", "off"], default=None,
+                    help="With --intern: Qwen thinking mode (default off, so the token budget goes to the answer).")
     ap.add_argument("--intern", action="store_true",
                     help=f"Local-model intern preset: no router; backends from env {ENV_INTERN_BACKENDS} or "
                          f"{DEFAULT_INTERN_BACKENDS}; --max-tokens {INTERN_MAX_TOKENS}; --timeout {INTERN_TIMEOUT:g}; "
@@ -284,6 +319,9 @@ def main(argv: list[str] | None = None) -> int:
             args.max_tokens = INTERN_MAX_TOKENS
         if args.timeout is None:
             args.timeout = INTERN_TIMEOUT
+    elif args.intern_thinking is not None:
+        return usage_error("--intern-thinking requires --intern")
+    thinking: bool | None = (args.intern_thinking == "on") if args.intern else None
     if args.max_tokens is None:
         args.max_tokens = 0
     if args.timeout is None:
@@ -321,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             model=args.model,
             show_thinking=args.show_thinking,
+            thinking=thinking,
+            retry_empty_length=args.intern,
         )
 
     try:

@@ -308,6 +308,76 @@ def test_intern_preset_defaults_and_env(fake, monkeypatch: pytest.MonkeyPatch, c
     assert la.main(["--intern", "x", "--router", "http://127.0.0.1:1"]) == 2
 
 
+def test_intern_defaults_to_thinking_off_and_flag_overrides(fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    f = fake()
+    monkeypatch.setenv(la.ENV_INTERN_BACKENDS, f.url)
+    assert la.main(["--intern", "q"]) == 0
+    assert f.posts()[0][2]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert la.main(["--intern", "q", "--intern-thinking", "on"]) == 0
+    assert f.posts()[1][2]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert la.main(["--intern", "q", "--intern-thinking", "off"]) == 0
+    assert f.posts()[2][2]["chat_template_kwargs"] == {"enable_thinking": False}
+    # non-intern calls leave the server default alone; the flag needs --intern
+    assert la.main(["q", "--no-router", "--backends", f.url]) == 0
+    assert "chat_template_kwargs" not in f.posts()[3][2]
+    assert la.main(["q", "--no-router", "--backends", f.url, "--intern-thinking", "on"]) == 2
+
+
+def _length_then(answer_after: str, calls: list[int]):
+    """Empty + truncated until max_tokens >= 4096, then ``answer_after``."""
+    def fn(path, body):
+        mt = body.get("max_tokens", 0)
+        calls.append(mt)
+        if mt and mt < 4096:
+            return 200, oa_reply("", finish="length", reasoning="still thinking", completion_tokens=mt)
+        return 200, oa_reply(answer_after)
+    return fn
+
+
+def test_intern_retries_once_with_doubled_max_tokens_on_empty_length(fake, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    calls: list[int] = []
+    f = fake(_length_then("2, 3, 5", calls))
+    monkeypatch.setenv(la.ENV_INTERN_BACKENDS, f.url)
+    assert la.main(["--intern", "primes", "--max-tokens", "2048", "--json"]) == 0
+    cap = capsys.readouterr()
+    assert calls == [2048, 4096]
+    assert "retrying once with max_tokens=4096" in cap.err
+    receipt = json.loads(cap.out)
+    assert receipt["text"] == "2, 3, 5" and receipt["max_tokens_retry"] == {"from": 2048, "to": 4096}
+
+
+def test_intern_retry_is_single_and_capped_at_8192(fake, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    calls: list[int] = []
+    f = fake(lambda p, b: (calls.append(b.get("max_tokens", 0)) or 200, oa_reply("", finish="length")))
+    monkeypatch.setenv(la.ENV_INTERN_BACKENDS, f.url)
+    # still empty after the one retry -> no third call; empty-answer warning, exit 0
+    assert la.main(["--intern", "q", "--max-tokens", "6000"]) == 0
+    assert calls == [6000, 8192]
+    assert "empty answer" in capsys.readouterr().err
+    # already at the cap -> no retry at all
+    calls.clear()
+    assert la.main(["--intern", "q", "--max-tokens", "8192"]) == 0
+    assert calls == [8192]
+
+
+def test_no_retry_when_answer_present_unbounded_or_not_length(fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    f = fake(lambda p, b: (calls.append(b.get("max_tokens", 0)) or 200, oa_reply("ok", finish="length")))
+    monkeypatch.setenv(la.ENV_INTERN_BACKENDS, f.url)
+    assert la.main(["--intern", "q"]) == 0  # truncated but non-empty
+    assert calls == [2048]
+    calls.clear()
+    f2 = fake(lambda p, b: (calls.append(b.get("max_tokens", 0)) or 200, oa_reply("", finish="stop")))
+    monkeypatch.setenv(la.ENV_INTERN_BACKENDS, f2.url)
+    assert la.main(["--intern", "q"]) == 0  # empty but not a length stop
+    assert la.main(["--intern", "q", "--max-tokens", "0"]) == 0  # unbounded: nothing to double
+    assert calls == [2048, 0]
+    # plain (non-intern) calls never retry
+    calls.clear()
+    f3 = fake(lambda p, b: (calls.append(1) or 200, oa_reply("", finish="length")))
+    la.ask_local("q", router=None, backends=[f3.url], max_tokens=64)
+    assert calls == [1]
+
 def test_intern_lock_excludes_second_holder_until_release(tmp_path: Path) -> None:
     lock = tmp_path / "l.lock"
     with la.intern_lock(1, lock):

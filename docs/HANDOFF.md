@@ -284,7 +284,7 @@ verified live unless explicitly marked as a next step.
 
 ## Live endpoints
 - LAN http://192.168.68.63:8094/ - Tailscale http://100.75.213.125:8094/
-  (token spark-helix-token embedded in the served page; login tab for accounts)
+  (token <HELIX_UI_TOKEN> (from HELIX_UI_TOKEN) embedded in the served page; login tab for accounts)
 - llama 8091 (qwen4-35b-a3b, 1M ctx, vision) - SearXNG 8888 - whisper 18030.
 - Live artifacts: 2 rejected adapter artifacts + 6 reports in
   ~/helix-state/adapters, worker spark-worker with completed assignment,

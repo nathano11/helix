@@ -338,7 +338,10 @@ if [ "$MODEL" = 1 ] || [ "$model_started" = 1 ]; then
   [ "$mok" = 1 ] || echo "WARN: model server not healthy yet"
 fi
 TOKEN=$(awk '/--token/ {for (i=1;i<=NF;i++) if ($i=="--token") print $(i+1)}' "$SYSTEMD/helix.service" 2>/dev/null | tail -1)
-TOKEN=${TOKEN:-spark-helix-token}
+# No hard-coded fallback: a literal default here ends up in git history and never matches the
+# random per-start token a service launched without --token generates. Use HELIX_UI_TOKEN if set;
+# otherwise the authenticated /api/learned probe below is skipped, not guessed.
+TOKEN=${TOKEN:-${HELIX_UI_TOKEN:-}}
 echo "=== units ==="
 for unit in llama.service helix.service helix-autonomy.service helix-omni-gateway.service helix-split-brain-learner.service; do
   printf '%-36s %s\n' "$unit" "$(systemctl is-active "$unit" 2>/dev/null)"
@@ -356,7 +359,11 @@ fi
 echo "=== health ==="
 echo "helix=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8094/health)"
 echo "llama=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8091/health)"
-echo "learned=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "X-Qwen-Token: $TOKEN" http://127.0.0.1:8094/api/learned)"
+if [ -n "$TOKEN" ]; then
+  echo "learned=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "X-Qwen-Token: $TOKEN" http://127.0.0.1:8094/api/learned)"
+else
+  echo "learned=skipped (no UI token known here; export HELIX_UI_TOKEN to check /api/learned)"
+fi
 curl -s --max-time 5 http://127.0.0.1:8091/props 2>/dev/null | grep -o '"n_ctx":[0-9]*' | head -1
 # Check discovery separately from upstream health, with no model generation.
 # curl reads the bearer header on stdin so it is absent from process arguments.

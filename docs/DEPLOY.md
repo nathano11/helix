@@ -9,7 +9,7 @@ kept in ~/restart-nathan-llm.sh on the Spark.
 | Port | Process | Notes |
 |---|---|---|
 | 8091 | llama-server, Qwen4-35B-A3B-UD-Q8_K_XL gguf | llama.service; ~/qwen4-spark/serve-1m-vision.sh (versioned: deploy/serve-1m-vision.sh): -c 1048576, KV q8_0, vision mmproj, -b 4096 -ub 1024, alias qwen4-35b-a3b; optional staged LoRA preload at scale 0.0 from ~/qwen4-spark/preload-lora.txt |
-| 8094 | HELIX organism harness (systemd helix.service) | token spark-helix-token, 0.0.0.0 |
+| 8094 | HELIX organism harness (systemd helix.service) | token <HELIX_UI_TOKEN> (set via HELIX_UI_TOKEN, or shown on the served page), 0.0.0.0 |
 | 8888 | searxng/searxng container | formats html+json, settings in ~/searxng/settings.yml (repo: deploy/searxng-settings.yml) |
 | 18030 | whisper_server (faster-whisper uvicorn) | raw-audio POST /transcribe |
 | — | helix-autonomy.service | the night autonomy driver: model-driven self-directed work, full mode by default (Restart=always, ~/helix-state/night-autonomy.jsonl); each cycle reconciles the company worker roster |

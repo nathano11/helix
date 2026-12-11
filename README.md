@@ -119,7 +119,7 @@ The harness does not run `target=ui` terminal commands itself. When the model re
 python scripts/ui_exec_agent.py --url http://127.0.0.1:8092 --token SESSION_TOKEN
 
 # Spark harness over the LAN (the Tailscale URL works too)
-python scripts/ui_exec_agent.py --url http://192.168.68.63:8094 --token spark-helix-token
+python scripts/ui_exec_agent.py --url http://192.168.68.63:8094 --token <HELIX_UI_TOKEN>
 ```
 
 `serve` must already be running (see Start and Deploy above) and the URL must be reachable from the bridge. `SESSION_TOKEN` is the harness session token: start `serve --token ...` to choose it, or read it from the served dashboard page (`const TOKEN=...`). The bridge polls `GET /api/exec/poll?target=ui` (30 s request timeout, 3 s pause between empty polls), prints the request, runs it through the platform shell in the operator's session, and posts the result to `POST /api/exec/result`; outcomes are appended to `<state>/exec-results.jsonl` under the harness state directory (default `state/`; change it with the global `--state`). Stop the bridge with Ctrl-C.

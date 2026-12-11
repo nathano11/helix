@@ -1,6 +1,6 @@
 # HELIX / SIGIL / TAURUS — Next-Session Engineering Handoff
 
-**Updated:** `2026-12-10` (synced across PC `c:\code\HELIX-v0.3` and all 3 DGX Spark repos: `/home/nollspark/helix`, `/home/nollspark/helix-lab`, `/home/nollspark/helix-v03-main`)
+**Updated:** `2026-12-10` (ONE canonical synced repo: PC `c:\code\HELIX-v0.3` ↔ Spark `/home/nollspark/helix`; legacy `helix-lab` & `helix-v03-main` symlinked to `/home/nollspark/helix`)
 
 ## 1. Locked Official Architecture Names
 - **HELIX** — *Hierarchical Elastic Learning & Inference eXecution* (UI, harness, tools, multi-agent control plane, overnight learning)
@@ -21,7 +21,7 @@
 | **Spark `:8094` / `:8095`** | Spark HELIX UIs | Both synced + running with ComfyUI hires-fix, Overnight Companion, StreamTagFilter, SearXNG |
 | **Spark `:8188`** | `helix-comfy:local` (`v0.47.0` on GB10) | `v1-5-pruned-emaonly-fp16.safetensors`, `lcm-lora-sdv1-5.safetensors`, `RealESRGAN_x4plus.safetensors` |
 | **Spark `:8888`** | SearXNG | Verified live (`16` results) + multi-engine & public JSON fallback in `qwen_learning/agent.py` |
-| **Spark Downloads** | `thinkingmachines/Inkling-2-Mini` (active, 2 shards, ungated) | Active PID on Spark → `/home/nollspark/models/Inkling-2-Mini` (`/tmp/inkling2_mini_dl.log`); `Llama-4-Scout` & `DeepSeek-V3-0324` paused/parked; `Kimi-K3.1-Pro` (312 GB) auto-resumes at 11 PM CST via crontab |
+| **Spark Downloads** | `thinkingmachines/Inkling-2-Mini` → `deepseek-ai/DeepSeek-V4.1-Flash-1017` → `Kimi-K3.1-Pro` | `Inkling-2-Mini` downloading now; `/tmp/inkling_then_ds41.sh` chains `DeepSeek-V4.1-Flash-1017` (48 shards) full-throttle right after; `Kimi-K3.1-Pro` auto-resumes 11 PM CST |
 | **Spark Overnight** | `overnight-anchor-bafeebd8` registered on Swarm Board | 9 duplicate semiprime goals already pruned (`12 -> 3`); ready for `scripts/spark_overnight_mode.py --companion on` |
 
 ---
@@ -38,11 +38,13 @@
 4. **Zero-Cap Unbounded Benchmarking (`--max-tokens 0`):**
    - `scripts/run_official_qwen4_benchmarks.py` now defaults to `--max-tokens 0` (omits `max_tokens` completely — zero token cap, unbounded generation just like live HELIX chat) and the active full-suite run is already running unbounded with those earlier 4096-truncated items queued to re-run cleanly!
 
-### P1 — Huge IQ Jump: Compress `Llama-4-Scout-17B-16E-Instruct` (`109B-A17B` MoE)
-1. Once `/home/nollspark/models/Llama-4-Scout-17B-16E-Instruct` finishes downloading on Spark:
-   - Compress with **IQHQ Hybrid Precision**: keep attention (`q/k/v/o`), MoE routers, shared experts, embeddings, and `lm_head` in **FP8 / BF16**, and E8-quantize ONLY the 16 routed MoE experts (~2.3–2.5 bpw effective).
-   - Target footprint: **`~27–30 GiB`** — **100% resident inside RTX 5090 32 GiB GDDR7** with **17B active parameters** (5.6× more active params than Qwen4-35B-A3B's 3B!).
-2. After validating `Llama-4-Scout` on the full official suite (`--limit 0`), scale the same pipeline to **`Kimi-K3.1-Pro`** (using TAURUS Tier-2 hot/cold expert tiering across GDDR7 + PCIe 5.0 UVA / Spark 128 GB unified memory).
+### P1 — Next Compression Targets (Ordered Queue)
+1. **`thinkingmachines/Inkling-2-Mini` (`26B` / `3–5.4B` active multimodal Looped Transformer, downloading now):**
+   - Test **Intelligence-Amplifying Epistemic Compression** (adaptive loop depth $R \in \{1..8\}$ + reasoning-subspace BF16 residual protection + Marchenko-Pastur denoising + $E_8$/$\Lambda_{24}$ bulk → `~10–14 GiB` ultra-fast VRAM-resident!).
+2. **`deepseek-ai/DeepSeek-V4.1-Flash-1017` (48 shards, auto-chained full-throttle right after Inkling):**
+   - High-speed flagship Flash reasoning target.
+3. **`moonshotai/Kimi-K3.1-Pro` (312 GB, 11 PM – 7 AM CST):**
+   - Endgame flagship using TAURUS Tier-2 hot/cold expert tiering across GDDR7 + PCIe 5.0 UVA / Spark 128 GB unified memory.
 
 ### P2 — iPhone HTTPS & Final Polish
 1. Run the two interactive HTTPS commands once (needs local sudo/Tailscale login):

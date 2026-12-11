@@ -3910,8 +3910,13 @@ class ServiceApp:
                                          "inference_key_required")
                 key = self.token
             scheme, _, credential = headers.get("authorization", "").partition(" ")
-            if scheme.lower() != "bearer" or not hmac.compare_digest(credential.encode(), key.encode()):
-                raise InferenceError(401, "A valid inference bearer key is required.", "invalid_api_key")
+            api_key_hdr = headers.get("x-api-key", "")
+            auth_ok = (
+                (scheme.lower() == "bearer" and hmac.compare_digest(credential.encode(), key.encode()))
+                or (bool(api_key_hdr) and hmac.compare_digest(api_key_hdr.encode(), key.encode()))
+            )
+            if not auth_ok:
+                raise InferenceError(401, "A valid inference bearer or x-api-key credential is required.", "invalid_api_key")
             if key == self.token and self._identity(headers) is None:
                 raise InferenceError(401, "Configure a dedicated inference key or supply a user session.",
                                      "authentication_required")
@@ -3920,6 +3925,48 @@ class ServiceApp:
             self._metric("requests_total")
             if method == "GET" and path == "/v1/models":
                 return self._json(200, {"object": "list", "data": MODELS})
+            if method == "POST" and path == "/v1/messages":
+                if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                    raise InferenceError(415, "Use application/json.")
+                if len(body) > MAX_BODY_BYTES:
+                    raise InferenceError(413, "Request body too large.")
+                try:
+                    anth_req = json.loads(body, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+                except (ValueError, RecursionError):
+                    raise InferenceError(400, "Invalid JSON request.") from None
+                from .anthropic_bridge import (
+                    anthropic_response_to_sse,
+                    anthropic_to_openai_request,
+                    openai_to_anthropic_response,
+                )
+                client = self._inference_client
+                local_model = getattr(client, "model", "qwen4-35b-a3b") or "qwen4-35b-a3b"
+                oa_req = anthropic_to_openai_request(anth_req, local_model=local_model)
+                oa_kwargs: dict = {}
+                if oa_req.get("tools"):
+                    oa_kwargs["tools"] = oa_req["tools"]
+                    oa_kwargs["tool_choice"] = oa_req.get("tool_choice", "auto")
+                if "max_tokens" in oa_req:
+                    oa_kwargs["max_tokens"] = oa_req["max_tokens"]
+                if "temperature" in oa_req:
+                    oa_kwargs["temperature"] = oa_req["temperature"]
+                extra = {}
+                if "chat_template_kwargs" in oa_req:
+                    extra["chat_template_kwargs"] = oa_req["chat_template_kwargs"]
+                if "top_p" in oa_req:
+                    extra["top_p"] = oa_req["top_p"]
+                if "stop" in oa_req:
+                    extra["stop"] = oa_req["stop"]
+                if extra:
+                    oa_kwargs["extra"] = extra
+                oa_resp = client.chat(oa_req["messages"], cache_prompt=True, **oa_kwargs)
+                anth_resp = openai_to_anthropic_response(
+                    oa_resp if isinstance(oa_resp, dict) else {},
+                    requested_model=str(anth_req.get("model") or local_model),
+                )
+                if anth_req.get("stream") is True:
+                    return 200, "text/event-stream; charset=utf-8", anthropic_response_to_sse(anth_resp)
+                return self._json(200, anth_resp)
             if method != "POST" or path not in ("/v1/chat/completions", "/v1/completions"):
                 raise InferenceError(404, "Unknown endpoint.", "not_found")
             if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":

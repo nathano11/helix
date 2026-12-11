@@ -17,6 +17,10 @@ ExecStart=/home/nollspark/helix/.venv/bin/python -m qwen_learning --state /home/
 # must not require a sudo password. systemctl stop still stops it.
 Restart=always
 RestartSec=3
+# Back off exponentially (3s -> 120s over 8 steps) so a persistent failure such as the port
+# being held by another process (exit 75) cannot restart thousands of times. systemd >= 254.
+RestartSteps=8
+RestartMaxDelaySec=120
 TimeoutStopSec=15
 
 [Install]

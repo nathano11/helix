@@ -1,6 +1,7 @@
 """Optional loopback web interface. It never manages the upstream model process."""
 
 import base64
+import errno
 import hmac
 import io
 import json
@@ -9,6 +10,7 @@ import os
 import queue
 import secrets
 import socket
+import sys
 import sqlite3
 import struct
 import threading
@@ -25,6 +27,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .client import MAX_PROMPT_CHARS
 from .research_scheduler import ResearchBusy, ResearchScheduler
 
+# EADDRINUSE on Linux/macOS (98/48) and WSAEADDRINUSE on Windows (10048).
+_ADDR_IN_USE_ERRNOS = frozenset({errno.EADDRINUSE, 98, 48, 10048})
 MAX_BODY_BYTES = 8388608  # 8 MiB so 4 MiB voice audio survives base64 JSON inflation
 MAX_INGEST_BODY_BYTES = 24 * 1024 * 1024  # 24 MiB JSON body for up to 16 MiB audio/video uploads on /api/omni/ingest
 MAX_LIBRARY_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB per upload batch for /api/context-library/upload, /api/upload & chat attachments
@@ -6200,12 +6204,22 @@ def serve(state_dir, host="127.0.0.1", port=8092, base_url="http://127.0.0.1:809
     workflow = Workflow(state_dir, client=client)
     app = ServiceApp(workflow, port=port, token=token, remote_ok=remote_ok,
                      allow_model_weight_writes=allow_model_weight_writes)
+    # Bind BEFORE announcing: a port conflict must not emit a false "service_started".
+    try:
+        server = ThreadingHTTPServer((host, port), make_handler(app))
+    except OSError as exc:
+        if exc.errno not in _ADDR_IN_USE_ERRNOS:
+            raise
+        find = (f"netstat -ano | findstr :{port}" if os.name == "nt"
+                else f"ss -ltnp 'sport = :{port}'")
+        print(f"HELIX: cannot bind {host}:{port} - address already in use (another process owns "
+              f"the port). Find the owner with: {find}", file=sys.stderr, flush=True)
+        raise SystemExit(75) from None  # EX_TEMPFAIL: a retryable conflict, not a crash
     try:
         from .webhooks import notify
         notify("service_started", {"port": port, "host": host, "upstream": client.base_url})
     except Exception:
         pass  # webhook delivery can never block the serve
-    server = ThreadingHTTPServer((host, port), make_handler(app))
     server.daemon_threads = True
     reachable = "0.0.0.0" if remote_ok else "127.0.0.1"
     print(f"HELIX organism workspace: http://{reachable}:{port}/ (upstream: {client.base_url})", flush=True)
